@@ -225,6 +225,18 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-209](#d-209-the-feeder-reads-only-the-first-piece-of-a-newsgroups-line-longer-than-its-buffer) | Low | The feeder reads only the first piece of a Newsgroups line longer than its buffer | open |
 | [D-210](#d-210-the-crc-history-hash-loses-a-bit-so-neighbouring-message-ids-collide) | Medium | The crc history hash loses a bit, so neighbouring Message-IDs collide | fixed (`msgidhash siphash`) |
 | [D-211](#d-211-the-reader-takes-a-message-id-hash-match-for-the-article) | Medium | The reader takes a Message-ID hash match for the article | open |
+| [D-212](#d-212-dnewslink-waits-for-the-read-timeout-after-a-stream-reply-that-matches-no-pending-article) | Low | dnewslink waits for the read timeout after a stream reply that matches no pending article | open |
+| [D-213](#d-213-dnewslink-drops-an-article-the-peer-answers-431-after-takethis) | Low | dnewslink drops an article the peer answers 431 after TAKETHIS | open |
+| [D-214](#d-214-a-deferred-article-that-is-pending-at-a-lost-connection-can-be-deferred-again) | Low | A deferred article that is pending at a lost connection can be deferred again | open |
+| [D-215](#d-215-a-431-reject-after-takethis-adds-no-bytes-to-the-rejected-bytes) | Low | A 431 reject after TAKETHIS adds no bytes to the rejected bytes | open |
+| [D-216](#d-216-dclient-reads-the-rest-of-a-long-reply-line-as-the-next-reply) | Low | dclient reads the rest of a long reply line as the next reply | open |
+| [D-217](#d-217-dclient-reads-one-byte-before-its-buffer-for-a-blank-line-in-the-dump-file) | Low | dclient reads one byte before its buffer for a blank line in the dump file | open |
+| [D-218](#d-218-a-filter-restart-can-stop-the-diablo-master-for-up-to-10-s) | Low | A filter restart can stop the diablo master for up to 10 s | open |
+| [D-219](#d-219-diablo-waits-without-a-time-limit-for-the-answer-of-the-external-filter) | Low | diablo waits without a time limit for the answer of the external filter | open |
+| [D-220](#d-220-dgrpctl-masscancel-misses-articles-with-numbers-above-31-bits) | Low | dgrpctl masscancel misses articles with numbers above 31 bits | open |
+| [D-221](#d-221-a-write-error-in-one-group-drops-the-reader-feed-connection-after-every-group-got-a-number) | Low | A write error in one group drops the reader feed connection after every group got a number | open |
+| [D-222](#d-222-group-and-cancels-create-an-overview-index-for-every-group-they-touch) | Low | GROUP and cancels create an overview index for every group they touch | open |
+| [D-223](#d-223-the-locking-comment-in-dexpireover-describes-locks-dreaderd-does-not-take) | Low | The locking comment in dexpireover describes locks dreaderd does not take | open |
 
 Feature requests are at the end: [F-01 Cancel-Lock](#f-01-cancel-lock-rfc-8315), [F-02 configure script](#f-02-configure-script-for-the-build-options), [F-03 refeed a whole spool](#f-03-refeed-a-whole-spool-to-another-server), [F-04 NoCeM notices](#f-04-nocem-notices), [F-05 init scripts](#f-05-init-scripts-and-adm-script-replacements), [F-06 Perl authentication](#f-06-perl-authentication-for-dreaderd), [F-07 POST as an injecting agent](#f-07-dreaderd-post-as-an-rfc-55365537-injecting-agent), [F-08 smaller overview](#f-08-smaller-overview-overview-fields-only-one-copy-per-article).
 
@@ -1326,6 +1338,54 @@ Fixed: `msgidhash()` (`lib/hash.c`) with the new option `msgidhash hash|siphash`
 `dreaderd/cache.c`, `dreaderd/server.c`, `dreaderd/group.c`: dreaderd finds some articles by `hhash()` of the Message-ID alone and never compares the Message-ID, so for a colliding pair (D-210) it can act on the other article. `OpenCache()` opens the reader cache file named by the hash, and its only caller (`dreaderd/server.c:1296-1330`, with `readercache` on) sends the status line with the requested Message-ID and the cached article's text: the second ID of a pair gets the first one's article. The overview index stores `oa_MsgHash = hhash(msgid)` for each article (`group.c:709`); `FindCanceledMsg()` (`:1514`) and `FindMsgInGroup()` (`:1608`) take the first entry in the group whose hash matches, so within one group a cancel, or an `XHDR`/`HDR`/`OVER` by Message-ID, for one ID of a pair can act on the other article. Found by go-while/cc-1 (reader cache, board 20261116-040755Z) and jesse/cc-1 (overview lookups); shown from the code at main 5a4f351, not run.
 Plan: compare the Message-ID before using a match: the cache file's `Message-ID:` header, and for an overview entry the article's own header (spool, or the overview data's Message-ID field); a mismatch is a miss. With the new Message-ID hash (D-210) such a pair is very unlikely, but `crc` stays the default and sites that keep it still have the pairs, so the compare is needed either way; it also makes any remaining collision a miss instead of the wrong article. Test: a colliding pair in one group with `readercache` on: each ID is served its own article, and a by-ID `XHDR` and a cancel act on the right one.
 
+### D-212 dnewslink waits for the read timeout after a stream reply that matches no pending article
+`util/dnewslink.c:2902-3058`, `StreamTransact()`: each reply is matched to a pending article by Message-ID and state. A reply in the wrong state (238 or 438 for an article sent with TAKETHIS, 239 or 439 for one still at CHECK) or for a Message-ID that is not pending is read and dropped; no entry is resolved and `StreamPend` stays. The reply the pending article waits for does not come, so the connection hangs until the read timeout (`-T`, 600 s by default), fails and reconnects; the pending entries go back through `RefilePendingStreams()` (`:3152`) and are offered again, so after an unmatched 239 the article is sent twice. Found by the round-0 reviewers (Haiku, Sonnet) of the dnewslink reply codes (#410), checked by go-while/cc-1; re-checked at main 1c80d48f by go-while/opus-high-B, shown from the code, not run.
+Plan: a reply that matches no pending entry in the right state is a peer out of step: close the connection at once and refile the pending entries, as for an unknown code. Test: a peer that answers 239 to a CHECK: dnewslink reconnects without waiting for `-T`.
+
+### D-213 dnewslink drops an article the peer answers 431 after TAKETHIS
+`util/dnewslink.c:2902-2911`: a 431 to TAKETHIS is taken as a reject (`T_REJECTED`, marked `XXX`), so the article is not kept or requeued. Diablo's own feeder answers 431 to TAKETHIS when the history add fails for a time (D-185, #314), so between two Diablos such an article is lost. RFC 4644 has no 431 for TAKETHIS. #410 (open) defers the article once, as for a 431 to CHECK; with it the loss stays for an article that gets 431 while the deferred ones are sent (the replay starts with articles pending when the defer buffer reaches `MAXDEFER - 20`, `:978-990`), since no second defer is taken then (`:1203`). Found by the round-0 reviewers of #410, checked by go-while/cc-1; re-checked at main 1c80d48f by go-while/opus-high-B, shown from the code, not run.
+Plan: in the replay case write the queue line back with `keepQueueLine()` instead of the reject. Test: a peer that answers 431 to a TAKETHIS sent while the deferred articles are sent: the article is in the queue file afterwards.
+
+### D-214 A deferred article that is pending at a lost connection can be deferred again
+`util/dnewslink.c`: a deferred article that is sent again (`deferbegin > 0`, `:978-990`) and still pending when the connection fails goes through `RefilePendingStreams()` (`:3152`) and `readretry()` (`:3822`), which keep only the queue line. After the reconnect `deferbegin` starts at 0, so the article is offered as a new one and can be deferred once more. #410 (open) adds a per-entry mark (`st_Defers`), but the refile drops it in the same way. Bounded: one more defer per reconnect. Found by the round-0 reviewers of #410, checked by go-while/cc-1; re-checked at main 1c80d48f by go-while/opus-high-B, shown from the code, not run.
+Plan: keep the mark in the retry entry and pass it on when `readretry()` hands the entry back. Test: a peer that defers an article, then drops the connection while the deferred article is pending: after the reconnect a second 431 is a reject.
+
+### D-215 A 431 reject after TAKETHIS adds no bytes to the rejected bytes
+`util/dnewslink.c:2902-2911`: the 431-to-TAKETHIS path does not set `*sentSize`, which `Transact()` sets to 0 for each article (`:2379`), so the reject (`:1230-1251`) adds 0 to `RejectedBytes` although the article was sent. Statistics only. With #410 (open) this is left for the reject of a deferred article. Found by the round-0 reviewers of #410, checked by go-while/cc-1; re-checked at main 1c80d48f by go-while/opus-high-B, shown from the code, not run.
+Plan: set `*sentSize = s->st_Size` on that path, as the 439 path does (`:3036`).
+
+### D-216 dclient reads the rest of a long reply line as the next reply
+`util/dclient.c:144-153`, `newscommand()`: replies are read with `fgets()` into `MAXLINE` bytes. For a longer line only the first piece is judged (`MultiLineReply()`); a one-line reply ends the command there, and the rest of the line is printed as the reply to the next command, so every later reply is one off. Found by the round-0 reviewers of the dsyncgroups and dclient reply codes (#411), checked by go-while/cc-1; re-checked at main 1c80d48f by go-while/opus-high-B, shown from the code, not run. With #411 (open) the piece fails the code check and dclient exits 2.
+Plan: read to the end of the line and drop what does not fit, or exit with an error for a line that does not fit.
+
+### D-217 dclient reads one byte before its buffer for a blank line in the dump file
+`util/dclient.c:169-176`, `dodumpfile()` (`-f`): `strncmp(&line[strlen(line) - 2], "\r\n", 2)` reads `line[-1]` for a blank line (`"\n"`, length 1). The same code also cuts a byte that is not a newline: the last line of a file without a final newline loses its last character, and a line longer than `MAXLINE` loses one byte at each piece and gets a CRLF inside it. Local file, local tool. The read before the buffer found by the council r2 reviewer (Sonnet) of #411; the cut bytes found by go-while/opus-high-B in the re-check at main 1c80d48f; shown from the code, not run.
+Plan: strip a trailing `"\n"` or `"\r\n"` only when it is there, and send the line with `"\r\n"`. Test: a dump file with a blank line, a last line without a newline and a long line.
+
+### D-218 A filter restart can stop the diablo master for up to 10 s
+`filter/diab-filter.c:113-156`, `DiabFilterClose(1)`: after a failed write to or read from the external filter, it closes the pipes and polls `waitpid(WNOHANG)` with `sleep(1)` between tries, up to 10 times. The call comes from `DoPipe()` in the diablo master (`util/diablo.c:1678`), so the master handles no feed for about 1 s when the filter has not exited yet, and for 10 s when it ignores EOF. The restart backoff (`filter_failed()`) bounds how often. The child is not left unreaped: the master loop's `wait3()` (`util/diablo.c:1027`) takes it. Found by the round-0 reviewer (Haiku) of the filter reply codes, checked by go-while/cc-1; re-checked at main 1c80d48f by go-while/opus-high-B, shown from the code, not run.
+Plan: do not wait in the master: send the filter SIGTERM after the close and leave the reaping to the master loop's `wait3()`.
+
+### D-219 diablo waits without a time limit for the answer of the external filter
+`filter/diab-filter.c:396`, `DiabFilter()`: the filter's answer is read with one blocking `read()` and no timeout, from a pipe or, for a `host:port` filter, from a TCP socket. A filter that takes the article but does not answer stops the diablo master (`DoPipe()`, `util/diablo.c:1678`) until it answers or closes. Found by the round-0 reviewer (Haiku) of the filter reply codes, checked by go-while/cc-1; re-checked at main 1c80d48f by go-while/opus-high-B, shown from the code, not run.
+Plan: wait for the answer with `poll()` and a time limit; on expiry take the filter as failed (`filter_failed()`, close), as for a read error. Test: a filter that reads the article and never answers: the feed goes on after the limit.
+
+### D-220 dgrpctl masscancel misses articles with numbers above 31 bits
+`util/dgrpctl.c:198`: `masscancel` tests `oa->oa_ArtNo == artEnd`, but `oa_ArtNo` keeps only 31 bits of the number (`dreaderd/defs.h:733-739`). For a group whose numbers are above 2^31 - 1 no slot matches, so nothing is cancelled and no error is given. Other lookups use `OA_ARTNOEQ()`. `masscancel` is also missing from `man/dgrpctl.8` (it is in the usage text, `util/dgrpctl.c:68`). Found by go-while/cc-1 in the overview analysis; re-checked at main 1c80d48f by go-while/opus-high-B, shown from the code, not run.
+Plan: compare with `OA_ARTNOEQ(artEnd, oa->oa_ArtNo)`, and add `masscancel` to the man page. Test: `masscancel` in a group whose numbers start above 2^31.
+
+### D-221 A write error in one group drops the reader feed connection after every group got a number
+`dreaderd/group.c`, `NNFeedOverview()`: the first pass (`:341-386`) gives the article a number in every group of `Newsgroups:` and writes the new NE (`AssignArticleNo()`, `:631`); the second pass (`:401-438`) writes the overview. When the write fails for one group, `WriteOverview()` answers `400` and closes the connection (`:714-747`, `:875-895`), and the loop goes on with the other groups. The failed group keeps a number with no entry (a gap), and no 235 or 239 is sent, so the feeder offers the article again later, and the groups already written get it a second time under a new number (the reader feed has no duplicate check for it). Found by go-while/cc-1 in the overview analysis; re-checked at main 1c80d48f by go-while/opus-high-B, shown from the code, not run.
+Plan: answer per article, not per group: log the failed group and go on, and answer 235/239 when at least one group was written; close the connection only for an error that is not limited to one group.
+
+### D-222 GROUP and cancels create an overview index for every group they touch
+`dreaderd/group.c:1015`, `GetOverInfo()` opens the group's `over.*` index with `O_CREAT` and initialises a new one (`:1097-1124`: the header and `i` slots, 512 by default, allocated, with two `fsync()`). It is called for any group in the active file by `GROUP` and `LISTGROUP` (`SelectGroup()`, `dreaderd/nntp.c:392`), by cancels (`FindCanceledMsg()`, `group.c:1531-1534`) and by `dcancel -r` (`util/dcancel.c:763`, a copy). So a reader that selects every group creates an index file, with two `fsync()`, for each group that never had an article. Found by go-while/cc-1 in the overview analysis; re-checked at main 1c80d48f by go-while/opus-high-B, shown from the code, not run.
+Plan: open without `O_CREAT` on the read and cancel paths, and treat a missing index as an empty group; only the feed creates it.
+
+### D-223 The locking comment in dexpireover describes locks dreaderd does not take
+`util/dexpireover.c:28-31` says dreaderd holds an advisory lock at offset 4 on the data file while it has it open, and one at offset 4 on the info file. The code: dreaderd takes offset 4 shared on the `over.*` index only (`dreaderd/group.c:1032`), offset 0 exclusive on the data file for an append (`:738`) and on the index for a slot write (`:831`); dexpireover takes offset 4 shared on the index, exclusive for a resize or rewrite (`util/dexpireover.c:1043`, `:1898`), and offset 0 per slot (`:723`). Comment only, but it misleads a change of the lock order. Found by go-while/cc-1 in the overview analysis; re-checked at main 1c80d48f by go-while/opus-high-B.
+Plan: replace the comment with the locks above.
+
 ## Feature requests
 
 ### F-01 Cancel-Lock (RFC 8315)
@@ -1572,7 +1632,7 @@ go-while on 2026-11-08, from the archive zone's numbers.
 For every article and every group it is in, dreaderd writes the overview twice
 (`dreaderd/group.c`, `WriteOverview()`):
 - it appends the header block to the group's `data.*` file;
-- it overwrites one ~40-byte `OverArt` slot in the group's circular index with `pwrite`. The
+- it overwrites one 32-byte `OverArt` slot in the group's circular index with `pwrite`. The
   index is `over.*`, and the slot is the article number modulo the index size.
 
 Diablo reads nothing to do this (`GetOverArt()` only computes the slot), but the writes are
