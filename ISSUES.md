@@ -226,7 +226,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-210](#d-210-the-crc-history-hash-loses-a-bit-so-neighbouring-message-ids-collide) | Medium | The crc history hash loses a bit, so neighbouring Message-IDs collide | fixed (`msgidhash siphash`) |
 | [D-211](#d-211-the-reader-takes-a-message-id-hash-match-for-the-article) | Medium | The reader takes a Message-ID hash match for the article | open |
 | [D-212](#d-212-dnewslink-waits-for-the-read-timeout-after-a-stream-reply-that-matches-no-pending-article) | Low | dnewslink waits for the read timeout after a stream reply that matches no pending article | open |
-| [D-213](#d-213-dnewslink-drops-an-article-the-peer-answers-431-after-takethis) | Low | dnewslink drops an article the peer answers 431 after TAKETHIS | open |
+| [D-213](#d-213-dnewslink-drops-an-article-the-peer-answers-431-after-takethis) | Medium | dnewslink drops an article the peer answers 431 after TAKETHIS | open |
 | [D-214](#d-214-a-deferred-article-that-is-pending-at-a-lost-connection-can-be-deferred-again) | Low | A deferred article that is pending at a lost connection can be deferred again | open |
 | [D-215](#d-215-a-431-reject-after-takethis-adds-no-bytes-to-the-rejected-bytes) | Low | A 431 reject after TAKETHIS adds no bytes to the rejected bytes | open |
 | [D-216](#d-216-dclient-reads-the-rest-of-a-long-reply-line-as-the-next-reply) | Low | dclient reads the rest of a long reply line as the next reply | open |
