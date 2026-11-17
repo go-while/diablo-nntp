@@ -1556,9 +1556,13 @@ NNUnknownCommand(Connection *conn)
  *			   (MSG_PEEK: pipelined lines stay for after the
  *			   answer): 1 if it was closed or failed.
  *
- *	Only for a post already given to a post server (a request still in
- *	the queue for one is left alone) and not while its article is being
- *	sent: the post server would then get a cut article.
+ *	Only for a post (sr_Post), in the queue for a post server
+ *	(SWrite) or already given to one, and not while its article is
+ *	being queued for the server (NNPostArticle1).  A request of a gone
+ *	client in SWrite is freed there, and none is requeued
+ *	(QueueServerRequests(), NNServerTerminate(), NNFinishSReq()); one
+ *	queued on a post server is dropped before its IHAVE
+ *	(NNPostCommand1()).
  */
 static int
 waitPostClientGone(Connection *conn)
@@ -1568,12 +1572,10 @@ waitPostClientGone(Connection *conn)
     char c;
     int r;
 
-    if (sreq == NULL || sreq->sr_CConn != conn ||
-	(sc = sreq->sr_SConn) == NULL || sc->co_Desc == NULL ||
-	sc->co_Desc->d_Type != THREAD_POST
-    )
+    if (sreq == NULL || sreq->sr_CConn != conn || !sreq->sr_Post)
 	return(0);
-    if (sc->co_SReq == sreq && sc->co_Func == NNPostArticle1)
+    if ((sc = sreq->sr_SConn) != NULL &&
+	sc->co_SReq == sreq && sc->co_Func == NNPostArticle1)
 	return(0);
     r = recv(conn->co_Desc->d_Fd, &c, 1, MSG_PEEK);
     if (r == 0)
