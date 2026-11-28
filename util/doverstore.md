@@ -55,9 +55,10 @@ SQLite integrity, references, article index keys and completion.
 For independent verification, build `dbin/ovlegacy-test` with GNU make and
 repeat `verify` with `--exporter dbin/ovlegacy-test` and source paths from a
 disposable, writable copy of the same snapshot. This invokes `SelectGroup()`
-and `OverStoreReadPoint()` from the legacy reader. The legacy API opens some
-files read-write and walks numbers one at a time in this reference check.
-It can take longer on sparse groups. The integration test uses this mode.
+and `OverStoreReadPoint()` from the legacy reader. The reference check opens
+some files read-write and looks up each number from `NB` through `NE`, so it
+is practical only for short numeric spans. The integration test uses it for
+the parity fixture, then checks the wide sparse case with the normal tool.
 
 ## Page visibility
 
