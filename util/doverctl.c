@@ -13,6 +13,7 @@
  */
 
 #include <dreaderd/defs.h>
+#include <poll.h>
 
 typedef struct Group {
     struct Group *gr_Next;
@@ -71,10 +72,12 @@ static void TopGoneAdd(const char *name);
 static int TopGone(const char *name);
 static int TopOverIrregular(const Group *group, int iter, char *bad, size_t size);
 static int ReaderRunning(char *why, size_t size);
+static int ReaderConnect(int fd, const struct sockaddr_un *soun, int secs);
 static Group *CleanOtherGroup(const char *name);
 static int OverName(const char *name);
 static void OtherGoneAdd(const char *name);
 static int OtherGone(const char *name);
+static int OtherOverGone(const char *name);
 static void CleanOtherCheck(void);
 int getDataEntries(const char *path);
 
@@ -111,6 +114,7 @@ int Failures = 0;		/* moves and removals that failed: exit status 1 */
 int FileCopy = 0;
 int ActiveSeq = -1;		/* append count of dactive.kp when it was last scanned */
 int CleanOther = 0;		/* clean -o: remove the other hierarchy layout's files (D-337) */
+#define READER_CONNECT_WAIT 3	/* s: ReaderRunning() waits at most this for its connect() */
 
 void
 sigInt(int sigNo)
@@ -1293,6 +1297,7 @@ OverNamesGroup(const char *path, const char *name)
  * main.  dirs is the path from the group home down to dirname itself: a
  * child directory on it (a link such as cd -> . or up -> ..) is skipped,
  * not scanned and not removed, as the recursion would not end there.
+ * Every message names a child by its full path, path/<child> (D-340).
  */
 void
 scanDirectory(const char *dirpath, char *dirname, int *level, int noLinks,
@@ -1351,7 +1356,7 @@ scanDirectory(const char *dirpath, char *dirname, int *level, int noLinks,
 	    if (strcmp(den2->d_name, ".") == 0 || strcmp(den2->d_name, "..") == 0)
 		continue;
 	    if (lstat(den2->d_name, &st) != 0) {
-		printf("Unable to stat(%s/%s)\n", dirname, den2->d_name);
+		printf("Unable to stat(%s/%s)\n", path, den2->d_name);
 		continue;
 	    }
 	    isLink = S_ISLNK(st.st_mode);
@@ -1361,7 +1366,7 @@ scanDirectory(const char *dirpath, char *dirname, int *level, int noLinks,
 		continue;
 	    }
 	    if (isLink && stat(den2->d_name, &st) != 0) {
-		printf("Unable to stat(%s/%s)\n", dirname, den2->d_name);
+		printf("Unable to stat(%s/%s)\n", path, den2->d_name);
 		continue;
 	    }
 	    if (S_ISDIR(st.st_mode) && DirOnPath(dirs, &st)) {
@@ -1383,9 +1388,9 @@ scanDirectory(const char *dirpath, char *dirname, int *level, int noLinks,
 		 */
 		if (ForReal && !isLink) {
 		    if (remove(den2->d_name) == 0)
-			printf("Removed empty directory: %s/%s\n", dirpath, den2->d_name);
+			printf("Removed empty directory: %s/%s\n", path, den2->d_name);
 		    else if (errno != ENOTEMPTY && errno != EEXIST) {
-			printf("Unable to remove directory %s/%s: %s\n", dirpath, den2->d_name, strerror(errno));
+			printf("Unable to remove directory %s/%s: %s\n", path, den2->d_name, strerror(errno));
 			++Failures;
 		    }
 		}
@@ -1394,7 +1399,7 @@ scanDirectory(const char *dirpath, char *dirname, int *level, int noLinks,
 		    ProcessFile(path, den2->d_name, 0);
 	    } else {
 		if (VerboseOpt)
-		    printf("Removing unknown file: %s/%s\n", dirname, den2->d_name);
+		    printf("Removing unknown file: %s/%s\n", path, den2->d_name);
 		DeleteFile(path, den2->d_name);
 	    }
 	    if (MustExit)
@@ -1584,7 +1589,7 @@ ProcessFile(const char *dirPath, const char *name, int top)
 	    (other == Hash ? cZ : c) == HIERDIR_IN) {
 	    Group *og = CleanOtherGroup(other);
 
-	    if ((og != NULL && OtherGone(og->gr_GroupName)) || !HierOtherOver(other)) {
+	    if (OtherOverGone(other)) {
 		/* no writer of the other layout: both readings, D-318 */
 		assumed = og;
 		c = cZ = HIERDIR_IN;
@@ -1604,6 +1609,35 @@ ProcessFile(const char *dirPath, const char *name, int top)
 	     */
 	    if (og != NULL &&
 		!(HashZ[0] && (other == Hash ? cZ : c) == HIERDIR_IN)) {
+		/*
+		 * A data file goes only once the old index that covers it is
+		 * gone (#527 r3 N1): the over file there of its group was
+		 * removed in this run (scanDirectory() and CleanTop() take the
+		 * over files first; -n: would be), or there is none.  When
+		 * that removal failed, the data files stay with it.  Also for
+		 * the other reading when it is of that directory too (with
+		 * hierarchy-full configured, a.bc.z and a.bc.z.gz share a.bc/
+		 * in plain hierarchy): a group -w leaves out keeps its files.
+		 */
+		const char *held = NULL;
+
+		if (type & HASHGRPTYPE_DATA) {
+		    const char *second = (other == Hash) ? HashZ : Hash;
+		    int cs = (other == Hash) ? cZ : c;
+
+		    if (!OtherOverGone(other))
+			held = other;
+		    else if (second[0] && cs == HIERDIR_OTHER &&
+			     HierGroupKnown(second, dirPath) &&
+			     !OtherOverGone(second))
+			held = second;
+		}
+		if (held != NULL) {
+		    if (VerboseOpt)
+			printf("data file of %s in the directory of the other hierarchy layout kept: its over file there was not removed: %s\n",
+								held, path);
+		    return;
+		}
 		CleanOtherCheck();
 		printf("Removing file of %s in the directory of the other hierarchy layout: %s\n",
 							og->gr_GroupName, path);
@@ -1810,6 +1844,20 @@ OtherGone(const char *name)
 }
 
 /*
+ * OtherOverGone() - clean -o: no over file of the group name is left in its
+ * directory of the other hierarchy layout to cover the files there: this
+ * run removed it (OtherGone(), only for a group it removes the files of,
+ * CleanOtherGroup()), or there is none (HierOtherOver()).
+ */
+static int
+OtherOverGone(const char *name)
+{
+    Group *og = CleanOtherGroup(name);
+
+    return((og != NULL && OtherGone(og->gr_GroupName)) || !HierOtherOver(name));
+}
+
+/*
  * OverName() - name parses as an over file name of the configured layout
  * (scanDirectory()'s first pass).
  */
@@ -1876,7 +1924,8 @@ CleanOtherCheck(void)
  *    before it forks the processes that write the overview; a socket left
  *    behind refuses the connection (ECONNREFUSED).
  * When it cannot be told (the pid file cannot be read or holds no pid,
- * connect() fails otherwise), 1: a pid file of a crashed dreaderd that
+ * connect() fails otherwise, or gets no answer within READER_CONNECT_WAIT
+ * seconds: ReaderConnect()), 1: a pid file of a crashed dreaderd that
  * holds no pid must be removed by hand.  A socket path too long is no
  * sign: dreaderd refuses to start with it.
  */
@@ -1923,18 +1972,67 @@ ReaderRunning(char *why, size_t size)
 	snprintf(why, size, "socket: %s", strerror(errno));
 	return(1);
     }
-    if (connect(fd, (struct sockaddr *)&soun,
-		offsetof(struct sockaddr_un, sun_path[strlen(soun.sun_path) + 1])) == 0) {
-	close(fd);
+    n = ReaderConnect(fd, &soun, READER_CONNECT_WAIT);
+    close(fd);
+    if (n == 0) {
 	snprintf(why, size, "its control socket %s accepts connections", sockpath);
 	return(1);
     }
-    n = errno;
-    close(fd);
     if (n == ECONNREFUSED || n == ENOENT)
 	return(0);
-    snprintf(why, size, "cannot tell by its control socket %s: %s", sockpath, strerror(n));
+    if (n == ETIMEDOUT)
+	snprintf(why, size, "cannot tell by its control socket %s: no answer to a connection in %d s", sockpath, READER_CONNECT_WAIT);
+    else if (n == EAGAIN || n == EWOULDBLOCK)
+	snprintf(why, size, "cannot tell by its control socket %s: it takes no connection now (its backlog is full)", sockpath);
+    else
+	snprintf(why, size, "cannot tell by its control socket %s: %s", sockpath, strerror(n));
     return(1);
+}
+
+/*
+ * ReaderConnect() - connect the AF_UNIX stream socket fd to soun and wait at
+ * most secs seconds for it (#527 r2 N2): a blocking connect() to the
+ * socket of a dreaderd that does not accept (wedged, its listen backlog
+ * full) can wait for ever on some systems.  The socket is non-blocking:
+ * connect() then fails at once with EAGAIN on Linux when the backlog is
+ * full, or with EINPROGRESS (other systems) while the connection is
+ * pending, which poll() waits for.  Returns 0 when connected, else the
+ * error: ETIMEDOUT when no answer came in time (a listener that does not
+ * answer: ReaderRunning() takes it as running), the connect() or SO_ERROR
+ * error otherwise (ECONNREFUSED, ENOENT: nobody listens).
+ */
+static int
+ReaderConnect(int fd, const struct sockaddr_un *soun, int secs)
+{
+    socklen_t len = (socklen_t)offsetof(struct sockaddr_un, sun_path[strlen(soun->sun_path) + 1]);
+    struct pollfd pfd;
+    socklen_t elen;
+    int flags;
+    int err;
+    int r;
+
+    if ((flags = fcntl(fd, F_GETFL, 0)) < 0 ||
+	fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+	return(errno);
+    if (connect(fd, (const struct sockaddr *)soun, len) == 0)
+	return(0);
+    if (errno != EINPROGRESS && errno != EALREADY && errno != EINTR)
+	return(errno);
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    do {
+	r = poll(&pfd, 1, secs * 1000);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0)
+	return(errno);
+    if (r == 0)
+	return(ETIMEDOUT);
+    err = 0;
+    elen = sizeof(err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) < 0)
+	return(errno);
+    return(err);
 }
 
 int

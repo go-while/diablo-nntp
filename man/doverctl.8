@@ -113,6 +113,8 @@ write them, and dexpireover does not move the first article number of
 such a group while it has an over file there.  A data file whose name is
 also that of a file of the configured layout (with hierarchy, X and X.gz
 share a directory: d.<n>.X.gz) is not removed but judged by both groups.
+A data file there is removed only when the group's over file there was
+removed in the same run, or there is none.
 Nothing else changes; with
 .B \-w
 only the files of the matching groups are removed, and
