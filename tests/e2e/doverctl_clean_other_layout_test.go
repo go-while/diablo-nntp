@@ -1129,7 +1129,7 @@ func TestDoverctlCleanOtherLayoutWildSecond(t *testing.T) {
 // the names that start with $READDIRORDER_LAST after all the others of the directory, in the
 // order the system gave, so that a test does not depend on the order of the file system (ext4
 // and xfs differ). The listing is read in full at the first readdir() after opendir() or
-// rewinddir() and copied (each entry by the length of its name, as struct dirent of illumos
+// rewinddir() (seekdir(), which the rewinddir() macro of illumos calls) and copied (each entry by the length of its name, as struct dirent of illumos
 // has a d_name of one byte). With $READDIRORDER_LOG each listing is appended to that file as one
 // line "order: <name> <name> ...", so the test can see that the library ran.
 const coReaddirLastSource = `#define _GNU_SOURCE
@@ -1324,6 +1324,10 @@ readdir64(DIR *d)
 }
 #endif
 
+#ifdef rewinddir	/* illumos <dirent.h>: rewinddir(d) is seekdir(d, 0L) */
+#undef rewinddir
+#endif
+
 void
 rewinddir(DIR *d)
 {
@@ -1335,6 +1339,19 @@ rewinddir(DIR *d)
     if ((o = find(d, 0)) != NULL)
 	drop(o);	/* read again: the first pass may have removed files */
     real(d);
+}
+
+void
+seekdir(DIR *d, long loc)
+{
+    static void (*real)(DIR *, long);
+    struct order *o;
+
+    if (real == NULL)
+	real = (void (*)(DIR *, long))dlsym(RTLD_NEXT, "seekdir");
+    if ((o = find(d, 0)) != NULL)
+	drop(o);	/* the rewinddir() of illumos */
+    real(d, loc);
 }
 
 int
