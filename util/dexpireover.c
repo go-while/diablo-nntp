@@ -189,6 +189,7 @@ static int topRegular(const char *path, const char *name, int say);
 static void topGoneAdd(const char *name);
 static int topGone(const char *name);
 static int gzPairShared(const Group *group, char *pair, size_t size);
+static int hierSamePath(const char *a, const char *b);
 static int activeHas(const char *name);
 static int dataRegular(const Group *group, const char *dirPath, artno_t startNo, artno_t endNo, int dataEntries, int top, char *bad, size_t size);
 static int dataOpen(const char *path);
@@ -1287,7 +1288,10 @@ topRegular(const char *path, const char *name, int say)
  * X.gz; RewriteData() of X.gz reads "d.<n>.X.gz" as its plain data although
  * it may be X's compressed data.  So with -R neither group is rewritten.
  * The paths compared are those of GFName() below the group home, so a
- * group anywhere is judged alike.  The other group's name goes in pair.
+ * group anywhere is judged alike, by name or by the identity of their
+ * directories (hierSamePath(), D-339: a directory symlink below the group
+ * home, such as x -> . with hierarchy-full, makes "x/d.<n>.x.gz" and
+ * "d.<n>.x.gz" one file).  The other group's name goes in pair.
  */
 static int
 gzPairShared(const Group *group, char *pair, size_t size)
@@ -1313,7 +1317,11 @@ gzPairShared(const Group *group, char *pair, size_t size)
 	(n = snprintf(other, sizeof(other), "%s.gz", g)) > 0 &&
 	(size_t)n < sizeof(other)) {
 	for (i = 0; i < 2; ++i) {
-	    if (strcmp(mine, GFName(other, GRPFTYPE_DATA, 0, 1, 0, &m[i])) == 0 &&
+	    char p[PATH_MAX];
+
+	    n = snprintf(p, sizeof(p), "%s",
+			GFName(other, GRPFTYPE_DATA, 0, 1, 0, &m[i]));
+	    if (n > 0 && (size_t)n < sizeof(p) && hierSamePath(mine, p) &&
 		(i == 0 || hierOtherOver(other)) && activeHas(other)) {
 		snprintf(pair, size, "%s", other);
 		return(1);
@@ -1330,7 +1338,7 @@ gzPairShared(const Group *group, char *pair, size_t size)
 
 	    n = snprintf(z, sizeof(z), "%s.gz",
 			GFName(other, GRPFTYPE_DATA, 0, 1, 0, &m[i]));
-	    if (n > 0 && (size_t)n < sizeof(z) && strcmp(mine, z) == 0 &&
+	    if (n > 0 && (size_t)n < sizeof(z) && hierSamePath(mine, z) &&
 		(i == 0 || hierOtherOver(other)) && activeHas(other)) {
 		snprintf(pair, size, "%s", other);
 		return(1);
@@ -1338,6 +1346,45 @@ gzPairShared(const Group *group, char *pair, size_t size)
 	}
     }
     return(0);
+}
+
+/*
+ * hierSamePath() - the paths a and b below the group home name one file:
+ * the same string, or the same last component in two directories that are
+ * one by stat() (st_dev and st_ino, as hierDirClass() judges a directory,
+ * D-339).  A directory symlink below the group home can make two layout
+ * directories one: with hierarchy-full and x -> . (x the group home itself),
+ * "x/d.<n>.x.gz" and "d.<n>.x.gz" are one file, and so are "o/1/2/..." and
+ * "o/1/..." with o/1/2 -> .; a file system that ignores case does the same.
+ * The directories are opened from the group home (the working directory of
+ * the caller is the directory being scanned).  A directory that is not
+ * there, or a path too long, gives 0: no such file is shared.
+ */
+static int
+hierSamePath(const char *a, const char *b)
+{
+    const char *sa = strrchr(a, '/');
+    const char *sb = strrchr(b, '/');
+    char da[PATH_MAX];
+    char db[PATH_MAX];
+    struct stat sta;
+    struct stat stb;
+    int n;
+
+    if (strcmp(a, b) == 0)
+	return(1);
+    if (strcmp(sa ? sa + 1 : a, sb ? sb + 1 : b) != 0)
+	return(0);
+    n = snprintf(da, sizeof(da), "%s/%.*s", PatExpand(GroupHomePat),
+					sa ? (int)(sa - a) : 0, a);
+    if (n < 0 || (size_t)n >= sizeof(da))
+	return(0);
+    n = snprintf(db, sizeof(db), "%s/%.*s", PatExpand(GroupHomePat),
+					sb ? (int)(sb - b) : 0, b);
+    if (n < 0 || (size_t)n >= sizeof(db))
+	return(0);
+    return(stat(da, &sta) == 0 && stat(db, &stb) == 0 &&
+	sta.st_dev == stb.st_dev && sta.st_ino == stb.st_ino);
 }
 
 /*
@@ -2197,10 +2244,10 @@ again:
  * that exists now, but one made later.  So in this layout the file is never
  * compressed, whether the group "<G>.gz" exists, is loaded (-w) or the
  * compressed file exists.  Only when the two names are the same path
- * (GFName() of "<G>.gz" equals the compressed name; with e2e.foo and
- * e2e.foo.gz, in e2e/ and e2e/foo/, they are not) is the file kept plain;
- * otherwise 0.  A name too long to check counts as taken.  The reason goes
- * in why.
+ * (GFName() of "<G>.gz" equals the compressed name, or names it through a
+ * directory symlink, hierSamePath(), D-339; with e2e.foo and e2e.foo.gz, in
+ * e2e/ and e2e/foo/, they are not) is the file kept plain; otherwise 0.  A
+ * name too long to check counts as taken.  The reason goes in why.
  */
 static int
 gzNameTaken(Group *group, const char *path, artno_t artBase, int hier,
@@ -2232,7 +2279,7 @@ gzNameTaken(Group *group, const char *path, artno_t artBase, int hier,
 	snprintf(why, whySize, "name too long");
 	return(1);
     }
-    if (strcmp(plain, zplain) != 0)
+    if (!hierSamePath(plain, zplain))
 	return(0);			/* a directory of its own: no collision */
 
     snprintf(why, whySize, "%s.gz is also the data file name of the group %s (D-325)", path, zname);
