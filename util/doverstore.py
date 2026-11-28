@@ -91,7 +91,11 @@ def native_stream(args, as_of):
     command = [args.exporter, args.active, args.group_root, args.expire_ctl,
                args.layout, args.hash, str(as_of)]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
-        yield process.stdout
+        try:
+            yield process.stdout
+        except BaseException:
+            process.terminate()
+            raise
         if process.wait():
             raise ValueError("native overview export failed")
 
@@ -132,6 +136,13 @@ def store_article(database, header):
     return article_id
 
 
+def check_destination(target):
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        path = target.with_name(target.name + suffix)
+        if os.path.lexists(path):
+            raise FileExistsError(f"destination file already exists: {path}")
+
+
 def convert(args):
     as_of = int(time.time()) if args.as_of is None else args.as_of
     if not 0 <= as_of <= MAX_NUMBER:
@@ -139,8 +150,7 @@ def convert(args):
     target = args.database.parent.resolve() / args.database.name
     if target.is_relative_to(args.group_root.resolve()):
         raise ValueError("put the SQLite file outside the native group tree")
-    if target.exists() or target.is_symlink():
-        raise FileExistsError(target)
+    check_destination(target)
     groups = rows = 0
     with tempfile.TemporaryDirectory(prefix=".doverstore-", dir=target.parent) as scratch:
         temporary = Path(scratch) / "overview.sqlite"
@@ -173,6 +183,7 @@ def convert(args):
             if database.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() != (0, 0, 0):
                 raise ValueError("could not checkpoint finished SQLite snapshot")
         # Publish a closed, checkpointed file without replacing an existing file.
+        check_destination(target)
         os.link(temporary, target)
         directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:

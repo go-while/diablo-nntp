@@ -14,6 +14,20 @@ typedef struct {
 #endif
 } DataFile;
 
+typedef struct {
+    int directory;
+    GroupHashType *layout;
+    const char *name;
+    int iteration;
+    int entries;
+    int ageLimit;
+    artno_t asOf;
+    const char *records;
+    size_t slots;
+    DataFile data;
+    unsigned char *buffer;
+} NativeGroup;
+
 static void
 sourceError(const char *path, const char *what)
 {
@@ -62,6 +76,8 @@ activeNumber(const char *record, int length, const char *field, const char *fall
     int size;
     const char *value = KPDBGetField(record, length, field, &size, fallback);
 
+    if (value == NULL)
+	sourceError(field, "missing native active field");
     return(parseNumber(value, size, field));
 }
 
@@ -188,6 +204,160 @@ exportRow(DataFile *data, const char *group, artno_t number, const OverArt *row,
 }
 
 static void
+exportNumber(NativeGroup *group, uint64_t number)
+{
+    OverArt row;
+    artno_t base;
+
+    memcpy(&row, group->records + (number % group->slots) * sizeof(row), sizeof(row));
+    if (!OA_ARTNOEQ((artno_t)number, row.oa_ArtNo) || row.oa_Bytes <= 0 ||
+	row.oa_Bytes > OVER_HMAPSIZE / 2 || row.oa_SeekPos < 0 ||
+	(group->ageLimit > 0 &&
+	 (int)((uint64_t)group->asOf - (uint64_t)row.oa_TimeRcvd) > group->ageLimit))
+	return;
+    base = number & ~((uint64_t)group->entries - 1);
+    if (group->data.base != base)
+	openData(&group->data, group->directory, group->name, group->iteration, base, group->layout);
+    if (group->data.fd >= 0
+#ifdef USE_ZLIB
+	|| group->data.inflated != NULL
+#endif
+    )
+	exportRow(&group->data, group->name, number, &row, group->buffer);
+}
+
+static int
+compareNumbers(const void *left, const void *right)
+{
+    uint64_t a = *(const uint64_t *)left;
+    uint64_t b = *(const uint64_t *)right;
+
+    return((a > b) - (a < b));
+}
+
+/* A power-of-two data block fits within one epoch of the 31-bit slot tag. */
+static void
+exportBlock(NativeGroup *group, uint64_t first, uint64_t last)
+{
+    if (last - first < group->slots) {
+	for (uint64_t n = first; n <= last; ++n)
+	    exportNumber(group, n);
+	return;
+    }
+
+    uint64_t epoch = first & ~(uint64_t)OA_ARTNOMASK;
+    uint64_t *numbers = malloc(group->slots * sizeof(*numbers));
+    size_t count = 0;
+
+    if (numbers == NULL)
+	sourceError(group->name, "out of memory");
+    for (size_t slot = 0; slot < group->slots; ++slot) {
+	OverArt row;
+	uint64_t number;
+
+	memcpy(&row, group->records + slot * sizeof(row), sizeof(row));
+	if (row.oa_ArtNo < 0)
+	    continue;
+	number = epoch | (uint64_t)row.oa_ArtNo;
+	if (number >= first && number <= last && number % group->slots == slot)
+	    numbers[count++] = number;
+    }
+    qsort(numbers, count, sizeof(*numbers), compareNumbers);
+    for (size_t i = 0; i < count; ++i)
+	exportNumber(group, numbers[i]);
+    free(numbers);
+}
+
+/* The index only stores low bits. Use existing data filenames to locate
+ * blocks in a sparse range, including blocks in different 31-bit epochs. */
+static void
+exportSparse(NativeGroup *group, uint64_t low, uint64_t high)
+{
+    char path[PATH_MAX];
+    char *filename;
+    const char *parent = ".";
+    const char *numberField;
+    const char *suffix;
+    size_t prefixLen, suffixLen;
+    size_t count = 0, capacity = 0;
+    uint64_t *bases = NULL;
+    uint64_t mask = group->entries - 1;
+    int fd;
+    DIR *dir;
+
+    snprintf(path, sizeof(path), "%s", GFName(group->name, GRPFTYPE_DATA, 0, 1,
+						 group->iteration, group->layout));
+    filename = strrchr(path, '/');
+    if (filename != NULL) {
+	*filename++ = '\0';
+	parent = path;
+    } else {
+	filename = path;
+    }
+    if (group->layout->gh_type == HASHGRP_CRC || group->layout->gh_type == HASHGRP_HIER)
+	numberField = strchr(filename, '.');
+    else
+	numberField = strrchr(filename, '.');
+    if (numberField == NULL || numberField[1] != '0')
+	sourceError(group->name, "unexpected native data filename");
+    prefixLen = ++numberField - filename;
+    suffix = numberField + 1;
+    suffixLen = strlen(suffix);
+
+    fd = openat(group->directory, parent, O_RDONLY | O_DIRECTORY);
+    if (fd < 0 || (dir = fdopendir(fd)) == NULL)
+	sourceError(parent, strerror(errno));
+    for (;;) {
+	struct dirent *entry;
+	const char *digits;
+	char *end;
+	uint64_t base;
+
+	errno = 0;
+	entry = readdir(dir);
+	if (entry == NULL) {
+	    if (errno != 0)
+		sourceError(parent, strerror(errno));
+	    break;
+	}
+	if (strncmp(filename, entry->d_name, prefixLen) != 0)
+	    continue;
+	digits = entry->d_name + prefixLen;
+	if (*digits < '0' || *digits > '9' ||
+	    (*digits == '0' && digits[1] >= '0' && digits[1] <= '9'))
+	    continue;
+	base = strtoll(digits, &end, 10);
+	if (errno || (base & mask) || base > high || base + mask < low ||
+	    strncmp(end, suffix, suffixLen) != 0)
+	    continue;
+	end += suffixLen;
+	if (*end != '\0' && strcmp(end, ".gz") != 0)
+	    continue;
+	if (count == capacity) {
+	    if (capacity > SIZE_MAX / sizeof(*bases) / 2)
+		sourceError(group->name, "too many native data files");
+	    capacity = capacity ? capacity * 2 : 16;
+	    bases = realloc(bases, capacity * sizeof(*bases));
+	    if (bases == NULL)
+		sourceError(group->name, "out of memory");
+	}
+	bases[count++] = base;
+    }
+    closedir(dir);
+
+    if (count > 1)
+	qsort(bases, count, sizeof(*bases), compareNumbers);
+    for (size_t i = 0; i < count; ++i) {
+	uint64_t base = bases[i];
+	uint64_t end = base + mask;
+
+	if (i == 0 || base != bases[i - 1])
+	    exportBlock(group, base > low ? base : low, end < high ? end : high);
+    }
+    free(bases);
+}
+
+static int
 exportGroup(int directory, GroupHashType *layout, const char *group,
 	    artno_t low, artno_t high, int iter, artno_t asOf, unsigned char *buf)
 {
@@ -200,10 +370,9 @@ exportGroup(int directory, GroupHashType *layout, const char *group,
     size_t slots = 0;
     OverExpire expire;
     OverHead head;
-    DataFile data = {.fd = -1, .base = -1};
 
     GetOverExpire(group, &expire);
-    double seconds = expire.oe_LimitDays * 86400;
+    double seconds = expire.oe_LimitDays * 24.0 * 60.0 * 60.0;
     if (!(seconds >= INT_MIN && seconds <= INT_MAX))
 	sourceError(group, "invalid overview age limit");
     limit = (int)seconds;
@@ -248,30 +417,26 @@ exportGroup(int directory, GroupHashType *layout, const char *group,
     printf("G\t%s\t%lld\t%lld\t%lld\t%d\n", group, low, high, first, iter);
 
     if (map != NULL) {
-	for (uint64_t n = low > 0 ? low : 1; n <= (uint64_t)high; ++n) {
-	    artno_t number = n;
-	    artno_t base;
-	    OverArt row;
+	NativeGroup source = {
+	    .directory = directory, .layout = layout, .name = group,
+	    .iteration = iter, .entries = entries, .ageLimit = limit, .asOf = asOf,
+	    .records = map + head.oh_HeadSize, .slots = slots,
+	    .data = {.fd = -1, .base = -1}, .buffer = buf
+	};
+	uint64_t start = low > 0 ? low : 1;
+	uint64_t end = high;
 
-	    memcpy(&row, map + head.oh_HeadSize + (n % slots) * sizeof(row), sizeof(row));
-	    if (!OA_ARTNOEQ(number, row.oa_ArtNo) || row.oa_Bytes <= 0 ||
-		row.oa_Bytes > OVER_HMAPSIZE / 2 || row.oa_SeekPos < 0 ||
-		(limit > 0 && (int)((uint64_t)asOf - (uint64_t)row.oa_TimeRcvd) > limit))
-		continue;
-	    base = number & ~((artno_t)entries - 1);
-	    if (data.base != base)
-		openData(&data, directory, group, iter, base, layout);
-	    if (data.fd >= 0
-#ifdef USE_ZLIB
-		|| data.inflated != NULL
-#endif
-	    )
-		exportRow(&data, group, number, &row, buf);
+	if (start <= end) {
+	    if (end - start < slots)
+		exportBlock(&source, start, end);
+	    else
+		exportSparse(&source, start, end);
 	}
-	closeData(&data);
+	closeData(&source.data);
 	munmap((void *)map, st.st_size);
     }
     puts("E");
+    return(slots != 0);
 }
 
 int
@@ -286,6 +451,7 @@ main(int argc, char **argv)
     FILE *active, *expire;
     unsigned char *buf;
     artno_t asOf;
+    size_t missing = 0;
 
     if (argc != 7 || SetGroupHashMethod(argv[4], &layout) != 0 ||
 	SetHashMethod(argv[5], &DOpts.HashMethod) != 0) {
@@ -317,6 +483,7 @@ main(int argc, char **argv)
 	int size;
 	const char *name;
 	artno_t iteration;
+	artno_t low, high;
 
 	if (record[0] != '+')
 	    continue;
@@ -332,11 +499,15 @@ main(int argc, char **argv)
 	iteration = activeNumber(record, length, "ITER", "0");
 	if (iteration > INT_MAX)
 	    sourceError(group, "invalid overview iteration");
-	exportGroup(root, &layout, group, activeNumber(record, length, "NB", "1"),
-		    activeNumber(record, length, "NE", "0"), iteration, asOf, buf);
+	low = activeNumber(record, length, "NB", NULL);
+	high = activeNumber(record, length, "NE", NULL);
+	if (!exportGroup(root, &layout, group, low, high, iteration, asOf, buf) && high > 0 && low <= high)
+	    ++missing;
     }
     if (ferror(active))
 	sourceError(argv[1], "unable to read native active file");
+    if (missing != 0)
+	fprintf(stderr, "warning: %zu nonempty active ranges have no matching overview index; check layout and hash\n", missing);
     puts("Z");
     if (fflush(stdout) != 0)
 	sourceError("stdout", "unable to finish overview export");

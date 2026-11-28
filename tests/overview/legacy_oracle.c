@@ -19,6 +19,8 @@ main(int argc, char **argv)
 {
     FILE *expire;
     int length;
+    GroupDef groups = {0};
+    Connection conn = {0};
 
     if (argc != 7 || SetGroupHashMethod(argv[4], &DOpts.ReaderGroupHashMethod) != 0 ||
 	SetHashMethod(argv[5], &DOpts.HashMethod) != 0)
@@ -31,6 +33,7 @@ main(int argc, char **argv)
 	return(1);
     loadExpireCtl(expire);
     fclose(expire);
+    conn.co_Auth.dr_GroupDef = &groups;
 
     for (int offset = KPDBScanFirst(KDBActive, 0, &length); offset;
 	 offset = KPDBScanNext(KDBActive, offset, 0, &length)) {
@@ -38,27 +41,22 @@ main(int argc, char **argv)
 	int nameLen;
 	const char *name = KPDBGetField(record, length, NULL, &nameLen, NULL);
 	char group[MAXGNAME];
-	artno_t low = strtoll(KPDBGetField(record, length, "NB", NULL, "1"), NULL, 10);
-	artno_t high = strtoll(KPDBGetField(record, length, "NE", NULL, "0"), NULL, 10);
+	artno_t low = strtoll(KPDBGetField(record, length, "NB", NULL, "-1"), NULL, 10);
+	artno_t high = strtoll(KPDBGetField(record, length, "NE", NULL, "-1"), NULL, 10);
 	int iter = atoi(KPDBGetField(record, length, "ITER", NULL, "0"));
-	int maxArts = DEFMAXARTSINGROUP;
-	artno_t first = low > high ? high : low;
 	OverInfo *info;
 
 	if (nameLen <= 0 || (size_t)nameLen >= sizeof(group))
 	    return(1);
 	memcpy(group, name, nameLen);
 	group[nameLen] = '\0';
+	if (SelectGroup(&conn, group) < 0)
+	    return(1);
 	if ((info = GetOverInfo(group)) != NULL) {
 	    iter = info->ov_Iter;
-	    maxArts = info->ov_Head->oh_MaxArts;
 	    PutOverInfo(info);
 	}
-	if (first < high - maxArts)
-	    first = high - maxArts;
-	if (!high)
-	    first = 1;
-	printf("G\t%s\t%lld\t%lld\t%lld\t%d\n", group, low, high, first, iter);
+	printf("G\t%s\t%lld\t%lld\t%lld\t%d\n", group, low, high, conn.co_ArtBeg, iter);
 	for (artno_t number = low > 0 ? low : 1; number <= high; ++number) {
 	    OverStorePoint point;
 	    if (OverStoreReadPoint(group, number, &point))
@@ -68,6 +66,7 @@ main(int argc, char **argv)
 	}
 	puts("E");
     }
+    zfreeStr(&conn.co_MemPool, &conn.co_GroupName);
     FlushOverCache();
     KPDBClose(KDBActive);
     puts("Z");

@@ -44,6 +44,8 @@ func TestOfflineOverviewSQLite(t *testing.T) {
 		{"crc", "crc", "crc"},
 		{"crc_with_ocrc", "crc", "ocrc"},
 		{"hierarchy", "hierarchy", "crc"},
+		{"md5_32", "md5-32/32/32", "crc"},
+		{"md5_64", "md5-64/32/32", "crc"},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			testOfflineOverviewSQLite(t, tool, fixture.layout, fixture.hash)
@@ -53,13 +55,13 @@ func TestOfflineOverviewSQLite(t *testing.T) {
 
 func testOfflineOverviewSQLite(t *testing.T, tool, layout, hash string) {
 	t.Helper()
-	const crosspostNumber = "2147483657"
+	const crosspostNumber = "2199023255784"
 	st, spool := spoolStore(t)
 	s := NewReaderSite(t, ReaderOptions{
 		Spool:  spool,
 		Groups: []string{"e2e.test", "e2e.other", "e2e.empty"},
 		Config: map[string]string{"readergrouphash": layout, "readerxrefslavehost": PathHost, "hash": hash},
-		Files:  map[string]string{"dexpire.ctl": "*:x30:l1:a128:e32\n"},
+		Files:  map[string]string{"dexpire.ctl": "*:x30:l1:a128:e32\ne2e.other:e256\n"},
 	})
 	var articles [][]string
 	var cancelID string
@@ -122,6 +124,7 @@ func testOfflineOverviewSQLite(t *testing.T, tool, layout, hash string) {
 		if err := os.Remove(dataPath); err != nil {
 			t.Fatal(err)
 		}
+		t.Log("using gzip overview data for e2e.test")
 	}
 
 	work := t.TempDir()
@@ -159,6 +162,24 @@ func testOfflineOverviewSQLite(t *testing.T, tool, layout, hash string) {
 	}
 	active := filepath.Join(snapshot, "dactive.kp")
 	expire := filepath.Join(snapshot, "dexpire.ctl")
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		path := database + suffix
+		contents := []byte("fixture sidecar")
+		writeOver(t, path, contents)
+		out, err := command("convert", active, snapshot, expire, "doverstore-export").CombinedOutput()
+		if err == nil || !bytes.Contains(out, []byte(path)) {
+			t.Fatalf("conversion did not reject %s: %v\n%s", suffix, err, out)
+		}
+		if _, err := os.Lstat(database); !os.IsNotExist(err) {
+			t.Fatalf("conversion published a database with an existing %s: %v", suffix, err)
+		}
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, contents) {
+			t.Fatalf("conversion changed the %s fixture: %v", suffix, err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
 	run("convert", active, snapshot, expire, "doverstore-export", "--as-of", fmt.Sprint(asOf))
 	run("verify", active, snapshot, expire, "doverstore-export")
 	if out := run("verify", filepath.Join(s.Dir, "dactive.kp"), filepath.Join(s.Dir, "spool", "group"),
@@ -179,6 +200,33 @@ with sqlite3.connect(sys.argv[1]) as db:
 	}
 	if out, err := command("verify", active, snapshot, expire, "doverstore-export").CombinedOutput(); err == nil || !bytes.Contains(out, []byte("row mismatch")) {
 		t.Errorf("verification did not find the changed payload: %v\n%s", err, out)
+	}
+	// Reuse the group files with a separate copy of the active file in which
+	// the high-number group's original low bound still includes the gap.
+	s.Run(t, "dgrpctl", "adjust", "e2e.other", "NB", "=1")
+	sparseActive := filepath.Join(work, "sparse.kp")
+	data, err := os.ReadFile(filepath.Join(s.Dir, "dactive.kp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeOver(t, sparseActive, data)
+	if err := os.Chmod(sparseActive, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	database = filepath.Join(work, "sparse.sqlite")
+	if out := run("convert", sparseActive, snapshot, expire, "doverstore-export", "--as-of", fmt.Sprint(asOf)); !strings.Contains(out, "converted 3 groups and 69 rows") {
+		t.Errorf("sparse conversion changed the row count: %q", out)
+	}
+	run("verify", sparseActive, snapshot, expire, "doverstore-export")
+	const sparseBounds = `import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    high = int(sys.argv[2])
+    (group, low, end) = db.execute("SELECT id, low, high FROM newsgroup WHERE name = ?", (b"e2e.other",)).fetchone()
+    assert (low, end) == (1, high), (low, end)
+    assert db.execute("SELECT number FROM membership WHERE group_id = ?", (group,)).fetchall() == [(high,)]
+`
+	if out, err := exec.Command("python3", "-c", sparseBounds, database, crosspostNumber).CombinedOutput(); err != nil {
+		t.Fatalf("sparse bounds and number: %v\n%s", err, out)
 	}
 	if after := overviewFileHashes(t, snapshot); !maps.Equal(before, after) {
 		t.Errorf("offline conversion or verification changed the native source")

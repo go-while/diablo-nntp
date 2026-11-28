@@ -11,6 +11,8 @@ order and layout.
 Compressed data files require a build with zlib. Python 3.9 or newer with
 SQLite 3.24 or newer is required.
 
+Use GNU make (`gmake` where the system `make` is BSD make).
+
 ```sh
 ./configure
 make dbin/doverstore-export
@@ -22,8 +24,10 @@ python3 util/doverstore.py verify --layout crc \
   --expire-ctl /snapshot/dexpire.ctl /new/overview.sqlite
 ```
 
-The exporter opens its source files read-only. The destination goes outside
-the group tree and must be new. Conversion uses WAL and `synchronous=FULL`.
+The exporter opens its source files read-only. Use a fresh destination
+outside the group tree and reserve it for the converter until publication.
+The command refuses existing database, WAL, shared memory, or journal files
+at the destination. Conversion uses WAL and `synchronous=FULL`.
 It commits groups in a private temporary database, then records completion,
 checkpoints, closes and publishes the file without replacing an existing
 destination. The destination directory must support hard links. This tool is
@@ -38,15 +42,22 @@ and the last Message-ID field when readable. Memberships store their own
 headers share a record. Separate header variants of the same Message-ID
 retain separate records, so conversion preserves their payload bytes.
 
-The native walk covers every active group, including empty groups. Missing,
+The native walk covers every active group, including empty groups. When the
+active range exceeds the number of index slots, it visits existing data
+blocks and skips the gaps between them. Missing,
 cancelled, expired, track-only and age-hidden rows remain holes. The exporter
 uses the default legacy point-read rules and reports unsupported index
-headers instead of repairing them. Verification compares group bounds and
+headers. It reports nonempty active ranges without a matching index so the
+operator can check the source path and hash settings. Verification compares group bounds and
 the ordered numbers, metadata and header bytes of every row. It also checks
-SQLite integrity, references, article index keys and completion. The opt-in integration test
-compares the result with the daemon's `OverStoreReadPoint()` on a separate
-disposable fixture. The legacy API opens some files read-write, which is why
-the tool uses its own read-only native source adapter.
+SQLite integrity, references, article index keys and completion.
+
+For independent verification, build `dbin/ovlegacy-test` with GNU make and
+repeat `verify` with `--exporter dbin/ovlegacy-test` and source paths from a
+disposable, writable copy of the same snapshot. This invokes `SelectGroup()`
+and `OverStoreReadPoint()` from the legacy reader. The legacy API opens some
+files read-write and walks numbers one at a time in this reference check.
+It can take longer on sparse groups. The integration test uses this mode.
 
 ## Page visibility
 
