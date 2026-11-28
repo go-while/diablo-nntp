@@ -682,6 +682,7 @@ TestNewsgroupsSpaceAfterComma 0.05
 TestNewsgroupsSpaceInsideList 0.05
 TestNoZlibCompressionOff 0.00
 TestNulTakethisFraming 0.12
+TestOfflineOverviewSQLite 0.65
 TestOverGzipTruncatedHeader 0.02
 TestOverToolsDirLoopSymlink 0.13
 TestOverToolsGroupRemovedWhileWaiting 0.07

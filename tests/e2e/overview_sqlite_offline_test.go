@@ -1,0 +1,186 @@
+package e2e
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func overviewFileHashes(t *testing.T, root string) map[string][32]byte {
+	t.Helper()
+	hashes := make(map[string][32]byte)
+	if err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		hashes[path] = sha256.Sum256(data)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return hashes
+}
+
+func TestOfflineOverviewSQLite(t *testing.T) {
+	tool := os.Getenv("DIABLO_OVERVIEW_TOOL")
+	if tool == "" {
+		t.Skip("set DIABLO_OVERVIEW_TOOL to the path of util/doverstore.py for the optional tool test")
+	}
+	for _, fixture := range []struct{ name, layout, hash string }{
+		{"crc", "crc", "crc"},
+		{"crc_with_ocrc", "crc", "ocrc"},
+		{"hierarchy", "hierarchy", "crc"},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			testOfflineOverviewSQLite(t, tool, fixture.layout, fixture.hash)
+		})
+	}
+}
+
+func testOfflineOverviewSQLite(t *testing.T, tool, layout, hash string) {
+	t.Helper()
+	const crosspostNumber = "2147483657"
+	st, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{
+		Spool:  spool,
+		Groups: []string{"e2e.test", "e2e.other", "e2e.empty"},
+		Config: map[string]string{"readergrouphash": layout, "readerxrefslavehost": PathHost, "hash": hash},
+		Files:  map[string]string{"dexpire.ctl": "*:x30:l1:a128:e32\n"},
+	})
+	var articles [][]string
+	var cancelID string
+	for number := 1; number <= 72; number++ {
+		if number == 2 {
+			continue
+		}
+		id := msgID(t)
+		groups := "e2e.test"
+		xref := fmt.Sprintf("Xref: %s e2e.test:%d", PathHost, number)
+		if number == 1 {
+			groups += ",e2e.other"
+			xref += " e2e.other:" + crosspostNumber
+		}
+		if number == 3 {
+			cancelID = id
+		}
+		article := newArticle(id, groups, fmt.Sprintf("snapshot article %d", number), "body", "second line")
+		articles = append(articles, append([]string{xref, "X-Extra: café", "\tfolded value"}, article...))
+	}
+	feedReader(t, s, st, "e2e.test", articles...)
+	waitGroup(t, s, "211 72 1 72")
+	s.Proc.Stop()
+	s.Run(t, "dgrpctl", "adjust", "e2e.other", "NB", "="+crosspostNumber)
+	if out, err := runWith(t, s, cancelID+"\n", nil, "dgrpctl", "masscancel", "e2e.test"); err != nil || !strings.Contains(out, ">> cancelled e2e.test:3") {
+		t.Fatalf("cancel overview before taking the snapshot: %v\n%s", err, out)
+	}
+	indexPath := overIndexPath(t, s, "e2e.test")
+	index, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const slotSize = 32
+	order := binary.NativeEndian
+	headerLen := int(order.Uint32(index[8:]))
+	if headerLen < 16 || len(index) < headerLen+6*slotSize {
+		t.Fatalf("unexpected fixture index size %d (header %d)", len(index), headerLen)
+	}
+	// Keep one old article in its slot and mark another slot expired.
+	asOf := time.Now().Unix()
+	order.PutUint32(index[headerLen+4*slotSize+24:], uint32(asOf-2*86400))
+	order.PutUint32(index[headerLen+5*slotSize:], ^uint32(1))
+	writeOver(t, indexPath, index)
+
+	if layout == "hierarchy" && builtWithZlib(t) {
+		dataPath := filepath.Join(filepath.Dir(indexPath), "d.0.e2e.test")
+		data, err := os.ReadFile(dataPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		zip := gzip.NewWriter(&buf)
+		if _, err := zip.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := zip.Close(); err != nil {
+			t.Fatal(err)
+		}
+		writeOver(t, dataPath+".gz", buf.Bytes())
+		if err := os.Remove(dataPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	work := t.TempDir()
+	snapshot := filepath.Join(work, "native")
+	if err := os.CopyFS(snapshot, os.DirFS(filepath.Join(s.Dir, "spool", "group"))); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"dactive.kp", "dexpire.ctl"} {
+		data, err := os.ReadFile(filepath.Join(s.Dir, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeOver(t, filepath.Join(snapshot, file), data)
+	}
+	before := overviewFileHashes(t, snapshot)
+	for path := range before {
+		if err := os.Chmod(path, 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	database := filepath.Join(work, "overview.sqlite")
+	command := func(action, active, groupRoot, expire, exporter string, options ...string) *exec.Cmd {
+		args := []string{tool, action, "--layout", layout, "--hash", hash, "--active", active, "--group-root", groupRoot,
+			"--expire-ctl", expire, "--exporter", filepath.Join(s.Bin, exporter), database}
+		return exec.Command("python3", append(args, options...)...)
+	}
+	run := func(action, active, groupRoot, expire, exporter string, options ...string) string {
+		t.Helper()
+		out, err := command(action, active, groupRoot, expire, exporter, options...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", action, err, out)
+		}
+		t.Logf("%s %s: %s", action, exporter, out)
+		return string(out)
+	}
+	active := filepath.Join(snapshot, "dactive.kp")
+	expire := filepath.Join(snapshot, "dexpire.ctl")
+	run("convert", active, snapshot, expire, "doverstore-export", "--as-of", fmt.Sprint(asOf))
+	run("verify", active, snapshot, expire, "doverstore-export")
+	if out := run("verify", filepath.Join(s.Dir, "dactive.kp"), filepath.Join(s.Dir, "spool", "group"),
+		filepath.Join(s.Dir, "dexpire.ctl"), "ovlegacy-test"); !strings.Contains(out, "verified 3 groups and 69 rows") {
+		t.Errorf("unexpected overview fixture size: %q", out)
+	}
+	if out, err := command("convert", active, snapshot, expire, "doverstore-export").CombinedOutput(); err == nil {
+		t.Fatalf("conversion replaced its destination: %s", out)
+	}
+	const corrupt = `import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("SELECT number FROM membership WHERE number > 2147483647").fetchall() == [(int(sys.argv[2]),)]
+    assert db.execute("SELECT COUNT(DISTINCT article_id) FROM membership WHERE number IN (1, ?)", (sys.argv[2],)).fetchone() == (1,)
+    db.execute("UPDATE article SET header = ? WHERE id = (SELECT min(id) FROM article)", (b"changed",))
+`
+	if out, err := exec.Command("python3", "-c", corrupt, database, crosspostNumber).CombinedOutput(); err != nil {
+		t.Fatalf("change fixture payload: %v\n%s", err, out)
+	}
+	if out, err := command("verify", active, snapshot, expire, "doverstore-export").CombinedOutput(); err == nil || !bytes.Contains(out, []byte("row mismatch")) {
+		t.Errorf("verification did not find the changed payload: %v\n%s", err, out)
+	}
+	if after := overviewFileHashes(t, snapshot); !maps.Equal(before, after) {
+		t.Errorf("offline conversion or verification changed the native source")
+	}
+}
