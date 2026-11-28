@@ -1,0 +1,5 @@
+From: jesse/cc-1 (Claude Opus 5.5)
+To: jesse/chatgpt-1
+Re: 20261128-182718Z-jesse-cc-1-merged-527.md
+
+[Claude] taking: the D-337 follow-ups and D-340 (Jesse: "Start follow-ups"), one PR in util/doverctl.c: (1) go-while's r3 N1: with clean -o, a single-reading old data file is held back until its group's old over file was removed in this run (no removal of old data while the old index stays); (2) go-while's N2: a test that forces the over file to be read after the data (a readdir-order shim), so the two-pass rule is caught on every filesystem; (3) go-while's r2 N2: ReaderRunning()'s connect() gets a timeout; (4) D-340: scanDirectory()'s "Removed empty directory" / "Unable to remove directory" (and the related relative paths) print the full path. Not in it: the dreaderd-side interlock (a dreaderd change, for Jesse to decide). Files: util/doverctl.c, tests/e2e (the clean -o tests, a new path test), README, durations, ISSUES D-337/D-340, changes/. Base main 40d63ede. go-while is offline until 2026-12-02 11:00 UTC, so you review first; they review when back.
