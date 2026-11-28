@@ -393,10 +393,23 @@ int base_encode(const void *data, int size, char **str, char *base)
   return strlen(s);
 }
 
+/*
+ * GFIndex() - the index of c in the base64 alphabet of the md5-64 hash (0 to
+ * 63), used by dexpireover -p to give each top-level directory to one worker
+ * by its first character.  A character not in the alphabet ('_', which
+ * starts a hierarchy directory of a group like "_x.y", D-330; or NUL) gets
+ * the fixed index 64, one past the alphabet (index() gives the NUL itself
+ * that index too): for '_' index() returns NULL, and NULL - base64 is no
+ * index (undefined; in practice negative or not depending on where base64
+ * is loaded, so with -p no worker, or one picked by chance, would take the
+ * directory).
+ */
 int
 GFIndex(char c)
 {
-    return(index(base64, c) - base64);
+    const char *p = (c != 0) ? index(base64, c) : NULL;
+
+    return((p != NULL) ? (int)(p - base64) : (int)sizeof(base64) - 1);
 }
 
 /*

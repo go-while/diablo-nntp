@@ -996,14 +996,20 @@ ScanDirectories(void)
 	    /*
 	     * The first character of a layout directory is alphanumeric,
 	     * but for md5-64 "\N" it can also be '+' or '-' (the base64
-	     * alphabet of the hash): those directories were skipped (D-326).
+	     * alphabet of the hash): those directories were skipped (D-326);
+	     * and for the hierarchy layouts '+', '-' or '_', which RFC 5536
+	     * section 3.1.4 allows anywhere in a group name component (lib
+	     * ValidGroupName() accepts them): those groups were never
+	     * expired (D-330).
 	     * Such a name must be a real directory (lstat()): a symlink of
 	     * it is not followed, so that a link out of the group home is
 	     * not scanned and its files removed as of no group.  An
 	     * alphanumeric name is followed with stat(), as before.
 	     */
-	    int signDir = DOpts.ReaderGroupHashMethod.gh_type == HASHGRP_64MD5 &&
-		(den->d_name[0] == '+' || den->d_name[0] == '-');
+	    int ght = DOpts.ReaderGroupHashMethod.gh_type;
+	    int signDir = ((ght == HASHGRP_64MD5 || ght == HASHGRP_HIER) &&
+		(den->d_name[0] == '+' || den->d_name[0] == '-')) ||
+		(ght == HASHGRP_HIER && den->d_name[0] == '_');
 
 	    if (signDir && lstat(den->d_name, &st) == 0 && S_ISLNK(st.st_mode)) {
 		if (VerboseOpt > 0)
@@ -1016,7 +1022,9 @@ ScanDirectories(void)
 		/*
 		 * We explicitly use the first char, because overview
 		 * sizes appear to be not evenly distributed wrt second
-		 * char.
+		 * char.  GFIndex() gives every character one fixed index,
+		 * also '_' (not in its alphabet, D-330), so each directory
+		 * is scanned by exactly one worker.
 		 */
 		(ParallelCount ? ((GFIndex(den->d_name[0]) % ParallelCount) ==
 				      ParallelIdx) : 1)

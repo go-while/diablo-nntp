@@ -864,13 +864,16 @@ FindGroupByHash(char *Hash, int iter, int hier)
  *			(N at most :B minus 1 and the 22 characters of the hash)
  *	hierarchy	a group name component or the components joined by "."
  *			(a one-character component is joined to the next:
- *			"a.bcd"): entered only when it starts with a letter
- *			or digit, so ".hidden" and the junk files of
- *			dexpireover -R are not; "lost+found" is left alone (a
- *			group "lost+found.x.y" is not expected).  A group name
- *			component may also start with '+', '-' or '_' (lib
- *			ValidGroupName() accepts them): such groups are not
- *			cleaned, as on main (D-330)
+ *			"a.bcd"): entered only when it starts with a letter,
+ *			a digit, '+', '-' or '_' (RFC 5536 section 3.1.4
+ *			allows them anywhere in a component, and lib
+ *			ValidGroupName() accepts them; D-330), so ".hidden"
+ *			and the junk files of dexpireover -R are not;
+ *			"lost+found" is left alone (a group
+ *			"lost+found.x.y" is not expected).  A name starting
+ *			with '+', '-' or '_' is not two alphanumerics
+ *			(OldDirName()), so it must be a real directory and
+ *			no symlink is followed below it (D-326)
  *	hierarchy-full	the first component of the group name alone ("a" for
  *			"a.b.c", "e2e" for "e2e.x.gz"), by the same first-
  *			character rule as hierarchy
@@ -892,7 +895,8 @@ LayoutDirName(const char *name)
 
     switch (m->gh_type) {
 	case HASHGRP_HIER:
-	    return(isalnum((unsigned char)name[0]) &&
+	    return((isalnum((unsigned char)name[0]) || name[0] == '+' ||
+				name[0] == '-' || name[0] == '_') &&
 					strcmp(name, "lost+found") != 0);
 	case HASHGRP_CRC:
 	    want = 2;

@@ -1,0 +1,358 @@
+package e2e
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+)
+
+// D-330: with `readergrouphash hierarchy` and `hierarchy-full` the top-level directory of a group
+// is its first component (or the first two joined, plain hierarchy), so a group whose first
+// component starts with '+', '-' or '_' (RFC 5536 section 3.1.4 allows them in a component, lib
+// ValidGroupName() accepts them) has a directory starting with that character. doverctl clean
+// (LayoutDirName()) and dexpireover (ScanDirectories()) entered a hierarchy directory only when
+// its name started with a letter or digit, so those groups were never cleaned or expired. Such a
+// name is not two alphanumerics, so the D-326 rules apply to it: it must be a real directory, and
+// no symlink is followed below it. dexpireover -p gives each top-level directory to the worker
+// GFIndex(first character) % N, and '_' is not in GFIndex()'s alphabet.
+
+// sdGroups are the groups of these tests: the control e2e.test and one group per sign character.
+// Their directories are the same in both layouts.
+var sdGroups = []struct{ name, dir string }{
+	{"e2e.test", "e2e"},
+	{"+e2e.plus", "+e2e"},
+	{"-e2e.minus", "-e2e"},
+	{"_e2e.under", "_e2e"},
+}
+
+// newSignSite is a reader site with the given groups (each in its directory dir of sdGroups or of
+// extra), readergrouphash layout and dexpire.ctl "*:x30:e4", fed hfxArts articles crossposted to
+// all of them and stopped (newHfxSiteOf()).
+func newSignSite(t *testing.T, layout string, extra ...struct{ name, dir string }) *hfxSite {
+	t.Helper()
+	var groups []string
+	want := map[string]string{}
+	for _, g := range append(append([]struct{ name, dir string }{}, sdGroups...), extra...) {
+		groups = append(groups, g.name)
+		want[g.name] = g.dir + "/o.0." + g.name
+	}
+	return newHfxSiteOf(t, layout, "*:x30:e4\n", groups, want)
+}
+
+// sdCountScanned checks the -pN lines of out: N "Scanned" lines (one per worker) and the
+// "Parallelizing dexpireover (N forks) finished." line.
+func sdCountScanned(t *testing.T, out string, n int) {
+	t.Helper()
+	got := 0
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, "Scanned ") {
+			got++
+		}
+	}
+	if got != n {
+		t.Errorf("%d \"Scanned\" lines, want %d (one per worker)", got, n)
+	}
+	if line := fmt.Sprintf("Parallelizing dexpireover (%d forks) finished.\n", n); !strings.Contains(out, line) {
+		t.Errorf("no %q", strings.TrimSpace(line))
+	}
+}
+
+// TestDexpireoverSignDirsExpire: `dexpireover -a -v` expires the groups whose directory starts
+// with '+', '-' or '_' like the control, also with -p2.
+//
+// Input: the sdGroups (`hierarchy`, `hierarchy-full`), 12 articles crossposted to all,
+// dexpire.ctl "*:x30:e4" (data bases 0, 4, 8, 12), dreaderd stopped, the receive time of the
+// articles 1-4 set to 40 days ago in every over file; `dexpireover -a -v`, and `-a -v -p2`.
+// Expected: for every group exactly one "expired 4 NB += 4 ... left 8 ... grp=<group>" line; its
+// data file of the base 0 removed with "Deleting stale overview data for <group>"; the other data
+// files unchanged; nothing else reported; with -p2 two "Scanned" lines; after a restart GROUP
+// "211 8 5 12" and OVER 5-12 as before for every group. Fails on main 40d63ede for +e2e.plus,
+// -e2e.minus and _e2e.under: no "expired" line, d.0 kept, GROUP "211 12 1 12".
+func TestDexpireoverSignDirsExpire(t *testing.T) {
+	for _, tc := range []struct {
+		name, layout string
+		args         []string
+	}{
+		{"hierarchy", "hierarchy", nil},
+		{"hierarchy-full", "hierarchy-full", nil},
+		{"hierarchy_p2", "hierarchy", []string{"-p2"}},
+		{"hierarchy-full_p2", "hierarchy-full", []string{"-p2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSignSite(t, tc.layout)
+			old := time.Now().Add(-40 * 24 * time.Hour)
+			var gone, keep []string
+			allowed := map[string]string{}
+			for _, g := range h.groups {
+				hfxAge(t, h.over(g), []int{1, 2, 3, 4}, old)
+				gone = append(gone, h.dataOf(g, 0))
+				allowed[h.dataOf(g, 0)] = "Deleting stale overview data for "
+				keep = append(keep, h.data(g)[1:]...)
+			}
+			snap := hfxSnapshot(t, keep)
+
+			out := h.run(t, append([]string{"-a", "-v"}, tc.args...)...)
+
+			h.checkGone(t, out, "Deleting stale overview data for ", gone)
+			h.checkKept(t, "after dexpireover -a", snap)
+			h.checkReports(t, out, allowed)
+			for _, g := range h.groups {
+				re := regexp.MustCompile(`(?m)^expired 4 +NB \+= 4 +\( *0 can, +0 stale, +4 exprd\) left 8 .* grp=` + regexp.QuoteMeta(g) + `$`)
+				if n := len(re.FindAllString(out, -1)); n != 1 {
+					t.Errorf("%d \"expired 4 NB += 4 ... left 8\" lines for %s, want 1", n, g)
+				}
+			}
+			if tc.args != nil {
+				sdCountScanned(t, out, 2)
+			}
+			if t.Failed() {
+				t.Logf("dexpireover -a -v %s:\n%s", strings.Join(tc.args, " "), out)
+			}
+
+			restartReader(t, h.s)
+			for _, g := range h.groups {
+				h.checkOver(t, "after dexpireover -a", g, 5)
+			}
+		})
+	}
+}
+
+// sdParallel are the worker counts of TestDexpireoverSignDirsParallel, one run each.
+var sdParallel = []int{3, 5, 7, 16, 3, 5, 7, 16}
+
+// TestDexpireoverSignDirsParallel: with -pN every top-level directory, also one starting with
+// '_', is scanned by exactly one worker. A directory goes to the worker GFIndex(first character)
+// % N; '_' is not in GFIndex()'s alphabet (lib/hash.c base64: [a-z0-9A-Z+-]), and without the
+// guard GFIndex('_') is NULL - base64, a value that depends on where the binary is loaded
+// (ASLR): when it is negative and not a multiple of N, no worker takes the directory. Each run is
+// a new process, so the test makes several runs with N 3, 5, 7 and 16.
+//
+// Input: the sdGroups (`hierarchy`, `hierarchy-full`), 12 articles crossposted to all,
+// dexpire.ctl "*:x30:e4", dreaderd stopped; run i (1..8): the receive time of article i set to
+// 40 days ago in every over file, then `dexpireover -a -v -pN` with N = 3, 5, 7, 16, 3, 5, 7, 16.
+// Expected in each run: for every group exactly one "expired 1 NB += 1 ... left <12-i> ...
+// grp=<group>" line (not two: one worker; not none); N "Scanned" lines and "Parallelizing
+// dexpireover (N forks) finished."; nothing reported but the removal of the data files that fell
+// below the range ("Deleting stale overview data for"); after the runs a restart gives GROUP
+// "211 4 9 12" for every group. Fails on main 40d63ede in the first run for the three sign
+// groups (no line: the directories are not scanned; the test stops at the first failing run). A copy with the D-330 scan fix but without the
+// GFIndex() guard misses _e2e.under in some runs, by chance: on the Debian test VM 9 of 10
+// subtests failed (-count=5), one passed all eight runs.
+func TestDexpireoverSignDirsParallel(t *testing.T) {
+	for _, layout := range []string{"hierarchy", "hierarchy-full"} {
+		t.Run(layout, func(t *testing.T) {
+			h := newSignSite(t, layout)
+			old := time.Now().Add(-40 * 24 * time.Hour)
+			for i, n := range sdParallel {
+				art := i + 1
+				for _, g := range h.groups {
+					hfxAge(t, h.over(g), []int{art}, old)
+				}
+				p := fmt.Sprintf("-p%d", n)
+
+				out := h.run(t, "-a", "-v", p)
+
+				for _, g := range h.groups {
+					re := regexp.MustCompile(fmt.Sprintf(`(?m)^expired 1 +NB \+= 1 +\( *0 can, +0 stale, +1 exprd\) left %d .* grp=`, hfxArts-art) + regexp.QuoteMeta(g) + `$`)
+					if c := len(re.FindAllString(out, -1)); c != 1 {
+						t.Errorf("run %d (%s): %d \"expired 1 NB += 1 ... left %d\" lines for %s, want 1", art, p, c, hfxArts-art, g)
+					}
+				}
+				sdCountScanned(t, out, n)
+				h.checkReports(t, out, nil, "Deleting stale overview data for ")
+				if t.Failed() {
+					t.Logf("dexpireover -a -v %s:\n%s", p, out)
+					return
+				}
+			}
+
+			restartReader(t, h.s)
+			first := len(sdParallel) + 1
+			for _, g := range h.groups {
+				h.checkOver(t, "after the -p runs", g, first)
+			}
+		})
+	}
+}
+
+// TestOverToolsSignDirsRemovedGroup: after `dgrpctl rmgroup` both tools remove the files of a
+// group whose directory starts with '+', '-' or '_', like those of a control group, and keep the
+// files of a group in the same sign directory that is still there.
+//
+// Input: the sdGroups plus e2e.gone (in e2e/) and +e2e.keep (in +e2e/, beside +e2e.plus), in
+// `hierarchy` and `hierarchy-full`, 12 articles crossposted to all, dexpire.ctl "*:x30:e4",
+// dreaderd stopped, then `dgrpctl rmgroup` e2e.gone, +e2e.plus, -e2e.minus and _e2e.under.
+// Subtests <layout>/dexpireover (`-a -v`) and <layout>/doverctl (`-v clean`). Expected: the over
+// file and the four data files of each removed group are removed, each with "Group for over file
+// not found, removing <path>"; the files of e2e.test and +e2e.keep are there, the data files
+// unchanged; nothing else reported but, with doverctl, "Removed empty directory: <home>/-e2e" and
+// ".../_e2e" (those two directories are gone with doverctl, and stay, empty, with dexpireover,
+// which removes no directory; +e2e/ and e2e/ stay with both); after a restart GROUP of a removed
+// group gives 411 and OVER 1-12 of the others as before. Fails on main 40d63ede for +e2e.plus,
+// -e2e.minus and _e2e.under with both tools: their files stay ("is still there", no "removing"
+// line); e2e.gone passes there too.
+func TestOverToolsSignDirsRemovedGroup(t *testing.T) {
+	extra := []struct{ name, dir string }{{"e2e.gone", "e2e"}, {"+e2e.keep", "+e2e"}}
+	removed := map[string]bool{"e2e.gone": true, "+e2e.plus": true, "-e2e.minus": true, "_e2e.under": true}
+	for _, layout := range []string{"hierarchy", "hierarchy-full"} {
+		for _, tool := range []string{"dexpireover", "doverctl"} {
+			t.Run(layout+"/"+tool, func(t *testing.T) {
+				h := newSignSite(t, layout, extra...)
+				for _, g := range h.groups {
+					if removed[g] {
+						h.s.Run(t, "dgrpctl", "rmgroup", g)
+					}
+				}
+				var gone, keepFiles []string
+				allowed := map[string]string{}
+				for _, g := range h.groups {
+					if removed[g] {
+						for _, f := range append([]string{h.over(g)}, h.data(g)...) {
+							gone = append(gone, f)
+							allowed[f] = "Group for over file not found, removing "
+						}
+						continue
+					}
+					keepFiles = append(keepFiles, h.data(g)...)
+				}
+				snap := hfxSnapshot(t, keepFiles)
+				emptied := []string{filepath.Join(h.home, "-e2e"), filepath.Join(h.home, "_e2e")}
+
+				var out string
+				if tool == "dexpireover" {
+					out = h.run(t, "-a", "-v")
+				} else {
+					var err error
+					out, err = h.s.TryRun("doverctl", "-v", "clean")
+					if err != nil {
+						t.Errorf("doverctl -v clean: %v", err)
+					}
+				}
+
+				h.checkGone(t, out, "Group for over file not found, removing ", gone)
+				h.checkKept(t, "after "+tool, snap)
+				for _, g := range h.groups {
+					if !removed[g] && !hfxExists(h.over(g)) {
+						t.Errorf("the over file %s is gone", h.rel(h.over(g)))
+					}
+				}
+				if tool == "doverctl" {
+					for _, d := range emptied {
+						allowed[d] = "Removed empty directory: "
+						if hfxExists(d) {
+							t.Errorf("the empty directory %s is still there", h.rel(d))
+						}
+					}
+					tlCheckClean(t, h, "doverctl -v clean", out, allowed, nil)
+				} else {
+					for _, d := range emptied {
+						if st, err := os.Stat(d); err != nil || !st.IsDir() {
+							t.Errorf("the directory %s is gone: %v", h.rel(d), err)
+						}
+					}
+					h.checkReports(t, out, allowed)
+				}
+				for _, d := range []string{"e2e", "+e2e"} {
+					if st, err := os.Stat(filepath.Join(h.home, d)); err != nil || !st.IsDir() {
+						t.Errorf("the directory %s is gone: %v", d, err)
+					}
+				}
+				if t.Failed() {
+					t.Logf("%s after rmgroup:\n%s", tool, out)
+				}
+
+				restartReader(t, h.s)
+				for _, g := range h.groups {
+					if removed[g] {
+						if line, _ := h.overAfter(t, g, 1, hfxArts); !strings.HasPrefix(line, "411 ") {
+							t.Errorf("GROUP %s after rmgroup: %q, want 411", g, line)
+						}
+						continue
+					}
+					h.checkOver(t, "after "+tool, g, 1)
+				}
+			})
+		}
+	}
+}
+
+// TestOverToolsSignDirsSymlink: a top-level name starting with '+', '-' or '_' is entered only as
+// a real directory (lstat()), and below it no symlink is followed (the D-326 rules for a name that
+// is not two alphanumerics). Both tools remove every over file of no group in a directory they
+// scan, so a link out of the group home would remove files elsewhere.
+//
+// Input: `hierarchy` and `hierarchy-full`, e2e.test (range 1..300) in the active file, dreaderd
+// not started; for each sign s of '+', '-', '_': the symlink "<s>x" at the top of the group home
+// to a directory outside it holding the over file and a data file of "<s>x.absent" (not in the
+// active file; "<s>x/" is its directory) and junk.txt; the real directory "<s>e2e" holding the
+// over file of "<s>e2e.gone" (no such group) and the symlink "sub" to a directory outside holding
+// the over file of "<s>e2e.sub.absent" (its directory is "<s>e2e/sub/") and junk.txt. Subtests
+// <layout>/doverctl (`-v clean`) and <layout>/dexpireover (`-a -v`). Expected: the tool exits 0;
+// every outside file is there, unchanged; the links are still links to their directories; the
+// tool reports "Skipping symlink <path>:" for each of the six links; the over file of
+// "<s>e2e.gone" is removed with "Group for over file not found, removing <path>" (the real sign
+// directory was scanned). Fails on main 40d63ede: the sign directories are not scanned (the
+// "<s>e2e.gone" files stay) and no "Skipping symlink" line for any of the links (the outside
+// files are kept there too). A copy that enters the sign names but follows them as symlinks
+// (stat(), or noLinks 0) removes the outside files of "<s>x.absent" or "<s>e2e.sub.absent".
+func TestOverToolsSignDirsSymlink(t *testing.T) {
+	for _, layout := range []string{"hierarchy", "hierarchy-full"} {
+		for _, tool := range cleanDirsTools {
+			t.Run(layout+"/"+tool.name, func(t *testing.T) {
+				s, home := overSite(t, map[string]string{"readergrouphash": layout})
+				var keep []hierFile
+				var links [][2]string // link, target
+				var stale []string
+				outsideOf := func(group string) string {
+					d := t.TempDir()
+					keep = append(keep,
+						hierFile{filepath.Join(d, "o.0."+group), hierOverFile(group, 1, 500)},
+						hierFile{filepath.Join(d, "d.0."+group), bytes.Repeat([]byte("x"), 10)},
+						hierFile{filepath.Join(d, "junk.txt"), []byte("not a file of the overview\n")})
+					return d
+				}
+				for _, sign := range []string{"+", "-", "_"} {
+					top := filepath.Join(home, sign+"x")
+					links = append(links, [2]string{top, outsideOf(sign + "x.absent")})
+
+					d := filepath.Join(home, sign+"e2e")
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					f := filepath.Join(d, "o.0."+sign+"e2e.gone")
+					writeOver(t, f, hierOverFile(sign+"e2e.gone", 1, 500))
+					stale = append(stale, f)
+					links = append(links, [2]string{filepath.Join(d, "sub"), outsideOf(sign + "e2e.sub.absent")})
+				}
+				hierWrite(t, keep)
+				for _, l := range links {
+					if err := os.Symlink(l[1], l[0]); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				out, err := s.TryRun(tool.args[0], tool.args[1:]...)
+				if err != nil {
+					t.Errorf("%s: %v", strings.Join(tool.args, " "), err)
+				}
+
+				hierCheckKept(t, home, keep)
+				for _, l := range links {
+					cleanDirsIsLink(t, home, l[0], l[1])
+					if n := strings.Count(out, "Skipping symlink "+l[0]+": "); n != 1 {
+						t.Errorf("%s: %d \"Skipping symlink %s:\" lines, want 1", tool.name, n, strings.TrimPrefix(l[0], home+"/"))
+					}
+				}
+				hierCheckGone(t, home, out, stale, true)
+				if t.Failed() {
+					t.Logf("%s:\n%s", strings.Join(tool.args, " "), out)
+				}
+			})
+		}
+	}
+}
