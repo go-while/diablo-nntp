@@ -32,6 +32,25 @@ cleans up the directory structure by removing empty directories and
 invalid or old files that are not used by the current overview hash
 method. This option can be used at any time.
 .PP
+.B clean
+enters only the top-level directories of the group home whose names the
+configured hash method can make: for crc two lowercase hex digits, for
+md5-32\\N and md5-64\\N the first N characters of the hash, for md5 /N a
+bucket number. After a
+.B convert
+to another hash method, a directory of the old method is entered only
+when its name also fits the new one. The other old directories, and any
+files left in them, are not touched and must be removed by hand: after
+crc to md5-32\\1, none of the two-digit crc directories is entered, and
+after hierarchy to crc, directories such as
+.I e2e
+and
+.I a.bcd
+are not. A symlink in the group home is followed only when its name
+starts with two letters or digits; a symlink of any other name is skipped
+(\fB\-v\fP reports it), even when the new hash method could have made
+that name.
+.PP
 .B convert
 srchash dsthash
 .PP
