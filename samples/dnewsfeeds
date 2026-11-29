@@ -540,6 +540,19 @@
 #	when it reconnects and its final totals when it exits.
 #	Passed to dnewslink as -l N.  DEFAULT: 1000.
 #
+#  greettimeout		N
+#	Seconds dnewslink waits for the peer: for its greeting, and for
+#	every reply during the connection (no reply for N seconds closes
+#	it).  When smaller than 10, it also shortens the wait for each
+#	address of the peer to accept the connection.  1 or more.
+#	Passed to dnewslink as -t N.  DEFAULT: 600.
+#
+#  reconnectdelay	N
+#	Seconds dnewslink waits after a connection failed, or every
+#	address of the peer failed, before it tries again; for a realtime
+#	feed also between its passes over the addresses.  0 or more.
+#	Passed to dnewslink as -w N.  DEFAULT: 10.
+#
 #  nobatch		on|off
 #	Tell dspoolout NOT to run any batch dnewslink's for this feed. 
 #	Nominally used for realtime-only feeds where the loss of an
