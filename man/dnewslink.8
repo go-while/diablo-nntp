@@ -231,18 +231,31 @@ pass \-L to dnewslink.
 .B \-h remote-host
 .PP
 This option specifies the remote system to connect to.  See also: -P option.
+If the name has several addresses (IPv6 and IPv4), dnewslink tries each
+in the order the resolver returns them, the address of the last
+connection that worked first, and looks the name up again for every
+connection.  An address that does not answer, refuses the connection, or
+answers with a greeting other than 200 or 201 (for example 502 from a
+peer that lets in only the feeder's other address) is given up and the
+next one is tried.
 
 .PP
 .B \-w delay
 .PP
 This option specifies the connection fail / reconnection delay in seconds.
 The default is 10 seconds.
+In realtime mode (-r) dnewslink goes over the addresses up to five
+times, this many seconds apart, before it gives up.
 Set per label with reconnectdelay in dnewsfeeds; dspoolout passes it.
 
 .PP
 .B \-t timeout
 .PP
 This option specifies the inactivity timeout.  The default is 10 minutes.
+It also caps the wait for one connect: dnewslink waits at most 10
+seconds, or this timeout if it is shorter, for each address of the
+remote host before it tries the next one.  The wait for the greeting of
+a connected address is this timeout.
 Set per label with greettimeout in dnewsfeeds; dspoolout passes it.
 
 .PP
@@ -291,6 +304,10 @@ option is not given.
 This option sets the source ip address for outbound connections. It
 can be either an ip address or a hostname which will be resolved by
 DNS.
+If the name resolves to addresses of both families, the one of each
+remote address's family is used; a remote address of a family the -B
+name has no address of is skipped (logged as "no local bind address of
+family inet6").
 .PP
 .B \-K seconds
 .PP

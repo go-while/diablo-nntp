@@ -483,6 +483,10 @@
 #	Specify the local interface IP address to bind to when creating
 #	the outgoing NNTP session for this label. DEFAULT: kernel
 #	specified IP address.
+#	When the remote host has IPv4 and IPv6 addresses, give a name
+#	with an address of each family: dnewslink binds the one of the
+#	remote address's family and skips remote addresses of a family
+#	the bindaddress has none of.
 #
 #  port			119
 #	Specify the specified destination port when making the connection
