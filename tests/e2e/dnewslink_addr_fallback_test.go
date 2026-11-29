@@ -28,7 +28,8 @@ import (
 // to the system's resolver, so no hosts file or DNS server is needed. The shim allocates the
 // list itself and its freeaddrinfo() gives it back (the C libraries free their own lists in
 // different ways: musl allocates one block per lookup). dnewslink is single-threaded, so the
-// list of handed-out lists needs no lock.
+// list of handed-out lists needs no lock. On illumos the programs call __xnet_getaddrinfo()
+// (see the shim), so the shim replaces that one too.
 const gaiShimSource = `#define _GNU_SOURCE
 #define __EXTENSIONS__
 #include <dlfcn.h>
@@ -82,10 +83,10 @@ remember(struct addrinfo *ai)
     abort();
 }
 
-int
-getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
+/* The lookup behind both entry points below; real is the C library's own entry point. */
+static int
+lookup(gai_fn real, const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
 {
-    static gai_fn real;
     static fai_fn realfree;
     const char *name = getenv("SHIM_GAI_NAME");
     const char *addrs = getenv("SHIM_GAI_ADDRS");
@@ -94,10 +95,8 @@ getaddrinfo(const char *node, const char *service, const struct addrinfo *hints,
     struct addrinfo h, *head = NULL, **tail = &head;
     int err;
 
-    if (real == NULL) {
-	real = (gai_fn)dlsym(RTLD_NEXT, "getaddrinfo");
+    if (realfree == NULL)
 	realfree = (fai_fn)dlsym(RTLD_NEXT, "freeaddrinfo");
-    }
     if (node == NULL || name == NULL || addrs == NULL || strcmp(node, name) != 0)
 	return real(node, service, hints, res);
     if (log != NULL) {
@@ -142,6 +141,35 @@ getaddrinfo(const char *node, const char *service, const struct addrinfo *hints,
     *res = head;
     return 0;
 }
+
+int
+getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
+{
+    static gai_fn real;
+
+    if (real == NULL)
+	real = (gai_fn)dlsym(RTLD_NEXT, "getaddrinfo");
+    return lookup(real, node, service, hints, res);
+}
+
+#if defined(__sun)
+/*
+ * illumos: the Makefile builds with _XOPEN_SOURCE=600, and with it (_XPG6) <netdb.h> renames
+ * getaddrinfo() to __xnet_getaddrinfo(), so that is the symbol the Diablo programs call; it
+ * goes straight to libsocket's own lookup, past the getaddrinfo() above.
+ */
+int __xnet_getaddrinfo(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+
+int
+__xnet_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
+{
+    static gai_fn real;
+
+    if (real == NULL)
+	real = (gai_fn)dlsym(RTLD_NEXT, "__xnet_getaddrinfo");
+    return lookup(real, node, service, hints, res);
+}
+#endif
 
 void
 freeaddrinfo(struct addrinfo *ai)
