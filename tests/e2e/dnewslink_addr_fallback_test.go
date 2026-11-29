@@ -1,0 +1,424 @@
+package e2e
+
+// D-341: dnewslink tries every address of its peer, IPv6 and IPv4, with a bounded connect(),
+// looks the peer up again on every connect, and with a bindaddress (-B) skips an address of a
+// family the bindaddress has no address of.
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	testkit "github.com/go-while/nntp-testkit"
+	"github.com/go-while/nntp-testkit/fakeserver"
+)
+
+// gaiShimSource is an LD_PRELOAD getaddrinfo(): the name in SHIM_GAI_NAME resolves to the
+// numeric addresses in SHIM_GAI_ADDRS (comma-separated, in that order), with the caller's
+// service and socket type; every such lookup appends a line to SHIM_GAI_LOG. Other names go
+// to the system's resolver, so no hosts file or DNS server is needed. The shim allocates the
+// list itself and its freeaddrinfo() gives it back (the C libraries free their own lists in
+// different ways: musl allocates one block per lookup). dnewslink is single-threaded, so the
+// list of handed-out lists needs no lock.
+const gaiShimSource = `#define _GNU_SOURCE
+#define __EXTENSIONS__
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+typedef int (*gai_fn)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+typedef void (*fai_fn)(struct addrinfo *);
+
+struct node {
+    struct addrinfo ai;
+    struct sockaddr_storage ss;
+};
+
+/* The lists this shim handed out and that are not freed yet. */
+#define MAXLISTS 256
+static struct addrinfo *lists[MAXLISTS];
+
+static int
+ours(struct addrinfo *ai, int forget)
+{
+    int i;
+
+    for (i = 0; ai != NULL && i < MAXLISTS; ++i) {
+	if (lists[i] == ai) {
+	    if (forget)
+		lists[i] = NULL;
+	    return 1;
+	}
+    }
+    return 0;
+}
+
+static void
+remember(struct addrinfo *ai)
+{
+    int i;
+
+    for (i = 0; i < MAXLISTS; ++i) {
+	if (lists[i] == NULL) {
+	    lists[i] = ai;
+	    return;
+	}
+    }
+    abort();
+}
+
+int
+getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
+{
+    static gai_fn real;
+    static fai_fn realfree;
+    const char *name = getenv("SHIM_GAI_NAME");
+    const char *addrs = getenv("SHIM_GAI_ADDRS");
+    const char *log = getenv("SHIM_GAI_LOG");
+    char buf[1024], *p, *save = NULL;
+    struct addrinfo h, *head = NULL, **tail = &head;
+    int err;
+
+    if (real == NULL) {
+	real = (gai_fn)dlsym(RTLD_NEXT, "getaddrinfo");
+	realfree = (fai_fn)dlsym(RTLD_NEXT, "freeaddrinfo");
+    }
+    if (node == NULL || name == NULL || addrs == NULL || strcmp(node, name) != 0)
+	return real(node, service, hints, res);
+    if (log != NULL) {
+	int fd = open(log, O_WRONLY|O_CREAT|O_APPEND, 0644);
+	if (fd >= 0) {
+	    char line[256];
+	    int n = snprintf(line, sizeof(line), "lookup %s %s\n", node, service ? service : "-");
+	    (void)write(fd, line, n);
+	    close(fd);
+	}
+    }
+    if (hints != NULL)
+	h = *hints;
+    else
+	memset(&h, 0, sizeof(h));
+    h.ai_flags |= AI_NUMERICHOST;
+    snprintf(buf, sizeof(buf), "%s", addrs);
+    for (p = strtok_r(buf, ",", &save); p != NULL; p = strtok_r(NULL, ",", &save)) {
+	struct addrinfo *r = NULL, *a;
+	if ((err = real(p, service, &h, &r)) != 0) {
+	    remember(head);
+	    freeaddrinfo(head);
+	    return err;
+	}
+	for (a = r; a != NULL; a = a->ai_next) {
+	    struct node *n = calloc(1, sizeof(*n));
+	    if (n == NULL || a->ai_addrlen > sizeof(n->ss))
+		abort();
+	    n->ai = *a;
+	    n->ai.ai_canonname = NULL;
+	    n->ai.ai_next = NULL;
+	    memcpy(&n->ss, a->ai_addr, a->ai_addrlen);
+	    n->ai.ai_addr = (struct sockaddr *)&n->ss;
+	    *tail = &n->ai;
+	    tail = &n->ai.ai_next;
+	}
+	realfree(r);
+    }
+    if (head == NULL)
+	return EAI_NONAME;
+    remember(head);
+    *res = head;
+    return 0;
+}
+
+void
+freeaddrinfo(struct addrinfo *ai)
+{
+    static fai_fn realfree;
+
+    if (realfree == NULL)
+	realfree = (fai_fn)dlsym(RTLD_NEXT, "freeaddrinfo");
+    if (!ours(ai, 1)) {
+	if (ai != NULL)
+	    realfree(ai);
+	return;
+    }
+    while (ai != NULL) {
+	struct addrinfo *next = ai->ai_next;
+	free(ai);
+	ai = next;
+    }
+}
+`
+
+// dualName is the peer name the getaddrinfo shim resolves in these tests.
+const dualName = "dual.e2e.test"
+
+// gaiShimEnv builds the getaddrinfo shim and returns the environment that makes dualName
+// resolve to addrs (in that order) in the programs of s, and the file the shim logs each
+// lookup of dualName to.
+func gaiShimEnv(t *testing.T, addrs ...string) ([]string, string) {
+	t.Helper()
+	so := preloadShim(t, "gaishim", gaiShimSource)
+	log := filepath.Join(t.TempDir(), "lookups")
+	return []string{lockFaultEnv(so), "SHIM_GAI_NAME=" + dualName,
+		"SHIM_GAI_ADDRS=" + strings.Join(addrs, ","), "SHIM_GAI_LOG=" + log}, log
+}
+
+// refusingPeer is a streaming peer that refuses (438) every CHECK, so an offered entry leaves
+// the queue; it records the Message-IDs it was offered.
+func refusingPeer(t *testing.T, addr string) (*fakeserver.Server, func() []string) {
+	t.Helper()
+	var (
+		mu  sync.Mutex
+		ids []string
+	)
+	srv := fakeserver.New(t, fakeserver.Options{Addr: addr, Greeting: "200 fake",
+		Handler: fakeserver.LineHandler(func(c *fakeserver.Conn, line string) ([]string, bool) {
+			f := strings.Fields(line)
+			if len(f) == 0 {
+				return nil, false
+			}
+			switch strings.ToLower(f[0]) {
+			case "mode":
+				return []string{"203 stream ok"}, false
+			case "quit":
+				return []string{"205 bye"}, true
+			case "check":
+				if len(f) < 2 {
+					return nil, false
+				}
+				mu.Lock()
+				ids = append(ids, f[1])
+				mu.Unlock()
+				return []string{"438 " + f[1]}, false
+			}
+			return nil, false
+		})})
+	return srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), ids...)
+	}
+}
+
+// addrQueue writes one queue entry, <id>, to dqueue/out.S00000 of s (spool file from dnlSpool).
+func addrQueue(t *testing.T, s *Site, id string) {
+	t.Helper()
+	dnlSpool(t, s)
+	if err := os.WriteFile(filepath.Join(s.Dir, "dqueue", "out.S00000"),
+		[]byte("D.00000001/B.0001 "+id+" 0,100\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// startDnewslink starts dnewslink with args in s and returns its output (it logs to stderr
+// with -d) and a channel closed when it has exited. The cleanup kills it.
+func startDnewslink(t *testing.T, s *Site, env []string, args ...string) (*exec.Cmd, *outBuffer, chan struct{}) {
+	t.Helper()
+	cmd := exec.Command(filepath.Join(s.Bin, "dnewslink"), args...)
+	cmd.Dir = s.Dir
+	cmd.Env = append(append(os.Environ(), s.Env...), env...)
+	out := &outBuffer{}
+	cmd.Stdout, cmd.Stderr = out, out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		<-done
+	})
+	return cmd, out, done
+}
+
+// silentListener6 makes [::1]:port drop every new SYN: a socket listening there with a
+// backlog of 0 whose accept queue a first connection has filled, and which never accepts.
+// Linux drops a SYN to a listener whose accept queue is full, so connect() to it gets no
+// answer, like a path that drops IPv6. It checks that a second connection does time out,
+// and skips the test where it does not (no IPv6 loopback, or a kernel that answers anyway).
+func silentListener6(t *testing.T, port int) {
+	t.Helper()
+	fd, err := syscall.Socket(syscall.AF_INET6, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Skipf("no IPv6 socket: %v", err)
+	}
+	t.Cleanup(func() { _ = syscall.Close(fd) })
+	sa := &syscall.SockaddrInet6{Port: port, Addr: [16]byte{15: 1}}
+	if err := syscall.Bind(fd, sa); err != nil {
+		t.Skipf("cannot bind [::1]:%d: %v", port, err)
+	}
+	if err := syscall.Listen(fd, 0); err != nil {
+		t.Fatal(err)
+	}
+	addr := net.JoinHostPort("::1", strconv.Itoa(port))
+	first, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Skipf("cannot fill the accept queue of %s: %v", addr, err)
+	}
+	t.Cleanup(func() { _ = first.Close() })
+	if c, err := net.DialTimeout("tcp", addr, 1500*time.Millisecond); err == nil {
+		c.Close()
+		t.Skipf("%s still answers with its accept queue full: no silent address here", addr)
+	}
+}
+
+// TestDnewslinkAddrFallbackSilentIPv6: the peer's name resolves to ::1, where nothing
+// answers (the SYN is dropped, as on a path that drops IPv6), and then to 127.0.0.1, where
+// the peer listens. Input: one queued entry, dnewslink -t 5 (so one connect() may take 5 s).
+// Expected: the IPv6 connect() gives up after 5 s with "no answer within 5 s", dnewslink goes
+// on to 127.0.0.1 ("connected after 1 failed address") and offers the entry there, all well
+// within 30 s. Fails on main: connect() blocks for the kernel's SYN timeout (Linux: about
+// 127 s with tcp_syn_retries 6) before the next address is tried.
+func TestDnewslinkAddrFallbackSilentIPv6(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the silent address is a full listen queue: Linux drops the SYN, the BSD and illumos SYN caches answer it")
+	}
+	srv, offered := refusingPeer(t, "127.0.0.1:0")
+	silentListener6(t, srv.Port())
+	env, _ := gaiShimEnv(t, "::1", "127.0.0.1")
+	s := NewSite(t, SiteOptions{NoStart: true})
+	id := "<fallback6@e2e.test>"
+	addrQueue(t, s, id)
+
+	start := time.Now()
+	_, out, done := startDnewslink(t, s, env, "-d", "-N", "1", "-S", "0", "-b", "out.S%05d",
+		"-h", dualName, "-P", strconv.Itoa(srv.Port()), "-t", "5")
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("dnewslink still running after 30 s: connect() to [::1] is not bounded (offered: %q)\n%s",
+			offered(), out.String())
+	}
+	took := time.Since(start)
+	log := out.String()
+	t.Logf("dnewslink took %v\n%s", took.Round(time.Millisecond), log)
+	if got := offered(); len(got) != 1 || got[0] != id {
+		t.Fatalf("the IPv4 peer was offered %q, want [%s]", got, id)
+	}
+	v6 := fmt.Sprintf("[::1]:%d", srv.Port())
+	if !strings.Contains(log, v6+" ") || !strings.Contains(log, "connect: no answer within 5 s") {
+		t.Errorf("no log line for the silent address %s (\"no answer within 5 s\")", v6)
+	}
+	if !strings.Contains(log, fmt.Sprintf("127.0.0.1:%d ", srv.Port())) || !strings.Contains(log, "connected after 1 failed address") {
+		t.Errorf("no log line for the connect to 127.0.0.1 after the failed address")
+	}
+	if took < 4*time.Second {
+		t.Errorf("dnewslink finished after %v: the silent address did not cost the connect wait (scenario?)", took)
+	}
+}
+
+// TestDnewslinkReconnectAfterAllAddressesFailed: a realtime dnewslink (-r) whose peer is
+// down when it starts (connection refused), and comes up a moment later. Input: -w 2, one
+// queued entry. Expected: after the failed pass dnewslink looks the peer up again, tries
+// again 2 s later and offers the entry. Fails on main: getHostAddr() kept its place in the
+// cached address list, and after the one address had failed it had no address left: the
+// other four attempts of connectTo() only slept (-w), then dnewslink gave up and exited.
+func TestDnewslinkReconnectAfterAllAddressesFailed(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close() // nothing listens there now: connection refused
+	s := NewSite(t, SiteOptions{NoStart: true})
+	id := "<reconnect@e2e.test>"
+	addrQueue(t, s, id)
+
+	cmd, out, done := startDnewslink(t, s, nil, "-d", "-r1", "-S", "0", "-b", "out.S%05d",
+		"-h", "127.0.0.1", "-P", strconv.Itoa(port), "-t", "5", "-w", "2")
+	testkit.WaitFor(t, 10*time.Second, "the first connect to be refused", func() bool {
+		return strings.Contains(out.String(), "Connection refused")
+	})
+	srv, offered := refusingPeer(t, fmt.Sprintf("127.0.0.1:%d", port))
+	up := time.Now()
+	deadline := time.After(15 * time.Second)
+	for len(offered()) == 0 {
+		select {
+		case <-done:
+			t.Fatalf("dnewslink exited without connecting to the peer that came up (%d connections)\n%s",
+				srv.Accepted(), out.String())
+		case <-deadline:
+			t.Fatalf("no offer within 15 s after the peer came up (%d connections)\n%s",
+				srv.Accepted(), out.String())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	t.Logf("offered %v after the peer came up", time.Since(up).Round(time.Millisecond))
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("dnewslink still running 10 s after SIGTERM\n%s", out.String())
+	}
+	log := out.String()
+	t.Logf("%s", log)
+	if got := offered(); len(got) != 1 || got[0] != id {
+		t.Errorf("the peer was offered %q, want [%s]", got, id)
+	}
+	if !strings.Contains(log, "all 1 address of 127.0.0.1 failed, trying again") {
+		t.Errorf("no log line for the failed pass")
+	}
+}
+
+// TestDnewslinkBindAddressPerFamily: with a bindaddress that has only an IPv4 address
+// (-B 127.0.0.1), an IPv6 address of the peer cannot be connected from it. Input: the peer's
+// name resolves to IPv6 addresses (::1) and then 127.0.0.1, where it listens. Expected: each
+// IPv6 address is skipped with "[::1]:<port> ... connect: no local bind address of family
+// inet6 (bindaddress 127.0.0.1), skipped", without a socket or a connect() for it, and the entry is
+// offered over 127.0.0.1 in the same run. On main the bind failure ended the attempt for
+// that address with "local bind address failed" and an errno of some earlier call, and it
+// used up one of the five attempts of connectTo(): "one" passes there except for the log
+// line; with five IPv6 addresses first ("five") the IPv4 one is never tried and nothing is
+// offered.
+func TestDnewslinkBindAddressPerFamily(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		v6   int
+	}{{"one", 1}, {"five", 5}} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, offered := refusingPeer(t, "127.0.0.1:0")
+			var addrs []string
+			for i := 0; i < tc.v6; i++ {
+				addrs = append(addrs, "::1")
+			}
+			env, _ := gaiShimEnv(t, append(addrs, "127.0.0.1")...)
+			s := NewSite(t, SiteOptions{NoStart: true})
+			id := "<bind4-" + tc.name + "@e2e.test>"
+			addrQueue(t, s, id)
+
+			_, out, done := startDnewslink(t, s, env, "-d", "-N", "1", "-S", "0", "-b", "out.S%05d",
+				"-h", dualName, "-P", strconv.Itoa(srv.Port()), "-t", "5", "-B", "127.0.0.1")
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatalf("dnewslink still running after 30 s\n%s", out.String())
+			}
+			log := out.String()
+			t.Logf("%s", log)
+			if got := offered(); len(got) != 1 || got[0] != id {
+				t.Errorf("the IPv4 peer was offered %q, want [%s]", got, id)
+			}
+			skip := fmt.Sprintf("[::1]:%d out.S00000 connect: no local bind address of family inet6 (bindaddress 127.0.0.1), skipped", srv.Port())
+			if n := strings.Count(log, skip); n != tc.v6 {
+				t.Errorf("%d log lines %q, want %d", n, skip, tc.v6)
+			}
+			if strings.Contains(log, "local bind address failed") {
+				t.Errorf("a skipped address is logged as a failed bind")
+			}
+		})
+	}
+}
