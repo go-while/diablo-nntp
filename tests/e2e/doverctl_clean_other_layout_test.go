@@ -989,19 +989,36 @@ func coCheckSingleWorks(t *testing.T, s *Site, home string, old []string) {
 //     and no "Removing file of" line for them;
 //   - works (no library, a spool of its own): `doverctl -v -n clean -o` and `doverctl -v clean
 //     -o` exit 0 with the same three "Removing file of a.b.c ..." lines and no "kept" line; -n
-//     changes nothing, the run removes the three old files.
+//     changes nothing, the run removes the three old files;
+//   - linked (chatgpt-1's M on 995905de, #530 r2): as fails, but the old over file is also the
+//     configured over file (o.0.a.b.c in a.b.c's directory of the new layout) by a hard link,
+//     made before the run; the same result, and the configured over file is there unchanged.
 //
 // On 40d63ede `fails` removes d.0 and d.4 ("Removing file of a.b.c ..." for both) and keeps only
-// the over file. Skipped (fails) where LD_PRELOAD shims do not run.
+// the over file; on 995905de `linked` does so (the hold-back asked whether a writer of the old
+// layout is left, and a linked old over file is the configured one: none). Skipped (fails,
+// linked) where LD_PRELOAD shims do not run.
 func TestDoverctlCleanOtherLayoutSingle(t *testing.T) {
 	for _, sw := range []struct{ name, from, to string }{
 		{"to_full", "hierarchy", "hierarchy-full"},
 		{"to_hier", "hierarchy-full", "hierarchy"},
 	} {
 		t.Run(sw.name, func(t *testing.T) {
-			t.Run("fails", func(t *testing.T) {
+			fails := func(t *testing.T, link bool) {
 				so := preloadShim(t, "removefail", tlRemoveFailSource)
 				s, home, old := coSingleSite(t, sw.from, sw.to)
+				if link {
+					cur := swOldFiles(home, "a.b.c", sw.to)[0]
+					if err := os.MkdirAll(filepath.Dir(cur), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Remove(cur); err != nil && !os.IsNotExist(err) {
+						t.Fatal(err)
+					}
+					if err := os.Link(old[0], cur); err != nil {
+						t.Fatalf("link %s to %s: %v", old[0], cur, err)
+					}
+				}
 				snap := swFiles(t, home)
 				base := s.Env
 				s.Env = append(slices.Clone(base), lockFaultEnv(so), "REMOVEFAIL_NAME=o.0.a.b.c")
@@ -1026,7 +1043,9 @@ func TestDoverctlCleanOtherLayoutSingle(t *testing.T) {
 					}
 				}
 				coCheckFiles(t, "doverctl -v clean -o", home, snap, nil)
-			})
+			}
+			t.Run("fails", func(t *testing.T) { fails(t, false) })
+			t.Run("linked", func(t *testing.T) { fails(t, true) })
 			t.Run("works", func(t *testing.T) {
 				s, home, old := coSingleSite(t, sw.from, sw.to)
 				coCheckSingleWorks(t, s, home, old)

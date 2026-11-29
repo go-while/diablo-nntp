@@ -458,7 +458,7 @@ TestDoverctlCleanOtherLayoutCrc 0.50
 TestDoverctlCleanOtherLayoutReaddirOrder 0.80
 TestDoverctlCleanOtherLayoutRemoveFails 1.10
 TestDoverctlCleanOtherLayoutRunning 2.70
-TestDoverctlCleanOtherLayoutSingle 1.25
+TestDoverctlCleanOtherLayoutSingle 1.80
 TestDoverctlCleanOtherLayoutStartDuringRun 2.10
 TestDoverctlCleanOtherLayoutWildPair 0.30
 TestDoverctlCleanOtherLayoutWildSecond 0.25

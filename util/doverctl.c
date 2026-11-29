@@ -78,6 +78,7 @@ static int OverName(const char *name);
 static void OtherGoneAdd(const char *name);
 static int OtherGone(const char *name);
 static int OtherOverGone(const char *name);
+static int OtherOverEntryGone(const char *name);
 static void CleanOtherCheck(void);
 int getDataEntries(const char *path);
 
@@ -1613,8 +1614,11 @@ ProcessFile(const char *dirPath, const char *name, int top)
 		 * A data file goes only once the old index that covers it is
 		 * gone (#527 r3 N1): the over file there of its group was
 		 * removed in this run (scanDirectory() and CleanTop() take the
-		 * over files first; -n: would be), or there is none.  When
-		 * that removal failed, the data files stay with it.  Also for
+		 * over files first; -n: would be), or there is no entry of
+		 * that name (OtherOverEntryGone(), #530 r2: not the writer
+		 * question of OtherOverGone(), for which an old over file that
+		 * is the configured one by a hard link is none).  When that
+		 * removal failed, the data files stay with it.  Also for
 		 * the other reading when it is of that directory too (with
 		 * hierarchy-full configured, a.bc.z and a.bc.z.gz share a.bc/
 		 * in plain hierarchy): a group -w leaves out keeps its files.
@@ -1625,11 +1629,11 @@ ProcessFile(const char *dirPath, const char *name, int top)
 		    const char *second = (other == Hash) ? HashZ : Hash;
 		    int cs = (other == Hash) ? cZ : c;
 
-		    if (!OtherOverGone(other))
+		    if (!OtherOverEntryGone(other))
 			held = other;
 		    else if (second[0] && cs == HIERDIR_OTHER &&
 			     HierGroupKnown(second, dirPath) &&
-			     !OtherOverGone(second))
+			     !OtherOverEntryGone(second))
 			held = second;
 		}
 		if (held != NULL) {
@@ -1844,10 +1848,13 @@ OtherGone(const char *name)
 }
 
 /*
- * OtherOverGone() - clean -o: no over file of the group name is left in its
- * directory of the other hierarchy layout to cover the files there: this
- * run removed it (OtherGone(), only for a group it removes the files of,
- * CleanOtherGroup()), or there is none (HierOtherOver()).
+ * OtherOverGone() - clean -o: no writer of the other hierarchy layout is left
+ * for the group name, the pair bypass of ProcessFile() (D-318, D-337): this
+ * run removed its over file in its directory of the other layout
+ * (OtherGone(), only for a group it removes the files of,
+ * CleanOtherGroup()), or there is no such over file of its own
+ * (HierOtherOver(): one that is the configured over file by a link is
+ * none).  Not for holding back data files: OtherOverEntryGone().
  */
 static int
 OtherOverGone(const char *name)
@@ -1855,6 +1862,50 @@ OtherOverGone(const char *name)
     Group *og = CleanOtherGroup(name);
 
     return((og != NULL && OtherGone(og->gr_GroupName)) || !HierOtherOver(name));
+}
+
+/*
+ * OtherOverEntryGone() - clean -o: the directory entry of the over file of
+ * the group name in its directory of the other hierarchy layout, the old
+ * index that covers the data files there, is gone (#527 r3 N1, #530 r2):
+ * this run removed it (OtherGone(); -n: would have), or lstat() of its path
+ * fails with ENOENT.  An entry that is the configured over file by a hard
+ * link is not gone: on a switch back it is the index of the old data files
+ * by its name (HierOtherOver() says no for it, as it asks about a writer).
+ * Any other lstat() error, or a path too long: not gone, the data files
+ * stay.  When the group's directory is the same in both layouts there is
+ * nothing to hold back: 1 (not reached: HierDirClass() gives HIERDIR_IN
+ * for such a directory).
+ */
+static int
+OtherOverEntryGone(const char *name)
+{
+    GroupHashType other = DOpts.ReaderGroupHashMethod;
+    Group *og = CleanOtherGroup(name);
+    char opath[PATH_MAX];
+    char path[PATH_MAX];
+    struct stat st;
+    int n;
+
+    if (og != NULL && OtherGone(og->gr_GroupName))
+	return(1);
+    if (DOpts.ReaderGroupHashMethod.gh_type != HASHGRP_HIER)
+	return(1);
+    other.gh_hierfull = !other.gh_hierfull;
+    n = snprintf(opath, sizeof(opath), "%s/%s", PatExpand(GroupHomePat),
+			GFName(name, GRPFTYPE_OVER, 0, 1, 0, &other));
+    if (n < 0 || (size_t)n >= sizeof(opath))
+	return(0);
+    n = snprintf(path, sizeof(path), "%s/%s", PatExpand(GroupHomePat),
+			GFName(name, GRPFTYPE_OVER, 0, 1, 0,
+					&DOpts.ReaderGroupHashMethod));
+    if (n < 0 || (size_t)n >= sizeof(path))
+	return(0);
+    if (strcmp(opath, path) == 0)
+	return(1);			/* the same directory in both layouts */
+    if (lstat(opath, &st) == 0)
+	return(0);
+    return(errno == ENOENT);
 }
 
 /*
