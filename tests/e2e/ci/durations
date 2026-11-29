@@ -411,6 +411,7 @@ TestDnewslinkGoneIHAVE 0.04
 TestDnewslinkGoneNoCheck 0.04
 TestDnewslinkGoneStat 0.04
 TestDnewslinkGoneStreaming 0.04
+TestDnewslinkGreetingRefusedFallback 3.64
 TestDnewslinkIhave437Rejects 0.01
 TestDnewslinkIHAVEFallback 0.04
 TestDnewslinkIHAVERefusedNotRead 0.04

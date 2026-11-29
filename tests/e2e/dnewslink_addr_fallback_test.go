@@ -422,3 +422,67 @@ func TestDnewslinkBindAddressPerFamily(t *testing.T) {
 		})
 	}
 }
+
+// TestDnewslinkGreetingRefusedFallback: the peer's name resolves to ::1 and then 127.0.0.1.
+// On ::1 a server accepts the connection but does not let us in: it greets with "502 Access
+// denied" (a peer that lists only our IPv4 address), with "400 ...", closes the connection
+// at once, or sends nothing. On 127.0.0.1 the peer greets with 200. Input: one queued entry,
+// -t 3. Expected: the ::1 address fails ("refused by the greeting: 502 Access denied", or "no
+// greeting" after the close or after the 3 s of -t) and the entry is offered over 127.0.0.1
+// in the same run ("connected after 1 failed address"). Fails on main and on the first D-341
+// fix: a greeting other than 200/201 ended the attempt, and nothing was offered.
+func TestDnewslinkGreetingRefusedFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts fakeserver.Options
+		want string
+	}{
+		{"502", fakeserver.Options{Greeting: "502 Access denied"}, "connect: refused by the greeting: 502 Access denied ("},
+		{"400", fakeserver.Options{Greeting: "400 Too many connections, try later"}, "connect: refused by the greeting: 400 Too many connections, try later ("},
+		{"closed", fakeserver.Options{NoGreeting: true, Handler: func(*fakeserver.Conn) {}}, "connect: no greeting (closed, or none within 3 s) ("},
+		{"silent", fakeserver.Options{NoGreeting: true}, "connect: no greeting (closed, or none within 3 s) ("},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, offered := refusingPeer(t, "127.0.0.1:0")
+			v6 := net.JoinHostPort("::1", strconv.Itoa(srv.Port()))
+			if l, err := net.Listen("tcp6", v6); err != nil {
+				t.Skipf("no IPv6 loopback listener on %s: %v", v6, err)
+			} else {
+				l.Close()
+			}
+			tc.opts.Addr = v6
+			refuser := fakeserver.New(t, tc.opts)
+			env, _ := gaiShimEnv(t, "::1", "127.0.0.1")
+			s := NewSite(t, SiteOptions{NoStart: true})
+			id := "<greet-" + tc.name + "@e2e.test>"
+			addrQueue(t, s, id)
+
+			start := time.Now()
+			_, out, done := startDnewslink(t, s, env, "-d", "-N", "1", "-S", "0", "-b", "out.S%05d",
+				"-h", dualName, "-P", strconv.Itoa(srv.Port()), "-t", "3")
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatalf("dnewslink still running after 30 s\n%s", out.String())
+			}
+			took := time.Since(start)
+			log := out.String()
+			t.Logf("dnewslink took %v, %d connection(s) to [::1]\n%s", took.Round(time.Millisecond), refuser.Accepted(), log)
+			if refuser.Accepted() != 1 {
+				t.Errorf("%d connections to the refusing [::1] server, want 1", refuser.Accepted())
+			}
+			if got := offered(); len(got) != 1 || got[0] != id {
+				t.Errorf("the IPv4 peer was offered %q, want [%s]", got, id)
+			}
+			if !strings.Contains(log, "[::1]:"+strconv.Itoa(srv.Port())+" out.S00000 "+tc.want) {
+				t.Errorf("no log line %q for [::1]", tc.want)
+			}
+			if !strings.Contains(log, fmt.Sprintf("127.0.0.1:%d out.S00000 connect: connected after 1 failed address", srv.Port())) {
+				t.Errorf("no log line for the connect to 127.0.0.1 after the failed address")
+			}
+			if tc.name == "silent" && took < 2500*time.Millisecond {
+				t.Errorf("finished after %v: the silent greeting did not cost the -t wait (scenario?)", took)
+			}
+		})
+	}
+}

@@ -1861,8 +1861,12 @@ setSocketOptions(int fd)
  * timeout (FreeBSD net.inet.tcp.keepinit 75 s, Linux about 127 s) before
  * the next one is tried.  With a bindaddress (-B) each address is connected
  * from a local address of its own family; an address with no local address
- * of its family is skipped.  A realtime feed (-r) goes over the list up to
- * CONNECT_PASSES times, WaitTime (-w) apart; a batch run once.
+ * of its family is skipped.  An address whose greeting is not 200 or 201
+ * (400, 502 from a peer that knows only our other address, or none within
+ * -t) fails like one that does not answer, and the next one is tried; a
+ * failure after a good greeting (MODE STREAM, MODE COMPRESS, MODE HEADFEED)
+ * ends the attempt as before.  A realtime feed (-r) goes over the list up
+ * to CONNECT_PASSES times, WaitTime (-w) apart; a batch run once.
  *
  * A later improvement would be RFC 8305 (Happy Eyeballs): alternate the
  * families in the list, and start the next connect() before the previous
@@ -2075,8 +2079,11 @@ waitConnect(int fd, const struct sockaddr *sa, socklen_t len)
 /*
  * connectAddr() - a socket connected to the address pa of the peer, bound
  * to a local address of pa's family among the nba of ba (the bindaddress,
- * -B) when there are any.  Returns it, or -1 after logging why this
- * address failed and how long it took.
+ * -B) when there are any, whose greeting (read with the -t timeout) is 200
+ * or 201.  Returns it, or -1 after logging why this address failed and how
+ * long it took: a refusing greeting (400, 502, ...) or none (the peer
+ * closed, or -t ran out) fails the address like a failed connect(), so
+ * that the next one is tried.
  */
 static int
 connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba)
@@ -2088,8 +2095,10 @@ connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba)
     int fd;
     int err = 0;
     int i;
+    char *ptr = NULL;
 
     snprintf(target, sizeof(target), "%s", st ? st : "<unknown address>");
+    LastErrBuf[0] = 0;	/* the greeting's reply goes there, as before */
 
     if (nba > 0) {
 	for (i = 0; i < nba; ++i) {
@@ -2142,7 +2151,39 @@ connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba)
 	close(fd);
 	return(-1);
     }
-    return(fd);
+
+    /*
+     * The greeting.  KillFd lets SIGALRM (the -t alarm where there is no
+     * poll()) close the socket of a peer that never sends one.
+     */
+    clearResponseBuf();
+    clearCommandBuffer();
+    KillFd = fd;
+    switch(commandResponse(fd, &ptr, NULL)) {
+    case OK_CANPOST:	/* innd	*/
+    case OK_NOPOST:		/* nntpd may still allow news transfers */
+	KillFd = -1;
+	credreset();
+	return(fd);
+    default:
+	break;
+    }
+    KillFd = -1;
+    ms = monotonicMs() - t0;
+    if (ptr != NULL) {
+	dl_logit("%s %s connect: refused by the greeting: %.80s (%ld.%03ld s)",
+			target, CurrentBatchFile + CBFIndex, ptr,
+			ms / 1000, ms % 1000);
+    } else {
+	dl_logit("%s %s connect: no greeting (closed, or none within %d s) (%ld.%03ld s)",
+			target, CurrentBatchFile + CBFIndex, Timeout,
+			ms / 1000, ms % 1000);
+    }
+    stprintf("%s %s connect: err resp", HostName, CurrentBatchFile + CBFIndex);
+    clearResponseBuf();
+    clearCommandBuffer();
+    close(fd);
+    return(-1);
 }
 
 int
@@ -2275,40 +2316,12 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
     }
 #endif
 
-    LastErrBuf[0] = 0;
-
-    /*
-     * get initial message from remote
-     */
-
     HaveSaved = 0;
 
     if (fd >= 0) {
-	char *ptr;
-
-	clearCommandBuffer();
+	/* connectAddr() has read the greeting (200 or 201) */
 	cfd = fd;
-
-	/* Set KillFd here to avoid deadlock when the remote server fails
-	 * to respond after initial connection
-	 */
 	KillFd = cfd;
-
-	switch(commandResponse(cfd, &ptr, NULL)) {
-	case OK_CANPOST:	/* innd	*/
-	case OK_NOPOST:		/* nntpd may still allow news transfers */
-	    break;
-	default:
-	    dl_logit("connect: %s", (ptr ? ptr : "(unknown error)"));
-	    stprintf("%s %s connect: err resp", HostName, CurrentBatchFile + CBFIndex);
-	    clearCommandBuffer();
-	    KillFd = -1;
-	    close(cfd);
-	    cfd = -1;
-	    fd = -1;
-	    break;
-	}
-	credreset();
     }
 
     /*
