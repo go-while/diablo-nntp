@@ -542,6 +542,8 @@ typedef struct NewslinkInfo {
     int			li_RealTime;
     int			li_ConnLife;	/* persistent realtime session lifetime (seconds) */
     int			li_LogAfter;	/* logafter: articles between dnewslink mark lines, 0: none, -1: dnewslink default */
+    int			li_GreetTimeout;	/* greettimeout: dnewslink -t (seconds), -1: dnewslink default */
+    int			li_ReconnectDelay;	/* reconnectdelay: dnewslink -w (seconds), -1: dnewslink default */
     int			li_Notify;
     int			li_MaxQueueFile;
     int			li_HeadFeed;
