@@ -339,12 +339,103 @@ main(int ac, char **av)
 }
 
 /*
+ * ConvertDestFree() - a move of convert may give the name path2 to the
+ * file path1 (D-317): nothing is there, or it is path1 itself (one path, or
+ * one file: two methods that give the group the same path, or a hard link;
+ * rename() and MoveFile() then do nothing), or a symlink, which the move
+ * replaces and does not follow (D-332).  Anything else at path2 is another
+ * file, which rename() would replace: 0.  When path2 cannot be looked at
+ * (lstat() fails otherwise than ENOENT, e.g. EACCES), 1: the move fails on
+ * it with its own message.  Called in the group home (relative paths).
+ */
+static int
+ConvertDestFree(const char *path1, const char *path2)
+{
+    struct stat st1;
+    struct stat st2;
+
+    if (lstat(path2, &st2) != 0)
+	return(1);
+    if (S_ISLNK(st2.st_mode) || strcmp(path1, path2) == 0)
+	return(1);
+    if (lstat(path1, &st1) == 0 &&
+	st1.st_dev == st2.st_dev && st1.st_ino == st2.st_ino)
+	return(1);
+    return(0);
+}
+
+/*
+ * The names convert has given out in this run (D-317): ConvAssigned holds
+ * the over file name (relative to the group home) of each group moved to a
+ * crc or md5 name, so that a later group of the same hash does not get it
+ * as well, also with -n, where nothing moves; ConvRaised holds the groups
+ * whose ITER this run raised.  ITER is a new field (or one of another
+ * length) in many records, and KPDBWrite() then appends a new copy of the
+ * record, which the scan of ScanActive() reaches again: such a group is
+ * not converted twice (with a crc or md5 source the file names of its new
+ * iteration in the old layout can be the files of another group).
+ */
+#define CONV_HSIZE	16384
+#define CONV_ITER_TRIES	1000	/* iterations tried above a group's ITER */
+#define CONV_ITER_MAX	999999	/* ITER is written as %06d */
+
+typedef struct ConvName {
+    struct ConvName *cn_Next;
+    char	cn_Name[1];
+} ConvName;
+
+static ConvName *ConvAssigned[CONV_HSIZE];
+static ConvName *ConvRaised[CONV_HSIZE];
+
+static int
+ConvNameHas(ConvName **tab, const char *name)
+{
+    ConvName *cn;
+
+    for (cn = tab[hhash(name).h1 & (CONV_HSIZE - 1)]; cn; cn = cn->cn_Next) {
+	if (strcmp(cn->cn_Name, name) == 0)
+	    return(1);
+    }
+    return(0);
+}
+
+/*
+ * ConvNameAdd() - 0, or -1 when there is no memory: then the conversion
+ * stops (MustExit) and the caller moves nothing more of the group.
+ */
+static int
+ConvNameAdd(ConvName **tab, const char *name)
+{
+    ConvName **pcn = &tab[hhash(name).h1 & (CONV_HSIZE - 1)];
+    ConvName *cn = malloc(sizeof(ConvName) + strlen(name));
+
+    if (cn == NULL) {
+	printf("Out of memory: conversion stopped before %s\n", name);
+	++Failures;
+	++MustExit;
+	return(-1);
+    }
+    strcpy(cn->cn_Name, name);
+    cn->cn_Next = *pcn;
+    *pcn = cn;
+    return(0);
+}
+
+/*
  * Move one file to its new name, by copy (-m) or rename.  A failure is
- * reported and the group is not marked converted.
+ * reported and the group is not marked converted.  Another file at the new
+ * name is not replaced (D-317): that move fails.  The check and the move are
+ * two steps, so a file made at the name in between (by a process that must
+ * not run during the conversion) is still replaced.
  */
 int
 MoveGroupFile(char *path1, char *path2)
 {
+    if (!ConvertDestFree(path1, path2)) {
+	printf("Cannot move %s -> %s: another file is there, not replaced\n", path1, path2);
+	++Failures;
+	return(-1);
+    }
     if (FileCopy) {
 	if (MoveFile(path1, path2) != 0) {
 	    printf("Cannot move %s -> %s\n", path1, path2);
@@ -359,6 +450,41 @@ MoveGroupFile(char *path1, char *path2)
     return(0);
 }
 
+/*
+ * ConvertIter() - the iteration of group in the crc or md5 layout dstHash
+ * (D-317).  The file names of groups with the same hash differ only by the
+ * iteration, and the hierarchy layouts have no iteration in their names: two
+ * such groups can both have ITER 0 after a conversion to hierarchy and back,
+ * or a group made on the hierarchy spool, and collisions differ between crc
+ * and md5.  As dreaderd's OpenOverInfo() does when the over file at a
+ * group's name is another group's, the iteration goes up from the group's
+ * ITER until the over file name is free: no file there (ConvertDestFree()
+ * with the group's own over file ovSrc) and not given to another group in
+ * this run.  A name taken only by data files is not seen here: the move of
+ * such a data file fails (MoveGroupFile()).  The lowest iterations are not
+ * looked at, and an ITER above what is needed is kept.  Returns the
+ * iteration and its over file name in ovDst; the first taken name in taken
+ * ("" when the ITER is kept); -1 when none of CONV_ITER_TRIES iterations is
+ * free (or the next would be above CONV_ITER_MAX).
+ */
+static int
+ConvertIter(const char *group, GroupHashType *dstHash, int iter, const char *ovSrc,
+				char *ovDst, size_t dstSize, char *taken, size_t takenSize)
+{
+    int n;
+
+    taken[0] = 0;
+    for (n = iter; ; ++n) {
+	snprintf(ovDst, dstSize, "%s", GFName(group, GRPFTYPE_OVER, 0, 1, n, dstHash));
+	if (!ConvNameHas(ConvAssigned, ovDst) && ConvertDestFree(ovSrc, ovDst))
+	    return(n);
+	if (taken[0] == 0)
+	    snprintf(taken, takenSize, "%s", ovDst);
+	if (n - iter + 1 >= CONV_ITER_TRIES || n >= CONV_ITER_MAX)
+	    return(-1);
+    }
+}
+
 void
 ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, int iter, artno_t begNo, artno_t endNo)
 {
@@ -367,11 +493,17 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     char ovSrc[PATH_MAX];
     char ovDst[PATH_MAX];
     char dir[PATH_MAX];
+    char taken[PATH_MAX];
     struct stat st;
     artno_t artNo;
     artno_t artBase;
     artno_t prevArtBase;
     int dataEntriesMask;
+    int newIter = iter;
+
+    /* converted already: the scan met the copy that its ITER write appended */
+    if (ConvNameHas(ConvRaised, group))
+	return;
 
     if (chdir(PatExpand(GroupHomePat)) != 0) {
 	printf("Unable to chdir %s (%s)\n", PatExpand(GroupHomePat), strerror(errno));
@@ -380,7 +512,6 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 
     snprintf(path1, sizeof(path1), "%s", GFName(group, GRPFTYPE_OVER, 0, 1, iter, srcHash));
     snprintf(path2, sizeof(path2), "%s", GFName(group, GRPFTYPE_OVER, 0, 1, iter, dstHash));
-    snprintf(dir, sizeof(dir), "%s", path2);
 
     if (DebugOpt > 1)
 	printf("Converting %s -> %s\n", path1, path2);
@@ -389,6 +520,23 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	    printf("over file for %s not found - skipping conversion\n", group);
 	return;
     }
+    taken[0] = 0;
+    if (dstHash->gh_type != HASHGRP_HIER) {
+	newIter = ConvertIter(group, dstHash, iter, path1, path2, sizeof(path2),
+						taken, sizeof(taken));
+	if (newIter < 0) {
+	    printf("Cannot convert %s: the over file names of the iterations %d to %d are taken (%s and others), nothing moved\n",
+		group, iter, (iter + CONV_ITER_TRIES - 1 < CONV_ITER_MAX) ?
+				iter + CONV_ITER_TRIES - 1 : CONV_ITER_MAX, taken);
+	    ++Failures;
+	    return;
+	}
+	if (ConvNameAdd(ConvAssigned, path2) != 0)
+	    return;
+	if (newIter != iter && DebugOpt > 1)
+	    printf("Converting %s -> %s (iteration %d)\n", path1, path2, newIter);
+    }
+    snprintf(dir, sizeof(dir), "%s", path2);
     /* the entry count is read from the old file, before it moves */
     dataEntriesMask = getDataEntries(path1) - 1;
     snprintf(ovSrc, sizeof(ovSrc), "%s", path1);
@@ -403,7 +551,7 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	    continue;
 	prevArtBase = artBase;
 	snprintf(path1, sizeof(path1), "%s", GFName(group, GRPFTYPE_DATA, artBase, 1, iter, srcHash));
-	snprintf(path2, sizeof(path2), "%s", GFName(group, GRPFTYPE_DATA, artBase, 1, iter, dstHash));
+	snprintf(path2, sizeof(path2), "%s", GFName(group, GRPFTYPE_DATA, artBase, 1, newIter, dstHash));
 	/* a data file is either plain or compressed (.gz) */
 	for (variant = 0; variant < 2; variant++) {
 	    char src[PATH_MAX];
@@ -433,6 +581,46 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
      */
     if (ForReal && MoveGroupFile(ovSrc, ovDst) != 0)
 	return;
+    /*
+     * The new ITER is written after the files have moved, as dreaderd writes
+     * it after it made the files of a new iteration.  If doverctl dies in
+     * between, the group has its files under the new iteration and the old
+     * ITER: a second convert does not find its over file in the old place
+     * and skips it, and dreaderd, which goes up from ITER past the over files
+     * that name other groups, finds the files and writes the ITER itself;
+     * clean and dexpireover keep files of an iteration at or above the ITER
+     * (IterInProgress(), D-285, D-319).  ITER written first and the files
+     * not moved would lose the group instead: with a crc or md5 source a
+     * second run looks for its files under the new ITER.  SIGINT, SIGHUP and
+     * SIGTERM only set MustExit, which the scan looks at between groups.
+     */
+    if (newIter != iter) {
+	if (ForReal) {
+	    char iterBuf[16];
+	    Group *g;
+
+	    /* before the write: the scan may meet the group's record again */
+	    if (ConvNameAdd(ConvRaised, group) != 0) {
+		printf("ITER of %s not written: its files have the iteration %d, dreaderd sets it when it opens the group\n",
+								group, newIter);
+		return;
+	    }
+	    snprintf(iterBuf, sizeof(iterBuf), "%06d", newIter);
+	    if (KPDBWrite(KDBActive, group, "ITER", iterBuf, 0) != 0) {
+		printf("Cannot write ITER=%s of %s: its files have the iteration %d, dreaderd sets it when it opens the group\n",
+							iterBuf, group, newIter);
+		++Failures;
+		return;
+	    }
+	    if ((g = FindGroupByName(group)) != NULL)
+		g->gr_Iter = newIter;
+	    printf("ITER of %s raised from %d to %d: %s is taken\n",
+						group, iter, newIter, taken);
+	} else {
+	    printf("ITER of %s would be raised from %d to %d: %s is taken\n",
+						group, iter, newIter, taken);
+	}
+    }
     if (VerboseOpt)
 	printf("Converted %s\n", group);
 }

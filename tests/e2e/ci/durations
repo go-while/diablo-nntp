@@ -461,7 +461,9 @@ TestDoverctlCleanRemovesUnknownEntries 0.02
 TestDoverctlCleanSkipsNewNameSymlink 0.30
 TestDoverctlConvertCopyFailure 0.02
 TestDoverctlConvertCopySymlinkDest 0.58
+TestDoverctlConvertDestTaken 0.46
 TestDoverctlConvertHierarchyClean 0.15
+TestDoverctlConvertIterCollision 1.44
 TestDoverctlConvertMovesCompressedData 0.02
 TestDoverctlConvertSamePath 3.99
 TestDreadartLongDumpLine 0.04
