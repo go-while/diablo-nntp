@@ -931,6 +931,14 @@ main(int ac, char **av)
 			KPDBDelete(KDBActive, group->gr_GroupName);
 		} else if (group->gr_State & (GRF_MODIFIED | GRF_NEW)) {
 		    if (group->gr_State & GRF_NEW) {
+			const char *why = HierGroupNameTooLong(group->gr_GroupName,
+					    &DOpts.ReaderGroupHashMethod);
+
+			/* the reader layout cannot name its files (D-334) */
+			if (why != NULL) {
+			    printf("Not creating %s: %s\n", group->gr_GroupName, why);
+			    continue;
+			}
 			printf("Creating %s", group->gr_GroupName);
 			CreateNewGroup(group, nowt);
 			continue;

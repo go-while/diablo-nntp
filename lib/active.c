@@ -19,9 +19,19 @@ Prototype int FirstModeratedGroup(const char *nglist, char *buf, int bufLen);
 
 KPDB *DActiveDB;
 
+/*
+ * D-334: the file is also the reader's active file (the same path, as by
+ * default), so a group made here gets overview files in the reader layout.
+ */
+static int DActiveIsReader;
+
 void 
 InitDActive(const char *fileNamePat)
 {
+    char rpath[PATH_MAX];
+
+    snprintf(rpath, sizeof(rpath), "%s", PatDbExpand(ReaderDActivePat));
+    DActiveIsReader = (strcmp(rpath, PatDbExpand(fileNamePat)) == 0);
     DActiveDB = KPDBOpen(PatDbExpand(fileNamePat), O_RDWR);
     if (DActiveDB == NULL) {
 	logit(LOG_CRIT, "InitDActive, open failed: %s", PatDbExpand(fileNamePat));
@@ -229,8 +239,23 @@ GenerateXRef(Buffer *b, const char *nglist, const char *npName, const char *ctl)
 	     */
 
 	    if (! rec && DOpts.FeederAutoAddToActive) {
+		const char *why = NULL;
+
 		if (ValidGroupName(group) < 0) {
 		    /* logit(LOG_ERR, "group %s illegal", group); */
+		} else if (DActiveIsReader && (why = HierGroupNameTooLong(group,
+				    &DOpts.ReaderGroupHashMethod)) != NULL) {
+		    /*
+		     * not made: the reader layout cannot name its files
+		     * (D-334); logged once while the same group comes again
+		     */
+		    static char last[MAXGNAME];
+
+		    if (strncmp(last, group, sizeof(last)) != 0) {
+			snprintf(last, sizeof(last), "%s", group);
+			logit(LOG_NOTICE, "group %s not added to the active file: %s",
+								group, why);
+		    }
 		} else {
 		    char tsBuf[64];
 

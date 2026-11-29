@@ -35,6 +35,7 @@ Prototype void bhash(hash_t *h, const char *p, int len);
 Prototype int GFIndex(char c);
 Prototype const char *GFHash(const char *group, GroupHashType *method);
 Prototype const char *GFName(const char *group, int ftype, artno_t artBase, int wantdir, int iter, GroupHashType *method);
+Prototype const char *HierGroupNameTooLong(const char *group, const GroupHashType *method);
 static void FindGroupDir(const char *group, char *path, size_t pathsize, int full);
 Prototype int ExtractGroupHashInfo(const char *name, int layout, char *Hash, artno_t *artBase, int *iter);
 Prototype int ExtractGroupHashInfoGz(const char *name, int layout, char *Hash, char *HashZ, artno_t *artBase, int *iter);
@@ -658,6 +659,32 @@ GFName(const char *group, int gftype, artno_t artBase, int wantdir, int iter, Gr
     if (DebugOpt > 4)
 	printf("GFName:%s\n", GFBuf);
     return(GFBuf);
+}
+
+/*
+ * HierGroupNameTooLong() - D-334: NULL when the files of group fit the file
+ *		name limit in the layout method at every article number, else
+ *		a message (static) saying why not, for the callers that create
+ *		a group in the reader's active file.  Only the hierarchy
+ *		layouts put the group name in the file names; for crc and md5
+ *		every name fits (NULL).  The limit, HIER_GROUP_NAME_MAX
+ *		characters, is worked out in lib/defs.h.  RFC 5536 section
+ *		3.1.4 sets no length limit on a newsgroup name; RFC 5537
+ *		section 5.1 lets an agent decline any control message.
+ */
+const char *
+HierGroupNameTooLong(const char *group, const GroupHashType *method)
+{
+    static char why[128];
+    size_t len = strlen(group);
+
+    if (method->gh_type != HASHGRP_HIER || len <= (size_t)HIER_GROUP_NAME_MAX)
+	return(NULL);
+    snprintf(why, sizeof(why),
+	"name of %lu characters, readergrouphash %s allows at most %d",
+	(unsigned long)len, method->gh_hierfull ? "hierarchy-full" : "hierarchy",
+	HIER_GROUP_NAME_MAX);
+    return(why);
 }
 
 void

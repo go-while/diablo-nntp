@@ -1,0 +1,489 @@
+package e2e
+
+// D-334: with readergrouphash hierarchy or hierarchy-full the over and data file names hold the
+// whole group name ("o.0.<group>", "d.<artBase>.<group>[.gz]", and the temporary names of
+// dexpireover with a "." in front), and a file name has at most 255 characters. The longest one,
+// ".d.<artBase>.<group>.gz", has 26 characters beside the group name when artBase has the 19
+// digits of the largest article number, so a group name may have at most 229 characters
+// (HIER_GROUP_NAME_MAX, lib/defs.h). A longer group is not created in those layouts by any path
+// that adds a group to the reader's active file; crc and md5 are not limited. A longer group that
+// exists (made before, or under another layout) gets no overview record for an article whose
+// over or data file name is too long, and the feed takes the article as for its other groups.
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	testkit "github.com/go-while/nntp-testkit"
+	"github.com/go-while/nntp-testkit/client"
+	"github.com/go-while/nntp-testkit/fakeserver"
+)
+
+// hierNameMax is HIER_GROUP_NAME_MAX: 255 - len(".d.") - 19 - len(".") - len(".gz").
+const hierNameMax = 229
+
+// longName is a group name of n characters, e2e.long.<c...>.
+func longName(n int, c byte) string {
+	const p = "e2e.long."
+	return p + strings.Repeat(string(c), n-len(p))
+}
+
+// longRefused is the reason a creator gives for a group of n characters under layout.
+func longRefused(n int, layout string) string {
+	return fmt.Sprintf("name of %d characters, readergrouphash %s allows at most %d", n, layout, hierNameMax)
+}
+
+// hierLayouts are the layouts of the tests: the two hierarchy ones, and crc (the default, not
+// limited) as the control.
+var hierLayouts = []string{"hierarchy", "hierarchy-full", "crc"}
+
+func isHier(layout string) bool { return layout != "crc" }
+
+// noFilesOf fails the test if a file below the group home holds group in its name.
+func noFilesOf(t *testing.T, s *Site, group string) {
+	t.Helper()
+	home := strings.TrimSpace(s.Run(t, "dpath", "group"))
+	for _, f := range filesBelow(t, home) {
+		if strings.Contains(filepath.Base(f), group) {
+			t.Errorf("a file of the refused group %.20s... is there: %.40s...", group, f)
+		}
+	}
+}
+
+// TestHierLongNameDgrpctl: dgrpctl newgroup, dgrpctl checkgroups (with and without exec) and
+// dsyncgroups -g with group names of 229 (the limit) and 230 characters. Expected with
+// hierarchy and hierarchy-full: the 229-character groups are created ("Created new group",
+// "Added group", "Creating"); the 230-character ones are not, and each says why: ">> Newgroup:
+// group <g> not created: name of 230 characters, readergrouphash <layout> allows at most 229",
+// ">> Checkgroups: Group <g> not added: ..." (also without exec, instead of a "dgrpctl newgroup"
+// line that would fail), "Not creating <g>: ..."; no record for them. modgroup of a group of
+// 230 characters that exists (made under crc) still changes it. With crc all are created.
+// Fails on 40d63ede: the 230-character groups are created.
+func TestHierLongNameDgrpctl(t *testing.T) {
+	for _, layout := range hierLayouts {
+		t.Run(layout, func(t *testing.T) {
+			s := NewReaderSite(t, ReaderOptions{SpoolAddr: "127.0.0.1:1", Groups: []string{"e2e.test"}, NoStart: true,
+				Config: map[string]string{"readergrouphash": layout}})
+			hier := isHier(layout)
+			why := longRefused(hierNameMax+1, layout)
+			check := func(what, out, group string, made bool, refusal string) {
+				t.Helper()
+				f := kpFields(t, s, group)
+				switch {
+				case made && f == nil:
+					t.Errorf("%s: the group of %d characters was not created:\n%s", what, len(group), out)
+				case !made && f != nil:
+					t.Errorf("%s: the group of %d characters was created (%v):\n%s", what, len(group), f, out)
+				case !made && !strings.Contains(out, refusal):
+					t.Errorf("%s: no %q:\n%s", what, refusal, out)
+				}
+			}
+
+			// dgrpctl newgroup
+			g229, g230 := longName(hierNameMax, 'a'), longName(hierNameMax+1, 'a')
+			out := s.Run(t, "dgrpctl", "newgroup", g229, "y")
+			check("dgrpctl newgroup", out, g229, true, "")
+			out = s.Run(t, "dgrpctl", "newgroup", g230, "y")
+			check("dgrpctl newgroup", out, g230, !hier, ">> Newgroup: group "+g230+" not created: "+why+"\n")
+
+			// dgrpctl checkgroups, then checkgroups exec
+			c229, c230 := longName(hierNameMax, 'b'), longName(hierNameMax+1, 'b')
+			cg := filepath.Join(s.Dir, "checkgroups")
+			s.WriteFile(t, "checkgroups", "e2e.test\tThe test group.\n"+c229+"\tAt the limit.\n"+c230+"\tOne over.\n")
+			out = s.Run(t, "dgrpctl", "checkgroups", cg)
+			if hier {
+				if strings.Contains(out, "dgrpctl newgroup "+c230) || !strings.Contains(out, ">> Checkgroups: Group "+c230+" not added: "+why+"\n") {
+					t.Errorf("dgrpctl checkgroups: want \"not added\" for the group of 230 characters, not a newgroup command:\n%s", out)
+				}
+			} else if !strings.Contains(out, "dgrpctl newgroup "+c230) {
+				t.Errorf("dgrpctl checkgroups (crc): no newgroup command for the group of 230 characters:\n%s", out)
+			}
+			out = s.Run(t, "dgrpctl", "checkgroups", "exec", cg)
+			check("dgrpctl checkgroups exec", out, c229, true, "")
+			check("dgrpctl checkgroups exec", out, c230, !hier, ">> Checkgroups: Group "+c230+" not added: "+why+"\n")
+
+			// dsyncgroups -g
+			d229, d230 := longName(hierNameMax, 'c'), longName(hierNameMax+1, 'c')
+			port := dsyncPeer{
+				Active:     []string{"e2e.test 0 1 y", d229 + " 10 1 y", d230 + " 10 1 y"},
+				Newsgroups: []string{d229 + "\tAt the limit.", d230 + "\tOne over."},
+			}.listen(t)
+			out = s.Run(t, "dsyncgroups", "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-F", filepath.Join(s.Dir, "dactive.kp"), "-g", "-i")
+			check("dsyncgroups -g", out, d229, true, "")
+			check("dsyncgroups -g", out, d230, !hier, "Not creating "+d230+": "+why+"\n")
+
+			// modgroup of an existing group of 230 characters (made under crc)
+			if hier {
+				m230 := longName(hierNameMax+1, 'm')
+				base := s.ReadFile(t, "diablo.config")
+				s.WriteFile(t, "diablo.config", base+"\nreadergrouphash crc\n")
+				s.Run(t, "dgrpctl", "newgroup", m230, "y")
+				s.WriteFile(t, "diablo.config", base)
+				out = s.Run(t, "dgrpctl", "modgroup", m230, "m")
+				if f := kpFields(t, s, m230); f == nil || f["S"] != "m" || !strings.Contains(out, "updated group") {
+					t.Errorf("dgrpctl modgroup of an existing group of 230 characters: %v\n%s", f, out)
+				}
+			}
+			noFilesOf(t, s, g230)
+		})
+	}
+}
+
+// TestHierLongNameReaderCreate: the creators in dreaderd, with group names of 229 and 230
+// characters: a checkgroups control message (doit), newgroup control messages, and an article
+// with readerautoaddtoactive on. Expected with hierarchy and hierarchy-full: the 229-character
+// groups are created (the article's group has it as OVER 1); the 230-character ones are not:
+// the checkgroups log has ">> Checkgroups: Group <g> not added: name of 230 characters,
+// readergrouphash <layout> allows at most 229" and counts 1 to add (the 229-character group),
+// the newgroup log ">> Newgroup: group <g> not created: ..." and general.log "newgroup <g> not
+// made: ..."; the article to e2e.test and the 230-character group is taken (235) and written
+// to e2e.test, general.log has "group <g>: not added to the active file: ..."; none of these
+// groups has a record or a file below the group home. With crc all are created. Fails on
+// 40d63ede: the 230-character groups are created.
+func TestHierLongNameReaderCreate(t *testing.T) {
+	for _, layout := range hierLayouts {
+		t.Run(layout, func(t *testing.T) {
+			hier := isHier(layout)
+			why := longRefused(hierNameMax+1, layout)
+			c229, c230 := longName(hierNameMax, 'b'), longName(hierNameMax+1, 'b')
+			n229, n230 := longName(hierNameMax, 'a'), longName(hierNameMax+1, 'a')
+			a229, a230 := longName(hierNameMax, 'd'), longName(hierNameMax+1, 'd')
+			st, spool := spoolStore(t)
+			st.AddGroup(a229, "auto")
+			st.AddGroup(a230, "auto")
+			s := NewReaderSite(t, ReaderOptions{
+				Spool:  spool,
+				Groups: []string{"e2e.test"},
+				Config: map[string]string{"readergrouphash": layout, "readerautoaddtoactive": "on"},
+				Files: map[string]string{"dcontrol.ctl": "checkgroups:*:*:doit=checkgroups.log\n" +
+					"newgroup:*:*:doit=newgroup.log\nrmgroup:*:*:doit\n"},
+			})
+			s.Run(t, "dgrpctl", "newgroup", "e2e.test", "y", `""`, "The test group.")
+
+			// checkgroups first: it would remove the e2e groups it does not list
+			feedReader(t, s, st, "e2e.test", controlArticle(t, "checkgroups", "e2e.test\tThe test group.",
+				c229+"\tAt the limit.", c230+"\tOne over."))
+			cgLog := filepath.Join(s.Dir, "log", "checkgroups.log")
+			testkit.WaitFor(t, 10*time.Second, "the checkgroups log", func() bool {
+				b, _ := os.ReadFile(cgLog)
+				return strings.Contains(string(b), "Added group "+c229)
+			})
+			b, _ := os.ReadFile(cgLog)
+			if f := kpFields(t, s, c230); hier && f != nil {
+				t.Errorf("checkgroups: the group of 230 characters was created: %v\n%s", f, b)
+			} else if !hier && f == nil {
+				t.Errorf("checkgroups (crc): the group of 230 characters was not created:\n%s", b)
+			}
+			if hier && (!strings.Contains(string(b), ">> Checkgroups: Group "+c230+" not added: "+why+"\n") ||
+				!strings.Contains(string(b), ">> Checkgroups: 1 to add,")) {
+				t.Errorf("checkgroups log: want \"not added\" for the group of 230 characters and 1 to add:\n%s", b)
+			}
+
+			for _, g := range []string{n230, n229} {
+				feedReader(t, s, st, "e2e.test", controlArticle(t, "newgroup "+g, "For your newsgroups file:", g+"\tA long group."))
+			}
+			if kpFields(t, s, n229) == nil {
+				t.Errorf("newgroup: the group of 229 characters was not created")
+			}
+			ngLog, _ := os.ReadFile(filepath.Join(s.Dir, "log", "newgroup.log"))
+			if f := kpFields(t, s, n230); hier && f != nil {
+				t.Errorf("newgroup: the group of 230 characters was created: %v", f)
+			} else if !hier && f == nil {
+				t.Errorf("newgroup (crc): the group of 230 characters was not created")
+			}
+			if hier && (!strings.Contains(string(ngLog), ">> Newgroup: group "+n230+" not created: "+why+"\n") ||
+				!strings.Contains(generalLog(s), "newgroup "+n230+" not made: "+why)) {
+				t.Errorf("newgroup: no \"not created\" in newgroup.log or no \"not made\" in general.log:\n%s", ngLog)
+			}
+
+			// readerautoaddtoactive
+			id := msgID(t)
+			feedReader(t, s, st, "e2e.test", newArticle(id, "e2e.test,"+a230, "auto add", "body"))
+			feedReader(t, s, st, a229, newArticle(msgID(t), a229, "auto add at the limit", "body"))
+			if f := kpFields(t, s, a230); hier && f != nil {
+				t.Errorf("readerautoaddtoactive: the group of 230 characters was created: %v", f)
+			} else if !hier && f == nil {
+				t.Errorf("readerautoaddtoactive (crc): the group of 230 characters was not created")
+			}
+			if hier && !strings.Contains(generalLog(s), "group "+a230+": not added to the active file: "+why) {
+				t.Errorf("readerautoaddtoactive: no \"not added to the active file\" in general.log")
+			}
+			if over := readOver(t, s, a229, 1); len(over) != 1 {
+				t.Errorf("OVER 1 of the group of 229 characters: %q", over)
+			}
+			if over := readOver(t, s, "e2e.test", 1); len(over) != 1 || !strings.Contains(over[0], id) {
+				t.Errorf("OVER 1 of e2e.test: %q, want the article to e2e.test and the group of 230 characters", over)
+			}
+			if hier {
+				for _, g := range []string{c230, n230, a230} {
+					noFilesOf(t, s, g)
+				}
+			}
+		})
+	}
+}
+
+// TestHierLongNameFeederAutoAdd: diablo with feederautoaddtoactive on and the reader's active
+// file (the same dactive.kp, the default). Input: an article to e2e.test, a group of 230 and a
+// group of 229 characters. Expected with hierarchy: Xref "e2e.test:1 <229>:1", no record for the
+// 230-character group, general.log "group <g> not added to the active file: name of 230
+// characters, readergrouphash hierarchy allows at most 229". With crc: all three in the Xref.
+// Fails on 40d63ede: the 230-character group is created and in the Xref.
+func TestHierLongNameFeederAutoAdd(t *testing.T) {
+	for _, layout := range []string{"hierarchy", "crc"} {
+		t.Run(layout, func(t *testing.T) {
+			s := deepRevXrefSite(t, map[string]string{"readergrouphash": layout})
+			g229, g230 := longName(hierNameMax, 'a'), longName(hierNameMax+1, 'a')
+			p := s.Peer(t)
+			id := msgID(t)
+			x := deepRevXref(t, p, id, newArticle(id, "e2e.test,"+g230+","+g229, "feeder auto add", "body"))
+			p.ExpectCmd(205, "QUIT")
+			want := PathHost + " e2e.test:1 " + g230 + ":1 " + g229 + ":1"
+			if isHier(layout) {
+				want = PathHost + " e2e.test:1 " + g229 + ":1"
+				if f := kpFields(t, s, g230); f != nil {
+					t.Errorf("the group of 230 characters was created: %v", f)
+				}
+				if !strings.Contains(generalLog(s), "group "+g230+" not added to the active file: "+longRefused(hierNameMax+1, layout)) {
+					t.Errorf("no \"not added to the active file\" in general.log")
+				}
+			}
+			if x != want {
+				t.Errorf("Xref: %q, want %q", x, want)
+			}
+		})
+	}
+}
+
+// offerArticle offers art with IHAVE from PeerIP up to tries times, each time on a new connection
+// after a reply other than 235 (dreaderd closes the connection after a 400), as a peer that
+// retries does, and returns the replies. The article goes into the spool st first.
+func offerArticle(t *testing.T, s *Site, st *fakeserver.Store, group string, art []string, tries int) []string {
+	t.Helper()
+	head, body := splitArticle(art)
+	id := headerValue(head, "Message-ID")
+	st.AddArticle(group, fakeserver.Article{MessageID: id, Headers: head, Body: body})
+	var replies []string
+	for range tries {
+		p := s.dialFrom(t, PeerIP)
+		p.ExpectCmd(335, "IHAVE %s", id)
+		p.MustSend(client.Stuff(art))
+		code, line, err := p.ReadStatus()
+		if err != nil {
+			t.Fatalf("IHAVE %s: %v", id, err)
+		}
+		replies = append(replies, line)
+		if code == 235 {
+			p.ExpectCmd(205, "QUIT")
+			break
+		}
+		p.Close()
+	}
+	return replies
+}
+
+// longOverLines returns OVER lo-hi of group (no lines for a reply other than 224).
+func longOverLines(t *testing.T, s *Site, group string, lo, hi int64) []string {
+	t.Helper()
+	c := s.Reader(t)
+	defer c.ExpectCmd(205, "QUIT")
+	if code, line := c.Cmd("GROUP %s", group); code != 211 {
+		t.Fatalf("GROUP %.20s...: %q", group, line)
+	}
+	if code, _ := c.Cmd("OVER %d-%d", lo, hi); code != 224 {
+		return nil
+	}
+	return c.ReadDotLines()
+}
+
+// TestHierLongNameExistingGroupFeed: groups made under crc whose names are too long for the
+// hierarchy layouts, e2e.test, a group of 255 characters (no over file name fits: "o.0." + 255)
+// and one of 251 (its over file and the data files of bases 0, 4 and 8 fit, "d.12." + 251 does
+// not), dexpire.ctl e4, then readergrouphash set to the layout and dreaderd started. Input: an
+// article to e2e.test and the 255-character group, offered up to 3 times (again after a 400);
+// then 16 articles to e2e.test and the 251-character group. Expected: every article is taken
+// with 235 at the first offer; e2e.test has every article once (OVER 1-17, the first one
+// once); the 255-character group has no overview, the 251-character one articles 1-11 and not
+// 12-16; general.log has "group <g>: no overview: a file name would be longer than 255
+// characters" once for each of the two groups. Then, dreaderd stopped: dexpireover -a and
+// doverctl clean exit 0; dexpireover -a -R exits 1 with "Rewrite of <251> data files failed,
+// group left as it was" ("." + "d.0." + 251 is too long) and "Rewrite failed for 1 group(s)", as
+// on 40d63ede; after a restart the same OVER. With crc (no switch) every group gets every article
+// and -R exits 0. Fails on 40d63ede: "400 Error writing data" for the first article at every
+// offer (3 replies), e2e.test has it 3 times, and the 251-character group's article 12 gets a 400
+// too.
+func TestHierLongNameExistingGroupFeed(t *testing.T) {
+	for _, layout := range hierLayouts {
+		t.Run(layout, func(t *testing.T) {
+			hier := isHier(layout)
+			g255, g251 := longName(255, 'z'), longName(251, 'y')
+			st := fakeserver.NewStore()
+			for _, g := range []string{"e2e.test", g255, g251} {
+				st.AddGroup(g, "long group test")
+			}
+			spool := fakeserver.New(t, fakeserver.Options{Store: st})
+			s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", g255, g251}, NoStart: true,
+				Files: map[string]string{"dexpire.ctl": "*:x30:e4\n"}})
+			if hier {
+				s.WriteFile(t, "diablo.config", s.ReadFile(t, "diablo.config")+"readergrouphash\t"+layout+"\n")
+			}
+			restartReader(t, s)
+
+			id := msgID(t)
+			replies := offerArticle(t, s, st, "e2e.test", newArticle(id, "e2e.test,"+g255, "long 255", "body"), 3)
+			if len(replies) != 1 || !strings.HasPrefix(replies[0], "235") {
+				t.Errorf("the article to e2e.test and the group of 255 characters: replies %q, want one 235", replies)
+			}
+			for i := 1; i <= 16; i++ {
+				r := offerArticle(t, s, st, "e2e.test", newArticle(msgID(t), "e2e.test,"+g251,
+					fmt.Sprintf("long 251 %02d", i), "body"), 1)
+				if !strings.HasPrefix(r[0], "235") {
+					t.Errorf("article %d to e2e.test and the group of 251 characters: %q, want 235", i, r[0])
+				}
+			}
+			n251 := 16
+			if hier {
+				n251 = 11
+			}
+			check := func(when string) {
+				t.Helper()
+				ov := longOverLines(t, s, "e2e.test", 1, 100)
+				if len(ov) != 17 || strings.Count(strings.Join(ov, "\n"), id) != 1 {
+					t.Errorf("%s: OVER of e2e.test has %d lines and the first article %d times, want 17 and once",
+						when, len(ov), strings.Count(strings.Join(ov, "\n"), id))
+				}
+				want255 := 0
+				if !hier {
+					want255 = 1
+				}
+				if ov := longOverLines(t, s, g255, 1, 100); len(ov) != want255 {
+					t.Errorf("%s: OVER of the group of 255 characters: %d lines, want %d", when, len(ov), want255)
+				}
+				if ov := longOverLines(t, s, g251, 1, 100); len(ov) != n251 {
+					t.Errorf("%s: OVER of the group of 251 characters: %d lines, want %d", when, len(ov), n251)
+				}
+			}
+			check("after the feed")
+			if hier {
+				gl := generalLog(s)
+				for _, g := range []string{g255, g251} {
+					if n := strings.Count(gl, "group "+g+": no overview: a file name would be longer than 255 characters"); n != 1 {
+						t.Errorf("general.log has %d \"no overview\" lines for the group of %d characters, want 1", n, len(g))
+					}
+				}
+			}
+
+			s.Proc.Stop()
+			for _, args := range [][]string{{"dexpireover", "-a", "-v"}, {"dexpireover", "-a", "-R", "-v"}, {"doverctl", "-v", "clean"}} {
+				out, err := s.TryRun(args[0], args[1:]...)
+				rewrite := args[0] == "dexpireover" && args[2] == "-R"
+				switch {
+				case hier && rewrite:
+					if err == nil || !strings.Contains(out, "Rewrite of "+g251+" data files failed, group left as it was\n") ||
+						!strings.Contains(out, "Rewrite failed for 1 group(s)\n") {
+						t.Errorf("%s: %v, want exit 1 and the rewrite of the group of 251 characters left as it was:\n%s",
+							strings.Join(args, " "), err, out)
+					}
+				case err != nil:
+					t.Errorf("%s: %v\n%s", strings.Join(args, " "), err, out)
+				}
+			}
+			restartReader(t, s)
+			check("after dexpireover and doverctl clean")
+		})
+	}
+}
+
+// TestHierLongNameAtLimitOver: a group of 229 characters (the limit) in hierarchy and
+// hierarchy-full, its numbers set to start at 9000000000000000000 (19 digits, as wide as an
+// article number prints), dexpire.ctl e4 (F1:Z1 with zlib). Input: 12 articles to e2e.test and
+// the group; then (dreaderd stopped, data files made old) dexpireover -a -z and dexpireover -a
+// -R. Expected: GROUP 211 12 9000000000000000000 9000000000000000011 and OVER of all 12; the
+// data files d.9000000000000000000.<g> (251 characters), d.9000000000000000004.<g> and
+// d.9000000000000000008.<g>; -z makes d.9000000000000000000.<g>.gz (254 characters, through its
+// temporary file ".d.9000000000000000000.<g>.gz", 255) and the same for base ...04; both runs
+// exit 0 and report no failure; after a restart OVER of all 12 as before. Passes on 40d63ede
+// too: the limit is the longest name that works (the control of the creation tests).
+func TestHierLongNameAtLimitOver(t *testing.T) {
+	for _, layout := range []string{"hierarchy", "hierarchy-full"} {
+		t.Run(layout, func(t *testing.T) {
+			g := longName(hierNameMax, 'a')
+			ctl := "*:x30:e4\n"
+			zlib := builtWithZlib(t)
+			if zlib {
+				ctl = "*:x30:e4:F1:Z1\n"
+			}
+			st := fakeserver.NewStore()
+			st.AddGroup("e2e.test", "test")
+			st.AddGroup(g, "at the limit")
+			spool := fakeserver.New(t, fakeserver.Options{Store: st})
+			s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", g}, NoStart: true,
+				Config: map[string]string{"readergrouphash": layout}, Files: map[string]string{"dexpire.ctl": ctl}})
+			const first = int64(9000000000000000000)
+			s.Run(t, "dgrpctl", "adjust", g, "NE", "="+strconv.FormatInt(first-1, 10))
+			s.Run(t, "dgrpctl", "adjust", g, "NB", "="+strconv.FormatInt(first, 10))
+			restartReader(t, s)
+			var ids []string
+			for i := 1; i <= 12; i++ {
+				ids = append(ids, msgID(t))
+				feedReader(t, s, st, "e2e.test", newArticle(ids[i-1], "e2e.test,"+g, fmt.Sprintf("at the limit %02d", i), "body"))
+			}
+			check := func(when string) {
+				t.Helper()
+				c := s.Reader(t)
+				_, line := c.Cmd("GROUP %s", g)
+				c.ExpectCmd(205, "QUIT")
+				if want := fmt.Sprintf("211 12 %d %d ", first, first+11); !strings.HasPrefix(line, want) {
+					t.Errorf("%s: GROUP: %.60q, want %q", when, line, want)
+				}
+				ov := longOverLines(t, s, g, first, first+11)
+				if len(ov) != 12 {
+					t.Fatalf("%s: OVER of the group of 229 characters: %d lines, want 12", when, len(ov))
+				}
+				for i, id := range ids {
+					if !strings.Contains(ov[i], id) {
+						t.Errorf("%s: OVER line %d has not %s", when, i+1, id)
+					}
+				}
+			}
+			check("after the feed")
+			s.Proc.Stop()
+
+			dir := filepath.Join(strings.TrimSpace(s.Run(t, "dpath", "group")), filepath.Dir(hierListPath(t, s, g)))
+			data := func(base int64) string { return filepath.Join(dir, fmt.Sprintf("d.%d.%s", base, g)) }
+			old := time.Now().Add(-2 * time.Hour)
+			for _, b := range []int64{first, first + 4, first + 8} {
+				if l := len(filepath.Base(data(b))); l != 251 {
+					t.Errorf("data file name of %d characters, want 251", l)
+				}
+				if err := os.Chtimes(data(b), old, old); err != nil {
+					t.Fatalf("data file of base %d: %v", b, err)
+				}
+			}
+			for _, args := range [][]string{{"-a", "-z", "-v"}, {"-a", "-R", "-v"}} {
+				if !zlib && args[1] == "-z" {
+					continue
+				}
+				out, err := s.TryRun("dexpireover", args...)
+				if err != nil || strings.Contains(out, "failed") || strings.Contains(out, "rror") {
+					t.Errorf("dexpireover %s: %v\n%s", strings.Join(args, " "), err, out)
+				}
+				if args[1] == "-z" {
+					for _, b := range []int64{first, first + 4} {
+						z := data(b) + ".gz"
+						if _, err := os.Stat(z); err != nil || len(filepath.Base(z)) != 254 {
+							t.Errorf("after -z: %v (name of %d characters, want 254)\n%s", err, len(filepath.Base(z)), out)
+						}
+					}
+				}
+			}
+			restartReader(t, s)
+			check("after dexpireover -z and -R")
+		})
+	}
+}

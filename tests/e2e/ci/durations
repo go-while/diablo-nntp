@@ -564,6 +564,11 @@ TestHierarchyFullGroupPaths 0.17
 TestHierarchyFullLongGroupName 0.26
 TestHierarchyFullReaderFiles 0.31
 TestHierarchyFullReaderGzipPair 0.35
+TestHierLongNameAtLimitOver 0.65
+TestHierLongNameDgrpctl 0.30
+TestHierLongNameExistingGroupFeed 1.04
+TestHierLongNameFeederAutoAdd 0.23
+TestHierLongNameReaderCreate 1.59
 TestHiscachesizePowerOfTwo 0.10
 TestHistoryAddAfterPartialRecord 0.29
 TestHistoryAddDuringDhisexpire 1.11
