@@ -41,6 +41,13 @@ of groups) and
 .B must not be run whilst other programs are accessing the overview database.
 Do not forget to set the new hash method in diablo.config. This change
 can be made before or after doverctl is run.
+When the destination is crc or md5 and a group's over file name in the
+new layout is already taken (by a group with the same hash, or by another
+file), the group gets the next free iteration, as dreaderd gives it: its
+files are moved to the names of that iteration, its ITER in
+\fIdactive.kp\fR is raised, and doverctl prints the change.
+doverctl never replaces a file at a new name; such a move fails and
+doverctl exits 1.
 The currently supported hash methods are:
 .PP
 .B crc
