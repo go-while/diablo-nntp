@@ -457,7 +457,10 @@ TestDoverctlCleanOtherLayoutRemoveFails 1.10
 TestDoverctlCleanOtherLayoutRunning 2.70
 TestDoverctlCleanOtherLayoutStartDuringRun 2.10
 TestDoverctlCleanOtherLayoutWildPair 0.30
+TestDoverctlCleanOverFileLocked 0.15
+TestDoverctlCleanOverFileSetUp 1.80
 TestDoverctlCleanRemovesUnknownEntries 0.02
+TestDoverctlCleanSignalDuringActiveScan 1.30
 TestDoverctlCleanSkipsNewNameSymlink 0.30
 TestDoverctlConvertCopyFailure 0.02
 TestDoverctlConvertCopySymlinkDest 0.58

@@ -46,6 +46,7 @@ Group *FindGroupByName(const char *groupName);
 int IterInProgress(char *Hash, int iter);
 int ScanActive(int convert, int newOnly);
 int RescanActive(void);
+static void ScanInterrupted(int convert);
 void CleanSpool(char *cleanDir);
 /*
  * DirFrame - one directory of the path from the group home down to the
@@ -541,11 +542,18 @@ ScanActive(int convert, int newOnly)
 	 recOff = KPDBScanNext(KDBActive, recOff, 0, &recLen)
     ) {
 	int groupLen;
-	const char *rec = KPDBReadRecordAt(KDBActive, recOff, 0, NULL);
-	const char *group = KPDBGetField(rec, recLen, NULL, &groupLen, NULL);
-	artno_t begNo = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "-1"), NULL, 10);
-	artno_t endNo = strtoll(KPDBGetField(rec, recLen, "NE", NULL, "-1"), NULL, 10);
-	int iter = (int)strtoul(KPDBGetField(rec, recLen, "ITER", NULL, "0"), NULL, 10);	/* written as %06d */
+	const char *rec;
+	const char *group;
+	artno_t begNo;
+	artno_t endNo;
+	int iter;
+
+	ScanInterrupted(convert);
+	rec = KPDBReadRecordAt(KDBActive, recOff, 0, NULL);
+	group = KPDBGetField(rec, recLen, NULL, &groupLen, NULL);
+	begNo = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "-1"), NULL, 10);
+	endNo = strtoll(KPDBGetField(rec, recLen, "NE", NULL, "-1"), NULL, 10);
+	iter = (int)strtoul(KPDBGetField(rec, recLen, "ITER", NULL, "0"), NULL, 10);	/* written as %06d */
 
 	if (group)
 	    group = allocTmpCopy(group, groupLen);
@@ -567,12 +575,31 @@ ScanActive(int convert, int newOnly)
 	    if (++count % 1000 == 0)
 		printf("Scanned %d groups\n", count);
 	}
-
-	if (MustExit)
-	    break;
     }
+    ScanInterrupted(convert);
     ActiveSeq = seq;
     return(entered);
+}
+
+/*
+ * ScanInterrupted() - a signal (SIGINT, SIGHUP, SIGTERM: sigInt()) came
+ * while ScanActive() read the active file: exit with status 1 before
+ * ActiveSeq is set, so that no file is judged by a table that misses the
+ * groups after the cut, at the start scan (CleanSpool() would remove
+ * their files) or at a rescan (RescanActive(): the file in hand would be
+ * removed as of no group) (D-311).  With convert the groups before the
+ * cut are converted.
+ */
+static void
+ScanInterrupted(int convert)
+{
+    if (MustExit == 0)
+	return;
+    if (convert)
+	fprintf(stderr, "Interrupted: the conversion stopped while reading the active file, the groups before are converted\n");
+    else
+	fprintf(stderr, "Interrupted while reading the active file: stopped, no further file removed\n");
+    exit(1);
 }
 
 /*
@@ -1485,6 +1512,63 @@ DataFileStale(Group *group, artno_t artBase, int iter, const char *path, int own
 }
 
 /*
+ * OverHeadBad() - the over file fd has no header of group: it is shorter
+ * than the header (empty, a file dreaderd is setting up), of another byte
+ * order or a newer version, or (version 2 and later) names another group.
+ * oh gets what was read, zeroed when the file is shorter.
+ */
+static int
+OverHeadBad(int fd, const Group *group, OverHead *oh)
+{
+    bzero(oh, sizeof(*oh));
+    if (pread(fd, oh, sizeof(*oh), 0) != (ssize_t)sizeof(*oh))
+	return(1);
+    if (oh->oh_Version > OH_VERSION || oh->oh_ByteOrder != OH_BYTEORDER)
+	return(1);
+    if (oh->oh_Version > 1 && strcmp(oh->oh_Gname, group->gr_GroupName) != 0)
+	return(1);
+    return(0);
+}
+
+/*
+ * OverFileFree() - take the lock at offset 4 of the over file fd (opened
+ * read-write from path) exclusive, without waiting, before a bad header is
+ * removed (D-310).  Every process that has the file open holds it shared
+ * (dreaderd's OpenOverInfo() from right after its open() until the file is
+ * closed, dgrpctl, dcancel, dexpireover) and takes the slot lock at offset
+ * 0 only under it, so it covers dreaderd's set-up of a new file: create
+ * empty, ftruncate(), FileAllocSpace(), fsync(), then the header.  Gives 1
+ * with the lock held and fd still the file at path; the caller removes the
+ * file under it and close() drops it.  Removing under the lock closes the
+ * window between this test and remove(): a dreaderd that opened the file
+ * just before waits in its hflock(4, XLOCK_SH), then finds st_nlink 0 and
+ * creates the file again (OpenOverInfo() "again").  Gives 0, why set, when
+ * another process holds the lock ("in use"), the lock fails otherwise
+ * (kept on the safe side) or the path names another file now.
+ */
+static int
+OverFileFree(int fd, const char *path, char *why, size_t size)
+{
+    struct stat st;
+    struct stat pst;
+
+    if (hflock(fd, 4, XLOCK_EX|XLOCK_NB) < 0) {
+	if (errno == EAGAIN || errno == EACCES)
+	    snprintf(why, size, "in use");
+	else
+	    snprintf(why, size, "lock failed (%s)", strerror(errno));
+	return(0);
+    }
+    if (fstat(fd, &st) != 0 || lstat(path, &pst) != 0 || st.st_nlink == 0 ||
+	st.st_dev != pst.st_dev || st.st_ino != pst.st_ino) {
+	hflock(fd, 4, XLOCK_UN);
+	snprintf(why, size, "replaced meanwhile");
+	return(0);
+    }
+    return(1);
+}
+
+/*
  * ProcessFile() - process over. and data. files.  All over. files
  *			   are processed first. 
  *
@@ -1719,15 +1803,19 @@ ProcessFile(const char *dirPath, const char *name, int top)
 	OverHead oh;
 
 	if ((fd = open(path, O_RDWR)) >= 0) {
-	    int r;
-	    r = (read(fd, &oh, sizeof(oh)) == sizeof(oh));
-	    if (oh.oh_Version > OH_VERSION ||
-		oh.oh_ByteOrder != OH_BYTEORDER)
-		r = 0;
-	    if (r && oh.oh_Version > 1 &&
-				strcmp(oh.oh_Gname, group->gr_GroupName) != 0)
-		r = 0;
-	    if (r == 0) {
+	    char why[128];
+
+	    /*
+	     * A bad header is removed only when no process has the file
+	     * open (OverFileFree(), D-310): an empty file may be one that
+	     * dreaderd is setting up for a live group.  The header is read
+	     * again under the lock, as it may have been written meanwhile.
+	     * -n takes the same decision.
+	     */
+	    why[0] = 0;
+	    if (OverHeadBad(fd, group, &oh) &&
+		OverFileFree(fd, path, why, sizeof(why)) &&
+		OverHeadBad(fd, group, &oh)) {
 		printf("group %s, file \"%s\" bad file header - removing\n",
 		    group->gr_GroupName,
 		    path
@@ -1735,9 +1823,12 @@ ProcessFile(const char *dirPath, const char *name, int top)
 		if (oh.oh_Version > OH_VERSION)
 		    printf("   expected version %d, got version %d\n",
 						OH_VERSION, oh.oh_Version);
-		DeleteFile(dirPath, name);
+		DeleteFile(dirPath, name);	/* under the lock */
+	    } else if (why[0] && VerboseOpt) {
+		printf("group %s, file \"%s\" bad file header, %s - kept\n",
+		    group->gr_GroupName, path, why);
 	    }
-	    close(fd);
+	    close(fd);	/* drops the lock */
 	}
     } else if (type & HASHGRPTYPE_DATA) {
 	char why[PATH_MAX];
