@@ -459,6 +459,7 @@ TestDoverctlCleanOtherLayoutStartDuringRun 2.10
 TestDoverctlCleanOtherLayoutWildPair 0.30
 TestDoverctlCleanRemovesUnknownEntries 0.02
 TestDoverctlCleanSkipsNewNameSymlink 0.30
+TestDoverctlConvertCheckFirst 0.55
 TestDoverctlConvertCopyFailure 0.02
 TestDoverctlConvertCopySymlinkDest 0.58
 TestDoverctlConvertDestTaken 0.46

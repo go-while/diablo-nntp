@@ -2,7 +2,9 @@ package e2e
 
 import (
 	"bytes"
+	"compress/gzip"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -228,21 +230,25 @@ func TestDoverctlConvertIterCollision(t *testing.T) {
 // TestDoverctlConvertDestTaken (D-317): convert does not replace a file at a destination name.
 // A file at the over file name of the group's iteration in the new layout is taken as another
 // group's, and the group gets the next free iteration (as dreaderd does); a file at a data file
-// name only (the over file name is free) stops the conversion of the group, as a failed move
-// does: that move is refused, the group keeps its over file in the old place, exit 1.
+// name only (the over file name is free) stops the conversion of the group before any of its
+// files moves (every new name is checked first, also with -n), exit 1.
 //
 // Input: e2e.test (articles 1..300) with the hierarchy files o.0.e2e.test, d.0.e2e.test and
-// d.256.e2e.test. Cases: a regular file at the crc data name data.256.<hash>, `doverctl -v
-// convert hierarchy crc`, then the file removed and the conversion run again; a regular file at
-// the crc over name over.0.<hash>, `doverctl -n -v convert hierarchy crc`, then without -n.
-// Expected (data name): exit 1, "Cannot move e2e/d.256.e2e.test -> <dir>/data.256.<hash>: another
-// file is there, not replaced", no "Converted e2e.test", the file there and d.256.e2e.test
-// unchanged, the over file still in the hierarchy place, no ITER; the second run converts the
-// group with all three files. (Over name) -n: "ITER of e2e.test would be raised from 0 to 1:
-// <dir>/over.0.<hash> is taken", nothing moved, no ITER; then exit 0, "ITER of e2e.test raised
-// from 0 to 1", the files at the names of iteration 1 with their bytes, ITER=000001, the file at
-// over.0.<hash> unchanged. **Fails** on 40d63ede: the file at the data name, or at the over
-// name, is replaced by the group's file, and exit 0.
+// d.256.e2e.test. Cases: a regular file at the crc data name data.256.<hash> (data.0.<hash> is
+// free), `doverctl -n -v convert hierarchy crc` and `doverctl -v convert hierarchy crc`, then
+// the file removed and the conversion run again; a regular file at the crc over name
+// over.0.<hash>, `doverctl -n -v convert hierarchy crc`, then without -n.
+// Expected (data name), with and without -n: exit 1, "Cannot convert e2e.test: another file is at
+// <dir>/data.256.<hash>, not replaced, nothing moved", no "Converted e2e.test", the file there and
+// all three files of the group unchanged at their hierarchy names (d.0.e2e.test too), nothing at
+// data.0.<hash> or over.0.<hash>, no ITER; the second run converts the group with all three
+// files. (Over name) -n: "ITER of e2e.test would be raised from 0 to 1: <dir>/over.0.<hash> is
+// taken", nothing moved, no ITER; then exit 0, "ITER of e2e.test raised from 0 to 1", the files
+// at the names of iteration 1 with their bytes, ITER=000001, the file at over.0.<hash>
+// unchanged. **Fails** on 40d63ede: the file at the data name, or at the over name, is replaced
+// by the group's file, and exit 0; **fails** on a76d14ca (data name): -n exits 0 and prints
+// "Converted e2e.test", and the run without -n moves d.0.e2e.test to data.0.<hash> before it
+// stops at data.256.<hash>.
 func TestDoverctlConvertDestTaken(t *testing.T) {
 	type file struct {
 		path string
@@ -280,31 +286,39 @@ func TestDoverctlConvertDestTaken(t *testing.T) {
 		stray := file{filepath.Join(home, dir, "data.256."+hash), []byte("a file of no group, not to be replaced")}
 		writeOver(t, stray.path, stray.data)
 
-		out, err := s.TryRun("doverctl", "-v", "convert", "hierarchy", "crc")
-		if err == nil {
-			t.Errorf("doverctl -v convert hierarchy crc exits 0 with a file at a destination name")
-		}
-		if want := fmt.Sprintf("Cannot move e2e/d.256.e2e.test -> %s/data.256.%s: another file is there, not replaced\n", dir, hash); !strings.Contains(out, want) {
-			t.Errorf("no %q", want)
-		}
-		if strings.Contains(out, "Converted e2e.test") {
-			t.Errorf("the group is reported converted")
-		}
-		check(t, stray, "the file at the destination name")
-		check(t, src[2], "the data file not moved")
-		check(t, src[0], "the over file (moved last, so still in the old place)")
-		if got := activeIter(t, db, "e2e.test"); got != "" {
-			t.Errorf("ITER of e2e.test: %q, want none", got)
-		}
-		if t.Failed() {
-			t.Logf("doverctl -v convert hierarchy crc:\n%s", out)
-			return
+		for _, args := range [][]string{{"-n", "-v"}, {"-v"}} {
+			out, err := s.TryRun("doverctl", append(args, "convert", "hierarchy", "crc")...)
+			if err == nil {
+				t.Errorf("doverctl %v convert hierarchy crc exits 0 with a file at a destination name", args)
+			}
+			if want := fmt.Sprintf("Cannot convert e2e.test: another file is at %s/data.256.%s, not replaced, nothing moved\n", dir, hash); !strings.Contains(out, want) {
+				t.Errorf("doverctl %v: no %q", args, want)
+			}
+			if strings.Contains(out, "Converted e2e.test") {
+				t.Errorf("doverctl %v: the group is reported converted", args)
+			}
+			check(t, stray, "the file at the destination name")
+			for _, f := range src {
+				check(t, f, "the group's file at its hierarchy name")
+			}
+			for _, n := range []string{"data.0." + hash, "over.0." + hash} {
+				if _, err := os.Lstat(filepath.Join(home, dir, n)); err == nil {
+					t.Errorf("doverctl %v: %s/%s exists, the group was half moved", args, dir, n)
+				}
+			}
+			if got := activeIter(t, db, "e2e.test"); got != "" {
+				t.Errorf("ITER of e2e.test: %q, want none", got)
+			}
+			if t.Failed() {
+				t.Logf("doverctl %v convert hierarchy crc:\n%s", args, out)
+				return
+			}
 		}
 
 		if err := os.Remove(stray.path); err != nil {
 			t.Fatal(err)
 		}
-		out = s.Run(t, "doverctl", "-v", "convert", "hierarchy", "crc")
+		out := s.Run(t, "doverctl", "-v", "convert", "hierarchy", "crc")
 		if !strings.Contains(out, "Converted e2e.test\n") {
 			t.Errorf("the second run did not convert e2e.test:\n%s", out)
 		}
@@ -352,4 +366,150 @@ func TestDoverctlConvertDestTaken(t *testing.T) {
 			t.Logf("doverctl -v convert hierarchy crc:\n%s", out)
 		}
 	})
+}
+
+// filesWithBytes returns the files below dir (filesBelow) with their bytes, by path relative to dir.
+func filesWithBytes(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	m := map[string]string{}
+	for _, f := range filesBelow(t, dir) {
+		b, err := os.ReadFile(filepath.Join(dir, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m[f] = string(b)
+	}
+	return m
+}
+
+// TestDoverctlConvertCheckFirst (D-317, the #537 r1 review): convert checks every new name of a
+// group (the over file and each data block it has, the plain and the .gz name of each) before
+// the first of its files moves, also with -n. A file at one of them that is not the
+// group's own stops the group with nothing moved; a stop at a later name left the data files
+// moved before it in the new layout and the over file in the old one, so that dreaderd with the
+// old readergrouphash missed them and a second run stopped at the same name again. A data block's
+// plain and .gz names count together: dreaderd's MakeOverHFile() opens the plain name first and
+// the .gz name only when there is no plain file, so a group whose block is compressed, moved next
+// to another plain file, would read that file.
+//
+// Input: "e2e.*:x30:e4", e2e.test fed six articles (data blocks 0 and 4) with readergrouphash
+// <src>, dreaderd stopped, another file at one name of the group in <dst>; `doverctl -n -v
+// convert <src> <dst>`, then `doverctl -v convert <src> <dst>`. Cases: data_name (hierarchy to
+// crc, a file at data.4.<hash>, data.0.<hash> free); over_hierarchy and over_hierarchy_full (crc
+// to hierarchy or hierarchy-full, a file at e2e/o.0.e2e.test, where ConvertIter() does not run);
+// gz_shadow (hierarchy to crc, block 0 compressed to d.0.e2e.test.gz before, a plain file at
+// data.0.<hash>, whose .gz name is free). Expected, both runs: exit 1, "Cannot convert e2e.test:
+// another file is at <name>, not replaced, nothing moved", no "Converted e2e.test", every file
+// below the group home as it was (with the other file; nothing at data.0.<hash>.gz in
+// gz_shadow), the ITER as it was; then dreaderd started with <src> gives OVER 1-6 as before the
+// conversion. **Fails** on a76d14ca: in data_name -n exits 0 with "Converted e2e.test" and the run
+// without it moves d.0.e2e.test before it stops (OVER of articles 1-3 is then gone); in the
+// over cases both data files move before the over move fails; in gz_shadow both runs exit 0 and
+// d.0.e2e.test.gz goes to data.0.<hash>.gz next to the other plain file.
+func TestDoverctlConvertCheckFirst(t *testing.T) {
+	const group = "e2e.test"
+	for _, tc := range []struct {
+		name     string
+		src, dst string
+		gz       bool                               // block 0 compressed before the conversion
+		other    func(t *testing.T, s *Site) string // the name of the other file, below the group home
+	}{
+		{"data_name", "hierarchy", "crc", false, func(t *testing.T, s *Site) string {
+			dir, hash := groupFiles(t, s, group)
+			return dir + "/data.4." + hash
+		}},
+		{"over_hierarchy", "crc", "hierarchy", false, func(t *testing.T, s *Site) string {
+			return cleanDirsOver(t, s, group)
+		}},
+		{"over_hierarchy_full", "crc", "hierarchy-full", false, func(t *testing.T, s *Site) string {
+			return cleanDirsOver(t, s, group)
+		}},
+		{"gz_shadow", "hierarchy", "crc", true, func(t *testing.T, s *Site) string {
+			dir, hash := groupFiles(t, s, group)
+			return dir + "/data.0." + hash
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := fakeserver.NewStore()
+			st.AddGroup(group, "convert check test group")
+			spool := fakeserver.New(t, fakeserver.Options{Store: st})
+			s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{group},
+				Config: map[string]string{"readergrouphash": tc.src},
+				Files:  map[string]string{"dexpire.ctl": "e2e.*:x30:e4\n"}})
+			db := filepath.Join(s.Dir, "dactive.kp")
+			home := strings.TrimSpace(s.Run(t, "dpath", "group"))
+			for i := 1; i <= 6; i++ {
+				feedReader(t, s, st, group, newArticle(msgID(t), group,
+					fmt.Sprintf("convert check %d %s", i, strings.Repeat("x", 120)), "body"))
+			}
+			before := readOver(t, s, group, 6)
+			if len(before) != 6 {
+				t.Fatalf("OVER of %s: %d lines, want 6", group, len(before))
+			}
+			s.Proc.Stop()
+			if tc.gz {
+				plain := filepath.Join(home, filepath.Dir(cleanDirsOver(t, s, group)), "d.0."+group)
+				b, err := os.ReadFile(plain)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(b) < 256 {
+					t.Fatalf("test setup: %s has %d bytes, dreaderd reads a .gz data file of 256 or more", plain, len(b))
+				}
+				var z bytes.Buffer
+				w := gzip.NewWriter(&z)
+				w.Write(b)
+				w.Close()
+				writeOver(t, plain+".gz", z.Bytes())
+				if err := os.Remove(plain); err != nil {
+					t.Fatal(err)
+				}
+			}
+			iterBefore := activeIter(t, db, group)
+
+			setReaderHash(t, s, tc.dst)
+			other := tc.other(t, s)
+			if err := os.MkdirAll(filepath.Join(home, filepath.Dir(other)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeOver(t, filepath.Join(home, other), overHead("e2e.other.group"))
+			files := filesWithBytes(t, home)
+
+			for _, args := range [][]string{{"-n", "-v"}, {"-v"}} {
+				out, err := s.TryRun("doverctl", append(args, "convert", tc.src, tc.dst)...)
+				if err == nil {
+					t.Errorf("doverctl %v convert %s %s exits 0 with a file at %s", args, tc.src, tc.dst, other)
+				}
+				if want := "Cannot convert " + group + ": another file is at " + other + ", not replaced, nothing moved\n"; !strings.Contains(out, want) {
+					t.Errorf("doverctl %v: no %q", args, want)
+				}
+				if strings.Contains(out, "Converted "+group) {
+					t.Errorf("doverctl %v: %s reported converted", args, group)
+				}
+				if got := filesWithBytes(t, home); !maps.Equal(got, files) {
+					t.Errorf("doverctl %v changed the files below the group home:\n%q\nbefore:\n%q", args, slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(files)))
+				}
+				if got := activeIter(t, db, group); got != iterBefore {
+					t.Errorf("doverctl %v: ITER of %s %q, was %q", args, group, got, iterBefore)
+				}
+				if t.Failed() {
+					t.Logf("doverctl %v convert %s %s:\n%s", args, tc.src, tc.dst, out)
+				}
+			}
+
+			setReaderHash(t, s, tc.src)
+			restartReader(t, s)
+			c := s.Reader(t)
+			c.ExpectCmd(211, "GROUP %s", group)
+			code, line := c.Cmd("OVER 1-6")
+			var after []string
+			if code == 224 {
+				after = c.ReadDotLines()
+			}
+			c.Close()
+			if !slices.Equal(after, before) {
+				t.Errorf("OVER 1-6 with %s after the refused conversion (%q):\n%q\nbefore:\n%q", tc.src, line, after, before)
+			}
+		})
+	}
 }

@@ -407,7 +407,8 @@ static int
 ConvNameAdd(ConvName **tab, const char *name)
 {
     ConvName **pcn = &tab[hhash(name).h1 & (CONV_HSIZE - 1)];
-    ConvName *cn = malloc(sizeof(ConvName) + strlen(name));
+    size_t len = strlen(name);
+    ConvName *cn = malloc(sizeof(ConvName) + len);
 
     if (cn == NULL) {
 	printf("Out of memory: conversion stopped before %s\n", name);
@@ -415,7 +416,7 @@ ConvNameAdd(ConvName **tab, const char *name)
 	++MustExit;
 	return(-1);
     }
-    strcpy(cn->cn_Name, name);
+    memcpy(cn->cn_Name, name, len + 1);
     cn->cn_Next = *pcn;
     *pcn = cn;
     return(0);
@@ -424,7 +425,9 @@ ConvNameAdd(ConvName **tab, const char *name)
 /*
  * Move one file to its new name, by copy (-m) or rename.  A failure is
  * reported and the group is not marked converted.  Another file at the new
- * name is not replaced (D-317): that move fails.  The check and the move are
+ * name is not replaced (D-317): ConvertHash() checks every new name of the
+ * group before the first move, and the move fails here on a file made at a
+ * name after that check.  The check and the move are
  * two steps, so a file made at the name in between (by a process that must
  * not run during the conversion) is still replaced.
  */
@@ -460,8 +463,9 @@ MoveGroupFile(char *path1, char *path2)
  * group's name is another group's, the iteration goes up from the group's
  * ITER until the over file name is free: no file there (ConvertDestFree()
  * with the group's own over file ovSrc) and not given to another group in
- * this run.  A name taken only by data files is not seen here: the move of
- * such a data file fails (MoveGroupFile()).  The lowest iterations are not
+ * this run.  Only the over file name decides, as in dreaderd: a data file
+ * name taken while the over file name is free stops the group before
+ * anything moves (ConvertDataTaken()).  The lowest iterations are not
  * looked at, and an ITER above what is needed is kept.  Returns the
  * iteration and its over file name in ovDst; the first taken name in taken
  * ("" when the ITER is kept); -1 when none of CONV_ITER_TRIES iterations is
@@ -485,6 +489,62 @@ ConvertIter(const char *group, GroupHashType *dstHash, int iter, const char *ovS
     }
 }
 
+/*
+ * ConvertDataTaken() - the check of the data file names of group in the new
+ * layout before any of its files moves (D-317): 1 and the first name that
+ * holds another file in taken, 0 when none does, -1 when a name is too long.
+ * Each data block of the range whose file the group has in the old layout
+ * is looked at (not a block whose file an earlier, stopped run moved
+ * already: that file is the group's, D-151), and both names of the block,
+ * the plain and the .gz one, whichever of them the group has: dreaderd's
+ * MakeOverHFile() opens the plain name first and the .gz name only when
+ * there is no plain file, so another file at either name would be replaced
+ * by the group's data or shadow it.  Not taken (ConvertDestFree()): the group's own file of the
+ * block (one path or one inode, either variant) and a symlink (D-332).  A
+ * group stopped here keeps every file in the old layout, and a second run,
+ * after the other file is gone, converts it: the iteration is not raised for
+ * a data file name, because only the over file name tells whose a name is
+ * (dreaderd looks at the over file only), and a data file of no group left at
+ * a free over file name of the new layout would be found by the next group
+ * that dreaderd or convert gives that name.
+ */
+static int
+ConvertDataTaken(const char *group, GroupHashType *srcHash, GroupHashType *dstHash,
+			int iter, int newIter, artno_t begNo, artno_t endNo,
+			int dataEntriesMask, char *taken, size_t takenSize)
+{
+    artno_t artNo;
+    artno_t artBase;
+
+    for (artNo = begNo; artNo <= endNo; artNo = artBase + dataEntriesMask + 1) {
+	char src[PATH_MAX];
+	char srcGz[PATH_MAX];
+	char dst[PATH_MAX];
+	char dstGz[PATH_MAX];
+	const char *name = NULL;
+	struct stat st;
+
+	artBase = artNo & ~dataEntriesMask;
+	if (snprintf(src, sizeof(src), "%s", GFName(group, GRPFTYPE_DATA, artBase, 1, iter, srcHash)) >= (int)sizeof(src) ||
+	    snprintf(dst, sizeof(dst), "%s", GFName(group, GRPFTYPE_DATA, artBase, 1, newIter, dstHash)) >= (int)sizeof(dst) ||
+	    snprintf(srcGz, sizeof(srcGz), "%s.gz", src) >= (int)sizeof(srcGz) ||
+	    snprintf(dstGz, sizeof(dstGz), "%s.gz", dst) >= (int)sizeof(dstGz))
+	    return(-1);
+	/* the group's files are looked for as ConvertHash() moves them */
+	if (stat(src, &st) != 0 && stat(srcGz, &st) != 0)
+	    continue;
+	if (!ConvertDestFree(src, dst) && !ConvertDestFree(srcGz, dst))
+	    name = dst;
+	else if (!ConvertDestFree(src, dstGz) && !ConvertDestFree(srcGz, dstGz))
+	    name = dstGz;
+	if (name) {
+	    snprintf(taken, takenSize, "%s", name);
+	    return(1);
+	}
+    }
+    return(0);
+}
+
 void
 ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, int iter, artno_t begNo, artno_t endNo)
 {
@@ -494,6 +554,7 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     char ovDst[PATH_MAX];
     char dir[PATH_MAX];
     char taken[PATH_MAX];
+    char other[PATH_MAX];
     struct stat st;
     artno_t artNo;
     artno_t artBase;
@@ -531,14 +592,39 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	    ++Failures;
 	    return;
 	}
-	if (ConvNameAdd(ConvAssigned, path2) != 0)
-	    return;
 	if (newIter != iter && DebugOpt > 1)
 	    printf("Converting %s -> %s (iteration %d)\n", path1, path2, newIter);
     }
-    snprintf(dir, sizeof(dir), "%s", path2);
     /* the entry count is read from the old file, before it moves */
     dataEntriesMask = getDataEntries(path1) - 1;
+    /*
+     * Every new name of the group is checked before its first file moves,
+     * also with -n (D-317): a refusal half-way would leave the group with
+     * some data files in the new layout and its over file in the old one,
+     * where dreaderd and a second run miss them.  The over file name of a
+     * crc or md5 destination is free (ConvertIter()).
+     */
+    other[0] = 0;
+    if (!ConvertDestFree(path1, path2))
+	snprintf(other, sizeof(other), "%s", path2);
+    else {
+	int r = ConvertDataTaken(group, srcHash, dstHash, iter, newIter, begNo, endNo,
+					dataEntriesMask, other, sizeof(other));
+
+	if (r < 0) {
+	    printf("Path too long for data file of %s\n", group);
+	    return;
+	}
+    }
+    if (other[0]) {
+	printf("Cannot convert %s: another file is at %s, not replaced, nothing moved\n",
+								group, other);
+	++Failures;
+	return;
+    }
+    if (dstHash->gh_type != HASHGRP_HIER && ConvNameAdd(ConvAssigned, path2) != 0)
+	return;
+    snprintf(dir, sizeof(dir), "%s", path2);
     snprintf(ovSrc, sizeof(ovSrc), "%s", path1);
     snprintf(ovDst, sizeof(ovDst), "%s", path2);
     MakeGroupDirectory(dir);
