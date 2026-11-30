@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -663,6 +664,20 @@ func TestDoverctlConvertSymlinkReplaced(t *testing.T) {
 	}
 }
 
+// dirReadFails tells whether read() of a directory fails on this system (EISDIR on Linux,
+// FreeBSD with vfs.read_dirs=0); on NetBSD it succeeds, so a directory at a source name does
+// not make a copy of it fail.
+func dirReadFails(t *testing.T) bool {
+	t.Helper()
+	fd, err := syscall.Open(t.TempDir(), syscall.O_RDONLY, 0)
+	if err != nil {
+		return true
+	}
+	_, err = syscall.Read(fd, make([]byte, 512))
+	syscall.Close(fd)
+	return err != nil
+}
+
 // TestDoverctlConvertGzPair (#537 r3): a data block can have both a plain and a .gz file (e.g.
 // after an interrupted dexpireover -z); convert moves both, and they move all or nothing. The
 // plain file moved first, and when the move of the .gz file failed (with -m a failed copy, which
@@ -676,7 +691,8 @@ func TestDoverctlConvertSymlinkReplaced(t *testing.T) {
 // d.0.e2e.test.gz (the plain file kept), readergrouphash crc; `doverctl -v [-m] convert hierarchy
 // crc` with the .gz move made to fail, then the obstacle removed and the same run again. Cases:
 // copy (-m, d.0.e2e.test.gz mode 0, as in TestDoverctlConvertCopyFailure; not as root), copy_dir
-// (-m, d.0.e2e.test.gz an empty directory: the copy's read fails, also as root), rename (no -m,
+// (-m, d.0.e2e.test.gz an empty directory: the copy's read fails, also as root; skipped where
+// read() of a directory succeeds (NetBSD), dirReadFails()), rename (no -m,
 // d.0.e2e.test.gz an empty directory and a symlink to an outside file at data.0.<hash>.gz: a
 // directory is not renamed onto a non-directory, ENOTDIR); the obstacle removed: mode 0644, or
 // the directory replaced by the .gz file. Expected: the first run exits 1 with "Cannot move
@@ -703,6 +719,9 @@ func TestDoverctlConvertGzPair(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if !tc.dir && os.Geteuid() == 0 {
 				t.Skip("root can read any file")
+			}
+			if tc.dir && tc.args != nil && !dirReadFails(t) {
+				t.Skip("read() of a directory succeeds on this system, so a directory at the .gz name does not make the copy fail")
 			}
 			s, _, home, before := convertCheckSite(t, group, "hierarchy", false)
 			hrel := filepath.Dir(cleanDirsOver(t, s, group))
