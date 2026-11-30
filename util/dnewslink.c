@@ -407,6 +407,13 @@ time_t LastNotify = 0;
 time_t LastFeedData = 0;
 
 volatile sig_atomic_t TermFlag;
+/*
+ * connectAddr() waits for a greeting (GreetWait): SIGALRM, the -t alarm
+ * where there is no poll(), then closes KillFd and sets GreetTimedOut,
+ * which fails only that address, instead of setting TermFlag.
+ */
+static volatile sig_atomic_t GreetWait;
+static volatile sig_atomic_t GreetTimedOut;
 static int PeerWait(void);
 static int modeRefused(int code, const char *line);
 
@@ -1875,8 +1882,6 @@ setSocketOptions(int fd)
 
 #define CONNECT_WAIT	10	/* seconds for one connect(), -t caps it */
 #define CONNECT_PASSES	5	/* realtime: passes over the addresses	*/
-#define MAXPEERADDRS	64	/* addresses of the peer tried		*/
-#define MAXBINDADDRS	16	/* local addresses of the bindaddress	*/
 
 typedef struct PeerAddr {
     struct sockaddr_storage pa_Addr;
@@ -1921,14 +1926,17 @@ familyName(int family)
 }
 
 /*
- * lookupAddrs() - the addresses of name, with port (0 and passive for a
- * local bind address), at most max of them, in the resolver's order.
- * Returns their number, or -1 with the reason in *why.
+ * lookupAddrs() - all the addresses of name, with port (0 and passive for a
+ * local bind address), in the resolver's order, in *list (malloc()ed, for
+ * the caller to free()).  Returns their number, or -1 with the reason in
+ * *why and *list NULL.
  */
 static int
-lookupAddrs(const char *name, int port, int passive, PeerAddr *pa, int max, const char **why)
+lookupAddrs(const char *name, int port, int passive, PeerAddr **list, const char **why)
 {
+    PeerAddr *pa = NULL;
     int n = 0;
+    int max = 0;
 #ifdef INET6
     struct addrinfo hints;
     struct addrinfo *res0 = NULL;
@@ -1942,9 +1950,17 @@ lookupAddrs(const char *name, int port, int passive, PeerAddr *pa, int max, cons
     if (passive)
 	hints.ai_flags = AI_PASSIVE;
     snprintf(p, sizeof(p), "%d", port);
+    *list = NULL;
     error = getaddrinfo(name, passive ? NULL : p, &hints, &res0);
     if (error != 0) {
 	*why = gai_strerror(error);
+	return(-1);
+    }
+    for (res = res0; res != NULL; res = res->ai_next)
+	++max;
+    if (max > 0 && (pa = calloc(max, sizeof(*pa))) == NULL) {
+	freeaddrinfo(res0);
+	*why = "out of memory for the address list";
 	return(-1);
     }
     for (res = res0; res != NULL && n < max; res = res->ai_next) {
@@ -1963,9 +1979,20 @@ lookupAddrs(const char *name, int port, int passive, PeerAddr *pa, int max, cons
     struct sockaddr_in sin;
     int i;
 
+    *list = NULL;
     memset(&sin, 0, sizeof(sin));
     sin.sin_family = AF_INET;
     sin.sin_port = htons(port);
+    if (hent != NULL && hent->h_addrtype == AF_INET) {
+	while (hent->h_addr_list[max] != NULL)
+	    ++max;
+    } else if (IsIpAddr((char *)name)) {
+	max = 1;
+    }
+    if (max > 0 && (pa = calloc(max, sizeof(*pa))) == NULL) {
+	*why = "out of memory for the address list";
+	return(-1);
+    }
     if (hent != NULL && hent->h_addrtype == AF_INET) {
 	for (i = 0; hent->h_addr_list[i] != NULL && n < max; ++i) {
 	    memmove(&sin.sin_addr, hent->h_addr_list[i], sizeof(sin.sin_addr));
@@ -1988,9 +2015,11 @@ lookupAddrs(const char *name, int port, int passive, PeerAddr *pa, int max, cons
     }
 #endif
     if (n == 0) {
+	free(pa);
 	*why = "no inet or inet6 address";
 	return(-1);
     }
+    *list = pa;
     return(n);
 }
 
@@ -2004,8 +2033,9 @@ sameAddr(const PeerAddr *a, const PeerAddr *b)
 /*
  * waitConnect() - connect() fd to sa, waiting at most ConnectWait() seconds
  * (non-blocking connect(), then poll() for POLLOUT and SO_ERROR).  The socket
- * is in blocking mode again afterwards.  Returns 0, an errno value, or -1
- * when the wait ran out.
+ * is in blocking mode again afterwards.  Returns 0, an errno value (also when
+ * the socket's mode cannot be changed: the wait could not be bounded, or the
+ * socket would stay non-blocking), or -1 when the wait ran out.
  */
 static int
 waitConnect(int fd, const struct sockaddr *sa, socklen_t len)
@@ -2014,12 +2044,11 @@ waitConnect(int fd, const struct sockaddr *sa, socklen_t len)
     int err = 0;
 
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
-	flags = -1;	/* the wait cannot be bounded: plain connect() */
+	return(errno > 0 ? errno : EINVAL);
 
     if (connect(fd, sa, len) == 0) {
 	err = 0;
-    } else if (flags >= 0 &&
-	(errno == EINPROGRESS || errno == EALREADY || errno == EINTR)) {
+    } else if (errno == EINPROGRESS || errno == EALREADY || errno == EINTR) {
 	long deadline = monotonicMs() + ConnectWait() * 1000L;
 
 	for (;;) {
@@ -2071,8 +2100,8 @@ waitConnect(int fd, const struct sockaddr *sa, socklen_t len)
     } else {
 	err = errno;
     }
-    if (flags >= 0)
-	(void)fcntl(fd, F_SETFL, flags);
+    if (fcntl(fd, F_SETFL, flags) < 0 && err == 0)
+	err = (errno > 0) ? errno : EINVAL;
     return(err);
 }
 
@@ -2094,6 +2123,7 @@ connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba)
     long ms;
     int fd;
     int err = 0;
+    int code;
     int i;
     char *ptr = NULL;
 
@@ -2154,12 +2184,22 @@ connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba)
 
     /*
      * The greeting.  KillFd lets SIGALRM (the -t alarm where there is no
-     * poll()) close the socket of a peer that never sends one.
+     * poll()) close the socket of a peer that never sends one; sigTerm()
+     * has then closed fd and set GreetTimedOut (see GreetWait).
      */
     clearResponseBuf();
     clearCommandBuffer();
     KillFd = fd;
-    switch(commandResponse(fd, &ptr, NULL)) {
+    GreetTimedOut = 0;
+    GreetWait = 1;
+    code = commandResponse(fd, &ptr, NULL);
+    GreetWait = 0;
+    if (GreetTimedOut) {
+	fd = -1;	/* closed by sigTerm() */
+	ptr = NULL;
+	code = -1;
+    }
+    switch(code) {
     case OK_CANPOST:	/* innd	*/
     case OK_NOPOST:		/* nntpd may still allow news transfers */
 	KillFd = -1;
@@ -2182,7 +2222,8 @@ connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba)
     stprintf("%s %s connect: err resp", HostName, CurrentBatchFile + CBFIndex);
     clearResponseBuf();
     clearCommandBuffer();
-    close(fd);
+    if (fd >= 0)
+	close(fd);
     return(-1);
 }
 
@@ -2191,8 +2232,8 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
 {
     static PeerAddr Saved;	/* the address of the last connection that worked */
     static int HaveSaved = 0;
-    PeerAddr pa[MAXPEERADDRS];
-    PeerAddr ba[MAXBINDADDRS];
+    PeerAddr *pa = NULL;	/* the peer's addresses, this pass */
+    PeerAddr *ba = NULL;	/* the bindaddress's, this pass */
     PeerAddr used;
     int fd = -1;
     int cfd = -1;
@@ -2244,18 +2285,21 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
 	int failed = 0;
 	int i;
 
+	free(pa);
+	free(ba);
+	pa = ba = NULL;
 	if (pass > 1) {
 	    sleep(WaitTime);
 	    if (TermFlag)
 		break;
 	}
-	n = lookupAddrs(hostName, defPort, 0, pa, MAXPEERADDRS, &why);
+	n = lookupAddrs(hostName, defPort, 0, &pa, &why);
 	if (n < 0) {
 	    dl_logit("hostname lookup failure: %s:%d: %s", hostName, defPort, why);
 	    continue;
 	}
 	if (OutboundIpName != NULL) {
-	    nba = lookupAddrs(OutboundIpName, 0, 1, ba, MAXBINDADDRS, &why);
+	    nba = lookupAddrs(OutboundIpName, 0, 1, &ba, &why);
 	    if (nba < 0) {
 		dl_logit("local bind address lookup failure: %s: %s",
 							OutboundIpName, why);
@@ -2297,6 +2341,8 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
 			failed, (failed == 1) ? "" : "es");
 	}
     }
+    free(pa);
+    free(ba);
 
     /*
      * Sometimes setting the transmit and receive buffer sizes prior to
@@ -4020,6 +4066,15 @@ PeerWait(void)
 void
 sigTerm(int sigNo)
 {
+    if (sigNo == SIGALRM && GreetWait) {
+	/* -t ran out on a greeting: only that address fails */
+	GreetWait = 0;
+	GreetTimedOut = 1;
+	if (KillFd >= 0)
+	    close(KillFd);
+	KillFd = -1;
+	return;
+    }
     TermFlag = 1;
     if (sigNo == SIGALRM) {
 	if (KillFd >= 0)

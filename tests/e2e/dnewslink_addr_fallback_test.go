@@ -199,7 +199,13 @@ const dualName = "dual.e2e.test"
 // lookup of dualName to.
 func gaiShimEnv(t *testing.T, addrs ...string) ([]string, string) {
 	t.Helper()
-	so := preloadShim(t, "gaishim", gaiShimSource)
+	return gaiShimEnvSource(t, "gaishim", gaiShimSource, addrs...)
+}
+
+// gaiShimEnvSource is gaiShimEnv with the shim built from src (gaiShimSource and more).
+func gaiShimEnvSource(t *testing.T, name, src string, addrs ...string) ([]string, string) {
+	t.Helper()
+	so := preloadShim(t, name, src)
 	log := filepath.Join(t.TempDir(), "lookups")
 	return []string{lockFaultEnv(so), "SHIM_GAI_NAME=" + dualName,
 		"SHIM_GAI_ADDRS=" + strings.Join(addrs, ","), "SHIM_GAI_LOG=" + log}, log
@@ -512,5 +518,234 @@ func TestDnewslinkGreetingRefusedFallback(t *testing.T) {
 				t.Errorf("finished after %v: the silent greeting did not cost the -t wait (scenario?)", took)
 			}
 		})
+	}
+}
+
+// fcntlShimSource, added to gaiShimSource, makes one fcntl(F_SETFL) on a stream socket fail
+// with EACCES: with SHIM_FCNTL_FAIL=nonblock the first one that sets O_NONBLOCK, with
+// SHIM_FCNTL_FAIL=restore the first one that does not (dnewslink's restoring of the
+// blocking mode after the connect()). Other descriptors and commands go to the C library.
+const fcntlShimSource = `
+#include <errno.h>
+#include <stdarg.h>
+
+typedef int (*fcntl_fn)(int, int, ...);
+
+static int
+setflFault(int fd, int cmd, long arg)
+{
+    static int done;
+    const char *mode = getenv("SHIM_FCNTL_FAIL");
+    int type = 0;
+    socklen_t len = sizeof(type);
+
+    if (done || mode == NULL || cmd != F_SETFL)
+	return 0;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, (void *)&type, &len) < 0 || type != SOCK_STREAM)
+	return 0;
+    if (strcmp(mode, (arg & O_NONBLOCK) ? "nonblock" : "restore") != 0)
+	return 0;
+    done = 1;
+    return 1;
+}
+
+static int
+fcntlCall(const char *name, int fd, int cmd, void *arg)
+{
+    fcntl_fn real = (fcntl_fn)dlsym(RTLD_NEXT, name);
+
+    if (setflFault(fd, cmd, (long)arg)) {
+	errno = EACCES;
+	return -1;
+    }
+    if (real == NULL)
+	real = (fcntl_fn)dlsym(RTLD_NEXT, "fcntl");
+    return real(fd, cmd, arg);
+}
+
+int
+fcntl(int fd, int cmd, ...)
+{
+    va_list va;
+    void *arg;
+
+    va_start(va, cmd);
+    arg = va_arg(va, void *);
+    va_end(va);
+    return fcntlCall("fcntl", fd, cmd, arg);
+}
+
+int
+fcntl64(int fd, int cmd, ...)
+{
+    va_list va;
+    void *arg;
+
+    va_start(va, cmd);
+    arg = va_arg(va, void *);
+    va_end(va);
+    return fcntlCall("fcntl64", fd, cmd, arg);
+}
+`
+
+// TestDnewslinkSocketModeFailure: the peer's name resolves to ::1 and then 127.0.0.1, where
+// the peer listens; an LD_PRELOAD shim makes one fcntl(F_SETFL) on the socket fail (EACCES).
+// "nonblock": the one that makes the first socket non-blocking for the bounded connect(),
+// while ::1 drops the SYN (full accept queue, Linux only). "restore": the one that makes it
+// blocking again after the connect() to ::1, where a second peer listens. Input: one queued
+// entry, -t 5. Expected: the ::1 address fails with "[::1]:<port> out.S00000 connect:
+// Permission denied (" and the entry is offered over 127.0.0.1 ("connected after 1 failed
+// address"); for "nonblock" without waiting (well within the 5 s of -t). Fails on 1266964b:
+// "nonblock" did a connect() without a time limit (the kernel's SYN timeout, about 127 s),
+// "restore" ignored the error and used the ::1 connection, its socket still non-blocking.
+func TestDnewslinkSocketModeFailure(t *testing.T) {
+	for _, mode := range []string{"nonblock", "restore"} {
+		t.Run(mode, func(t *testing.T) {
+			srv, offered := refusingPeer(t, "127.0.0.1:0")
+			v6 := net.JoinHostPort("::1", strconv.Itoa(srv.Port()))
+			offered6 := func() []string { return nil }
+			if mode == "nonblock" {
+				if runtime.GOOS != "linux" {
+					t.Skip("the silent address is a full listen queue: Linux drops the SYN, the BSD and illumos SYN caches answer it")
+				}
+				silentListener6(t, srv.Port())
+			} else {
+				if l, err := net.Listen("tcp6", v6); err != nil {
+					t.Skipf("no IPv6 loopback listener on %s: %v", v6, err)
+				} else {
+					l.Close()
+				}
+				_, offered6 = refusingPeer(t, v6)
+			}
+			env, _ := gaiShimEnvSource(t, "gaifcntlshim", gaiShimSource+fcntlShimSource, "::1", "127.0.0.1")
+			env = append(env, "SHIM_FCNTL_FAIL="+mode)
+			s := NewSite(t, SiteOptions{NoStart: true})
+			id := "<setfl-" + mode + "@e2e.test>"
+			addrQueue(t, s, id)
+
+			start := time.Now()
+			_, out, done := startDnewslink(t, s, env, "-d", "-N", "1", "-S", "0", "-b", "out.S%05d",
+				"-h", dualName, "-P", strconv.Itoa(srv.Port()), "-t", "5")
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatalf("dnewslink still running after 30 s: connect() to %s without a time limit (offered: %q)\n%s",
+					v6, offered(), out.String())
+			}
+			took := time.Since(start)
+			log := out.String()
+			t.Logf("dnewslink took %v\n%s", took.Round(time.Millisecond), log)
+			if got := offered(); len(got) != 1 || got[0] != id {
+				t.Errorf("the IPv4 peer was offered %q, want [%s]", got, id)
+			}
+			if got := offered6(); len(got) != 0 {
+				t.Errorf("the IPv6 peer was offered %q over a socket whose mode could not be set", got)
+			}
+			want := fmt.Sprintf("[::1]:%d out.S00000 connect: Permission denied (", srv.Port())
+			if !strings.Contains(log, want) {
+				t.Errorf("no log line %q", want)
+			}
+			if !strings.Contains(log, fmt.Sprintf("127.0.0.1:%d out.S00000 connect: connected after 1 failed address", srv.Port())) {
+				t.Errorf("no log line for the connect to 127.0.0.1 after the failed address")
+			}
+			if mode == "nonblock" && took >= 5*time.Second {
+				t.Errorf("dnewslink took %v: the failed address cost a connect wait", took)
+			}
+		})
+	}
+}
+
+// TestDnewslinkManyAddresses: every address the resolver returns is tried, however many.
+// "peer": the peer's name resolves to 127.0.0.2 ... 127.0.0.65 (64 addresses where nothing
+// listens: connection refused; Linux only, where all of 127/8 is loopback) and then 127.0.0.1,
+// where the peer listens. "bind": the bindaddress (-B) resolves to ::1 16 times and then
+// 127.0.0.1, the peer is 127.0.0.1. Input: one queued entry, -t 5. Expected: the entry is
+// offered over 127.0.0.1 ("connected after 64 failed addresses"; with -B no "no local bind
+// address of family inet" line). Fails on 1266964b: the lists were cut at 64 peer and 16 bind
+// addresses, so 127.0.0.1 was never tried ("all 64 addresses of dual.e2e.test failed"), or
+// had no local address of its family ("skipped").
+func TestDnewslinkManyAddresses(t *testing.T) {
+	for _, tc := range []string{"peer", "bind"} {
+		t.Run(tc, func(t *testing.T) {
+			srv, offered := refusingPeer(t, "127.0.0.1:0")
+			var addrs []string
+			args := []string{"-d", "-N", "1", "-S", "0", "-b", "out.S%05d", "-P", strconv.Itoa(srv.Port()), "-t", "5"}
+			if tc == "peer" {
+				if runtime.GOOS != "linux" {
+					t.Skip("127.0.0.2 and up are loopback addresses on Linux only")
+				}
+				for i := 2; i <= 65; i++ {
+					addrs = append(addrs, fmt.Sprintf("127.0.0.%d", i))
+				}
+				args = append(args, "-h", dualName)
+			} else {
+				for i := 0; i < 16; i++ {
+					addrs = append(addrs, "::1")
+				}
+				args = append(args, "-h", "127.0.0.1", "-B", dualName)
+			}
+			env, _ := gaiShimEnv(t, append(addrs, "127.0.0.1")...)
+			s := NewSite(t, SiteOptions{NoStart: true})
+			id := "<many-" + tc + "@e2e.test>"
+			addrQueue(t, s, id)
+
+			_, out, done := startDnewslink(t, s, env, args...)
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatalf("dnewslink still running after 30 s\n%s", out.String())
+			}
+			log := out.String()
+			t.Logf("%s", log)
+			if got := offered(); len(got) != 1 || got[0] != id {
+				t.Errorf("the peer at 127.0.0.1 was offered %q, want [%s]", got, id)
+			}
+			if tc == "peer" {
+				want := fmt.Sprintf("127.0.0.1:%d out.S00000 connect: connected after 64 failed addresses", srv.Port())
+				if !strings.Contains(log, want) {
+					t.Errorf("no log line %q", want)
+				}
+			} else if strings.Contains(log, "no local bind address of family inet ") {
+				t.Errorf("127.0.0.1 of the bindaddress was not used")
+			}
+		})
+	}
+}
+
+// TestDnewslinkGreetingWaitTerminated: SIGTERM while dnewslink waits for a greeting still
+// ends it; only the -t alarm of a build without poll() fails just that address. Input: the
+// peer's name resolves to ::1, where a server sends no greeting, and then 127.0.0.1, where
+// the peer listens; -t 4; SIGTERM once ::1 has accepted the connection. Expected: dnewslink
+// exits within 10 s without connecting to 127.0.0.1 (nothing offered). Passes on 1266964b
+// (TermFlag was set on every signal); it checks that the greeting-timeout change keeps
+// termination working, on both poll() builds and builds with USE_POLL 0.
+func TestDnewslinkGreetingWaitTerminated(t *testing.T) {
+	srv, offered := refusingPeer(t, "127.0.0.1:0")
+	v6 := net.JoinHostPort("::1", strconv.Itoa(srv.Port()))
+	if l, err := net.Listen("tcp6", v6); err != nil {
+		t.Skipf("no IPv6 loopback listener on %s: %v", v6, err)
+	} else {
+		l.Close()
+	}
+	silent := fakeserver.New(t, fakeserver.Options{Addr: v6, NoGreeting: true})
+	env, _ := gaiShimEnv(t, "::1", "127.0.0.1")
+	s := NewSite(t, SiteOptions{NoStart: true})
+	addrQueue(t, s, "<greet-term@e2e.test>")
+
+	cmd, out, done := startDnewslink(t, s, env, "-d", "-N", "1", "-S", "0", "-b", "out.S%05d",
+		"-h", dualName, "-P", strconv.Itoa(srv.Port()), "-t", "4")
+	testkit.WaitFor(t, 10*time.Second, "the connection to [::1]", func() bool {
+		return silent.Accepted() == 1
+	})
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("dnewslink still running 10 s after SIGTERM\n%s", out.String())
+	}
+	log := out.String()
+	t.Logf("%s", log)
+	if got := offered(); len(got) != 0 || srv.Accepted() != 0 {
+		t.Errorf("after SIGTERM dnewslink went on to 127.0.0.1 (%d connections, offered %q)", srv.Accepted(), got)
 	}
 }
