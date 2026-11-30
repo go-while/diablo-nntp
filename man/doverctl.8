@@ -46,8 +46,12 @@ new layout is already taken (by a group with the same hash, or by another
 file), the group gets the next free iteration, as dreaderd gives it: its
 files are moved to the names of that iteration, its ITER in
 \fIdactive.kp\fR is raised, and doverctl prints the change.
-doverctl never replaces a file at a new name; such a move fails and
-doverctl exits 1.
+doverctl never replaces a file at a new name. It checks all new names
+of a group (the over file, and the plain and .gz name of each data file)
+before it moves the first one; if another file is at one of them,
+nothing of the group is moved, doverctl names the file and exits 1, also
+with
+.BR \-n .
 The currently supported hash methods are:
 .PP
 .B crc
