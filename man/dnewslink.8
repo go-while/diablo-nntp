@@ -233,7 +233,8 @@ pass \-L to dnewslink.
 This option specifies the remote system to connect to.  See also: -P option.
 If the name has several addresses (IPv6 and IPv4), dnewslink tries each
 in the order the resolver returns them. After a connection that worked,
-the next connection tries that address first. It looks the name up
+the next connection tries that address first if the resolver still
+returns it. It looks the name up
 again for every connection.  An address that does not answer, refuses the connection, or
 answers with a greeting other than 200 or 201 (for example 502 from a
 peer that lets in only the feeder's other address) is given up and the
