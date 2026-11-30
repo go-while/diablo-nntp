@@ -101,6 +101,12 @@ static void LongGroupNote(const char *group, const char *what, const char *why);
 static int OverNameTooLong(const char *group, int gftype, artno_t artBase, int iter);
 static void SkipLongGroup(Connection *conn, const char *group, char *logbuf);
 int WriteOverview(Connection *conn, ArtNumAss *an, const char *group, const char *xref, const char *art, int artLen, const char *msgid);
+/*
+ * WriteOverview() returns 0 (the record is written, or the group has no
+ * number for the article), 1 (an error, answered 400), or OVER_SKIPPED_LONG
+ * (D-334: no record, the group's over or data file name would be too long).
+ */
+#define OVER_SKIPPED_LONG	2
 OverData *MakeOverHFile(OverInfo *ov, artno_t artNo, int create);
 void FreeOverInfo(OverInfo *ov);
 void FreeOverData(OverData *od);
@@ -509,6 +515,9 @@ NNFeedOverview(Connection *conn)
 	char *group;
 	char *ngroup = NULL;
 	ArtNumAss	*ANABase = NULL;
+	int r;
+	int skipped;		/* groups skipped for a long name (D-334) */
+	int numbered = 0;	/* groups that gave the article a number */
 
 
 	/*
@@ -605,6 +614,7 @@ NNFeedOverview(Connection *conn)
 	}
 
 	err = 0;
+	skipped = 0;
 	for (group = newsgroups; *group; group = ngroup) {
 	    char c;
 	    char whspc = 0;
@@ -632,7 +642,11 @@ NNFeedOverview(Connection *conn)
 		*whspptr = 0;
 	    }
 
-	    err += WriteOverview(conn, ANABase, group, xref, art, artLen, msgid);
+	    r = WriteOverview(conn, ANABase, group, xref, art, artLen, msgid);
+	    if (r == OVER_SKIPPED_LONG)
+		++skipped;
+	    else
+		err += r;
 
 	    /* Repair string back to its former state */
 	    if (whspptr) {
@@ -647,6 +661,7 @@ NNFeedOverview(Connection *conn)
 	    ArtNumAss *an = ANABase;
 	    ANABase = an->an_Next;
 	    zfree(&conn->co_MemPool, an, sizeof(ArtNumAss));
+	    ++numbered;
 	}
 	if (conn->co_Flags & COF_WASCONTROL) {
 	    if (DebugOpt)
@@ -658,7 +673,24 @@ NNFeedOverview(Connection *conn)
 	    ExecuteControl(conn, control, art, artLen);
 	}
 
-	if (!err) {
+	if (!err && skipped > 0 && skipped == numbered) {
+	    /*
+	     * D-334: every group that numbered the article has a name too
+	     * long for its overview files, so no record of it was written:
+	     * not wanted, do not offer it again (RFC 3977 section 6.3.2, 437;
+	     * RFC 4644 section 2.5, 439).  A crosspost with a group written
+	     * is taken (235/239).  The numbers given in pass 1 stay used.
+	     */
+	    conn->co_Auth.dr_PostFailCount++;
+	    logit(LOG_NOTICE, "%s rejected: no overview record written, "
+		"every group's file name would be longer than %d characters",
+		msgid, HIER_FILE_NAME_MAX);
+	    if (conn->co_Flags & COF_IHAVE) {
+		MBLogPrintf(conn, &conn->co_TMBuf, "437 Rejected, group name too long for overview\r\n");
+	    } else {
+		MBLogPrintf(conn, &conn->co_TMBuf, "439 %s group name too long for overview\r\n",  conn->co_IHaveMsgId);
+	    }
+	} else if (!err) {
 	    conn->co_Auth.dr_PostCount++;
 	    if (conn->co_Flags & COF_IHAVE) {
 		MBLogPrintf(conn, &conn->co_TMBuf, "235\r\n");
@@ -1000,7 +1032,7 @@ WriteOverview(Connection *conn, ArtNumAss *an, const char *group, const char *xr
 	 */
 	if (OverNameTooLong(group, GRPFTYPE_OVER, 0, 0)) {
 	    SkipLongGroup(conn, group, logbuf);
-	    return(0);
+	    return(OVER_SKIPPED_LONG);
 	}
 	if ((ov = OpenOverInfo(group, 1)) == NULL) {
 	    logit(LOG_ERR, "Error in GetOverInfo(%s) msgid=%s", group, msgid);
@@ -1018,7 +1050,7 @@ WriteOverview(Connection *conn, ArtNumAss *an, const char *group, const char *xr
 							ov->ov_Iter)) {
 	    SkipLongGroup(conn, group, logbuf);
 	    PutOverInfo(ov);
-	    return(0);
+	    return(OVER_SKIPPED_LONG);
 	}
 	if (MakeOverHFile(ov, artNo, 1) == NULL) {
 	    logit(LOG_ERR, "Error in MakeOverHFile() msgid=%s", msgid);

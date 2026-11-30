@@ -487,3 +487,189 @@ func TestHierLongNameAtLimitOver(t *testing.T) {
 		})
 	}
 }
+
+// TestHierLongNameActiveSpelling: diablo with feederautoaddtoactive on and readergrouphash
+// hierarchy, path_reader_dactive naming the server's dactive.kp by another spelling: a symlink
+// (rlink.kp -> dactive.kp) or "%s/./dactive.kp". The two paths are one file (the same st_dev
+// and st_ino), so diablo's active file is the reader's. Input: an article to e2e.test and a
+// group of 230 characters; then "dgrpctl -s newgroup" of another group of 230 characters.
+// Expected: Xref "e2e.test:1", no record for either group, general.log "group <g> not added
+// to the active file: name of 230 characters, readergrouphash hierarchy allows at most 229",
+// dgrpctl ">> Newgroup: group <g> not created: ...". Control "separate": path_reader_dactive
+// is another file (rdactive.kp), so the server's active file is not the reader's and gets both
+// groups (Xref "e2e.test:1 <230>:1", "Created new group"), and the reader's file none. Fails on
+// 4c48c66e in "symlink" and "dot" (the paths were compared as strings: both groups created);
+// "separate" passes there too.
+func TestHierLongNameActiveSpelling(t *testing.T) {
+	for _, tc := range []struct{ name, reader string }{
+		{"symlink", "%s/rlink.kp"},
+		{"dot", "%s/./dactive.kp"},
+		{"separate", "%s/rdactive.kp"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			same := tc.name != "separate"
+			s := NewSite(t, SiteOptions{
+				Config: map[string]string{"active": "on", "feederautoaddtoactive": "on",
+					"readergrouphash": "hierarchy", "path_reader_dactive": tc.reader},
+				// diablo opens dactive.kp, it does not create it
+				Files: map[string]string{"dactive.kp": "", "rdactive.kp": ""},
+				Setup: func(tb testing.TB, s *Site) {
+					if err := os.Symlink("dactive.kp", filepath.Join(s.Dir, "rlink.kp")); err != nil {
+						tb.Fatal(err)
+					}
+				},
+			})
+			why := longRefused(hierNameMax+1, "hierarchy")
+			g230, d230 := longName(hierNameMax+1, 'a'), longName(hierNameMax+1, 'd')
+			p := s.Peer(t)
+			id := msgID(t)
+			x := deepRevXref(t, p, id, newArticle(id, "e2e.test,"+g230, "feeder auto add", "body"))
+			p.ExpectCmd(205, "QUIT")
+			want := PathHost + " e2e.test:1 " + g230 + ":1"
+			if same {
+				want = PathHost + " e2e.test:1"
+				if !strings.Contains(generalLog(s), "group "+g230+" not added to the active file: "+why) {
+					t.Errorf("no \"not added to the active file\" in general.log")
+				}
+			}
+			if x != want {
+				t.Errorf("Xref: %q, want %q", x, want)
+			}
+			if f := kpFields(t, s, g230); same && f != nil {
+				t.Errorf("feederautoaddtoactive: the group of 230 characters was created: %v", f)
+			} else if !same && f == nil {
+				t.Errorf("feederautoaddtoactive (separate files): the group of 230 characters was not created in the server's active file")
+			}
+
+			out := s.Run(t, "dgrpctl", "-s", "newgroup", d230, "y")
+			f := kpFields(t, s, d230)
+			switch {
+			case same && (f != nil || !strings.Contains(out, ">> Newgroup: group "+d230+" not created: "+why+"\n")):
+				t.Errorf("dgrpctl -s newgroup: want the group of 230 characters refused, record %v:\n%s", f, out)
+			case !same && f == nil:
+				t.Errorf("dgrpctl -s newgroup (separate files): the group of 230 characters was not created:\n%s", out)
+			}
+			if !same {
+				for _, g := range []string{g230, d230} {
+					if r, _ := s.TryRun("dkp", "-r", filepath.Join(s.Dir, "rdactive.kp"), g); strings.HasPrefix(strings.TrimSpace(r), "key ") {
+						t.Errorf("the reader's active file has the group of 230 characters: %s", r)
+					}
+				}
+			}
+		})
+	}
+}
+
+// offerOnce offers art once, with IHAVE or (stream) TAKETHIS, on a new connection from PeerIP,
+// and returns the status line. The article goes into the spool st first. After a reply that is
+// not 400 the connection is still usable (QUIT gets 205).
+func offerOnce(t *testing.T, s *Site, st *fakeserver.Store, group string, art []string, stream bool) string {
+	t.Helper()
+	head, body := splitArticle(art)
+	id := headerValue(head, "Message-ID")
+	st.AddArticle(group, fakeserver.Article{MessageID: id, Headers: head, Body: body})
+	p := s.dialFrom(t, PeerIP)
+	if stream {
+		p.MustSend("TAKETHIS " + id + "\r\n" + client.Stuff(art))
+	} else {
+		p.ExpectCmd(335, "IHAVE %s", id)
+		p.MustSend(client.Stuff(art))
+	}
+	code, line, err := p.ReadStatus()
+	if err != nil {
+		t.Fatalf("offer of %s: %v", id, err)
+	}
+	if code != 400 {
+		p.ExpectCmd(205, "QUIT")
+	}
+	return line
+}
+
+// TestHierLongNameOnlyLongGroup: a group of 255 characters made under crc (no hierarchy over
+// file name fits: "o.0." + 255), then readergrouphash set to the layout. Input, each on its own
+// connection: IHAVE and TAKETHIS of an article whose Newsgroups is only that group, IHAVE of one
+// to a group that is not carried and that group, and IHAVE and TAKETHIS of crossposts to
+// e2e.test and that group; IHAVE of an article to a group that is not carried only. Expected
+// with hierarchy and hierarchy-full: no overview record is written anywhere for the first
+// three, so they are not wanted and must not be offered again (RFC 3977 section 6.3.2, RFC 4644
+// section 2.5): "437 Rejected, group name too long for overview" and "439 <msgid> group name
+// too long for overview", general.log "<msgid> rejected: no overview record written" once each;
+// the crossposts are taken, 235 and "239 <msgid>", and e2e.test has each once; the group has no
+// overview. The article to a group not carried only (no number anywhere) keeps 235. With crc
+// every article is taken (235/239) and the group has 5 articles. Fails on 4c48c66e: the
+// articles to the long group only are answered 235 and 239.
+func TestHierLongNameOnlyLongGroup(t *testing.T) {
+	for _, layout := range hierLayouts {
+		t.Run(layout, func(t *testing.T) {
+			hier := isHier(layout)
+			g255 := longName(255, 'z')
+			st := fakeserver.NewStore()
+			for _, g := range []string{"e2e.test", g255} {
+				st.AddGroup(g, "long group test")
+			}
+			spool := fakeserver.New(t, fakeserver.Options{Store: st})
+			s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", g255}, NoStart: true})
+			if hier {
+				s.WriteFile(t, "diablo.config", s.ReadFile(t, "diablo.config")+"readergrouphash\t"+layout+"\n")
+			}
+			restartReader(t, s)
+
+			type offer struct {
+				what, groups  string
+				stream, taken bool
+			}
+			offers := []offer{
+				{"IHAVE to the long group only", g255, false, !hier},
+				{"TAKETHIS to the long group only", g255, true, !hier},
+				{"IHAVE to a group not carried and the long group", "e2e.notcarried," + g255, false, !hier},
+				{"IHAVE crosspost", "e2e.test," + g255, false, true},
+				{"TAKETHIS crosspost", "e2e.test," + g255, true, true},
+				{"IHAVE to a group not carried only", "e2e.notcarried", false, true},
+			}
+			var crossIDs, rejectedIDs []string
+			for _, o := range offers {
+				id := msgID(t)
+				line := offerOnce(t, s, st, "e2e.test", newArticle(id, o.groups, o.what, "body"), o.stream)
+				var want string
+				switch {
+				case o.taken && o.stream:
+					want = "239 " + id
+				case o.taken:
+					want = "235"
+				case o.stream:
+					want = "439 " + id + " group name too long for overview"
+				default:
+					want = "437 Rejected, group name too long for overview"
+				}
+				if !strings.HasPrefix(line, want) {
+					t.Errorf("%s: %q, want %q", o.what, line, want)
+				}
+				if strings.HasPrefix(o.groups, "e2e.test,") {
+					crossIDs = append(crossIDs, id)
+				}
+				if !o.taken {
+					rejectedIDs = append(rejectedIDs, id)
+				}
+			}
+			ov := strings.Join(longOverLines(t, s, "e2e.test", 1, 100), "\n")
+			for _, id := range crossIDs {
+				if n := strings.Count(ov, id); n != 1 {
+					t.Errorf("OVER of e2e.test has the crosspost %s %d times, want once", id, n)
+				}
+			}
+			want255 := 0
+			if !hier {
+				want255 = 5
+			}
+			if n := len(longOverLines(t, s, g255, 1, 100)); n != want255 {
+				t.Errorf("OVER of the group of 255 characters: %d lines, want %d", n, want255)
+			}
+			gl := generalLog(s)
+			for _, id := range rejectedIDs {
+				if n := strings.Count(gl, id+" rejected: no overview record written"); n != 1 {
+					t.Errorf("general.log has %d \"rejected\" lines for %s, want 1", n, id)
+				}
+			}
+		})
+	}
+}

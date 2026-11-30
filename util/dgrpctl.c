@@ -26,9 +26,10 @@ KPDB *KDBActive;
 
 /*
  * The active file is the reader's (D-334): the default, or -s with the server
- * active file at the same path.  Only then is a new group checked against the
- * reader layout (HierGroupNameTooLong()): the server's own active file has no
- * overview files.
+ * active file the same file (SameFile(): also by another spelling, a
+ * symlink).  Only then is a new group checked against the reader layout
+ * (HierGroupNameTooLong()): the server's own active file has no overview
+ * files.
  */
 static int ReaderActive = 1;
 
@@ -109,7 +110,7 @@ main(int ac, char **av)
 
 		snprintf(rpath, sizeof(rpath), "%s", PatDbExpand(ReaderDActivePat));
 		activefile = PatDbExpand(ServerDActivePat);
-		ReaderActive = (strcmp(rpath, activefile) == 0);
+		ReaderActive = SameFile(rpath, activefile);
 		break;
 	    }
 	    default:
