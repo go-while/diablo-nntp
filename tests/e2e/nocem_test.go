@@ -212,8 +212,14 @@ func hasString(list []string, s string) bool {
 // nocemReader starts a reader with e2e.test and e2e.other and the issuer's key, and feeds arts.
 func nocemReader(t *testing.T, k *nocemKeys, config map[string]string, arts ...[]string) (*Site, *fakeserver.Store, *client.Conn) {
 	t.Helper()
+	return nocemReaderGroups(t, k, config, nil, arts...)
+}
+
+// nocemReaderGroups is nocemReader with the given groups (nil: e2e.test and e2e.other).
+func nocemReaderGroups(t *testing.T, k *nocemKeys, config map[string]string, groups []string, arts ...[]string) (*Site, *fakeserver.Store, *client.Conn) {
+	t.Helper()
 	st, spool := spoolStore(t)
-	s := NewReaderSite(t, ReaderOptions{Spool: spool, Config: config})
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, Config: config, Groups: groups})
 	k.install(t, s, nocemCtl)
 	if len(arts) > 0 {
 		feedReader(t, s, st, "e2e.test", arts...)
@@ -221,6 +227,33 @@ func nocemReader(t *testing.T, k *nocemKeys, config map[string]string, arts ...[
 	c := s.Reader(t)
 	t.Cleanup(func() { c.Cmd("QUIT") })
 	return s, st, c
+}
+
+// checkGroup checks that XOVER and LISTGROUP of group list the articles of want (Message-ID
+// to article number) that are present and not the others, and that ARTICLE by number gives
+// 220 for the present ones and 423 for the others.
+func checkGroup(t *testing.T, c *client.Conn, group string, want map[string]int, present map[string]bool) {
+	t.Helper()
+	got, numbers := readerIds(t, c, group)
+	for id, num := range want {
+		if hasString(got, id) != present[id] {
+			t.Errorf("XOVER %s: %s listed %v, want %v", group, id, !present[id], present[id])
+		}
+		if hasString(numbers, fmt.Sprint(num)) != present[id] {
+			t.Errorf("LISTGROUP %s: %d listed %v, want %v", group, num, !present[id], present[id])
+		}
+		c.ExpectCmd(211, "GROUP %s", group)
+		code, line := c.Cmd("ARTICLE %d", num)
+		if !present[id] && code != 423 {
+			t.Errorf("ARTICLE %d in %s (hidden): %s, want 423", num, group, line)
+		}
+		if present[id] && code != 220 {
+			t.Errorf("ARTICLE %d in %s: %s, want 220", num, group, line)
+		}
+		if code == 220 {
+			c.ReadDotLines()
+		}
+	}
 }
 
 func waitCount(t *testing.T, c *client.Conn, group string, n int) {
@@ -232,33 +265,40 @@ func waitCount(t *testing.T, c *client.Conn, group string, n int) {
 	})
 }
 
-// TestDnocemReaderHides: a valid notice hides its articles on the reader in the groups it names
-// (XOVER and LISTGROUP no longer list them, ARTICLE by number gives 423), and nothing else:
-//   - a, crossposted to e2e.test and e2e.other, listed for e2e.test only: gone from e2e.test,
-//     still in e2e.other;
+// TestDnocemReaderHides: a valid notice hides its articles on the reader in every group they
+// are in (XOVER and LISTGROUP no longer list them, ARTICLE by number gives 423): found in the
+// groups the notice names, the other groups taken from the Xref header of the record found.
+//   - a, crossposted to e2e.test, e2e.other and e2e.third, listed for e2e.test only: gone from
+//     all three;
 //   - b, listed for e2e.nothere with e2e.test on a continuation line: gone;
 //   - c, its line dash-escaped ("- <c> e2e.test") in the signed block, which gpgv accepts as
 //     the same text: gone;
 //   - d, listed with "e2e.nothere,e2e.test" (comma list): gone;
-//   - e, listed for e2e.other only (it is in e2e.test): stays;
-//   - f, not listed: stays.
+//   - e, listed for e2e.other only (it is in e2e.test only): stays, this reader cannot find it;
+//   - f, not listed: stays;
+//   - g, in e2e.other and e2e.third, listed for e2e.test (it is not there) and e2e.other: gone
+//     from both.
 //
-// dnocem -n before changes nothing; a second run finds nothing more to cancel.
+// dnocem -n before reports the same counts and changes nothing; a second run finds nothing more.
 func TestDnocemReaderHides(t *testing.T) {
 	k := newNocemKeys(t)
-	ids := make([]string, 6)
-	arts := make([][]string, 6)
+	ids := make([]string, 7)
+	arts := make([][]string, 7)
 	for i := range ids {
 		ids[i] = msgID(t)
 		groups := "e2e.test"
-		if i == 0 {
-			groups = "e2e.test,e2e.other"
+		switch i {
+		case 0:
+			groups = "e2e.test,e2e.other,e2e.third"
+		case 6:
+			groups = "e2e.other,e2e.third"
 		}
 		arts[i] = newArticle(ids[i], groups, fmt.Sprintf("article %c", 'a'+i), "body")
 	}
-	s, _, c := nocemReader(t, k, nil, arts...)
+	s, _, c := nocemReaderGroups(t, k, nil, []string{"e2e.test", "e2e.other", "e2e.third"}, arts...)
 	waitCount(t, c, "e2e.test", 6)
-	waitCount(t, c, "e2e.other", 1)
+	waitCount(t, c, "e2e.other", 2)
+	waitCount(t, c, "e2e.third", 2)
 
 	signed := k.clearsign(t, nocemIssuer, nocemText(nocemFields{},
 		ids[0]+" e2e.test",
@@ -267,52 +307,101 @@ func TestDnocemReaderHides(t *testing.T) {
 		ids[2]+"\te2e.test",
 		ids[3]+" e2e.nothere,e2e.test",
 		ids[4]+" e2e.other",
+		ids[6]+" e2e.test e2e.other",
 	))
 	// dash-escape c's line: the signed text stays the same
 	signed = strings.Replace(signed, "\n"+ids[2]+"\t", "\n- "+ids[2]+"\t", 1)
 	notice := nocemArticle(signed)
+	// a..f are 1..6 in e2e.test; a and g are 1 and 2 in e2e.other and e2e.third
+	inTest := map[string]int{ids[0]: 1, ids[1]: 2, ids[2]: 3, ids[3]: 4, ids[4]: 5, ids[5]: 6}
+	inOther := map[string]int{ids[0]: 1, ids[6]: 2}
+	all := map[string]bool{}
+	for _, id := range ids {
+		all[id] = true
+	}
+	const counts = "reader: 8 cancelled (5 in the groups named, 3 by Xref number, 0 by scan of other groups), " +
+		"2 not found, 0 other Message-ID, 0 unverified, 1 groups not here, 0 other groups not here"
 
 	out := mustDnocem(t, s, k, notice, "-r", "-n", "-v")
-	if !strings.Contains(out, "dry run") || !strings.Contains(out, "reader: 4 cancelled") {
-		t.Errorf("dnocem -n: no dry run line with 4 to cancel")
+	if !strings.Contains(out, "dry run") || !strings.Contains(out, counts) {
+		t.Errorf("dnocem -n: want a dry run line with %q", counts)
 	}
-	if got, _ := readerIds(t, c, "e2e.test"); len(got) != 6 {
-		t.Errorf("after dnocem -n XOVER lists %d articles, want 6", len(got))
+	for _, l := range []string{"would cancel e2e.other:1 " + ids[0] + " (Xref)", "would cancel e2e.third:1 " + ids[0] + " (Xref)",
+		"would cancel e2e.third:2 " + ids[6] + " (Xref)"} {
+		if !strings.Contains(out, l) {
+			t.Errorf("dnocem -n -v does not report %q", l)
+		}
 	}
+	checkGroup(t, c, "e2e.test", inTest, all)
+	checkGroup(t, c, "e2e.other", inOther, all)
+	checkGroup(t, c, "e2e.third", inOther, all)
 
 	out = mustDnocem(t, s, k, notice, "-r", "-v")
-	if !strings.Contains(out, "reader: 4 cancelled, 1 not found, 0 other Message-ID, 0 unverified, 1 groups not here") {
-		t.Errorf("dnocem -r: want 4 cancelled, 1 not found (e in e2e.other), 1 group not here (e2e.nothere)")
+	if !strings.Contains(out, counts) || strings.Contains(out, "dry run") {
+		t.Errorf("dnocem -r: want %q", counts)
 	}
-	got, numbers := readerIds(t, c, "e2e.test")
-	for i, id := range ids {
-		gone := i < 4
-		if hasString(got, id) == gone {
-			t.Errorf("XOVER e2e.test: article %c (%s) listed %v, want %v", 'a'+i, id, !gone, !gone)
-		}
-		if hasString(numbers, fmt.Sprint(i+1)) == gone {
-			t.Errorf("LISTGROUP e2e.test: %d listed %v, want %v", i+1, !gone, !gone)
-		}
-		c.ExpectCmd(211, "GROUP e2e.test")
-		code, line := c.Cmd("ARTICLE %d", i+1)
-		if gone && code != 423 {
-			t.Errorf("ARTICLE %d (hidden): %s, want 423", i+1, line)
-		}
-		if !gone && code != 220 {
-			t.Errorf("ARTICLE %d: %s, want 220", i+1, line)
-		}
-		if code == 220 {
-			c.ReadDotLines()
-		}
-	}
-	if other, _ := readerIds(t, c, "e2e.other"); !hasString(other, ids[0]) {
-		t.Errorf("XOVER e2e.other: %v, want a (%s) still there (the notice named e2e.test only)", other, ids[0])
-	}
+	present := map[string]bool{ids[4]: true, ids[5]: true}
+	checkGroup(t, c, "e2e.test", inTest, present)
+	checkGroup(t, c, "e2e.other", inOther, present)
+	checkGroup(t, c, "e2e.third", inOther, present)
 
 	out = mustDnocem(t, s, k, notice, "-r")
 	if !strings.Contains(out, "reader: 0 cancelled") {
 		t.Errorf("second run: want 0 cancelled")
 	}
+}
+
+// TestDnocemReaderForeignXref: an Xref the reader did not write itself. dreaderd keeps an
+// incoming Xref only as an Xref slave (readerxrefslavehost, dreaderd/feed.c ValidXRef()), and
+// numbers the article by it (AssignArticleNo()). With msgidhash hash, X = "<1510900044@gn>" and
+// Y = "<1510900045@gn>" have one hash (D-210). Y comes first, as e2e.other:1. X comes with
+// "Xref: foreign.example e2e.test:1 e2e.other:1 e2e.third:+1 e2e.absent:7" to e2e.test,
+// e2e.other and e2e.third: it is e2e.test:1; e2e.other:1 holds Y, which dreaderd takes for X
+// (same hash, same number: a duplicate in slave mode), so X is not in e2e.other; dreaderd reads
+// "+1" as 1 (strtoll()), so X is e2e.third:1. A notice for X naming e2e.test:
+//   - e2e.test: X goes (the group named);
+//   - e2e.other: the slot at the Xref number is Y, with X's hash but another Message-ID: not
+//     cancelled; the scan of e2e.other finds no X;
+//   - e2e.third: "+1" is not a number dnocem takes, so the group comes from Newsgroups and is
+//     scanned: X goes;
+//   - e2e.absent, not in the active file, is skipped.
+//
+// dnocem -n reports the same counts and changes nothing.
+func TestDnocemReaderForeignXref(t *testing.T) {
+	k := newNocemKeys(t)
+	x, y := "<1510900044@gn>", "<1510900045@gn>"
+	s, st, c := nocemReaderGroups(t, k, map[string]string{"msgidhash": "hash", "readerxrefslavehost": "foreign.example"},
+		[]string{"e2e.test", "e2e.other", "e2e.third"})
+	feedReader(t, s, st, "e2e.other", withHeader(newArticle(y, "e2e.other", "Y", "body"),
+		"Xref: foreign.example e2e.other:1"))
+	waitCount(t, c, "e2e.other", 1)
+	feedReader(t, s, st, "e2e.test", withHeader(newArticle(x, "e2e.test,e2e.other,e2e.third", "X", "body"),
+		"Xref: foreign.example e2e.test:1 e2e.other:1 e2e.third:+1 e2e.absent:7"))
+	waitCount(t, c, "e2e.test", 1)
+	waitCount(t, c, "e2e.third", 1)
+	notice := nocemArticle(k.clearsign(t, nocemIssuer, nocemText(nocemFields{}, x+" e2e.test")))
+	present := map[string]bool{x: true, y: true}
+	check := func() {
+		checkGroup(t, c, "e2e.test", map[string]int{x: 1}, present)
+		checkGroup(t, c, "e2e.other", map[string]int{y: 1}, present)
+		checkGroup(t, c, "e2e.third", map[string]int{x: 1}, present)
+	}
+	check()
+
+	const counts = "reader: 2 cancelled (1 in the groups named, 0 by Xref number, 1 by scan of other groups), " +
+		"0 not found, 2 other Message-ID, 0 unverified, 0 groups not here, 1 other groups not here"
+	out := mustDnocem(t, s, k, notice, "-r", "-n", "-v")
+	if !strings.Contains(out, "dry run") || !strings.Contains(out, counts) {
+		t.Errorf("dnocem -n: want a dry run line with %q", counts)
+	}
+	check()
+
+	out = mustDnocem(t, s, k, notice, "-r", "-v")
+	if !strings.Contains(out, counts) || strings.Contains(out, "dry run") {
+		t.Errorf("dnocem -r: want %q", counts)
+	}
+	present = map[string]bool{y: true}
+	check()
 }
 
 // TestDnocemReaderRefused: notices that are not acted on leave the article alone, and dnocem
@@ -454,7 +543,7 @@ func TestDnocemReaderHashCollision(t *testing.T) {
 	notice := nocemArticle(k.clearsign(t, nocemIssuer, nocemText(nocemFields{}, first+" e2e.test")))
 
 	out := mustDnocem(t, s, k, notice, "-r", "-v")
-	if !strings.Contains(out, "reader: 0 cancelled, 1 not found, 1 other Message-ID") {
+	if !strings.Contains(out, "reader: 0 cancelled (0 in the groups named, 0 by Xref number, 0 by scan of other groups), 1 not found, 1 other Message-ID") {
 		t.Errorf("want 0 cancelled, 1 other Message-ID")
 	}
 	if got, _ := readerIds(t, c, "e2e.test"); !hasString(got, second) {
@@ -464,7 +553,7 @@ func TestDnocemReaderHashCollision(t *testing.T) {
 	feedReader(t, s, st, "e2e.test", newArticle(first, "e2e.test", "first of the pair", "body"))
 	waitCount(t, c, "e2e.test", 2)
 	out = mustDnocem(t, s, k, notice, "-r", "-v")
-	if !strings.Contains(out, "reader: 1 cancelled, 0 not found, 1 other Message-ID") {
+	if !strings.Contains(out, "reader: 1 cancelled (1 in the groups named, 0 by Xref number, 0 by scan of other groups), 0 not found, 1 other Message-ID") {
 		t.Errorf("want 1 cancelled, 1 other Message-ID")
 	}
 	got, _ := readerIds(t, c, "e2e.test")

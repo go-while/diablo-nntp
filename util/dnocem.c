@@ -10,8 +10,10 @@
  * on the command line, or one notice from standard input, and for each
  * notice it accepts acts on the Message-IDs it lists:
  *
- *	-r	reader: cancel the overview records of each Message-ID in the
- *		groups the notice names (as dreaderd's cancel does).
+ *	-r	reader: cancel the overview records of each Message-ID in
+ *		every group of this reader its article is in (as dreaderd's
+ *		cancel does): it is found in the groups the notice names, and
+ *		its other groups are taken from its Xref: header.
  *	-h	feeder: mark each Message-ID's history entry expired (as
  *		dcancel -h does).
  *	-p	feeder: a Message-ID that is not in the history yet gets an
@@ -39,6 +41,7 @@
 #define NCM_MAXSTATUS	(64 * 1024)		/* gpgv status output	*/
 #define NCM_MAXHASH	8			/* Hash: armor headers	*/
 #define NCM_MAXITER	64			/* over.* iterations tried */
+#define NCM_MAXFOLLOW	256			/* other groups of one article */
 
 #define OMC_MATCH	1
 #define OMC_OTHER	0
@@ -50,6 +53,9 @@ typedef struct NcmId {
     char	**ni_Groups;	/* the groups the notice names for it	*/
     int		ni_NGroups;
     int		ni_MaxGroups;
+    char	**ni_Done;	/* groups where its record was cancelled */
+    int		ni_NDone;
+    int		ni_Chased;	/* its Xref/Newsgroups were followed	*/
 } NcmId;
 
 typedef struct NcmPair {
@@ -82,11 +88,15 @@ typedef struct Notice {
 } Notice;
 
 typedef struct NcmStats {
-    int		rd_Cancelled;	/* overview records cancelled		*/
+    int		rd_Cancelled;	/* overview records cancelled, of which	*/
+    int		rd_Named;	/*  in the groups the notice names,	*/
+    int		rd_ByXref;	/*  in other groups, by the Xref number,	*/
+    int		rd_ByScan;	/*  in other groups, by a scan		*/
     int		rd_NotFound;	/* (id, group) pairs without a record	*/
     int		rd_Collision;	/* hash match, another Message-ID	*/
     int		rd_Unverified;	/* hash match, header not readable	*/
     int		rd_NoGroup;	/* groups not in the reader's active	*/
+    int		rd_OtherNoGroup; /* Xref/Newsgroups groups not there	*/
     int		rd_Errors;
     int		hi_Expired;
     int		hi_Missing;	/* not in the history			*/
@@ -131,10 +141,18 @@ static int UidHasAddress(const char *uid, size_t len, const char *addr);
 static void MergeIds(Notice *n);
 static void FreeNotice(Notice *n);
 static void ReaderActions(Notice *n, NcmStats *st);
-static void ReaderGroup(Notice *n, NcmPair *pairs, int np, NcmStats *st);
+static void ReaderGroup(Notice *n, NcmPair *pairs, int np, int phase,
+			NcmPair **p2, int *np2, NcmStats *st);
+static void FollowOtherGroups(Notice *n, int idx, char *xref, char *ngroups,
+			NcmPair **p2, int *np2, NcmStats *st);
+static int IdDone(const NcmId *id, const char *group);
+static void IdMarkDone(NcmId *id, const char *group);
+static void RunGroups(Notice *n, NcmPair *pairs, int np, int phase,
+			NcmPair **p2, int *np2, NcmStats *st);
 static int OverOpen(NcmOver *ov, const char *group, int iter);
 static void OverClose(NcmOver *ov);
-static int OverMsgIdCheck(NcmOver *ov, artno_t artNo, int seekPos, int bytes, const char *msgid);
+static int OverMsgIdCheck(NcmOver *ov, artno_t artNo, int seekPos, int bytes, const char *msgid,
+			  char **xref, char **ngroups);
 static int HeaderMsgIdIs(const char *map, size_t n, const char *msgid);
 static int CancelSlot(NcmOver *ov, artno_t artNo, hash_t hv);
 static void FeederActions(Notice *n, NcmStats *st);
@@ -166,7 +184,7 @@ Usage(void)
 {
     printf("dnocem [-r] [-h] [-p] [-s] [-n] [-v] [-c nocem.ctl] [-k keyring]\n");
     printf("       [-G gpgv] [-C diablo.config] [-d[n]] [-V] [file ...]\n");
-    printf("\t-r\treader: cancel the overview records in the groups named\n");
+    printf("\t-r\treader: cancel the overview records (in every group of the article)\n");
     printf("\t-h\tfeeder: expire the history entries\n");
     printf("\t-p\tfeeder: add an expired history entry for a Message-ID\n");
     printf("\t\tnot in the history yet, so that it is refused\n");
@@ -1246,6 +1264,9 @@ FreeNotice(Notice *n)
 	for (g = 0; g < n->n_Ids[i].ni_NGroups; ++g)
 	    free(n->n_Ids[i].ni_Groups[g]);
 	free(n->n_Ids[i].ni_Groups);
+	for (g = 0; g < n->n_Ids[i].ni_NDone; ++g)
+	    free(n->n_Ids[i].ni_Done[g]);
+	free(n->n_Ids[i].ni_Done);
 	free(n->n_Ids[i].ni_Id);
     }
     free(n->n_Ids);
@@ -1295,9 +1316,11 @@ ProcessNotice(char *buf, size_t len, const char *source)
 	l += snprintf(line + l, sizeof(line) - l, ", %d invalid groups", n.n_BadGroups);
     if (ReaderOpt && l < sizeof(line))
 	l += snprintf(line + l, sizeof(line) - l,
-	    "; reader: %d cancelled, %d not found, %d other Message-ID, %d unverified, %d groups not here%s",
-	    st.rd_Cancelled, st.rd_NotFound, st.rd_Collision, st.rd_Unverified,
-	    st.rd_NoGroup, st.rd_Errors ? ", errors" : "");
+	    "; reader: %d cancelled (%d in the groups named, %d by Xref number, %d by scan of other groups), "
+	    "%d not found, %d other Message-ID, %d unverified, %d groups not here, %d other groups not here%s",
+	    st.rd_Cancelled, st.rd_Named, st.rd_ByXref, st.rd_ByScan,
+	    st.rd_NotFound, st.rd_Collision, st.rd_Unverified,
+	    st.rd_NoGroup, st.rd_OtherNoGroup, st.rd_Errors ? ", errors" : "");
     if ((HistoryOpt || RefuseOpt) && l < sizeof(line))
 	l += snprintf(line + l, sizeof(line) - l,
 	    "; history: %d expired, %d not in history, %d refused ahead%s",
@@ -1505,17 +1528,31 @@ cmpPair(const void *a, const void *b)
 }
 
 /*
- * ReaderActions() - -r: for each group the notice names, one pass over
- *		     its overview index (ReaderGroup()).
+ * ReaderActions() - -r: hide each Message-ID in every group of this reader
+ *		     its article is in.
+ *
+ *	Phase 1: one pass over the overview index of each group the notice
+ *	names, for all the Message-IDs named for it (ReaderGroup()).  When
+ *	a record is confirmed (its Message-ID: header holds the Message-ID),
+ *	the other groups of the article are taken from that same header
+ *	(FollowOtherGroups()): each group:number of its Xref: is checked at
+ *	that number and cancelled there if it is the article; a group whose
+ *	slot is not the article, and a group of its Newsgroups: that the
+ *	Xref does not list (all of them without an Xref), go to phase 2.
+ *	Phase 2: one pass over the index of each such group, for all the
+ *	Message-IDs queued for it.  Groups are not followed further in
+ *	phase 2.  A group where a Message-ID was cancelled is not looked at
+ *	again for it.
  */
 static void
 ReaderActions(Notice *n, NcmStats *st)
 {
     NcmPair *pairs = NULL;
+    NcmPair *p2 = NULL;
     int np = 0;
+    int np2 = 0;
     int i;
     int g;
-    int o;
 
     if (KDBActive == NULL &&
 	(KDBActive = KPDBOpen(PatDbExpand(ReaderDActivePat), O_RDWR)) == NULL) {
@@ -1535,10 +1572,27 @@ ReaderActions(Notice *n, NcmStats *st)
 	    ++np;
 	}
     }
-    if (np == 0) {
-	free(pairs);
+    RunGroups(n, pairs, np, 1, &p2, &np2, st);
+    RunGroups(n, p2, np2, 2, NULL, NULL, st);
+    for (i = 0; i < np2; ++i)
+	free((char *)p2[i].np_Group);
+    free(p2);
+    free(pairs);
+}
+
+/*
+ * RunGroups() - sort the (group, Message-ID) pairs by group, drop the
+ *		 doubles, and run ReaderGroup() once per group.
+ */
+static void
+RunGroups(Notice *n, NcmPair *pairs, int np, int phase, NcmPair **p2, int *np2, NcmStats *st)
+{
+    int i;
+    int g;
+    int o;
+
+    if (np == 0)
 	return;
-    }
     qsort(pairs, np, sizeof(NcmPair), cmpPair);
     /* a group named twice for a Message-ID counts once */
     for (i = 1, o = 0; i < np; ++i) {
@@ -1551,9 +1605,206 @@ ReaderActions(Notice *n, NcmStats *st)
     for (i = 0; i < np; i = g) {
 	for (g = i + 1; g < np && strcmp(pairs[g].np_Group, pairs[i].np_Group) == 0; ++g)
 	    ;
-	ReaderGroup(n, pairs + i, g - i, st);
+	ReaderGroup(n, pairs + i, g - i, phase, p2, np2, st);
     }
-    free(pairs);
+}
+
+static int
+IdDone(const NcmId *id, const char *group)
+{
+    int i;
+
+    for (i = 0; i < id->ni_NDone; ++i) {
+	if (strcmp(id->ni_Done[i], group) == 0)
+	    return(1);
+    }
+    return(0);
+}
+
+static void
+IdMarkDone(NcmId *id, const char *group)
+{
+    if (IdDone(id, group))
+	return;
+    id->ni_Done = xrealloc(id->ni_Done, (id->ni_NDone + 1) * sizeof(char *));
+    id->ni_Done[id->ni_NDone++] = xstrdup(group);
+}
+
+/* queue (group, idx) for phase 2 */
+static void
+queuePhase2(NcmPair **p2, int *np2, const char *group, int idx)
+{
+    if (*np2 % 64 == 0)
+	*p2 = xrealloc(*p2, (*np2 + 64) * sizeof(NcmPair));
+    (*p2)[*np2].np_Group = xstrdup(group);
+    (*p2)[*np2].np_Idx = idx;
+    (*p2)[*np2].np_Found = 0;
+    ++*np2;
+}
+
+/* a group name from an article's header: ValidGroupName(), shorter than MAXGNAME */
+static int
+headerGroup(const char *p, size_t len, char *g, size_t gsize)
+{
+    if (len == 0 || len >= gsize || len >= MAXGNAME)
+	return(0);
+    memcpy(g, p, len);
+    g[len] = 0;
+    return(ValidGroupName(g) == 0);
+}
+
+/*
+ * FollowOtherGroups() - the groups of a confirmed article besides the one
+ *			 it was found in, from its stored header.
+ *
+ *	xref is the value of its last Xref: header (NULL if none): the first
+ *	word is the server name (taken as a group:number word if it has a
+ *	':', as dreaderd writes "Xref:  group:number" with an empty xref
+ *	host), then group:number words, separated by any white space (RFC
+ *	5536 3.2.14).  A group not yet done for the
+ *	Message-ID, and in the active file, is checked at that number: the
+ *	slot must hold that article number (OA_ARTNOEQ), the Message-ID's
+ *	hash, and a header with the Message-ID (OverMsgIdCheck()); then it
+ *	is cancelled there.  Otherwise (an Xref written by another server,
+ *	whose numbers are not ours) the group goes to phase 2.  ngroups is
+ *	the value of its last Newsgroups: header: a group of it that the
+ *	Xref does not list goes to phase 2.  The names and numbers come from
+ *	the article: a name must pass ValidGroupName(), a number must be a
+ *	whole decimal number from 1 that strtoll() takes without ERANGE, and
+ *	at most NCM_MAXFOLLOW groups are taken from each of the two headers.
+ *	A slot whose header cannot be read is left alone (a scan would meet
+ *	the same record).
+ */
+static void
+FollowOtherGroups(Notice *n, int idx, char *xref, char *ngroups, NcmPair **p2, int *np2, NcmStats *st)
+{
+    NcmId *id = &n->n_Ids[idx];
+    char **seen = NULL;		/* the groups of the Xref */
+    int nseen = 0;
+    int followed;
+    char *p;
+    int first = 1;
+    int i;
+
+    for (p = xref; p != NULL && *p; ) {
+	char g[MAXGNAME];
+	char *w;
+	char *colon;
+	char *end;
+	size_t wl;
+	artno_t num;
+	const char *rec;
+	int recLen;
+	int iter;
+	NcmOver ov;
+	int r;
+
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+	    ++p;
+	if (*p == 0)
+	    break;
+	for (w = p; *p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n'; ++p)
+	    ;
+	wl = p - w;
+	if (first) {
+	    first = 0;
+	    if (memchr(w, ':', wl) == NULL)
+		continue;	/* the server name (an empty one is left out) */
+	}
+	if ((colon = memchr(w, ':', wl)) == NULL ||
+	    !headerGroup(w, colon - w, g, sizeof(g)))
+	    continue;
+	if (colon + 1 == w + wl || !isdigit((unsigned char)colon[1]))
+	    continue;
+	errno = 0;
+	num = strtoll(colon + 1, &end, 10);
+	if (errno == ERANGE || end != w + wl || num < 1)
+	    continue;
+	for (i = 0; i < nseen; ++i) {
+	    if (strcmp(seen[i], g) == 0)
+		break;
+	}
+	if (i < nseen)
+	    continue;		/* the first word of a group counts */
+	if (nseen >= NCM_MAXFOLLOW)
+	    break;
+	seen = xrealloc(seen, (nseen + 1) * sizeof(char *));
+	seen[nseen++] = xstrdup(g);
+	if (IdDone(id, g))
+	    continue;
+	if ((rec = KPDBReadRecord(KDBActive, g, KP_LOCK_RO, &recLen)) == NULL) {
+	    ++st->rd_OtherNoGroup;
+	    if (VerboseOpt)
+		printf("Xref group %s of %s is not in the active file\n", g, id->ni_Id);
+	    continue;
+	}
+	iter = strtol(KPDBGetField(rec, recLen, "ITER", NULL, "0"), NULL, 10);
+	KPDBUnlock(KDBActive, rec);
+	if ((r = OverOpen(&ov, seen[nseen - 1], iter)) <= 0) {
+	    if (r < 0) {
+		++st->rd_Errors;
+		ExitCode = 1;
+	    }
+	    continue;		/* no index: no article there */
+	}
+	{
+	    const OverArt *oa = (const OverArt *)(ov.ov_Map + ov.ov_HeadSize +
+		((num & 0x7FFFFFFFFFFFFFFFLL) % ov.ov_MaxArts) * sizeof(OverArt));
+	    OverArt copy = *oa;
+	    int c = OMC_OTHER;
+
+	    if (OA_ARTNOEQ(num, copy.oa_ArtNo) &&
+		copy.oa_MsgHash.h1 == id->ni_Hv.h1 && copy.oa_MsgHash.h2 == id->ni_Hv.h2) {
+		c = OverMsgIdCheck(&ov, num, copy.oa_SeekPos, copy.oa_Bytes, id->ni_Id, NULL, NULL);
+		if (c == OMC_OTHER)
+		    ++st->rd_Collision;
+		else if (c == OMC_UNKNOWN)
+		    ++st->rd_Unverified;
+	    }
+	    if (c == OMC_MATCH && (DryRun || CancelSlot(&ov, num, id->ni_Hv))) {
+		++st->rd_Cancelled;
+		++st->rd_ByXref;
+		IdMarkDone(id, g);
+		if (VerboseOpt)
+		    printf("%s %s:%lld %s (Xref)\n", DryRun ? "would cancel" : "cancelled",
+			g, (long long)num, id->ni_Id);
+	    } else if (c != OMC_UNKNOWN) {
+		if (VerboseOpt)
+		    printf("%s:%lld of the Xref of %s is not that article: %s goes to a scan\n",
+			g, (long long)num, id->ni_Id, g);
+		queuePhase2(p2, np2, g, idx);
+	    }
+	}
+	OverClose(&ov);
+    }
+
+    followed = 0;
+    for (p = ngroups; p != NULL && *p && followed < NCM_MAXFOLLOW; ) {
+	char g[MAXGNAME];
+	char *w;
+
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')
+	    ++p;
+	if (*p == 0)
+	    break;
+	for (w = p; *p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != ','; ++p)
+	    ;
+	if (!headerGroup(w, p - w, g, sizeof(g)) || IdDone(id, g))
+	    continue;
+	for (i = 0; i < nseen; ++i) {
+	    if (strcmp(seen[i], g) == 0)
+		break;
+	}
+	if (i < nseen)
+	    continue;		/* done by its Xref number above */
+	++followed;
+	if (VerboseOpt)
+	    printf("Newsgroups group %s of %s goes to a scan\n", g, id->ni_Id);
+	queuePhase2(p2, np2, g, idx);
+    }
+    for (i = 0; i < nseen; ++i)
+	free(seen[i]);
+    free(seen);
 }
 
 /*
@@ -1570,10 +1821,11 @@ ReaderActions(Notice *n, NcmStats *st)
  *	(OverMsgIdCheck()): one with another Message-ID (a hash collision)
  *	or whose header cannot be read is left alone.  The cancel is
  *	CancelOverArt()'s: oa_ArtNo -1 written under the index lock
- *	(CancelSlot()).
+ *	(CancelSlot()).  In phase 1 the first confirmed record of a
+ *	Message-ID leads to its other groups (FollowOtherGroups()).
  */
 static void
-ReaderGroup(Notice *n, NcmPair *pairs, int np, NcmStats *st)
+ReaderGroup(Notice *n, NcmPair *pairs, int np, int phase, NcmPair **p2, int *np2, NcmStats *st)
 {
     const char *group = pairs[0].np_Group;
     const char *rec;
@@ -1587,9 +1839,22 @@ ReaderGroup(Notice *n, NcmPair *pairs, int np, NcmStats *st)
     int *next;
     int i;
     int r;
+    int left = 0;
 
+    /* done already (by an Xref number): not looked for again */
+    for (i = 0; i < np; ++i) {
+	if (IdDone(&n->n_Ids[pairs[i].np_Idx], group))
+	    pairs[i].np_Found = 1;
+	else
+	    ++left;
+    }
+    if (left == 0)
+	return;
     if ((rec = KPDBReadRecord(KDBActive, group, KP_LOCK_RO, &recLen)) == NULL) {
-	++st->rd_NoGroup;
+	if (phase == 1)
+	    ++st->rd_NoGroup;
+	else
+	    ++st->rd_OtherNoGroup;
 	if (VerboseOpt)
 	    printf("group %s is not in the active file\n", group);
 	return;
@@ -1601,12 +1866,14 @@ ReaderGroup(Notice *n, NcmPair *pairs, int np, NcmStats *st)
 	    ++st->rd_Errors;
 	    ExitCode = 1;
 	}
-	st->rd_NotFound += np;
+	if (phase == 1)
+	    st->rd_NotFound += left;
 	return;
     }
     if ((rec = KPDBReadRecord(KDBActive, group, KP_LOCK_RO, &recLen)) == NULL) {
 	OverClose(&ov);
-	st->rd_NotFound += np;
+	if (phase == 1)
+	    st->rd_NotFound += left;
 	return;
     }
     artBeg = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "-1"), NULL, 10);
@@ -1629,6 +1896,9 @@ ReaderGroup(Notice *n, NcmPair *pairs, int np, NcmStats *st)
 	hash_t hv = n->n_Ids[pairs[i].np_Idx].ni_Hv;
 	int b = (int)(((uint32)hv.h1 ^ (uint32)hv.h2) & (uint32)(hsize - 1));
 
+	next[i] = -1;
+	if (pairs[i].np_Found)
+	    continue;
 	next[i] = head[b];
 	head[b] = i;
     }
@@ -1646,11 +1916,16 @@ ReaderGroup(Notice *n, NcmPair *pairs, int np, NcmStats *st)
 	    (uint32)(hsize - 1));
 	for (i = head[b]; i >= 0; i = next[i]) {
 	    NcmId *id = &n->n_Ids[pairs[i].np_Idx];
+	    char *xref = NULL;
+	    char *ngroups = NULL;
+	    int follow;
 	    int c;
 
 	    if (id->ni_Hv.h1 != copy.oa_MsgHash.h1 || id->ni_Hv.h2 != copy.oa_MsgHash.h2)
 		continue;
-	    c = OverMsgIdCheck(&ov, artEnd, copy.oa_SeekPos, copy.oa_Bytes, id->ni_Id);
+	    follow = (phase == 1 && !id->ni_Chased);
+	    c = OverMsgIdCheck(&ov, artEnd, copy.oa_SeekPos, copy.oa_Bytes, id->ni_Id,
+		follow ? &xref : NULL, follow ? &ngroups : NULL);
 	    if (c == OMC_OTHER) {
 		++st->rd_Collision;
 		if (VerboseOpt)
@@ -1665,22 +1940,31 @@ ReaderGroup(Notice *n, NcmPair *pairs, int np, NcmStats *st)
 			group, (long long)artEnd, id->ni_Id);
 		continue;
 	    }
-	    if (DryRun) {
+	    if (DryRun || CancelSlot(&ov, artEnd, id->ni_Hv)) {
 		pairs[i].np_Found = 1;
 		++st->rd_Cancelled;
+		if (phase == 1)
+		    ++st->rd_Named;
+		else
+		    ++st->rd_ByScan;
+		IdMarkDone(id, group);
 		if (VerboseOpt)
-		    printf("would cancel %s:%lld %s\n", group, (long long)artEnd, id->ni_Id);
-	    } else if (CancelSlot(&ov, artEnd, id->ni_Hv)) {
-		pairs[i].np_Found = 1;
-		++st->rd_Cancelled;
-		if (VerboseOpt)
-		    printf("cancelled %s:%lld %s\n", group, (long long)artEnd, id->ni_Id);
+		    printf("%s %s:%lld %s%s\n", DryRun ? "would cancel" : "cancelled",
+			group, (long long)artEnd, id->ni_Id, phase == 2 ? " (scan)" : "");
+		if (follow) {
+		    id->ni_Chased = 1;
+		    FollowOtherGroups(n, pairs[i].np_Idx, xref, ngroups, p2, np2, st);
+		}
 	    }
+	    free(xref);
+	    free(ngroups);
 	}
     }
-    for (i = 0; i < np; ++i) {
-	if (!pairs[i].np_Found)
-	    ++st->rd_NotFound;
+    if (phase == 1) {
+	for (i = 0; i < np; ++i) {
+	    if (!pairs[i].np_Found)
+		++st->rd_NotFound;
+	}
     }
     free(head);
     free(next);
@@ -1852,6 +2136,32 @@ overDataRead(NcmOver *ov, char *buf, size_t len, off_t off)
     return(0);
 }
 
+/* the value of the header field at off (name nameLen bytes long), malloc'd */
+static char *
+fieldValue(const char *data, size_t bytes, long off, size_t nameLen)
+{
+    size_t s = (size_t)off + nameLen;
+    size_t e = s;
+    char *r;
+
+    if (off < 0)
+	return(NULL);
+    /* the line and the folded lines after it, up to the blank line */
+    for (;;) {
+	while (e < bytes && data[e] != '\n')
+	    ++e;
+	if (e + 1 < bytes && (data[e + 1] == ' ' || data[e + 1] == '\t')) {
+	    ++e;
+	    continue;
+	}
+	break;
+    }
+    r = xrealloc(NULL, e - s + 1);
+    memcpy(r, data + s, e - s);
+    r[e - s] = 0;
+    return(r);
+}
+
 /*
  * OverMsgIdCheck() - is the article artNo (its record's seekPos and bytes)
  *		      the article msgid?  As OverMsgIdCheck() and
@@ -1862,10 +2172,14 @@ overDataRead(NcmOver *ov, char *buf, size_t len, off_t off)
  *		      index hash is made from) is compared byte for byte.
  *		      OMC_MATCH, OMC_OTHER, or OMC_UNKNOWN when there is no
  *		      header (seekPos -1: readerxover trackonly) or it cannot
- *		      be read.
+ *		      be read.  For a match, if xref and ngroups are not
+ *		      NULL, they get a copy (malloc) of the value of the
+ *		      last Xref: and Newsgroups: header (with its folded
+ *		      lines), or NULL when there is none.
  */
 static int
-OverMsgIdCheck(NcmOver *ov, artno_t artNo, int seekPos, int bytes, const char *msgid)
+OverMsgIdCheck(NcmOver *ov, artno_t artNo, int seekPos, int bytes, const char *msgid,
+	       char **xref, char **ngroups)
 {
     static char *hbuf = NULL;
     static size_t hcap = 0;
@@ -1876,7 +2190,13 @@ OverMsgIdCheck(NcmOver *ov, artno_t artNo, int seekPos, int bytes, const char *m
     size_t off2;
     size_t nl;
     long last = -1;
+    long lastX = -1;
+    long lastN = -1;
 
+    if (xref != NULL)
+	*xref = NULL;
+    if (ngroups != NULL)
+	*ngroups = NULL;
     if (seekPos < 0 || bytes <= 0 || bytes > OVER_HMAPSIZE / 2)
 	return(OMC_UNKNOWN);
     if (ov->ov_DOpen == 0 || ov->ov_DBase != base) {
@@ -1925,9 +2245,18 @@ OverMsgIdCheck(NcmOver *ov, artno_t artNo, int seekPos, int bytes, const char *m
 	    break;
 	if (nl - off2 >= 11 && strncasecmp(data + off2, "Message-ID:", 11) == 0)
 	    last = (long)off2;
+	else if (nl - off2 >= 5 && strncasecmp(data + off2, "Xref:", 5) == 0)
+	    lastX = (long)off2;
+	else if (nl - off2 >= 11 && strncasecmp(data + off2, "Newsgroups:", 11) == 0)
+	    lastN = (long)off2;
     }
-    if (last >= 0 && HeaderMsgIdIs(data + last, (size_t)bytes - last, msgid))
+    if (last >= 0 && HeaderMsgIdIs(data + last, (size_t)bytes - last, msgid)) {
+	if (xref != NULL)
+	    *xref = fieldValue(data, (size_t)bytes, lastX, 5);
+	if (ngroups != NULL)
+	    *ngroups = fieldValue(data, (size_t)bytes, lastN, 11);
 	return(OMC_MATCH);
+    }
     return(OMC_OTHER);
 }
 
