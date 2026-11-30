@@ -450,3 +450,52 @@ func TestDoverctlCleanOverFileLocked(t *testing.T) {
 		}
 	})
 }
+
+// TestDoverctlCleanOverFileSymlink (D-310, review of #536): in the trees where the scan follows
+// symlinks (a top-level directory whose name starts with two alphanumerics, D-326), the over
+// file name of a live group may be a link to an over file; open() follows it, so the fd is the
+// target. The identity check after the lock compared fstat() of the fd with lstat() of the
+// path, which never match for a link, so clean kept such a file on every run.
+//
+// Input: readergrouphash hierarchy-full, hierarchy or crc; the over file name of e2e.test (range
+// 1..300, from `dgrpctl listgrouphashfile`) a symlink to an over file outside the group home
+// whose header names e2e.other (idle: nobody has it open); no dreaderd; `doverctl -v -n clean`,
+// then `doverctl -v clean`. Expected, as on main 40d63ede: both report `group e2e.test, file
+// "<path>" bad file header - removing` and nothing kept; -n leaves the link, the run removes
+// it (the link, not the target); the target is unchanged; exit 0. **Fails** on 52abc5ca: `bad
+// file header, replaced meanwhile - kept` and the link is still there after the run.
+func TestDoverctlCleanOverFileSymlink(t *testing.T) {
+	for _, layout := range []string{"hierarchy-full", "hierarchy", "crc"} {
+		t.Run(layout, func(t *testing.T) {
+			s, home := overSite(t, map[string]string{"readergrouphash": layout})
+			rel := cleanDirsOver(t, s, "e2e.test")
+			link := filepath.Join(home, rel)
+			if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			target := []hierFile{{filepath.Join(t.TempDir(), "over"),
+				append(overHead("e2e.other"), make([]byte, 32*10)...)}}
+			hierWrite(t, target)
+			if err := os.Symlink(target[0].path, link); err != nil {
+				t.Fatal(err)
+			}
+			removing := rel + `" bad file header - removing`
+			for _, args := range [][]string{{"-v", "-n", "clean"}, {"-v", "clean"}} {
+				cmd := strings.Join(args, " ")
+				out, err := s.TryRun("doverctl", args...)
+				if err != nil {
+					t.Errorf("doverctl %s: %v", cmd, err)
+				}
+				if !strings.Contains(out, `group e2e.test, file "`) || !strings.Contains(out, removing) ||
+					strings.Contains(out, "kept") {
+					t.Errorf("doverctl %s: the link with a bad header is not reported as removed:\n%s", cmd, out)
+				}
+				_, err = os.Lstat(link)
+				if gone, want := err != nil, args[1] != "-n"; gone != want {
+					t.Errorf("doverctl %s: link %s gone: %v, want %v", cmd, rel, gone, want)
+				}
+				hierCheckKept(t, home, target)
+			}
+		})
+	}
+}

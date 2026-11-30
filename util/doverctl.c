@@ -1544,7 +1544,12 @@ OverHeadBad(int fd, const Group *group, OverHead *oh)
  * just before waits in its hflock(4, XLOCK_SH), then finds st_nlink 0 and
  * creates the file again (OpenOverInfo() "again").  Gives 0, why set, when
  * another process holds the lock ("in use"), the lock fails otherwise
- * (kept on the safe side) or the path names another file now.
+ * (kept on the safe side) or the path names another file now.  The path is
+ * compared by stat(), as open() follows a symlink: in the trees where the
+ * scan follows links (OldDirName()) the name may be a link to an over file,
+ * fd is then its target, and a stable link is removed as on main (remove()
+ * unlinks the link, never the target).  A link swapped after the open()
+ * resolves to another file and is kept.
  */
 static int
 OverFileFree(int fd, const char *path, char *why, size_t size)
@@ -1559,7 +1564,7 @@ OverFileFree(int fd, const char *path, char *why, size_t size)
 	    snprintf(why, size, "lock failed (%s)", strerror(errno));
 	return(0);
     }
-    if (fstat(fd, &st) != 0 || lstat(path, &pst) != 0 || st.st_nlink == 0 ||
+    if (fstat(fd, &st) != 0 || stat(path, &pst) != 0 || st.st_nlink == 0 ||
 	st.st_dev != pst.st_dev || st.st_ino != pst.st_ino) {
 	hflock(fd, 4, XLOCK_UN);
 	snprintf(why, size, "replaced meanwhile");
