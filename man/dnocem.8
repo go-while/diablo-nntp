@@ -278,8 +278,9 @@ the lock again when a notice is waiting.  The daemons rename a notice
 into the queue before they start dnocem, so a notice queued while a run
 held the lock is seen by that look after the unlock.  Each run is logged
 ("run started", "run done" with the number of notices handled and left).
-Names starting with a dot are not notices; a temporary file left more
-than an hour is removed.
+Names starting with a dot are not notices; a temporary file
+.RB ( .tmp. *,
+a regular file, not a symbolic link) left more than an hour is removed.
 .SH "NOCEM.CTL"
 One line per issuer,
 .IR issuer : type [, type ...],
