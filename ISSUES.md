@@ -2140,7 +2140,26 @@ articles from the readers' overview, HEAD, BODY and ARTICLE, or stop the feeder 
 them, or cancel them), whom to trust (the issuers' PGP keys, checked with the existing
 `pgpverify`), where the notices come from (a newsgroup the reader or feeder already gets, or a
 feed of its own), and how to give a notice time to arrive before the spam is delivered (a delayed
-feed). Status: open, not started. Requested by the maintainer on 2026-10-28.
+feed). Requested by the maintainer on 2026-10-28.
+
+**Design (maintainer, 2026-11-30).** A new tool, `dnocem`, modelled on INN's `perl-nocem`:
+- **Trust:** INN's format, so INN's files can be copied: `nocem.ctl` (`issuer:type[,type...]`)
+  and a gpgv keyring `ncmring.gpg`. The signature of the clear-signed notice body is checked with
+  gpgv (`GOODSIG` and the issuer); the existing `pgpverify` only checks `X-PGP-Sig` headers.
+  Only `Version: 0.9x` and `Action: hide` are acted on, as in INN; a notice with a `References:`
+  header, without the `@@` Subject tag or without a needed pseudo header is ignored.
+- **Actions** for each listed Message-ID: hide it on the reader (cancel its overview records in
+  the groups the notice names, one pass per group, with the Message-ID header check that
+  dreaderd's cancel does, so a hash collision cancels nothing); expire it on the feeder (the
+  history entry, as `dcancel -h`: the spool server no longer serves it and it is not taken
+  again); and refuse it before it arrives (an ID not in the history yet gets an expired entry, as
+  INN does). Removing it from the spool (`dcancel -s`) is an option for the admin, off by default.
+- **When:** not from cron. The daemon that receives a notice starts `dnocem` at once, without
+  waiting for it, so the incoming feed is never held up by the scans: diablo on a feeder,
+  dreaderd on a reader.
+- **Plan:** part 1, `dnocem` itself (notices from files or standard input; usable by hand), with
+  its man page, `samples/nocem.ctl` and e2e tests with a test key made in the test. Part 2, the
+  triggers in diablo and dreaderd. Status: in progress (part 1, branch `f04-nocem`).
 
 ### F-05 Init scripts and adm script replacements
 The xs4all-diablo-patches collection has init scripts and replacements for the adm scripts.
