@@ -239,10 +239,13 @@ LoadDiabloConfig(int ac, char **av)
 	/* the file read, for the programs started with it (dnocem -C) */
 	char cwd[PATH_MAX];
 	char *abs = NULL;
+	size_t absLen;
 
-	if (configPath[0] != '/' && getcwd(cwd, sizeof(cwd)) != NULL &&
-	    (abs = malloc(strlen(cwd) + strlen(configPath) + 2)) != NULL)
-	    sprintf(abs, "%s/%s", cwd, configPath);
+	if (configPath[0] != '/' && getcwd(cwd, sizeof(cwd)) != NULL) {
+	    absLen = strlen(cwd) + strlen(configPath) + 2;
+	    if ((abs = malloc(absLen)) != NULL)
+		snprintf(abs, absLen, "%s/%s", cwd, configPath);
+	}
 	free((char *)DiabloConfigFile);
 	DiabloConfigFile = abs ? abs : strdup(configPath);
     }

@@ -733,3 +733,43 @@ func TestDnocemMaxArt(t *testing.T) {
 		t.Errorf("XOVER e2e.test: %v, want %s only", got, big)
 	}
 }
+
+// TestDnocemQueueTmpCleanup: a dnocem -Q run removes a temporary file (.tmp.*) a writer left more
+// than an hour ago, keeps a fresh one, and does not follow or remove a symbolic link named
+// .tmp.* (nor its old target outside the queue).
+func TestDnocemQueueTmpCleanup(t *testing.T) {
+	k := newNocemKeys(t)
+	s := NewReaderSite(t, ReaderOptions{SpoolAddr: "127.0.0.1:1", NoStart: true})
+	k.install(t, s, nocemCtl)
+	dir := filepath.Join(s.Dir, "nocem", "reader")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	target := filepath.Join(s.Dir, "outside")
+	for _, f := range []string{filepath.Join(dir, ".tmp.old"), filepath.Join(dir, ".tmp.new"), target} {
+		if err := os.WriteFile(f, []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(target, filepath.Join(dir, ".tmp.link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{filepath.Join(dir, ".tmp.old"), target} {
+		if err := os.Chtimes(f, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := s.TryRun("dnocem", "-G", k.gpgv, "-Q", dir, "-r"); err != nil {
+		t.Fatalf("dnocem -Q: %v\n%s", err, out)
+	}
+	for name, want := range map[string]bool{".tmp.old": false, ".tmp.new": true, ".tmp.link": true} {
+		_, err := os.Lstat(filepath.Join(dir, name))
+		if (err == nil) != want {
+			t.Errorf("%s there: %v, want %v", name, err == nil, want)
+		}
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Errorf("the link's target was removed: %v", err)
+	}
+}

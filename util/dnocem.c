@@ -2459,7 +2459,8 @@ inList(char **list, int n, const char *name)
 /*
  * queueNames() - the queued notices in dir (names not starting with '.'),
  * in name order (the time they were queued), less those in skip; a
- * temporary file a writer left more than an hour ago is removed.
+ * temporary file (a regular file .tmp.*) a writer left more than an hour
+ * ago is removed.
  */
 static char **
 queueNames(const char *dir, char **skip, int nskip, int *pn)
@@ -2477,12 +2478,15 @@ queueNames(const char *dir, char **skip, int nskip, int *pn)
     }
     while ((de = readdir(d)) != NULL) {
 	if (strncmp(de->d_name, ".tmp.", 5) == 0) {
-	    char path[PATH_MAX];
 	    struct stat st;
 
-	    if (snprintf(path, sizeof(path), "%s/%s", dir, de->d_name) < (int)sizeof(path) &&
-		stat(path, &st) == 0 && st.st_mtime < now - 3600)
-		unlink(path);
+	    /*
+	     * Relative to the open directory, not followed if a link: only
+	     * a regular file of its own is removed.
+	     */
+	    if (fstatat(dirfd(d), de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+		S_ISREG(st.st_mode) && st.st_mtime < now - 3600)
+		unlinkat(dirfd(d), de->d_name, 0);
 	    continue;
 	}
 	if (de->d_name[0] == '.' || inList(skip, nskip, de->d_name))
