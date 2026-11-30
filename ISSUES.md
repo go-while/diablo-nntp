@@ -2165,7 +2165,7 @@ feed). Requested by the maintainer on 2026-10-28.
   dreaderd on a reader.
 - **Plan:** part 1, `dnocem` itself (notices from files or standard input; usable by hand), with
   its man page, `samples/nocem.ctl` and e2e tests with a test key made in the test. Part 2, the
-  triggers in diablo and dreaderd. Status: part 1 done (branch `f04-nocem`), part 2 in progress.
+  triggers in diablo and dreaderd. Status: done on branch `f04-nocem` (parts 1 and 2), not merged.
 - **Part 2 (maintainer, 2026-11-30):** the triggers are off unless an explicit diablo.config option
   turns them on (one for diablo, one for dreaderd). They look only at articles posted to groups
   matching a wildmat option, default `news.lists.filters,alt.nocem.misc` (Gnus's default; a crosspost
