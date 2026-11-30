@@ -32,8 +32,9 @@ cleans up the directory structure by removing empty directories and
 invalid or old files that are not used by the current overview hash
 method. This option can be used at any time.
 An over file with a bad header that another process has open (dreaderd
-creating it) is left alone; a signal while the active file is read ends
-doverctl with status 1 before any file is removed.
+creating it) is left alone.
+A signal while the active file is being read stops doverctl with status 1
+before it removes any further files.
 .PP
 .B convert
 srchash dsthash
