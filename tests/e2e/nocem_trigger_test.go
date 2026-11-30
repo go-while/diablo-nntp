@@ -201,16 +201,31 @@ func nocemNotCandidates(t *testing.T, k *nocemKeys, id string) [][]string {
 
 // TestNocemTriggerFeederNotQueued: with feedernocem off a notice is not queued (no queue
 // directory is made); with it on, articles that are no notices (nocemNotCandidates) are not
-// either, and their article stays.
+// either, and their article stays. A notice larger than feedermaxartsize (4096) is refused by
+// diablo itself (not 235), so it is not queued either.
 func TestNocemTriggerFeederNotQueued(t *testing.T) {
 	nocemDefaultGpgv(t)
 	k := newNocemKeys(t)
-	for _, on := range []string{"off", "on"} {
+	for _, on := range []string{"off", "on", "maxartsize"} {
 		t.Run("feedernocem "+on, func(t *testing.T) {
-			s := nocemFeeder(t, k, map[string]string{"feedernocem": on})
+			conf := map[string]string{"feedernocem": on}
+			if on == "maxartsize" {
+				conf = map[string]string{"feedernocem": "on", "feedermaxartsize": "4096"}
+			}
+			s := nocemFeeder(t, k, conf)
 			ids := s.Inject(t, "e2e.test", 1)
 			var arts [][]string
-			if on == "off" {
+			if on == "maxartsize" {
+				l, id := noticeLines(nocemArticle(k.clearsign(t, nocemIssuer,
+					nocemText(nocemFields{}, append(nocemPadding(), ids[0]+" e2e.test")...))))
+				p := s.Peer(t)
+				p.ExpectCmd(335, "IHAVE %s", id)
+				p.MustSend(client.Stuff(l))
+				if code, line, err := p.ReadStatus(); err != nil || code == 235 {
+					t.Errorf("IHAVE of a notice over feedermaxartsize: %d %s (%v), want a refusal", code, line, err)
+				}
+				p.ExpectCmd(205, "QUIT")
+			} else if on == "off" {
 				l, _ := noticeLines(nocemArticle(k.clearsign(t, nocemIssuer, nocemText(nocemFields{}, ids[0]+" e2e.test"))))
 				arts = [][]string{l}
 			} else {
@@ -339,5 +354,59 @@ func TestNocemTriggerReader(t *testing.T) {
 				t.Errorf("%s was hidden", id)
 			}
 		})
+	}
+}
+
+// nocemPadding is 100 comment lines for the NCM body (about 7 KB), to make a notice larger
+// than a small feedermaxartsize.
+func nocemPadding() []string {
+	var l []string
+	for i := 0; i < 100; i++ {
+		l = append(l, fmt.Sprintf("# padding line %03d to make this notice larger than the limit", i))
+	}
+	return l
+}
+
+// TestNocemTriggerReaderMaxArt: the largest notice queued is feedermaxartsize (4096 here). A
+// notice above it is still taken by dreaderd's feed (235), but its copy is dropped (no queued
+// file, dnocem does not run) and that is logged with the limit; a notice below it is acted on.
+func TestNocemTriggerReaderMaxArt(t *testing.T) {
+	nocemDefaultGpgv(t)
+	k := newNocemKeys(t)
+	st, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{Spool: spool,
+		Config: map[string]string{"readernocem": "on", "feedermaxartsize": "4096"}})
+	if err := os.Symlink(s.Bin, filepath.Join(s.Dir, "dbin")); err != nil {
+		t.Fatal(err)
+	}
+	k.install(t, s, nocemCtl)
+	big, small := msgID(t), msgID(t)
+	feedReader(t, s, st, "e2e.test", newArticle(big, "e2e.test", "spam 1", "body"),
+		newArticle(small, "e2e.test", "spam 2", "body"))
+	c := s.Reader(t)
+	defer c.Cmd("QUIT")
+	waitCount(t, c, "e2e.test", 2)
+
+	l, _ := noticeLines(nocemArticle(k.clearsign(t, nocemIssuer,
+		nocemText(nocemFields{id: "big"}, append(nocemPadding(), big+" e2e.test")...))))
+	feedReader(t, s, st, "news.lists.filters", l) // 235: the feed takes it
+	if names, _ := queueFiles(t, s, "reader"); len(names) > 0 {
+		t.Errorf("queued: %v", names)
+	}
+	if g := generalLog(s); !strings.Contains(g, "notice dropped: more than 4096 bytes (feedermaxartsize)") {
+		t.Errorf("no log line for the dropped notice")
+	}
+	if strings.Contains(generalLog(s), "run started") {
+		t.Errorf("dnocem ran")
+	}
+
+	l, _ = noticeLines(nocemArticle(k.clearsign(t, nocemIssuer, nocemText(nocemFields{id: "small"}, small+" e2e.test"))))
+	feedReader(t, s, st, "news.lists.filters", l)
+	testkit.WaitFor(t, testkit.Deadline(), "the small notice acted on", func() bool {
+		got, _ := readerIds(t, c, "e2e.test")
+		return !hasString(got, small)
+	})
+	if got, _ := readerIds(t, c, "e2e.test"); !hasString(got, big) {
+		t.Errorf("%s (listed by the dropped notice) was hidden", big)
 	}
 }

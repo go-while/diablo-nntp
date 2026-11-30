@@ -125,8 +125,10 @@ exits 0.
 .PP
 Only the signed text is read for the pseudo headers and the Message-IDs:
 lines before the block or after the signature never count.  An article with
-a NUL byte, or larger than 16 MB, is refused; CR LF line ends are taken as
-LF.
+a NUL byte, or larger than
+.B feedermaxartsize
+of diablo.config (256 MB when that is 0), is refused; CR LF line ends are
+taken as LF.
 .PP
 The body, from
 .B "@@BEGIN NCM BODY"
@@ -307,7 +309,8 @@ refused notice the reason.  A dry run's lines
 start with "dry run:".
 .SH "EXIT STATUS"
 0 when every notice was read and handled, whether it was accepted or
-refused (a notice larger than 16 MB or with a NUL byte counts as refused);
+refused (a notice larger than feedermaxartsize or with a NUL byte counts as
+refused);
 1 for a usage error, a missing or unreadable nocem.ctl or keyring, no gpgv,
 an input file that cannot be opened or read, and for an error while acting:
 gpgv or its temporary file, no history for a feeder action, the history,

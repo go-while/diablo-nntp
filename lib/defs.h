@@ -608,7 +608,6 @@ typedef struct Node {
 #define MAXMSGIDLEN	250
 
 /* NoCeM queues (lib/nocem.c, util/dnocem.c) */
-#define NOCEM_MAXART		(16 * 1024 * 1024)	/* largest notice */
 #define NOCEM_QUEUE_MAXFILES	1000			/* notices waiting */
 #define NOCEM_QUEUE_MAXBYTES	(256 * 1024 * 1024)	/* bytes waiting */
 #define NOCEM_GROUPS		"news.lists.filters,alt.nocem.misc"

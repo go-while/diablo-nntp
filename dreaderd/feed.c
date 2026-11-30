@@ -508,7 +508,7 @@ ValidXRef(const char *buf, int len)
  * body of an article otherwise, and the copy does not count towards
  * readermaxartsize.  NocemFeedEnd() queues it (and starts dnocem) when the
  * article was accepted and its body had "@@BEGIN NCM HEADERS"; else, and
- * for a copy over NOCEM_MAXART bytes, it is dropped.
+ * for a copy over NocemMaxArt() bytes (feedermaxartsize), it is dropped.
  */
 
 static int
@@ -616,8 +616,12 @@ nocemBodyLine(Connection *conn, const char *buf, int len)
 
     if (len <= 0)
 	return;
-    if (conn->co_NcmBytes + len > NOCEM_MAXART) {
-	nocemDrop(conn, "larger than the largest notice dnocem reads, dropped");
+    if (conn->co_NcmBytes + len > NocemMaxArt()) {
+	char why[128];
+
+	snprintf(why, sizeof(why), "notice dropped: more than %ld bytes (%s)",
+	    NocemMaxArt(), NocemMaxArtName());
+	nocemDrop(conn, why);
 	return;
     }
     if (len - 1 >= 2 && p[0] == '-' && p[1] == ' ')

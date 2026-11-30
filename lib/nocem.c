@@ -26,6 +26,8 @@
 
 #include "defs.h"
 
+Prototype long NocemMaxArt(void);
+Prototype const char *NocemMaxArtName(void);
 Prototype int NocemGroupsMatch(const char *groups);
 Prototype int NocemSubjectOK(const char *subject);
 Prototype int NocemBodyHasMarker(const char *body, size_t len);
@@ -33,6 +35,26 @@ Prototype int NocemQueueOpen(const char *role, char *tmp, size_t tmpSize);
 Prototype int NocemQueueCommit(const char *role, const char *tmp);
 Prototype void NocemQueueAbort(const char *tmp);
 Prototype int NocemQueueSave(const char *role, const char *art, size_t len, int wire, char *tmp, size_t tmpSize);
+
+/*
+ * NocemMaxArt() - the largest notice queued and read, in bytes:
+ * feedermaxartsize, or with feedermaxartsize 0 (no limit for diablo)
+ * the bytes a queue may hold (NOCEM_QUEUE_MAXBYTES).  NocemMaxArtName()
+ * names it for a log line.
+ */
+long
+NocemMaxArt(void)
+{
+    return((DOpts.FeederMaxArtSize > 0) ? (long)DOpts.FeederMaxArtSize :
+	(long)NOCEM_QUEUE_MAXBYTES);
+}
+
+const char *
+NocemMaxArtName(void)
+{
+    return((DOpts.FeederMaxArtSize > 0) ? "feedermaxartsize" :
+	"the NoCeM queue size, as feedermaxartsize is 0");
+}
 
 /*
  * NocemGroupMatch() - does one group match the nocemgroups list?  The list
@@ -310,9 +332,9 @@ NocemQueueSave(const char *role, const char *art, size_t len, int wire, char *tm
     size_t i = 0;
 
     tmp[0] = 0;
-    if (len > NOCEM_MAXART) {
-	logit(LOG_NOTICE, "nocem: notice of %lu bytes dropped (more than %d)",
-	    (unsigned long)len, NOCEM_MAXART);
+    if (len > (size_t)NocemMaxArt()) {
+	logit(LOG_NOTICE, "nocem: notice of %lu bytes dropped: more than %ld bytes (%s)",
+	    (unsigned long)len, NocemMaxArt(), NocemMaxArtName());
 	return(-1);
     }
     if ((fd = NocemQueueOpen(role, tmp, tmpSize)) < 0) {

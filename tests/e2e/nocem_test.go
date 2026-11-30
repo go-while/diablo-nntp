@@ -704,3 +704,32 @@ func TestDnocemIssuerName(t *testing.T) {
 		}
 	}
 }
+
+// TestDnocemMaxArt: dnocem reads a notice up to feedermaxartsize (4096 here, from the site's
+// diablo.config): a larger one is refused with the limit named (exit 0, as other refused
+// notices), its article stays; a smaller one is acted on.
+func TestDnocemMaxArt(t *testing.T) {
+	k := newNocemKeys(t)
+	big, small := msgID(t), msgID(t)
+	s, _, c := nocemReader(t, k, map[string]string{"feedermaxartsize": "4096"},
+		newArticle(big, "e2e.test", "spam 1", "body"), newArticle(small, "e2e.test", "spam 2", "body"))
+	waitCount(t, c, "e2e.test", 2)
+	var pad []string
+	for i := 0; i < 100; i++ {
+		pad = append(pad, fmt.Sprintf("# padding line %03d to make this notice larger than the limit", i))
+	}
+	notice := nocemArticle(k.clearsign(t, nocemIssuer, nocemText(nocemFields{}, append(pad, big+" e2e.test")...)))
+	out, err := runDnocem(t, s, k, notice, "-r")
+	if err != nil {
+		t.Errorf("dnocem: %v, want exit 0 for a refused notice", err)
+	}
+	if !strings.Contains(out, "larger than 4096 bytes (feedermaxartsize), not read") {
+		t.Errorf("dnocem does not refuse the notice with the limit")
+	}
+	notice = nocemArticle(k.clearsign(t, nocemIssuer, nocemText(nocemFields{}, small+" e2e.test")))
+	mustDnocem(t, s, k, notice, "-r")
+	got, _ := readerIds(t, c, "e2e.test")
+	if !hasString(got, big) || hasString(got, small) {
+		t.Errorf("XOVER e2e.test: %v, want %s only", got, big)
+	}
+}

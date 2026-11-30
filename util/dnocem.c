@@ -36,7 +36,6 @@
 
 #include <dreaderd/defs.h>
 
-#define NCM_MAXART	(16 * 1024 * 1024)	/* largest notice read	*/
 #define NCM_MAXVAL	256			/* pseudo header values	*/
 #define NCM_MAXSTATUS	(64 * 1024)		/* gpgv status output	*/
 #define NCM_MAXHASH	8			/* Hash: armor headers	*/
@@ -521,7 +520,8 @@ ReadCtl(const char *path)
 }
 
 /*
- * ReadInput() - read one article into memory, at most NCM_MAXART bytes.
+ * ReadInput() - read one article into memory, at most NocemMaxArt() bytes
+ *		 (feedermaxartsize, see lib/nocem.c).
  *		 CR LF line ends become LF (and a CR at the very end goes);
  *		 an article with a NUL byte is refused.
  */
@@ -533,19 +533,21 @@ ReadInput(FILE *fi, char **pbuf, size_t *plen, char *why, size_t whysz)
     size_t cap = 0;
     size_t i;
     size_t o;
+    long maxArt = NocemMaxArt();
 
     for (;;) {
 	size_t r;
 
 	if (len == cap) {
-	    if (cap > NCM_MAXART) {
-		snprintf(why, whysz, "larger than %d bytes, not read", NCM_MAXART);
+	    if (cap > (size_t)maxArt) {
+		snprintf(why, whysz, "larger than %ld bytes (%s), not read",
+		    maxArt, NocemMaxArtName());
 		free(buf);
 		return(-1);
 	    }
 	    cap = cap ? cap * 2 : 131072;
-	    if (cap > NCM_MAXART + 1)
-		cap = NCM_MAXART + 1;
+	    if (cap > (size_t)maxArt + 1)
+		cap = (size_t)maxArt + 1;
 	    buf = xrealloc(buf, cap + 1);
 	}
 	r = fread(buf + len, 1, cap - len, fi);
@@ -558,8 +560,9 @@ ReadInput(FILE *fi, char **pbuf, size_t *plen, char *why, size_t whysz)
 	free(buf);
 	return(-1);
     }
-    if (len > NCM_MAXART) {
-	snprintf(why, whysz, "larger than %d bytes, not read", NCM_MAXART);
+    if (len > (size_t)maxArt) {
+	snprintf(why, whysz, "larger than %ld bytes (%s), not read",
+	    maxArt, NocemMaxArtName());
 	free(buf);
 	return(-1);
     }
