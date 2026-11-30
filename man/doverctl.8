@@ -36,7 +36,12 @@ method. This option can be used at any time.
 enters only the top-level directories of the group home whose names the
 configured hash method can make: for crc two lowercase hex digits, for
 md5-32\\N and md5-64\\N the first N characters of the hash, for md5 /N a
-bucket number. After a
+bucket number, and for hierarchy and hierarchy-full a name that either
+of these two layouts makes from a group name of RFC 5536 (letters,
+digits, +, \- and _ only, and a dot only after a one-character first
+component, as in
+.IR a.bcd ).
+After a
 .B convert
 to another hash method, a directory of the old method is entered only
 when its name also fits the new one. The other old directories, and any
@@ -46,10 +51,14 @@ after hierarchy to crc, directories such as
 .I e2e
 and
 .I a.bcd
-are not. A symlink in the group home is followed only when its name
-starts with two letters or digits; a symlink of any other name is skipped
-(\fB\-v\fP reports it), even when the new hash method could have made
-that name.
+are not. A symlink in the group home whose name the hash method can make
+is followed only when that name starts with two letters or digits;
+otherwise it is skipped, and
+.B \-v
+reports it. A symlink of a name the hash method cannot make is left
+alone like any other such entry, and
+.B \-v
+does not report it.
 .PP
 .B convert
 srchash dsthash
