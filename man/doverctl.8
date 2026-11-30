@@ -51,14 +51,13 @@ after hierarchy to crc, directories such as
 .I e2e
 and
 .I a.bcd
-are not. A symlink in the group home whose name the hash method can make
-is followed only when that name starts with two letters or digits;
-otherwise it is skipped, and
-.B \-v
-reports it. A symlink of a name the hash method cannot make is left
-alone like any other such entry, and
-.B \-v
-does not report it.
+are not. In the top-level directory scan, a symlink whose name passes the
+directory-name filter can be followed only if its first two characters
+are letters or digits. With
+.BR \-v ,
+.B clean
+reports a symlink it skips for this reason. The directory scan ignores
+names that fail the filter.
 .PP
 .B convert
 srchash dsthash
