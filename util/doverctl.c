@@ -443,6 +443,20 @@ ConvNameAdd(ConvName **tab, const char *name)
 }
 
 /*
+ * MoveDestFree() - the check of MoveGroupFile() and MoveGroupBlock() before a
+ * move to path2 (ConvertDestFree()): 1, or 0 with a message (failure counted).
+ */
+static int
+MoveDestFree(char *path1, char *path2)
+{
+    if (ConvertDestFree(path1, path2))
+	return(1);
+    printf("Cannot move %s -> %s: another file is there, not replaced\n", path1, path2);
+    ++Failures;
+    return(0);
+}
+
+/*
  * Move one file to its new name, by copy (-m) or rename.  A failure is
  * reported and the group is not marked converted.  Another file at the new
  * name is not replaced (D-317): ConvertHash() checks every new name of the
@@ -454,11 +468,8 @@ ConvNameAdd(ConvName **tab, const char *name)
 int
 MoveGroupFile(char *path1, char *path2)
 {
-    if (!ConvertDestFree(path1, path2)) {
-	printf("Cannot move %s -> %s: another file is there, not replaced\n", path1, path2);
-	++Failures;
+    if (!MoveDestFree(path1, path2))
 	return(-1);
-    }
     if (FileCopy) {
 	if (MoveFile(path1, path2) != 0) {
 	    printf("Cannot move %s -> %s\n", path1, path2);
@@ -467,6 +478,82 @@ MoveGroupFile(char *path1, char *path2)
 	}
     } else if (rename(path1, path2) != 0) {
 	printf("Cannot rename %s -> %s (%s)\n", path1, path2, strerror(errno));
+	++Failures;
+	return(-1);
+    }
+    return(0);
+}
+
+/*
+ * MoveGroupBlock() - move the files of one data block to their new names: the
+ * plain file src -> dst if hasPlain, the compressed one srcGz -> dstGz if
+ * hasGz.  A block with both (e.g. after an interrupted dexpireover -z) moves
+ * all or nothing (#537 r3): a block moved by half, its plain file at the new
+ * name and its .gz one at the old, is refused by every later run, which takes
+ * the moved file for another file at the name of the variant the group does
+ * not have (ConvertAltFree()).  With -m both files are copied before either
+ * source is removed, and a failed second copy removes the first; with rename()
+ * a failed second rename renames the first back.  If that undo fails too, the
+ * message names both files, the block stays split and the admin moves the
+ * file back by hand.  0, or -1 with a message (failures counted).
+ */
+static int
+MoveGroupBlock(char *src, char *dst, char *srcGz, char *dstGz, int hasPlain, int hasGz)
+{
+    int r1;
+    int r2;
+
+    if (!hasPlain || !hasGz) {
+	if (hasPlain)
+	    return(MoveGroupFile(src, dst));
+	return(hasGz ? MoveGroupFile(srcGz, dstGz) : 0);
+    }
+    if (!MoveDestFree(src, dst) || !MoveDestFree(srcGz, dstGz))
+	return(-1);
+    if (!FileCopy) {
+	if (rename(src, dst) != 0) {
+	    printf("Cannot rename %s -> %s (%s)\n", src, dst, strerror(errno));
+	    ++Failures;
+	    return(-1);
+	}
+	if (rename(srcGz, dstGz) != 0) {
+	    printf("Cannot rename %s -> %s (%s)\n", srcGz, dstGz, strerror(errno));
+	    ++Failures;
+	    if (rename(dst, src) != 0)
+		printf("Cannot rename %s back to %s (%s): the block is split, move it back by hand (%s is still at its old name)\n",
+					dst, src, strerror(errno), srcGz);
+	    return(-1);
+	}
+	return(0);
+    }
+    /* CopyFile() 1: the names are one file, nothing to copy or remove */
+    if ((r1 = CopyFile(src, dst)) < 0) {
+	printf("Cannot move %s -> %s\n", src, dst);
+	++Failures;
+	return(-1);
+    }
+    if ((r2 = CopyFile(srcGz, dstGz)) < 0) {
+	printf("Cannot move %s -> %s\n", srcGz, dstGz);
+	++Failures;
+	if (r1 == 0 && unlink(dst) != 0)
+	    printf("Cannot remove the copy %s (%s): remove it by hand, %s is still there\n",
+					dst, strerror(errno), src);
+	return(-1);
+    }
+    if (r1 == 0 && unlink(src) != 0) {
+	printf("Cannot move %s -> %s: unable to remove %s (%s)\n", src, dst, src, strerror(errno));
+	++Failures;
+	if (unlink(dst) != 0)
+	    printf("Cannot remove the copy %s (%s): remove it by hand, %s is still there\n",
+					dst, strerror(errno), src);
+	if (r2 == 0 && unlink(dstGz) != 0)
+	    printf("Cannot remove the copy %s (%s): remove it by hand, %s is still there\n",
+					dstGz, strerror(errno), srcGz);
+	return(-1);
+    }
+    if (r2 == 0 && unlink(srcGz) != 0) {
+	printf("Cannot move %s -> %s: unable to remove %s (%s), it is copied, remove it by hand\n",
+				srcGz, dstGz, srcGz, strerror(errno));
 	++Failures;
 	return(-1);
     }
@@ -659,31 +746,29 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     MakeGroupDirectory(dir);
     /* each block of begNo..endNo once; none when the range is empty */
     for (artBase = begNo & ~dataEntriesMask; begNo <= endNo; artBase += dataEntriesMask + 1) {
-	int variant;
+	char srcGz[PATH_MAX];
+	char dstGz[PATH_MAX];
+	int hasPlain;
+	int hasGz;
 
 	snprintf(path1, sizeof(path1), "%s", GFName(group, GRPFTYPE_DATA, artBase, 1, iter, srcHash));
 	snprintf(path2, sizeof(path2), "%s", GFName(group, GRPFTYPE_DATA, artBase, 1, newIter, dstHash));
-	/* a data file is either plain or compressed (.gz) */
-	for (variant = 0; variant < 2; variant++) {
-	    char src[PATH_MAX];
-	    char dst[PATH_MAX];
-	    const char *ext = variant ? ".gz" : "";
-
-	    if (snprintf(src, sizeof(src), "%s%s", path1, ext) >= (int)sizeof(src) ||
-		snprintf(dst, sizeof(dst), "%s%s", path2, ext) >= (int)sizeof(dst)) {
-		printf("Path too long for data file of %s\n", group);
-		return;
-	    }
-	    if (stat(src, &st) != 0) {
-		if (variant == 0 && VerboseOpt > 1)
-		    printf("data file for %s not found - ignoring\n", group);
-		continue;
-	    }
-	    if (DebugOpt > 1)
-		printf("Converting %s -> %s\n", src, dst);
-	    if (ForReal && MoveGroupFile(src, dst) != 0)
-		return;
+	/* a data file is plain or compressed (.gz), or both: they move together */
+	if (snprintf(srcGz, sizeof(srcGz), "%s.gz", path1) >= (int)sizeof(srcGz) ||
+	    snprintf(dstGz, sizeof(dstGz), "%s.gz", path2) >= (int)sizeof(dstGz)) {
+	    printf("Path too long for data file of %s\n", group);
+	    return;
 	}
+	hasPlain = (stat(path1, &st) == 0);
+	hasGz = (stat(srcGz, &st) == 0);
+	if (!hasPlain && VerboseOpt > 1)
+	    printf("data file for %s not found - ignoring\n", group);
+	if (hasPlain && DebugOpt > 1)
+	    printf("Converting %s -> %s\n", path1, path2);
+	if (hasGz && DebugOpt > 1)
+	    printf("Converting %s -> %s\n", srcGz, dstGz);
+	if (ForReal && MoveGroupBlock(path1, path2, srcGz, dstGz, hasPlain, hasGz) != 0)
+	    return;
 	/* the block of endNo is the last: a base past it may be above LL_MAX */
 	if (artBase >= (endNo & ~dataEntriesMask))
 	    break;
@@ -691,7 +776,8 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     /*
      * The over file goes last: if a data file could not be moved, the group
      * still has its over file in the old place, and a second run converts
-     * what is left (files that already moved are not found there again).
+     * what is left (files that already moved are not found there again; the
+     * plain and .gz file of a block move together, MoveGroupBlock()).
      */
     if (ForReal && MoveGroupFile(ovSrc, ovDst) != 0)
 	return;

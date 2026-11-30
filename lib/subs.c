@@ -51,6 +51,7 @@ Prototype int enabled(char *st);
 Prototype HashFeed_MatchList *DiabHashFeedParse(MemPool **mp, char *hashconfig);
 Prototype int DiabHashFeedBad(const HashFeed_MatchList *hf);
 Prototype int MoveFile(char *from, char *to);
+Prototype int CopyFile(char *from, char *to);
 Prototype int TimeSpec(char *t, char *def);
 Prototype int ParseIntRange(const char *str, int base, long min, long max, int *out);
 Prototype int NntpCode(const char *line);
@@ -1087,8 +1088,34 @@ DiabHashFeedParse(MemPool **pool, char *hashconfig)
     return ret;
 }
 
+/*
+ * MoveFile() - copy from to to (CopyFile()) and remove from: 0, or -1 with a
+ * message.  When the copy fails, the partial output is removed and from is
+ * kept.
+ */
 int
 MoveFile(char *from, char *to)
+{
+    int r = CopyFile(from, to);
+
+    if (r != 0)
+	return((r < 0) ? -1 : 0);
+    if (unlink(from) != 0) {
+	printf("ERROR: Unable to remove input file: %s\n", from);
+	return(-1);
+    }
+    return(0);
+}
+
+/*
+ * CopyFile() - the copy of MoveFile(), which keeps from (D-317: doverctl
+ * convert copies both files of a data block before it removes either).  0
+ * when copied; 1 when the two names are one file already and nothing was
+ * done (from must then not be removed, it is to); -1 with a message on a
+ * failure, with the partial output removed.
+ */
+int
+CopyFile(char *from, char *to)
 {
     int from_fd;
     int to_fd;
@@ -1105,15 +1132,16 @@ MoveFile(char *from, char *to)
      * The file is already at its new name (#519 r2): the two names are one
      * path, or one file (the same inode: two methods that give a group the
      * same path, such as md5-32:30\1 and md5-32:40\1, or a hard link).  As
-     * rename() does then, nothing is done and the move succeeds; unlinking
-     * the destination or truncating it would remove the only copy.  A
-     * symlink at the name is not this file (lstat()), it is replaced below.
+     * rename() does then, nothing is done and the move succeeds (1: from is
+     * not removed); unlinking the destination or truncating it would remove
+     * the only copy.  A symlink at the name is not this file (lstat()), it
+     * is replaced below.
      */
     if (strcmp(from, to) == 0 ||
 	(fstat(from_fd, &from_st) == 0 && lstat(to, &to_st) == 0 &&
 	 from_st.st_dev == to_st.st_dev && from_st.st_ino == to_st.st_ino)) {
 	close(from_fd);
-	return(0);
+	return(1);
     }
     /*
      * The output file is created anew (D-332): whatever is at its name, a
@@ -1150,10 +1178,6 @@ MoveFile(char *from, char *to)
     if (close(to_fd) != 0) {
 	printf("ERROR: Unable to close file: %s\n", to);
 	unlink(to);
-	return(-1);
-    }
-    if (unlink(from) != 0) {
-	printf("ERROR: Unable to remove input file: %s\n", from);
 	return(-1);
     }
     return(0);
