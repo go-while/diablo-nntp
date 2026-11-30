@@ -3,13 +3,16 @@ package e2e
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-while/nntp-testkit/fakeserver"
 )
@@ -382,6 +385,50 @@ func filesWithBytes(t *testing.T, dir string) map[string]string {
 	return m
 }
 
+// convertCheckSite is a reader site with readergrouphash src and "e2e.*:x30:e4" (four articles
+// per data file) whose group was fed six articles (data blocks 0 and 4), dreaderd stopped; with
+// gz, block 0 is compressed to its .gz name (the plain one removed). It returns the site, the
+// active file, the group home and OVER 1-6 before.
+func convertCheckSite(t *testing.T, group, src string, gz bool) (s *Site, db, home string, before []string) {
+	t.Helper()
+	st := fakeserver.NewStore()
+	st.AddGroup(group, "convert check test group")
+	spool := fakeserver.New(t, fakeserver.Options{Store: st})
+	s = NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{group},
+		Config: map[string]string{"readergrouphash": src},
+		Files:  map[string]string{"dexpire.ctl": "e2e.*:x30:e4\n"}})
+	db = filepath.Join(s.Dir, "dactive.kp")
+	home = strings.TrimSpace(s.Run(t, "dpath", "group"))
+	for i := 1; i <= 6; i++ {
+		feedReader(t, s, st, group, newArticle(msgID(t), group,
+			fmt.Sprintf("convert check %d %s", i, strings.Repeat("x", 120)), "body"))
+	}
+	before = readOver(t, s, group, 6)
+	if len(before) != 6 {
+		t.Fatalf("OVER of %s: %d lines, want 6", group, len(before))
+	}
+	s.Proc.Stop()
+	if gz {
+		plain := filepath.Join(home, filepath.Dir(cleanDirsOver(t, s, group)), "d.0."+group)
+		b, err := os.ReadFile(plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(b) < 256 {
+			t.Fatalf("test setup: %s has %d bytes, dreaderd reads a .gz data file of 256 or more", plain, len(b))
+		}
+		var z bytes.Buffer
+		w := gzip.NewWriter(&z)
+		w.Write(b)
+		w.Close()
+		writeOver(t, plain+".gz", z.Bytes())
+		if err := os.Remove(plain); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s, db, home, before
+}
+
 // TestDoverctlConvertCheckFirst (D-317, the #537 r1 review): convert checks every new name of a
 // group (the over file and each data block it has, the plain and the .gz name of each) before
 // the first of its files moves, also with -n. A file at one of them that is not the
@@ -398,73 +445,55 @@ func filesWithBytes(t *testing.T, dir string) map[string]string {
 // crc, a file at data.4.<hash>, data.0.<hash> free); over_hierarchy and over_hierarchy_full (crc
 // to hierarchy or hierarchy-full, a file at e2e/o.0.e2e.test, where ConvertIter() does not run);
 // gz_shadow (hierarchy to crc, block 0 compressed to d.0.e2e.test.gz before, a plain file at
-// data.0.<hash>, whose .gz name is free). Expected, both runs: exit 1, "Cannot convert e2e.test:
-// another file is at <name>, not replaced, nothing moved", no "Converted e2e.test", every file
-// below the group home as it was (with the other file; nothing at data.0.<hash>.gz in
-// gz_shadow), the ITER as it was; then dreaderd started with <src> gives OVER 1-6 as before the
-// conversion. **Fails** on a76d14ca: in data_name -n exits 0 with "Converted e2e.test" and the run
-// without it moves d.0.e2e.test before it stops (OVER of articles 1-3 is then gone); in the
-// over cases both data files move before the over move fails; in gz_shadow both runs exit 0 and
-// d.0.e2e.test.gz goes to data.0.<hash>.gz next to the other plain file.
+// data.0.<hash>, whose .gz name is free); gz_shadow_symlink (the same with a symlink at
+// data.0.<hash> to a regular file outside the group home: nothing is moved onto that name, so
+// the move does not replace the link, #537 r2); gz_name_symlink (hierarchy to crc, plain blocks,
+// a symlink to an outside file at data.4.<hash>.gz). Expected, both runs: exit 1, "Cannot
+// convert e2e.test: another file is at <name>, not replaced, nothing moved", no "Converted
+// e2e.test", every file below the group home as it was (with the other file; nothing at
+// data.0.<hash>.gz in gz_shadow), the symlink still to its target and the target unchanged, the
+// ITER as it was; then dreaderd started with <src> gives OVER 1-6 as before the conversion.
+// **Fails** on a76d14ca: in data_name -n exits 0 with "Converted e2e.test" and the run without
+// it moves d.0.e2e.test before it stops (OVER of articles 1-3 is then gone); in the over cases
+// both data files move before the over move fails; in gz_shadow both runs exit 0 and
+// d.0.e2e.test.gz goes to data.0.<hash>.gz next to the other plain file. **Fails** on 65152d48
+// in the two symlink cases: both runs exit 0 and the group moves next to the link (dreaderd with
+// crc would read the link's target as block 0 in gz_shadow_symlink). A symlink at a name a file
+// is moved onto is replaced: TestDoverctlConvertSymlinkReplaced.
 func TestDoverctlConvertCheckFirst(t *testing.T) {
 	const group = "e2e.test"
 	for _, tc := range []struct {
 		name     string
 		src, dst string
 		gz       bool                               // block 0 compressed before the conversion
+		link     bool                               // the other file is a symlink to a file outside the group home
 		other    func(t *testing.T, s *Site) string // the name of the other file, below the group home
 	}{
-		{"data_name", "hierarchy", "crc", false, func(t *testing.T, s *Site) string {
+		{"data_name", "hierarchy", "crc", false, false, func(t *testing.T, s *Site) string {
 			dir, hash := groupFiles(t, s, group)
 			return dir + "/data.4." + hash
 		}},
-		{"over_hierarchy", "crc", "hierarchy", false, func(t *testing.T, s *Site) string {
+		{"over_hierarchy", "crc", "hierarchy", false, false, func(t *testing.T, s *Site) string {
 			return cleanDirsOver(t, s, group)
 		}},
-		{"over_hierarchy_full", "crc", "hierarchy-full", false, func(t *testing.T, s *Site) string {
+		{"over_hierarchy_full", "crc", "hierarchy-full", false, false, func(t *testing.T, s *Site) string {
 			return cleanDirsOver(t, s, group)
 		}},
-		{"gz_shadow", "hierarchy", "crc", true, func(t *testing.T, s *Site) string {
+		{"gz_shadow", "hierarchy", "crc", true, false, func(t *testing.T, s *Site) string {
 			dir, hash := groupFiles(t, s, group)
 			return dir + "/data.0." + hash
 		}},
+		{"gz_shadow_symlink", "hierarchy", "crc", true, true, func(t *testing.T, s *Site) string {
+			dir, hash := groupFiles(t, s, group)
+			return dir + "/data.0." + hash
+		}},
+		{"gz_name_symlink", "hierarchy", "crc", false, true, func(t *testing.T, s *Site) string {
+			dir, hash := groupFiles(t, s, group)
+			return dir + "/data.4." + hash + ".gz"
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			st := fakeserver.NewStore()
-			st.AddGroup(group, "convert check test group")
-			spool := fakeserver.New(t, fakeserver.Options{Store: st})
-			s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{group},
-				Config: map[string]string{"readergrouphash": tc.src},
-				Files:  map[string]string{"dexpire.ctl": "e2e.*:x30:e4\n"}})
-			db := filepath.Join(s.Dir, "dactive.kp")
-			home := strings.TrimSpace(s.Run(t, "dpath", "group"))
-			for i := 1; i <= 6; i++ {
-				feedReader(t, s, st, group, newArticle(msgID(t), group,
-					fmt.Sprintf("convert check %d %s", i, strings.Repeat("x", 120)), "body"))
-			}
-			before := readOver(t, s, group, 6)
-			if len(before) != 6 {
-				t.Fatalf("OVER of %s: %d lines, want 6", group, len(before))
-			}
-			s.Proc.Stop()
-			if tc.gz {
-				plain := filepath.Join(home, filepath.Dir(cleanDirsOver(t, s, group)), "d.0."+group)
-				b, err := os.ReadFile(plain)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if len(b) < 256 {
-					t.Fatalf("test setup: %s has %d bytes, dreaderd reads a .gz data file of 256 or more", plain, len(b))
-				}
-				var z bytes.Buffer
-				w := gzip.NewWriter(&z)
-				w.Write(b)
-				w.Close()
-				writeOver(t, plain+".gz", z.Bytes())
-				if err := os.Remove(plain); err != nil {
-					t.Fatal(err)
-				}
-			}
+			s, db, home, before := convertCheckSite(t, group, tc.src, tc.gz)
 			iterBefore := activeIter(t, db, group)
 
 			setReaderHash(t, s, tc.dst)
@@ -472,7 +501,16 @@ func TestDoverctlConvertCheckFirst(t *testing.T) {
 			if err := os.MkdirAll(filepath.Join(home, filepath.Dir(other)), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			writeOver(t, filepath.Join(home, other), overHead("e2e.other.group"))
+			var outside hierFile
+			if tc.link {
+				outside = hierFile{filepath.Join(t.TempDir(), "outside"), []byte("a file outside the group home, not the group's data\n")}
+				writeOver(t, outside.path, outside.want)
+				if err := os.Symlink(outside.path, filepath.Join(home, other)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeOver(t, filepath.Join(home, other), overHead("e2e.other.group"))
+			}
 			files := filesWithBytes(t, home)
 
 			for _, args := range [][]string{{"-n", "-v"}, {"-v"}} {
@@ -492,6 +530,12 @@ func TestDoverctlConvertCheckFirst(t *testing.T) {
 				if got := activeIter(t, db, group); got != iterBefore {
 					t.Errorf("doverctl %v: ITER of %s %q, was %q", args, group, got, iterBefore)
 				}
+				if tc.link {
+					if l, err := os.Readlink(filepath.Join(home, other)); err != nil || l != outside.path {
+						t.Errorf("doverctl %v: %s is %q (%v), want the symlink to %s", args, other, l, err, outside.path)
+					}
+					hierCheckKept(t, "", []hierFile{outside})
+				}
 				if t.Failed() {
 					t.Logf("doverctl %v convert %s %s:\n%s", args, tc.src, tc.dst, out)
 				}
@@ -509,6 +553,185 @@ func TestDoverctlConvertCheckFirst(t *testing.T) {
 			c.Close()
 			if !slices.Equal(after, before) {
 				t.Errorf("OVER 1-6 with %s after the refused conversion (%q):\n%q\nbefore:\n%q", tc.src, line, after, before)
+			}
+		})
+	}
+}
+
+// TestDoverctlConvertSymlinkReplaced (#537 r2, the control of the symlink cases of
+// TestDoverctlConvertCheckFirst; D-332): a symlink at a name of the new layout that a file of
+// the group is moved onto is replaced by that file and not followed, with rename() and with -m
+// (MoveFile()); the check before the first move takes it as free there, as MoveGroupFile() does.
+//
+// Input: convertCheckSite (hierarchy, block 0 as d.0.e2e.test.gz, block 4 plain), readergrouphash
+// crc, a symlink to a regular file outside the group home at each name the group's files move
+// onto: over.0.<hash>, data.0.<hash>.gz and data.4.<hash> (data.0.<hash> and data.4.<hash>.gz
+// free). `doverctl -n -v [-m] convert hierarchy crc`, then without -n. Cases: rename, copy (-m).
+// Expected: -n exits 0 with "Converted e2e.test", the links unchanged; then exit 0, "Converted
+// e2e.test", no "Cannot", each of the three names a regular file with the bytes of the group's
+// file, nothing at the other two names or the hierarchy names, the outside files unchanged, and
+// after a restart with crc OVER 1-6 as before. Passes on 65152d48 too: it fails for a check that
+// takes every symlink at a new name as another file.
+func TestDoverctlConvertSymlinkReplaced(t *testing.T) {
+	const group = "e2e.test"
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"rename", nil},
+		{"copy", []string{"-m"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, home, before := convertCheckSite(t, group, "hierarchy", true)
+			hdir := filepath.Join(home, filepath.Dir(cleanDirsOver(t, s, group)))
+			srcBytes := map[string][]byte{}
+			for _, n := range []string{"o.0." + group, "d.0." + group + ".gz", "d.4." + group} {
+				b, err := os.ReadFile(filepath.Join(hdir, n))
+				if err != nil {
+					t.Fatal(err)
+				}
+				srcBytes[n] = b
+			}
+
+			setReaderHash(t, s, "crc")
+			dir, hash := groupFiles(t, s, group)
+			cdir := filepath.Join(home, dir)
+			if err := os.MkdirAll(cdir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			moved := map[string]string{ // crc name -> hierarchy name of the file moved onto it
+				"over.0." + hash:         "o.0." + group,
+				"data.0." + hash + ".gz": "d.0." + group + ".gz",
+				"data.4." + hash:         "d.4." + group,
+			}
+			outside := t.TempDir()
+			var keep []hierFile
+			for _, n := range slices.Sorted(maps.Keys(moved)) {
+				f := hierFile{filepath.Join(outside, n), []byte("outside file, must stay as it is: " + n + "\n")}
+				keep = append(keep, f)
+				writeOver(t, f.path, f.want)
+				if err := os.Symlink(f.path, filepath.Join(cdir, n)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			nArgs := append(append([]string{"-n", "-v"}, tc.args...), "convert", "hierarchy", "crc")
+			out, err := s.TryRun("doverctl", nArgs...)
+			if err != nil || !strings.Contains(out, "Converted "+group+"\n") {
+				t.Errorf("doverctl %v: %v, want exit 0 and %s converted:\n%s", nArgs, err, group, out)
+			}
+			for _, f := range keep {
+				if l, err := os.Readlink(filepath.Join(cdir, filepath.Base(f.path))); err != nil || l != f.path {
+					t.Errorf("after -n: %s is %q (%v), want the symlink to %s", filepath.Base(f.path), l, err, f.path)
+				}
+			}
+
+			args := append(append([]string{"-v"}, tc.args...), "convert", "hierarchy", "crc")
+			out, err = s.TryRun("doverctl", args...)
+			if err != nil || !strings.Contains(out, "Converted "+group+"\n") || strings.Contains(out, "Cannot") {
+				t.Errorf("doverctl %v: %v, want exit 0 and %s converted:\n%s", args, err, group, out)
+			}
+			for n, from := range moved {
+				p := filepath.Join(cdir, n)
+				if m, err := rtsMode(p); err != nil || !m.IsRegular() {
+					t.Errorf("%s/%s after the conversion: mode %v (%v), want a regular file", dir, n, m, err)
+				} else if b, err := os.ReadFile(p); err != nil || !bytes.Equal(b, srcBytes[from]) {
+					t.Errorf("%s/%s after the conversion: not the bytes of %s (%v)", dir, n, from, err)
+				}
+			}
+			for _, p := range []string{filepath.Join(cdir, "data.0."+hash), filepath.Join(cdir, "data.4."+hash+".gz"),
+				filepath.Join(hdir, "o.0."+group), filepath.Join(hdir, "d.0."+group+".gz"), filepath.Join(hdir, "d.4."+group)} {
+				if _, err := os.Lstat(p); err == nil {
+					t.Errorf("%s exists after the conversion", strings.TrimPrefix(p, home+"/"))
+				}
+			}
+			hierCheckKept(t, outside, keep)
+
+			restartReader(t, s)
+			c := s.Reader(t)
+			c.ExpectCmd(211, "GROUP %s", group)
+			code, line := c.Cmd("OVER 1-6")
+			var after []string
+			if code == 224 {
+				after = c.ReadDotLines()
+			}
+			c.Close()
+			if !slices.Equal(after, before) {
+				t.Errorf("OVER 1-6 with crc after the conversion (%q):\n%q\nbefore:\n%q", line, after, before)
+			}
+		})
+	}
+}
+
+// convertWithin runs a program of the site as Site.TryRun does, but kills it after d; killed
+// tells whether it was.
+func convertWithin(s *Site, d time.Duration, name string, args ...string) (out string, killed bool, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(s.Bin, name), args...)
+	cmd.Dir = s.Dir
+	cmd.Env = append(os.Environ(), s.Env...)
+	var b bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &b, &b
+	cmd.WaitDelay = 3 * time.Second
+	err = cmd.Run()
+	return b.String(), ctx.Err() != nil, err
+}
+
+// TestDoverctlConvertTopRange (#537 r2): the last data block of a group's range can be the top
+// block of artno_t (long long, LL_MAX 9223372036854775807): with 256 entries per data file and
+// NE 9223372036854775806 or LL_MAX its base is 9223372036854775552, and the base after it is
+// above LL_MAX. ConvertDataTaken() computed the next base as artBase + 256, which overflows
+// (negative in practice), so its loop (artNo <= endNo) did not end; the move loop of
+// ConvertHash() counted artNo up to endNo, which does not end when endNo is LL_MAX. Both now stop
+// after the block that holds endNo.
+//
+// Input: overSite (crc) with e2e.test NB=NE=<n>, the hierarchy files o.0.e2e.test (256 entries
+// per data file) and d.9223372036854775552.e2e.test; `doverctl -n -v convert hierarchy crc`, then
+// `doverctl -v convert hierarchy crc`, each killed after 20 s. Cases: n 9223372036854775806 and
+// 9223372036854775807. Expected: each run ends within 20 s with exit 0 and "Converted e2e.test";
+// after -n both files where they were; then both at over.0.<hash> and
+// data.9223372036854775552.<hash> with their bytes, nothing at the hierarchy names. **Fails** on
+// 65152d48: -n is killed after 20 s in both cases (ConvertDataTaken()); with only
+// ConvertDataTaken() fixed, the run with 9223372036854775807 is killed (the move loop).
+func TestDoverctlConvertTopRange(t *testing.T) {
+	const top = "9223372036854775552" // LL_MAX &^ 255
+	for _, n := range []string{"9223372036854775806", "9223372036854775807"} {
+		t.Run(n, func(t *testing.T) {
+			s, home := overSite(t, nil)
+			s.Run(t, "dgrpctl", "adjust", "e2e.test", "NE", "="+n)
+			s.Run(t, "dgrpctl", "adjust", "e2e.test", "NB", "="+n)
+			if live, _, _ := kpRecords(t, filepath.Join(s.Dir, "dactive.kp"), "e2e.test"); len(live) != 1 ||
+				!strings.Contains(live[0], "NB="+n) || !strings.Contains(live[0], "NE="+n) {
+				t.Fatalf("test setup: the record of e2e.test is %q, want NB=NE=%s", live, n)
+			}
+			dir, hash := groupFiles(t, s, "e2e.test")
+			src := []hierFile{
+				{filepath.Join(home, "e2e", "o.0.e2e.test"), overHead("e2e.test")},
+				{filepath.Join(home, "e2e", "d."+top+".e2e.test"), []byte("data of the top block")},
+			}
+			hierWrite(t, src)
+			for _, args := range [][]string{{"-n", "-v"}, {"-v"}} {
+				a := append(args, "convert", "hierarchy", "crc")
+				out, killed, err := convertWithin(s, 20*time.Second, "doverctl", a...)
+				if killed {
+					t.Fatalf("doverctl %v did not end within 20 s (killed):\n%s", a, out)
+				}
+				if err != nil || !strings.Contains(out, "Converted e2e.test\n") {
+					t.Errorf("doverctl %v: %v, want exit 0 and e2e.test converted:\n%s", a, err, out)
+				}
+				if args[0] == "-n" {
+					hierCheckKept(t, home, src)
+				}
+			}
+			hierCheckKept(t, home, []hierFile{
+				{filepath.Join(home, dir, "over.0."+hash), src[0].want},
+				{filepath.Join(home, dir, "data."+top+"."+hash), src[1].want},
+			})
+			for _, f := range src {
+				if _, err := os.Lstat(f.path); err == nil {
+					t.Errorf("%s is still there after the conversion", strings.TrimPrefix(f.path, home+"/"))
+				}
 			}
 		})
 	}

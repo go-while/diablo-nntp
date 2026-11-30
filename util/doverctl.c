@@ -365,6 +365,26 @@ ConvertDestFree(const char *path1, const char *path2)
 }
 
 /*
+ * ConvertAltFree() - path2 is the new name of the other variant of a data
+ * block (plain or .gz) whose file the group does not have in the old layout,
+ * path1 the old name of that variant (#537 r2).  Nothing moves onto path2, so
+ * what is there stays next to the group's block, and dreaderd's
+ * MakeOverHFile() opens the plain name before the .gz one: free only when
+ * nothing is there (or it cannot be looked at, as in ConvertDestFree()), or
+ * when path2 is path1 (one path in both layouts: the conversion leaves the
+ * name as it was).  Unlike at a name a file is moved onto, a symlink is
+ * another file here, wherever it points: no move replaces it, and the
+ * group's own source file it might name is renamed away by the move.
+ */
+static int
+ConvertAltFree(const char *path1, const char *path2)
+{
+    struct stat st;
+
+    return(lstat(path2, &st) != 0 || strcmp(path1, path2) == 0);
+}
+
+/*
  * The names convert has given out in this run (D-317): ConvAssigned holds
  * the over file name (relative to the group home) of each group moved to a
  * crc or md5 name, so that a later group of the same hash does not get it
@@ -499,48 +519,59 @@ ConvertIter(const char *group, GroupHashType *dstHash, int iter, const char *ovS
  * the plain and the .gz one, whichever of them the group has: dreaderd's
  * MakeOverHFile() opens the plain name first and the .gz name only when
  * there is no plain file, so another file at either name would be replaced
- * by the group's data or shadow it.  Not taken (ConvertDestFree()): the group's own file of the
- * block (one path or one inode, either variant) and a symlink (D-332).  A
+ * by the group's data or shadow it.  The name of a variant the group has is
+ * checked as MoveGroupFile() checks it (ConvertDestFree(): not taken are
+ * the group's own file of one path or inode and a symlink, which the move
+ * replaces, D-332); the name of the variant it does not have with
+ * ConvertAltFree(), where a symlink is taken (#537 r2).  A
  * group stopped here keeps every file in the old layout, and a second run,
  * after the other file is gone, converts it: the iteration is not raised for
  * a data file name, because only the over file name tells whose a name is
  * (dreaderd looks at the over file only), and a data file of no group left at
  * a free over file name of the new layout would be found by the next group
- * that dreaderd or convert gives that name.
+ * that dreaderd or convert gives that name.  The blocks are those of
+ * begNo..endNo, as ConvertHash() moves them (the last one holds endNo).
  */
 static int
 ConvertDataTaken(const char *group, GroupHashType *srcHash, GroupHashType *dstHash,
 			int iter, int newIter, artno_t begNo, artno_t endNo,
 			int dataEntriesMask, char *taken, size_t takenSize)
 {
-    artno_t artNo;
     artno_t artBase;
 
-    for (artNo = begNo; artNo <= endNo; artNo = artBase + dataEntriesMask + 1) {
+    if (begNo > endNo)
+	return(0);
+    for (artBase = begNo & ~dataEntriesMask; ; artBase += dataEntriesMask + 1) {
 	char src[PATH_MAX];
 	char srcGz[PATH_MAX];
 	char dst[PATH_MAX];
 	char dstGz[PATH_MAX];
 	const char *name = NULL;
 	struct stat st;
+	int hasPlain;
+	int hasGz;
 
-	artBase = artNo & ~dataEntriesMask;
 	if (snprintf(src, sizeof(src), "%s", GFName(group, GRPFTYPE_DATA, artBase, 1, iter, srcHash)) >= (int)sizeof(src) ||
 	    snprintf(dst, sizeof(dst), "%s", GFName(group, GRPFTYPE_DATA, artBase, 1, newIter, dstHash)) >= (int)sizeof(dst) ||
 	    snprintf(srcGz, sizeof(srcGz), "%s.gz", src) >= (int)sizeof(srcGz) ||
 	    snprintf(dstGz, sizeof(dstGz), "%s.gz", dst) >= (int)sizeof(dstGz))
 	    return(-1);
 	/* the group's files are looked for as ConvertHash() moves them */
-	if (stat(src, &st) != 0 && stat(srcGz, &st) != 0)
-	    continue;
-	if (!ConvertDestFree(src, dst) && !ConvertDestFree(srcGz, dst))
-	    name = dst;
-	else if (!ConvertDestFree(src, dstGz) && !ConvertDestFree(srcGz, dstGz))
-	    name = dstGz;
-	if (name) {
-	    snprintf(taken, takenSize, "%s", name);
-	    return(1);
+	hasPlain = (stat(src, &st) == 0);
+	hasGz = (stat(srcGz, &st) == 0);
+	if (hasPlain || hasGz) {
+	    if (hasPlain ? !ConvertDestFree(src, dst) : !ConvertAltFree(src, dst))
+		name = dst;
+	    else if (hasGz ? !ConvertDestFree(srcGz, dstGz) : !ConvertAltFree(srcGz, dstGz))
+		name = dstGz;
+	    if (name) {
+		snprintf(taken, takenSize, "%s", name);
+		return(1);
+	    }
 	}
+	/* no base past the block of endNo is computed: it may be above LL_MAX */
+	if (artBase >= (endNo & ~dataEntriesMask))
+	    break;
     }
     return(0);
 }
@@ -556,9 +587,7 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     char taken[PATH_MAX];
     char other[PATH_MAX];
     struct stat st;
-    artno_t artNo;
     artno_t artBase;
-    artno_t prevArtBase;
     int dataEntriesMask;
     int newIter = iter;
 
@@ -628,14 +657,10 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     snprintf(ovSrc, sizeof(ovSrc), "%s", path1);
     snprintf(ovDst, sizeof(ovDst), "%s", path2);
     MakeGroupDirectory(dir);
-    prevArtBase = -1;
-    for (artNo = begNo; artNo <= endNo; artNo++) {
+    /* each block of begNo..endNo once; none when the range is empty */
+    for (artBase = begNo & ~dataEntriesMask; begNo <= endNo; artBase += dataEntriesMask + 1) {
 	int variant;
 
-	artBase = artNo & ~dataEntriesMask;
-	if (artBase == prevArtBase)
-	    continue;
-	prevArtBase = artBase;
 	snprintf(path1, sizeof(path1), "%s", GFName(group, GRPFTYPE_DATA, artBase, 1, iter, srcHash));
 	snprintf(path2, sizeof(path2), "%s", GFName(group, GRPFTYPE_DATA, artBase, 1, newIter, dstHash));
 	/* a data file is either plain or compressed (.gz) */
@@ -659,6 +684,9 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	    if (ForReal && MoveGroupFile(src, dst) != 0)
 		return;
 	}
+	/* the block of endNo is the last: a base past it may be above LL_MAX */
+	if (artBase >= (endNo & ~dataEntriesMask))
+	    break;
     }
     /*
      * The over file goes last: if a data file could not be moved, the group
