@@ -1011,6 +1011,17 @@ ScanDirectories(void)
 		(den->d_name[0] == '+' || den->d_name[0] == '-')) ||
 		(ght == HASHGRP_HIER && den->d_name[0] == '_');
 
+	    /*
+	     * For the hierarchy layouts the whole name must be one that
+	     * FindGroupDir() makes in either of them (lib HierTopDirName(),
+	     * D-330), as in doverctl clean: a directory an administrator
+	     * made ("backup 2026", "_old notes") or lost+found is not
+	     * scanned, and its files named like group files are not removed
+	     * as of no group.
+	     */
+	    if (ght == HASHGRP_HIER && !HierTopDirName(den->d_name))
+		continue;
+
 	    if (signDir && lstat(den->d_name, &st) == 0 && S_ISLNK(st.st_mode)) {
 		if (VerboseOpt > 0)
 		    printf("Skipping symlink %s/%s: followed only when the name starts with an alphanumeric\n", PatExpand(GroupHomePat), den->d_name);

@@ -36,6 +36,8 @@ Prototype int GFIndex(char c);
 Prototype const char *GFHash(const char *group, GroupHashType *method);
 Prototype const char *GFName(const char *group, int ftype, artno_t artBase, int wantdir, int iter, GroupHashType *method);
 static void FindGroupDir(const char *group, char *path, size_t pathsize, int full);
+Prototype int HierTopDirName(const char *name);
+static int hierComponentChar(int c);
 Prototype int ExtractGroupHashInfo(const char *name, int layout, char *Hash, artno_t *artBase, int *iter);
 Prototype int ExtractGroupHashInfoGz(const char *name, int layout, char *Hash, char *HashZ, artno_t *artBase, int *iter);
 static int extractMD5(const char *name, char *Hash, artno_t *artBase, int *iter);
@@ -768,6 +770,59 @@ FindGroupDir(const char *group, char *path, size_t pathsize, int full)
 	p++;
 	q = p;
     }
+}
+
+/*
+ * HierTopDirName() - name is a top-level directory of the group home that
+ * FindGroupDir() makes, in either hierarchy layout, for a group name of RFC
+ * 5536 section 3.1.4: its components are made of ALPHA, DIGIT, '+', '-'
+ * and '_' and are joined by single dots (D-330).  The first directory of
+ * such a name is:
+ *	hierarchy	the name up to its first '.' at index 2 or later: a
+ *			component of two or more characters ("e2e", "_x"),
+ *			or one of one character, a '.' and one more
+ *			component ("a.b", "a.bcd")
+ *	hierarchy-full	the first component ("a", "e2e")
+ * Both are accepted whichever layout is configured: doverctl clean and
+ * dexpireover also deal with the files of the other hierarchy layout that
+ * a change of readergrouphash left (D-336, D-337), "x/" or "a.b/".
+ * Every character is checked, not only the first: both tools remove the
+ * files of a directory they enter that are no group's, so a directory an
+ * administrator made ("backup 2026", "_old notes", "save.2026",
+ * "backup~") is not entered.  A dot name (".hidden", the temporary files
+ * of dexpireover -R) is none either, and "lost+found" is left alone though
+ * its characters fit (a group "lost+found.x.y" is not expected).  lib
+ * ValidGroupName() accepts more (any printable character but space and
+ * '/'): the directories of such groups are not entered.
+ */
+int
+HierTopDirName(const char *name)
+{
+    size_t len = strlen(name);
+    size_t i;
+
+    if (len == 0 || len >= MAXGNAME || strcmp(name, "lost+found") == 0)
+	return(0);
+    for (i = 0; i < len; ++i) {
+	if (hierComponentChar((unsigned char)name[i]))
+	    continue;
+	/* hierarchy: the one '.' after a first component of one character */
+	if (i == 1 && name[i] == '.' && len > 2)
+	    continue;
+	return(0);
+    }
+    return(1);
+}
+
+/*
+ * hierComponentChar() - c is a component-char of RFC 5536 section 3.1.4:
+ * ALPHA / DIGIT / "+" / "-" / "_" (ASCII, whatever the locale).
+ */
+static int
+hierComponentChar(int c)
+{
+    return((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+	(c >= '0' && c <= '9') || c == '+' || c == '-' || c == '_');
 }
 
 /*

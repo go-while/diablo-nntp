@@ -356,3 +356,88 @@ func TestOverToolsSignDirsSymlink(t *testing.T) {
 		}
 	}
 }
+
+// sdAdminDirs are top-level directories of TestOverToolsSignDirsAdminDirs that neither hierarchy
+// layout makes from a group name of RFC 5536 section 3.1.4 (lib HierTopDirName()): a space, a
+// '.' after the second character, a '~'.
+var sdAdminDirs = []string{"_backup 2026", "backup 2026", "backup.2026", "backup~1"}
+
+// TestOverToolsSignDirsAdminDirs (D-330, the #533 review): a top-level directory is entered only
+// when its whole name is one that the hierarchy layout makes, not when its first character fits.
+// Both tools remove the files of a directory they scan that are no group's: doverctl clean every
+// file it does not parse ("Deleting unknown/stale file"), both an over file of no group ("Group
+// for over file not found"), and doverctl then removes the emptied directory. So an
+// administrator's directory in the group home such as "_backup 2026" lost its files once D-330
+// let '_' start a name, and "backup 2026" already on main (first character alphanumeric).
+//
+// Input: `hierarchy` and `hierarchy-full`, e2e.test (range 1..300) with its over file
+// e2e/o.0.e2e.test, dreaderd not started; the over files of the groups (not in the active file)
+// e2e.gone in e2e/, _e2e.gone in _e2e/ and x.e2e.gone in its directory (x.e2e/ with hierarchy,
+// x/e2e/ with hierarchy-full); the real directories of sdAdminDirs, each holding notes.txt and
+// the over file o.0.e2e.stray of no group. Subtests <layout>/doverctl (`-v clean`) and
+// <layout>/dexpireover (`-a -v`). Expected: the tool exits 0; the over files of e2e.gone,
+// _e2e.gone and x.e2e.gone are removed with "Group for over file not found, removing <path>";
+// e2e.test's over file is unchanged; every file of the sdAdminDirs is there, unchanged, the
+// directories are there, and no line of the output names one of them. **Fails** on 78b460bc for
+// "_backup 2026" with both tools (its notes.txt, with doverctl, and o.0.e2e.stray removed) and
+// for the other three names as on main; on main 40d63ede for "backup 2026", "backup.2026" and
+// "backup~1" (pre-existing): "_backup 2026" is not entered there, nor is "_e2e" (the control
+// _e2e.gone stays, the D-330 bug itself).
+func TestOverToolsSignDirsAdminDirs(t *testing.T) {
+	for _, layout := range []string{"hierarchy", "hierarchy-full"} {
+		for _, tool := range cleanDirsTools {
+			t.Run(layout+"/"+tool.name, func(t *testing.T) {
+				s, home := overSite(t, map[string]string{"readergrouphash": layout})
+				xdir := "x.e2e"
+				if layout == "hierarchy-full" {
+					xdir = filepath.Join("x", "e2e")
+				}
+				keep := []hierFile{{filepath.Join(home, "e2e", "o.0.e2e.test"), hierOverFile("e2e.test", 1, 500)}}
+				var stale []string
+				for _, g := range []struct{ name, dir string }{
+					{"e2e.gone", "e2e"}, {"_e2e.gone", "_e2e"}, {"x.e2e.gone", xdir},
+				} {
+					d := filepath.Join(home, g.dir)
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					f := filepath.Join(d, "o.0."+g.name)
+					writeOver(t, f, hierOverFile(g.name, 1, 500))
+					stale = append(stale, f)
+				}
+				for _, name := range sdAdminDirs {
+					d := filepath.Join(home, name)
+					if err := os.Mkdir(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					keep = append(keep,
+						hierFile{filepath.Join(d, "notes.txt"), []byte("an administrator's notes\n")},
+						hierFile{filepath.Join(d, "o.0.e2e.stray"), hierOverFile("e2e.stray", 1, 500)})
+				}
+				hierWrite(t, keep)
+
+				out, err := s.TryRun(tool.args[0], tool.args[1:]...)
+				if err != nil {
+					t.Errorf("%s: %v", strings.Join(tool.args, " "), err)
+				}
+
+				hierCheckGone(t, home, out, stale, true)
+				hierCheckKept(t, home, keep)
+				for _, name := range sdAdminDirs {
+					d := filepath.Join(home, name)
+					if st, err := os.Lstat(d); err != nil || !st.IsDir() {
+						t.Errorf("the directory %q is gone: %v", name, err)
+					}
+					for _, l := range strings.Split(out, "\n") {
+						if strings.Contains(l, "/"+name+"/") || strings.HasSuffix(l, "/"+name) {
+							t.Errorf("%s reports on %q: %q", tool.name, name, l)
+						}
+					}
+				}
+				if t.Failed() {
+					t.Logf("%s:\n%s", strings.Join(tool.args, " "), out)
+				}
+			})
+		}
+	}
+}

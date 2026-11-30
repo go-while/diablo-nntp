@@ -864,19 +864,22 @@ FindGroupByHash(char *Hash, int iter, int hier)
  *			(N at most :B minus 1 and the 22 characters of the hash)
  *	hierarchy	a group name component or the components joined by "."
  *			(a one-character component is joined to the next:
- *			"a.bcd"): entered only when it starts with a letter,
- *			a digit, '+', '-' or '_' (RFC 5536 section 3.1.4
- *			allows them anywhere in a component, and lib
- *			ValidGroupName() accepts them; D-330), so ".hidden"
- *			and the junk files of dexpireover -R are not;
- *			"lost+found" is left alone (a group
- *			"lost+found.x.y" is not expected).  A name starting
- *			with '+', '-' or '_' is not two alphanumerics
- *			(OldDirName()), so it must be a real directory and
- *			no symlink is followed below it (D-326)
+ *			"a.bcd")
  *	hierarchy-full	the first component of the group name alone ("a" for
- *			"a.b.c", "e2e" for "e2e.x.gz"), by the same first-
- *			character rule as hierarchy
+ *			"a.b.c", "e2e" for "e2e.x.gz")
+ *			For both, the name must be one that FindGroupDir()
+ *			makes in either hierarchy layout (clean also removes
+ *			the other layout's files, D-337) from a group name
+ *			of RFC 5536 section 3.1.4 (lib HierTopDirName(),
+ *			D-330): every character a letter, a digit, '+', '-'
+ *			or '_', but for a '.' after a first character.  So
+ *			".hidden", the junk files of dexpireover -R and an
+ *			admin's "backup 2026" are not entered; "lost+found"
+ *			is left alone (a group "lost+found.x.y" is not
+ *			expected).  A name starting with '+', '-' or '_' is
+ *			not two alphanumerics (OldDirName()), so it must be
+ *			a real directory and no symlink is followed below
+ *			it (D-326)
  * The length is the exact length of the layout's first level: a directory
  * that is not ours, such as lost+found, can have the right characters.
  */
@@ -895,9 +898,7 @@ LayoutDirName(const char *name)
 
     switch (m->gh_type) {
 	case HASHGRP_HIER:
-	    return((isalnum((unsigned char)name[0]) || name[0] == '+' ||
-				name[0] == '-' || name[0] == '_') &&
-					strcmp(name, "lost+found") != 0);
+	    return(HierTopDirName(name));
 	case HASHGRP_CRC:
 	    want = 2;
 	    alpha = hexdigits;
