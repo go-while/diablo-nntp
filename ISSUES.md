@@ -2165,7 +2165,13 @@ feed). Requested by the maintainer on 2026-10-28.
   dreaderd on a reader.
 - **Plan:** part 1, `dnocem` itself (notices from files or standard input; usable by hand), with
   its man page, `samples/nocem.ctl` and e2e tests with a test key made in the test. Part 2, the
-  triggers in diablo and dreaderd. Status: in progress (part 1, branch `f04-nocem`).
+  triggers in diablo and dreaderd. Status: part 1 done (branch `f04-nocem`), part 2 in progress.
+- **Part 2 (maintainer, 2026-11-30):** the triggers are off unless an explicit diablo.config option
+  turns them on (one for diablo, one for dreaderd). They look only at articles posted to groups
+  matching a wildmat option, default `news.lists.filters,alt.nocem.misc` (Gnus's default; a crosspost
+  counts if any group matches). The Subject rule stays INN's (`@@` and a word character at the start;
+  every news.lists.filters notice of the last 20,001 has it, the `@@NCM`-at-the-end notices in
+  alt.nocem.misc stopped in 2018). An Issuer written as `Name <address>` is compared by its address.
 
 ### F-05 Init scripts and adm script replacements
 The xs4all-diablo-patches collection has init scripts and replacements for the adm scripts.
