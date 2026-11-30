@@ -1,0 +1,2051 @@
+/*
+ * UTIL/DNOCEM.C	- act on NoCeM notices (F-04)
+ *
+ * dnocem [-r] [-h] [-p] [-s] [-n] [-v] [-c nocem.ctl] [-k keyring]
+ *	  [-G gpgv] [-C diablo.config] [-d[n]] [-V] [file ...]
+ *
+ * A NoCeM notice is a clear-signed article from a third party (the
+ * issuer) that lists the Message-IDs of articles to hide, each with the
+ * newsgroups it was seen in.  dnocem reads notices from the files named
+ * on the command line, or one notice from standard input, and for each
+ * notice it accepts acts on the Message-IDs it lists:
+ *
+ *	-r	reader: cancel the overview records of each Message-ID in the
+ *		groups the notice names (as dreaderd's cancel does).
+ *	-h	feeder: mark each Message-ID's history entry expired (as
+ *		dcancel -h does).
+ *	-p	feeder: a Message-ID that is not in the history yet gets an
+ *		expired history entry, so diablo refuses it when it is offered.
+ *	-s	feeder: remove the articles from the spool with dcancel -s.
+ *	-n	report only, change nothing.
+ *
+ * The behaviour is modelled on INN's perl-nocem (recognition, nocem.ctl,
+ * gpgv and its GOODSIG line, Version 0.9x and Action hide only), with
+ * these differences: only the Message-IDs of the one clear-signed block
+ * that gpgv verified are used (text outside it is never read), the
+ * Issuer of the notice must equal an issuer of nocem.ctl (ignoring case;
+ * INN takes a substring), and the issuer address must appear as a whole
+ * address in the user id of the good signature.
+ *
+ * (c)Copyright 2026, the diablo-nntp maintainers.  Refer to the COPYRIGHT
+ *    file in the base directory of this distribution for specific rights
+ *    granted.
+ */
+
+#include <dreaderd/defs.h>
+
+#define NCM_MAXART	(16 * 1024 * 1024)	/* largest notice read	*/
+#define NCM_MAXVAL	256			/* pseudo header values	*/
+#define NCM_MAXSTATUS	(64 * 1024)		/* gpgv status output	*/
+#define NCM_MAXHASH	8			/* Hash: armor headers	*/
+#define NCM_MAXITER	64			/* over.* iterations tried */
+
+#define OMC_MATCH	1
+#define OMC_OTHER	0
+#define OMC_UNKNOWN	-1
+
+typedef struct NcmId {
+    char	*ni_Id;		/* the Message-ID			*/
+    hash_t	ni_Hv;		/* msgidhash() of it			*/
+    char	**ni_Groups;	/* the groups the notice names for it	*/
+    int		ni_NGroups;
+    int		ni_MaxGroups;
+} NcmId;
+
+typedef struct NcmPair {
+    const char	*np_Group;
+    int		np_Idx;		/* index into the notice's ids		*/
+    int		np_Found;	/* cancelled (or would be) in the group	*/
+} NcmPair;
+
+typedef struct NcmLine {
+    const char	*nl_Ptr;	/* the line, dash-escaping undone	*/
+    size_t	nl_Len;
+} NcmLine;
+
+typedef struct Notice {
+    char	n_ArtId[MAXMSGIDLEN + 1];	/* Message-ID of the article */
+    char	n_Version[NCM_MAXVAL];
+    char	n_Issuer[NCM_MAXVAL];
+    char	n_Type[NCM_MAXVAL];
+    char	n_Action[NCM_MAXVAL];
+    char	n_NoticeId[NCM_MAXVAL];
+    size_t	n_BlockOff;	/* the clear-signed block in the buffer	*/
+    size_t	n_BlockLen;
+    NcmLine	*n_Lines;	/* the signed text, line by line	*/
+    int		n_NLines;
+    NcmId	*n_Ids;
+    int		n_NIds;
+    int		n_MaxIds;
+    int		n_Skipped;	/* malformed Message-IDs		*/
+    int		n_BadGroups;	/* invalid group names			*/
+} Notice;
+
+typedef struct NcmStats {
+    int		rd_Cancelled;	/* overview records cancelled		*/
+    int		rd_NotFound;	/* (id, group) pairs without a record	*/
+    int		rd_Collision;	/* hash match, another Message-ID	*/
+    int		rd_Unverified;	/* hash match, header not readable	*/
+    int		rd_NoGroup;	/* groups not in the reader's active	*/
+    int		rd_Errors;
+    int		hi_Expired;
+    int		hi_Missing;	/* not in the history			*/
+    int		hi_Refused;	/* expired entries added (-p)		*/
+    int		hi_Errors;
+    int		sp_Handed;	/* Message-IDs given to dcancel -s	*/
+} NcmStats;
+
+typedef struct CtlEnt {
+    char	*ce_Issuer;	/* lower case				*/
+    char	*ce_Type;	/* lower case, or "*"			*/
+} CtlEnt;
+
+typedef struct NcmOver {
+    const char	*ov_Group;
+    int		ov_Fd;		/* over.* index, shared lock on byte 4	*/
+    const char	*ov_Map;
+    off_t	ov_Size;
+    int		ov_Iter;
+    int		ov_HeadSize;
+    int		ov_MaxArts;
+    int		ov_DataMask;
+    artno_t	ov_DBase;	/* the data file open now		*/
+    int		ov_DFd;
+#ifdef USE_ZLIB
+    gzFile	ov_DGz;
+#endif
+    int		ov_DOpen;	/* 1 open, -1 cannot be opened		*/
+} NcmOver;
+
+static void Usage(void);
+static void ncmLog(int prio, const char *fmt, ...);
+static void safeCopy(char *dst, size_t dsize, const char *src, size_t len);
+static int ReadCtl(const char *path);
+static int ReadInput(FILE *fi, char **pbuf, size_t *plen, char *why, size_t whysz);
+static void ProcessNotice(char *buf, size_t len, const char *source);
+static int ParseNotice(char *buf, size_t len, Notice *n, char *why, size_t whysz);
+static int ParseIds(Notice *n, int first);
+static int WantNotice(const Notice *n);
+static int CheckSignature(const char *buf, const Notice *n, char *why, size_t whysz);
+static int UidHasAddress(const char *uid, size_t len, const char *addr);
+static void MergeIds(Notice *n);
+static void FreeNotice(Notice *n);
+static void ReaderActions(Notice *n, NcmStats *st);
+static void ReaderGroup(Notice *n, NcmPair *pairs, int np, NcmStats *st);
+static int OverOpen(NcmOver *ov, const char *group, int iter);
+static void OverClose(NcmOver *ov);
+static int OverMsgIdCheck(NcmOver *ov, artno_t artNo, int seekPos, int bytes, const char *msgid);
+static int HeaderMsgIdIs(const char *map, size_t n, const char *msgid);
+static int CancelSlot(NcmOver *ov, artno_t artNo, hash_t hv);
+static void FeederActions(Notice *n, NcmStats *st);
+static int SpoolRemove(char **ids, int nids);
+static const char *FindGpgv(void);
+static char *xstrdup(const char *s);
+static void *xrealloc(void *p, size_t n);
+
+KPDB *KDBActive;
+
+int ReaderOpt = 0;		/* -r */
+int HistoryOpt = 0;		/* -h */
+int RefuseOpt = 0;		/* -p */
+int SpoolOpt = 0;		/* -s */
+int DryRun = 0;			/* -n */
+int VerboseOpt = 0;		/* -v */
+int ExitCode = 0;
+int HistoryIsOpen = 0;
+const char *CtlPath = NULL;	/* -c */
+const char *KeyringPath = NULL;	/* -k */
+const char *GpgvPath = NULL;	/* -G */
+const char *ConfigArg = NULL;	/* -C, passed on to dcancel */
+char *DcancelPath = NULL;
+CtlEnt *Ctl = NULL;
+int NCtl = 0;
+
+static void
+Usage(void)
+{
+    printf("dnocem [-r] [-h] [-p] [-s] [-n] [-v] [-c nocem.ctl] [-k keyring]\n");
+    printf("       [-G gpgv] [-C diablo.config] [-d[n]] [-V] [file ...]\n");
+    printf("\t-r\treader: cancel the overview records in the groups named\n");
+    printf("\t-h\tfeeder: expire the history entries\n");
+    printf("\t-p\tfeeder: add an expired history entry for a Message-ID\n");
+    printf("\t\tnot in the history yet, so that it is refused\n");
+    printf("\t-s\tfeeder: also remove the articles from the spool (dcancel -s)\n");
+    printf("\t-n\treport only, change nothing\n");
+    printf("\t-v\tprint each action\n");
+    printf("\t-c file\tnocem.ctl (default %s)\n", PatLibExpand("%s/nocem.ctl"));
+    printf("\t-k file\tgpgv keyring (default %s)\n", PatExpand("%s/pgp/ncmring.gpg"));
+    printf("\t-G path\tgpgv program (default: gpgv2, gpgv or gpgv1 found\n");
+    printf("\t\tin /usr/bin, /usr/local/bin, /opt/local/bin, /usr/pkg/bin, /opt/ooce/bin)\n");
+    printf("\t-C file\tdiablo.config to use\n");
+    printf("\t-d[n]\tset debug [with optional level]\n");
+    printf("\t-V\tprint version and exit\n");
+    printf("Notices are read from the files named, or one from standard input.\n");
+    exit(1);
+}
+
+int
+main(int ac, char **av)
+{
+    int n;
+    int nfiles = 0;
+    char **files;
+
+    LoadDiabloConfig(ac, av);
+    OpenLog("dnocem", LOG_PID|LOG_NDELAY);
+
+    files = calloc(ac + 1, sizeof(char *));
+    if (files == NULL) {
+	fprintf(stderr, "dnocem: out of memory\n");
+	exit(1);
+    }
+    for (n = 1; n < ac; ++n) {
+	char *ptr = av[n];
+
+	if (*ptr != '-' || ptr[1] == 0) {
+	    files[nfiles++] = ptr;	/* "-" is standard input */
+	    continue;
+	}
+	/* flags can be combined (-rhp); an argument may follow (-cfile) */
+	if (ptr[1] != 'C' && strchr(ptr, 'C') != NULL &&
+	    strcspn(ptr, "ckG") > strcspn(ptr, "C")) {
+	    /* LoadDiabloConfig() sees -C only as the first letter */
+	    fprintf(stderr, "dnocem: give -C on its own\n");
+	    exit(1);
+	}
+	for (++ptr; *ptr; ) {
+	    char opt = *ptr++;
+
+	    switch(opt) {
+	    case 'r':
+		ReaderOpt = 1;
+		break;
+	    case 'h':
+		HistoryOpt = 1;
+		break;
+	    case 'p':
+		RefuseOpt = 1;
+		break;
+	    case 's':
+		SpoolOpt = 1;
+		break;
+	    case 'n':
+		DryRun = 1;
+		break;
+	    case 'v':
+		VerboseOpt = isdigit((unsigned char)*ptr) ? strtol(ptr, &ptr, 10) : 1;
+		break;
+	    case 'd':
+		if (isdigit((unsigned char)*ptr))
+		    DebugOpt = strtol(ptr, &ptr, 10);
+		else
+		    ++DebugOpt;
+		break;
+	    case 'c':
+	    case 'k':
+	    case 'G':
+	    case 'C':
+		if (*ptr == 0)
+		    ptr = (n + 1 < ac) ? av[++n] : NULL;
+		if (ptr == NULL || *ptr == 0) {
+		    fprintf(stderr, "dnocem: -%c needs an argument\n", opt);
+		    exit(1);
+		}
+		if (opt == 'c')
+		    CtlPath = ptr;
+		else if (opt == 'k')
+		    KeyringPath = ptr;
+		else if (opt == 'G')
+		    GpgvPath = ptr;
+		else
+		    ConfigArg = ptr;	/* LoadDiabloConfig read it already */
+		ptr += strlen(ptr);
+		break;
+	    case 'V':
+		PrintVersion();
+		break;
+	    default:
+		fprintf(stderr, "dnocem: illegal option: -%c\n", opt);
+		Usage();
+	    }
+	}
+    }
+    if (!ReaderOpt && !HistoryOpt && !RefuseOpt && !SpoolOpt) {
+	fprintf(stderr, "dnocem: no action given (-r, -h, -p or -s)\n");
+	Usage();
+    }
+
+    /*
+     * Configuration: nocem.ctl, the keyring and gpgv must be there before
+     * any notice is read.
+     */
+    CtlPath = xstrdup(CtlPath ? CtlPath : PatLibExpand("%s/nocem.ctl"));
+    KeyringPath = xstrdup(KeyringPath ? KeyringPath : PatExpand("%s/pgp/ncmring.gpg"));
+    if (KeyringPath[0] != '/') {
+	/* gpgv looks for a relative --keyring in its GnuPG home, not here */
+	char cwd[PATH_MAX];
+	char *abs;
+	size_t l;
+
+	if (getcwd(cwd, sizeof(cwd)) == NULL) {
+	    ncmLog(LOG_ERR, "cannot find the current directory for keyring %s: %s",
+		KeyringPath, strerror(errno));
+	    exit(1);
+	}
+	l = strlen(cwd) + strlen(KeyringPath) + 2;
+	if ((abs = malloc(l)) == NULL) {
+	    fprintf(stderr, "dnocem: out of memory\n");
+	    exit(1);
+	}
+	snprintf(abs, l, "%s/%s", cwd, KeyringPath);
+	KeyringPath = abs;
+    }
+    if (ReadCtl(CtlPath) < 0)
+	exit(1);
+    if (access(KeyringPath, R_OK) < 0) {
+	ncmLog(LOG_ERR, "keyring %s is not readable: %s", KeyringPath, strerror(errno));
+	exit(1);
+    }
+    if (GpgvPath == NULL && (GpgvPath = FindGpgv()) == NULL) {
+	ncmLog(LOG_ERR, "no gpgv2, gpgv or gpgv1 found: give its path with -G");
+	exit(1);
+    }
+    if (access(GpgvPath, X_OK) < 0) {
+	ncmLog(LOG_ERR, "gpgv %s is not executable: %s", GpgvPath, strerror(errno));
+	exit(1);
+    }
+    if (SpoolOpt) {
+	DcancelPath = xstrdup(PatExpand("%s/dbin/dcancel"));
+	if (access(DcancelPath, X_OK) < 0) {
+	    ncmLog(LOG_ERR, "%s is not executable (needed for -s): %s",
+		DcancelPath, strerror(errno));
+	    exit(1);
+	}
+    }
+
+    if (nfiles == 0)
+	files[nfiles++] = "-";
+    for (n = 0; n < nfiles; ++n) {
+	FILE *fi;
+	char *buf = NULL;
+	size_t len = 0;
+	char why[256];
+	int isStdin = (strcmp(files[n], "-") == 0);
+
+	fi = isStdin ? stdin : fopen(files[n], "r");
+	if (fi == NULL) {
+	    ncmLog(LOG_ERR, "cannot open %s: %s", files[n], strerror(errno));
+	    ExitCode = 1;
+	    continue;
+	}
+	if (ReadInput(fi, &buf, &len, why, sizeof(why)) < 0) {
+	    ncmLog(LOG_NOTICE, "%s: %s", isStdin ? "standard input" : files[n], why);
+	    if (strncmp(why, "read error", 10) == 0)
+		ExitCode = 1;
+	} else {
+	    ProcessNotice(buf, len, isStdin ? "standard input" : files[n]);
+	}
+	free(buf);
+	if (!isStdin)
+	    fclose(fi);
+    }
+    if (HistoryIsOpen)
+	HistoryClose();
+    exit(ExitCode);
+}
+
+/*
+ * ncmLog() - log a line (general log or syslog, as diablo.config says)
+ *	      and print it on standard output.
+ */
+static void
+ncmLog(int prio, const char *fmt, ...)
+{
+    char buf[4096];
+    va_list va;
+
+    va_start(va, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, va);
+    va_end(va);
+    logit(prio, "%s", buf);
+    printf("%s\n", buf);
+    fflush(stdout);
+}
+
+/*
+ * safeCopy() - copy len bytes of src for a log line or a field: at most
+ *		dsize - 1, control characters and blanks other than
+ *		space replaced by '?'.
+ */
+static void
+safeCopy(char *dst, size_t dsize, const char *src, size_t len)
+{
+    size_t i;
+
+    if (dsize == 0)
+	return;
+    for (i = 0; i < len && i < dsize - 1; ++i) {
+	unsigned char c = (unsigned char)src[i];
+
+	dst[i] = (c < 0x20 || c == 0x7f) ? '?' : (char)c;
+    }
+    dst[i] = 0;
+}
+
+static char *
+xstrdup(const char *s)
+{
+    char *r = strdup(s);
+
+    if (r == NULL) {
+	fprintf(stderr, "dnocem: out of memory\n");
+	exit(1);
+    }
+    return(r);
+}
+
+static void *
+xrealloc(void *p, size_t n)
+{
+    void *r = realloc(p, n);
+
+    if (r == NULL) {
+	fprintf(stderr, "dnocem: out of memory\n");
+	exit(1);
+    }
+    return(r);
+}
+
+/*
+ * ReadCtl() - read nocem.ctl, INN's format: "issuer:type[,type...]" per
+ *	       line, '#' comments, "*" for any type.  Issuer and types are
+ *	       compared ignoring case.  A line that cannot be parsed is
+ *	       logged and skipped (as INN does).  Returns -1 if the file
+ *	       cannot be read.
+ */
+static int
+ReadCtl(const char *path)
+{
+    FILE *fi;
+    char buf[1024];
+    int lineNo = 0;
+    int tooLong;
+
+    if ((fi = fopen(path, "r")) == NULL) {
+	ncmLog(LOG_ERR, "cannot open %s: %s", path, strerror(errno));
+	return(-1);
+    }
+    while (ConfigGets(buf, sizeof(buf), fi, &tooLong) != NULL) {
+	char *p = buf;
+	char *e;
+	char *colon;
+	char *types;
+	char *t;
+
+	++lineNo;
+	if (tooLong) {
+	    ncmLog(LOG_ERR, "%s line %d is too long, skipped", path, lineNo);
+	    continue;
+	}
+	while (*p == ' ' || *p == '\t')
+	    ++p;
+	e = p + strlen(p);
+	while (e > p && isspace((unsigned char)e[-1]))
+	    --e;
+	*e = 0;
+	if (*p == 0 || *p == '#')
+	    continue;
+	for (t = p; *t; ++t)
+	    *t = tolower((unsigned char)*t);
+	if ((colon = strchr(p, ':')) == NULL) {
+	    ncmLog(LOG_ERR, "%s line %d: cannot parse \"%s\", the syntax is issuer:type",
+		path, lineNo, p);
+	    continue;
+	}
+	*colon = 0;
+	e = colon;
+	while (e > p && isspace((unsigned char)e[-1]))
+	    *--e = 0;
+	if (*p == 0) {
+	    ncmLog(LOG_ERR, "%s line %d: no issuer", path, lineNo);
+	    continue;
+	}
+	types = colon + 1;
+	/* as INN: a second ':' ends the types */
+	if ((t = strchr(types, ':')) != NULL)
+	    *t = 0;
+	for (t = strtok(types, ", \t"); t != NULL; t = strtok(NULL, ", \t")) {
+	    Ctl = xrealloc(Ctl, (NCtl + 1) * sizeof(CtlEnt));
+	    Ctl[NCtl].ce_Issuer = xstrdup(p);
+	    Ctl[NCtl].ce_Type = xstrdup(t);
+	    ++NCtl;
+	}
+    }
+    fclose(fi);
+    if (NCtl == 0)
+	ncmLog(LOG_NOTICE, "%s lists no issuer: every notice is refused", path);
+    return(0);
+}
+
+/*
+ * ReadInput() - read one article into memory, at most NCM_MAXART bytes.
+ *		 CR LF line ends become LF (and a CR at the very end goes);
+ *		 an article with a NUL byte is refused.
+ */
+static int
+ReadInput(FILE *fi, char **pbuf, size_t *plen, char *why, size_t whysz)
+{
+    char *buf = NULL;
+    size_t len = 0;
+    size_t cap = 0;
+    size_t i;
+    size_t o;
+
+    for (;;) {
+	size_t r;
+
+	if (len == cap) {
+	    if (cap > NCM_MAXART) {
+		snprintf(why, whysz, "larger than %d bytes, not read", NCM_MAXART);
+		free(buf);
+		return(-1);
+	    }
+	    cap = cap ? cap * 2 : 131072;
+	    if (cap > NCM_MAXART + 1)
+		cap = NCM_MAXART + 1;
+	    buf = xrealloc(buf, cap + 1);
+	}
+	r = fread(buf + len, 1, cap - len, fi);
+	if (r == 0)
+	    break;
+	len += r;
+    }
+    if (ferror(fi)) {
+	snprintf(why, whysz, "read error: %s", strerror(errno));
+	free(buf);
+	return(-1);
+    }
+    if (len > NCM_MAXART) {
+	snprintf(why, whysz, "larger than %d bytes, not read", NCM_MAXART);
+	free(buf);
+	return(-1);
+    }
+    if (buf == NULL)
+	buf = xrealloc(NULL, 1);
+    if (memchr(buf, 0, len) != NULL) {
+	snprintf(why, whysz, "has a NUL byte, refused");
+	free(buf);
+	return(-1);
+    }
+    for (i = o = 0; i < len; ++i) {
+	if (buf[i] == '\r' && (i + 1 == len || buf[i + 1] == '\n'))
+	    continue;
+	buf[o++] = buf[i];
+    }
+    buf[o] = 0;
+    *pbuf = buf;
+    *plen = o;
+    return(0);
+}
+
+/*
+ * Line helpers: lines of buf[0..len), without the '\n'.
+ */
+static int
+nextLine(const char *buf, size_t len, size_t *pos, const char **line, size_t *llen)
+{
+    const char *nl;
+
+    if (*pos >= len)
+	return(0);
+    *line = buf + *pos;
+    nl = memchr(*line, '\n', len - *pos);
+    if (nl == NULL) {
+	*llen = len - *pos;
+	*pos = len;
+    } else {
+	*llen = nl - *line;
+	*pos += *llen + 1;
+    }
+    return(1);
+}
+
+/* length of the line without trailing spaces and tabs */
+static size_t
+trimLen(const char *l, size_t len)
+{
+    while (len > 0 && (l[len - 1] == ' ' || l[len - 1] == '\t'))
+	--len;
+    return(len);
+}
+
+static int
+lineIs(const char *l, size_t len, const char *what)
+{
+    size_t wl = strlen(what);
+
+    len = trimLen(l, len);
+    return(len == wl && memcmp(l, what, wl) == 0);
+}
+
+static int
+linePrefix(const char *l, size_t len, const char *what)
+{
+    size_t wl = strlen(what);
+
+    return(len >= wl && memcmp(l, what, wl) == 0);
+}
+
+#define BEGIN_SIGNED	"-----BEGIN PGP SIGNED MESSAGE-----"
+#define BEGIN_SIG	"-----BEGIN PGP SIGNATURE-----"
+#define END_SIG		"-----END PGP SIGNATURE-----"
+
+/*
+ * ParseNotice() - recognise a NoCeM notice and parse it.
+ *
+ *	Returns 1 for a notice that is wanted (nocem.ctl) and parsed, 0
+ *	for one that is refused (why says why), with n filled as far as it
+ *	got.  The signature is not checked here (CheckSignature()).
+ *
+ *	The pseudo headers and the Message-IDs come only from the text of
+ *	the one clear-signed block of the body (between the armor headers
+ *	after BEGIN PGP SIGNED MESSAGE and BEGIN PGP SIGNATURE), with the
+ *	dash-escaping ("- ") undone: the text gpgv verifies.  An article
+ *	with more than one BEGIN PGP SIGNED MESSAGE line is refused.  So is
+ *	a block whose armor headers are not all "Hash:" (GnuPG honours a
+ *	"NotDashEscaped:" header, which would make its text differ from
+ *	ours), or whose text has a line that starts with '-' but not "- ".
+ */
+static int
+ParseNotice(char *buf, size_t len, Notice *n, char *why, size_t whysz)
+{
+    size_t pos = 0;
+    size_t bodyOff = 0;
+    const char *l;
+    size_t ll;
+    int inHeaders = 1;
+    int haveBody = 0;
+    int haveRefs = 0;
+    int nSigned = 0;
+    char subject[NCM_MAXVAL] = "";
+    int i;
+    int first;
+    struct { const char *name; char *val; } pseudo[5];
+    int seen[5] = { 0, 0, 0, 0, 0 };
+
+    strcpy(n->n_ArtId, "<>");
+
+    /*
+     * The article's headers: Message-ID (for the log), Subject and
+     * References.  As INN, only the first line of a header is read.
+     */
+    while (inHeaders && nextLine(buf, len, &pos, &l, &ll)) {
+	if (ll == 0) {
+	    inHeaders = 0;
+	    haveBody = 1;
+	    bodyOff = pos;
+	    break;
+	}
+	if (l[0] == ' ' || l[0] == '\t')
+	    continue;
+	if (ll >= 11 && strncasecmp(l, "Message-ID:", 11) == 0) {
+	    char tmp[MAXMSGIDLEN + 32];
+	    const char *id;
+
+	    safeCopy(tmp, sizeof(tmp), l + 11, ll - 11);
+	    id = MsgId(tmp, NULL);
+	    snprintf(n->n_ArtId, sizeof(n->n_ArtId), "%s", id);
+	} else if (ll >= 8 && strncasecmp(l, "Subject:", 8) == 0) {
+	    if (subject[0] == 0) {
+		size_t s = 8;
+
+		while (s < ll && (l[s] == ' ' || l[s] == '\t'))
+		    ++s;
+		safeCopy(subject, sizeof(subject), l + s, ll - s);
+	    }
+	} else if (ll >= 11 && strncasecmp(l, "References:", 11) == 0) {
+	    haveRefs = 1;
+	}
+    }
+    if (!haveBody) {
+	snprintf(why, whysz, "no body");
+	return(0);
+    }
+
+    /*
+     * Exactly one clear-signed block in the body.
+     */
+    pos = bodyOff;
+    while (nextLine(buf, len, &pos, &l, &ll)) {
+	if (lineIs(l, ll, BEGIN_SIGNED)) {
+	    if (nSigned++ == 0)
+		n->n_BlockOff = l - buf;
+	}
+    }
+    if (nSigned == 0) {
+	snprintf(why, whysz, "not PGP-signed");
+	return(0);
+    }
+    if (nSigned > 1) {
+	snprintf(why, whysz, "%d clear-signed blocks, only one is accepted", nSigned);
+	return(0);
+    }
+
+    /*
+     * The block: armor headers (Hash: only), a blank line, the text,
+     * BEGIN PGP SIGNATURE, the signature, END PGP SIGNATURE.
+     */
+    pos = n->n_BlockOff;
+    nextLine(buf, len, &pos, &l, &ll);		/* BEGIN PGP SIGNED MESSAGE */
+    for (i = 0; ; ++i) {
+	if (!nextLine(buf, len, &pos, &l, &ll)) {
+	    snprintf(why, whysz, "clear-signed block ends in its armor headers");
+	    return(0);
+	}
+	if (trimLen(l, ll) == 0)
+	    break;
+	if (i >= NCM_MAXHASH || !linePrefix(l, ll, "Hash:")) {
+	    char tmp[64];
+
+	    safeCopy(tmp, sizeof(tmp), l, ll);
+	    snprintf(why, whysz, "unsupported armor header in the clear-signed block: %s", tmp);
+	    return(0);
+	}
+    }
+    for (;;) {
+	if (!nextLine(buf, len, &pos, &l, &ll)) {
+	    snprintf(why, whysz, "clear-signed block without a signature");
+	    return(0);
+	}
+	if (lineIs(l, ll, BEGIN_SIG))
+	    break;
+	if (l[0] == '-' && ll > 0) {
+	    if (ll >= 2 && l[1] == ' ') {
+		l += 2;
+		ll -= 2;
+	    } else {
+		snprintf(why, whysz, "a line of the signed text starts with '-' but is not dash-escaped");
+		return(0);
+	    }
+	}
+	if (n->n_NLines % 256 == 0)
+	    n->n_Lines = xrealloc(n->n_Lines, (n->n_NLines + 256) * sizeof(NcmLine));
+	n->n_Lines[n->n_NLines].nl_Ptr = l;
+	n->n_Lines[n->n_NLines].nl_Len = ll;
+	++n->n_NLines;
+    }
+    for (;;) {
+	if (!nextLine(buf, len, &pos, &l, &ll)) {
+	    snprintf(why, whysz, "clear-signed block without END PGP SIGNATURE");
+	    return(0);
+	}
+	if (lineIs(l, ll, END_SIG))
+	    break;
+    }
+    n->n_BlockLen = (l + ll) - (buf + n->n_BlockOff);
+
+    /*
+     * A NoCeM: @@BEGIN NCM HEADERS in the signed text, the Subject tag,
+     * no References.
+     */
+    for (i = 0; i < n->n_NLines; ++i) {
+	if (linePrefix(n->n_Lines[i].nl_Ptr, n->n_Lines[i].nl_Len, "@@BEGIN NCM HEADERS"))
+	    break;
+    }
+    if (i == n->n_NLines) {
+	snprintf(why, whysz, "not a NoCeM (no @@BEGIN NCM HEADERS in the signed text)");
+	return(0);
+    }
+    if (!(subject[0] == '@' && subject[1] == '@' &&
+	(isalnum((unsigned char)subject[2]) || subject[2] == '_'))) {
+	snprintf(why, whysz, "missing tag in the Subject header field");
+	return(0);
+    }
+    if (haveRefs) {
+	snprintf(why, whysz, "has a References header field");
+	return(0);
+    }
+
+    /*
+     * Pseudo headers, up to @@BEGIN NCM BODY.
+     */
+    pseudo[0].name = "version";	pseudo[0].val = n->n_Version;
+    pseudo[1].name = "issuer";	pseudo[1].val = n->n_Issuer;
+    pseudo[2].name = "type";	pseudo[2].val = n->n_Type;
+    pseudo[3].name = "action";	pseudo[3].val = n->n_Action;
+    pseudo[4].name = "notice-id";	pseudo[4].val = n->n_NoticeId;
+    for (++i; i < n->n_NLines; ++i) {
+	const char *p = n->n_Lines[i].nl_Ptr;
+	size_t pl = n->n_Lines[i].nl_Len;
+	const char *colon;
+	size_t kl;
+	size_t vs;
+	size_t ve;
+	int k;
+
+	if (linePrefix(p, pl, "@@BEGIN NCM BODY"))
+	    break;
+	if ((colon = memchr(p, ':', pl)) == NULL)
+	    continue;
+	kl = colon - p;
+	while (kl > 0 && (p[kl - 1] == ' ' || p[kl - 1] == '\t'))
+	    --kl;
+	vs = colon - p + 1;
+	while (vs < pl && (p[vs] == ' ' || p[vs] == '\t'))
+	    ++vs;
+	ve = trimLen(p, pl);
+	if (ve < vs)
+	    ve = vs;
+	for (k = 0; k < 5; ++k) {
+	    if (kl == strlen(pseudo[k].name) && strncasecmp(p, pseudo[k].name, kl) == 0)
+		break;
+	}
+	if (k == 5)
+	    continue;
+	if (seen[k]++) {
+	    snprintf(why, whysz, "%s pseudo header field given twice", pseudo[k].name);
+	    return(0);
+	}
+	if (ve - vs >= NCM_MAXVAL) {
+	    snprintf(why, whysz, "%s pseudo header field too long", pseudo[k].name);
+	    return(0);
+	}
+	safeCopy(pseudo[k].val, NCM_MAXVAL, p + vs, ve - vs);
+    }
+    if (i == n->n_NLines) {
+	snprintf(why, whysz, "no @@BEGIN NCM BODY in the signed text");
+	return(0);
+    }
+    first = i + 1;
+    for (i = 0; i < 5; ++i) {
+	if (pseudo[i].val[0] == 0) {
+	    snprintf(why, whysz, "missing %s pseudo header field", pseudo[i].name);
+	    return(0);
+	}
+    }
+    /* Version 0.9 or 0.9x, Action hide (INN's checks) */
+    if (!(strncmp(n->n_Version, "0.9", 3) == 0 &&
+	(n->n_Version[3] == 0 ||
+	(isdigit((unsigned char)n->n_Version[3]) && n->n_Version[4] == 0)))) {
+	snprintf(why, whysz, "version %s not supported", n->n_Version);
+	return(0);
+    }
+    if (strcmp(n->n_Action, "hide") != 0) {
+	snprintf(why, whysz, "action %s not supported", n->n_Action);
+	return(0);
+    }
+
+    ParseIds(n, first);
+    MergeIds(n);
+    if (!WantNotice(n)) {
+	snprintf(why, whysz, "unwanted notice %s by %s for %s (%d ids): not in nocem.ctl",
+	    n->n_NoticeId, n->n_Issuer, n->n_Type, n->n_NIds);
+	return(0);
+    }
+    return(1);
+}
+
+/*
+ * addGroups() - add the groups of text (blanks or commas between them)
+ *		 to id; invalid names are counted and skipped.
+ */
+static void
+addGroups(Notice *n, NcmId *id, const char *p, size_t pl)
+{
+    size_t s = 0;
+
+    while (s < pl) {
+	size_t e;
+	char g[MAXGNAME];
+
+	while (s < pl && (p[s] == ' ' || p[s] == '\t' || p[s] == ','))
+	    ++s;
+	if (s >= pl)
+	    break;
+	for (e = s; e < pl && p[e] != ' ' && p[e] != '\t' && p[e] != ','; ++e)
+	    ;
+	if (e - s >= sizeof(g)) {
+	    ++n->n_BadGroups;
+	} else {
+	    memcpy(g, p + s, e - s);
+	    g[e - s] = 0;
+	    if (ValidGroupName(g) < 0) {
+		++n->n_BadGroups;
+	    } else {
+		if (id->ni_NGroups == id->ni_MaxGroups) {
+		    id->ni_MaxGroups = id->ni_MaxGroups ? id->ni_MaxGroups * 2 : 4;
+		    id->ni_Groups = xrealloc(id->ni_Groups, id->ni_MaxGroups * sizeof(char *));
+		}
+		id->ni_Groups[id->ni_NGroups++] = xstrdup(g);
+	    }
+	}
+	s = e;
+    }
+}
+
+/*
+ * ParseIds() - the body of the notice, from line first of the signed text
+ *		to @@END NCM BODY (or the end of the signed text).
+ *
+ *	As INN: "<msgid> group [group...]" (blanks or commas between the
+ *	groups), a line that starts with a blank adds groups to the
+ *	Message-ID before it, '#' starts a comment line, a line without a
+ *	group after the Message-ID is skipped.  A Message-ID must be one
+ *	token "<...>" that lib's MsgId() takes whole (no blank, no '<'
+ *	inside, at most MAXMSGIDLEN); one that is not is counted as skipped,
+ *	and the continuation lines after it are ignored.
+ */
+static int
+ParseIds(Notice *n, int first)
+{
+    int i;
+    NcmId *cur = NULL;
+
+    for (i = first; i < n->n_NLines; ++i) {
+	const char *p = n->n_Lines[i].nl_Ptr;
+	size_t pl = n->n_Lines[i].nl_Len;
+	size_t e;
+	size_t g;
+
+	if (linePrefix(p, pl, "@@END NCM BODY"))
+	    break;
+	if (pl > 0 && p[0] == '#')
+	    continue;
+	for (e = 0; e < pl && p[e] != ' ' && p[e] != '\t'; ++e)
+	    ;
+	for (g = e; g < pl && (p[g] == ' ' || p[g] == '\t'); ++g)
+	    ;
+	if (g == e || g >= pl)
+	    continue;		/* no blank, or nothing after it */
+	if (e == 0) {
+	    if (cur != NULL)
+		addGroups(n, cur, p + g, pl - g);
+	    continue;
+	}
+	cur = NULL;
+	{
+	    char tmp[MAXMSGIDLEN + 1];
+	    const char *ok;
+
+	    if (e > MAXMSGIDLEN || p[0] != '<' || p[e - 1] != '>') {
+		++n->n_Skipped;
+		continue;
+	    }
+	    memcpy(tmp, p, e);
+	    tmp[e] = 0;
+	    ok = MsgId(tmp, NULL);
+	    if (strcmp(ok, tmp) != 0) {
+		++n->n_Skipped;
+		continue;
+	    }
+	    if (n->n_NIds == n->n_MaxIds) {
+		n->n_MaxIds = n->n_MaxIds ? n->n_MaxIds * 2 : 64;
+		n->n_Ids = xrealloc(n->n_Ids, n->n_MaxIds * sizeof(NcmId));
+	    }
+	    cur = &n->n_Ids[n->n_NIds++];
+	    bzero(cur, sizeof(*cur));
+	    cur->ni_Id = xstrdup(tmp);
+	    cur->ni_Hv = msgidhash(tmp);
+	    addGroups(n, cur, p + g, pl - g);
+	}
+    }
+    return(0);
+}
+
+static int
+cmpId(const void *a, const void *b)
+{
+    return(strcmp(((const NcmId *)a)->ni_Id, ((const NcmId *)b)->ni_Id));
+}
+
+/*
+ * MergeIds() - a Message-ID listed twice becomes one, with the groups of
+ *		both.
+ */
+static void
+MergeIds(Notice *n)
+{
+    int i;
+    int o;
+
+    if (n->n_NIds < 2)
+	return;
+    qsort(n->n_Ids, n->n_NIds, sizeof(NcmId), cmpId);
+    for (i = 1, o = 0; i < n->n_NIds; ++i) {
+	NcmId *d = &n->n_Ids[o];
+	NcmId *s = &n->n_Ids[i];
+
+	if (strcmp(d->ni_Id, s->ni_Id) == 0) {
+	    int g;
+
+	    for (g = 0; g < s->ni_NGroups; ++g) {
+		if (d->ni_NGroups == d->ni_MaxGroups) {
+		    d->ni_MaxGroups = d->ni_MaxGroups ? d->ni_MaxGroups * 2 : 4;
+		    d->ni_Groups = xrealloc(d->ni_Groups, d->ni_MaxGroups * sizeof(char *));
+		}
+		d->ni_Groups[d->ni_NGroups++] = s->ni_Groups[g];
+	    }
+	    free(s->ni_Groups);
+	    free(s->ni_Id);
+	} else {
+	    n->n_Ids[++o] = *s;
+	}
+    }
+    n->n_NIds = o + 1;
+}
+
+/*
+ * WantNotice() - is the notice's issuer and type in nocem.ctl?  The
+ *		  issuer must equal the nocem.ctl issuer, ignoring case
+ *		  (INN takes a substring); the type likewise, or "*".
+ */
+static int
+WantNotice(const Notice *n)
+{
+    int i;
+
+    for (i = 0; i < NCtl; ++i) {
+	if (strcasecmp(n->n_Issuer, Ctl[i].ce_Issuer) != 0)
+	    continue;
+	if (strcmp(Ctl[i].ce_Type, "*") == 0 ||
+	    strcasecmp(n->n_Type, Ctl[i].ce_Type) == 0)
+	    return(1);
+    }
+    return(0);
+}
+
+/*
+ * FindGpgv() - gpgv2, gpgv or gpgv1 in the usual binary directories, as
+ *		pgpverify finds it.
+ */
+static const char *
+FindGpgv(void)
+{
+    static const char *dirs[] = { "/usr/bin", "/usr/local/bin", "/opt/local/bin",
+				  "/usr/pkg/bin", "/opt/ooce/bin", NULL };
+    static const char *names[] = { "gpgv2", "gpgv", "gpgv1", NULL };
+    static char path[PATH_MAX];
+    int n;
+    int d;
+
+    for (n = 0; names[n]; ++n) {
+	for (d = 0; dirs[d]; ++d) {
+	    snprintf(path, sizeof(path), "%s/%s", dirs[d], names[n]);
+	    if (access(path, X_OK) == 0)
+		return(path);
+	}
+    }
+    return(NULL);
+}
+
+/* a character that can be part of an e-mail address */
+static int
+addrChar(int c)
+{
+    return(isalnum(c) || (c != 0 && strchr("!#$%&'*+-/=?^_`{|}~.@", c) != NULL));
+}
+
+/*
+ * UidHasAddress() - does the user id (len bytes) hold addr as a whole
+ *		     address (ignoring case): not inside a longer one, so
+ *		     "<nocem@example.org>" and "nocem@example.org" do,
+ *		     "xnocem@example.org" and "nocem@example.org.x" don't.
+ */
+static int
+UidHasAddress(const char *uid, size_t len, const char *addr)
+{
+    size_t al = strlen(addr);
+    size_t i;
+
+    if (al == 0 || al > len)
+	return(0);
+    for (i = 0; i + al <= len; ++i) {
+	if (strncasecmp(uid + i, addr, al) != 0)
+	    continue;
+	if (i > 0 && addrChar((unsigned char)uid[i - 1]))
+	    continue;
+	if (i + al < len && addrChar((unsigned char)uid[i + al]))
+	    continue;
+	return(1);
+    }
+    return(0);
+}
+
+/*
+ * CheckSignature() - verify the clear-signed block with
+ *	"gpgv --status-fd=1 --keyring=<keyring> <file>", the block alone in
+ *	a temporary file, gpgv started without a shell (RunProgramPipe())
+ *	with HOME set to diablo's home as for pgpverify.
+ *
+ *	Good only if gpgv exits 0, says GOODSIG and its user id holds the
+ *	notice's Issuer address (UidHasAddress()), and no signature of the
+ *	block is BADSIG, ERRSIG or of a missing key.  Returns 1 if good.
+ */
+static int
+CheckSignature(const char *buf, const Notice *n, char *why, size_t whysz)
+{
+    const char *tmpdir = getenv("TMPDIR");
+    char tmpfile[PATH_MAX];
+    char keyArg[PATH_MAX + 16];
+    char homeEnv[PATH_MAX + 8];
+    char *argv[7];
+    char *env[2];
+    int fds[3] = { -1, -1, -1 };
+    int fd;
+    pid_t pid;
+    char *out = NULL;
+    size_t outLen = 0;
+    int status = 0;
+    int good = 0;
+    int bad = 0;
+    char badWhat[128] = "";
+    char goodUid[128] = "";
+    size_t pos;
+    const char *l;
+    size_t ll;
+
+    if (tmpdir == NULL || *tmpdir == 0)
+	tmpdir = "/tmp";
+    if (snprintf(tmpfile, sizeof(tmpfile), "%s/dnocem.XXXXXX", tmpdir) >= (int)sizeof(tmpfile)) {
+	snprintf(why, whysz, "TMPDIR too long");
+	return(0);
+    }
+    if ((fd = mkstemp(tmpfile)) < 0) {
+	snprintf(why, whysz, "cannot make a temporary file in %s: %s", tmpdir, strerror(errno));
+	ExitCode = 1;
+	return(0);
+    }
+    if (WriteAll(fd, buf + n->n_BlockOff, n->n_BlockLen) < 0 ||
+	WriteAll(fd, "\n", 1) < 0) {
+	snprintf(why, whysz, "cannot write the temporary file: %s", strerror(errno));
+	close(fd);
+	unlink(tmpfile);
+	ExitCode = 1;
+	return(0);
+    }
+    close(fd);
+
+    snprintf(keyArg, sizeof(keyArg), "--keyring=%s", KeyringPath);
+    snprintf(homeEnv, sizeof(homeEnv), "HOME=%s", NewsHome);
+    argv[0] = (char *)GpgvPath;
+    argv[1] = "gpgv";
+    argv[2] = "--status-fd=1";
+    argv[3] = keyArg;
+    argv[4] = tmpfile;
+    argv[5] = NULL;
+    env[0] = homeEnv;
+    env[1] = NULL;
+
+    pid = RunProgramPipe(fds, RPF_STDIN, argv, env);
+    if (pid <= 0) {
+	snprintf(why, whysz, "cannot start %s: %s", GpgvPath, strerror(errno));
+	unlink(tmpfile);
+	ExitCode = 1;
+	return(0);
+    }
+    out = xrealloc(NULL, NCM_MAXSTATUS + 1);
+    for (;;) {
+	ssize_t r;
+	char drain[4096];
+
+	/* past the limit the rest is read and dropped, so gpgv can end */
+	if (outLen == NCM_MAXSTATUS)
+	    r = read(fds[0], drain, sizeof(drain));
+	else
+	    r = read(fds[0], out + outLen, NCM_MAXSTATUS - outLen);
+	if (r < 0 && errno == EINTR)
+	    continue;
+	if (r <= 0)
+	    break;
+	if (outLen < NCM_MAXSTATUS)
+	    outLen += r;
+    }
+    close(fds[0]);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+	;
+    if (DebugOpt < 2)
+	unlink(tmpfile);
+
+    /*
+     * [GNUPG:] GOODSIG <keyid> <user id>
+     * [GNUPG:] BADSIG <keyid> <user id>, ERRSIG ..., NO_PUBKEY <keyid>
+     */
+    pos = 0;
+    if (outLen == NCM_MAXSTATUS) {
+	/* its last line may be cut: none is used */
+	bad = 1;
+	snprintf(badWhat, sizeof(badWhat), "gpgv output too long");
+	outLen = 0;
+    }
+    while (out != NULL && nextLine(out, outLen, &pos, &l, &ll)) {
+	if (DebugOpt) {
+	    char tmp[256];
+
+	    safeCopy(tmp, sizeof(tmp), l, ll);
+	    printf(">> %s\n", tmp);
+	}
+	if (linePrefix(l, ll, "[GNUPG:] GOODSIG ")) {
+	    const char *uid = memchr(l + 17, ' ', ll - 17);
+
+	    if (uid != NULL) {
+		size_t ul = ll - (uid + 1 - l);
+
+		if (UidHasAddress(uid + 1, ul, n->n_Issuer))
+		    good = 1;
+		else
+		    safeCopy(goodUid, sizeof(goodUid), uid + 1, ul);
+	    }
+	} else if (linePrefix(l, ll, "[GNUPG:] BADSIG ") ||
+		   linePrefix(l, ll, "[GNUPG:] ERRSIG ") ||
+		   linePrefix(l, ll, "[GNUPG:] NO_PUBKEY ") ||
+		   linePrefix(l, ll, "[GNUPG:] EXPKEYSIG ") ||
+		   linePrefix(l, ll, "[GNUPG:] REVKEYSIG ") ||
+		   linePrefix(l, ll, "[GNUPG:] EXPSIG ") ||
+		   linePrefix(l, ll, "[GNUPG:] BADARMOR") ||
+		   linePrefix(l, ll, "[GNUPG:] UNEXPECTED")) {
+	    if (!bad)
+		safeCopy(badWhat, sizeof(badWhat), l + 9, ll - 9);
+	    bad = 1;
+	}
+    }
+    free(out);
+
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 9 && !good && !bad) {
+	snprintf(why, whysz, "cannot run %s", GpgvPath);
+	ExitCode = 1;
+	return(0);
+    }
+    if (bad) {
+	snprintf(why, whysz, "signature not good: %s", badWhat);
+	return(0);
+    }
+    if (!good && goodUid[0]) {
+	snprintf(why, whysz, "signed by %s instead of %s", goodUid, n->n_Issuer);
+	return(0);
+    }
+    if (!good) {
+	snprintf(why, whysz, "no good signature (gpgv exit status %d)",
+	    WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+	return(0);
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+	snprintf(why, whysz, "gpgv exit status %d",
+	    WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+	return(0);
+    }
+    return(1);
+}
+
+static void
+FreeNotice(Notice *n)
+{
+    int i;
+    int g;
+
+    for (i = 0; i < n->n_NIds; ++i) {
+	for (g = 0; g < n->n_Ids[i].ni_NGroups; ++g)
+	    free(n->n_Ids[i].ni_Groups[g]);
+	free(n->n_Ids[i].ni_Groups);
+	free(n->n_Ids[i].ni_Id);
+    }
+    free(n->n_Ids);
+    free(n->n_Lines);
+    bzero(n, sizeof(*n));
+}
+
+/*
+ * ProcessNotice() - one article: recognise, check, act, log one line.
+ */
+static void
+ProcessNotice(char *buf, size_t len, const char *source)
+{
+    Notice n;
+    NcmStats st;
+    char why[1024];
+    char line[2048];
+    size_t l;
+
+    bzero(&n, sizeof(n));
+    bzero(&st, sizeof(st));
+    if (!ParseNotice(buf, len, &n, why, sizeof(why))) {
+	/* the article is named by its Message-ID, by the file without one */
+	if (strcmp(n.n_ArtId, "<>") == 0)
+	    ncmLog(LOG_NOTICE, "%s: no Message-ID: %s", source, why);
+	else
+	    ncmLog(LOG_NOTICE, "article %s: %s", n.n_ArtId, why);
+	FreeNotice(&n);
+	return;
+    }
+    if (!CheckSignature(buf, &n, why, sizeof(why))) {
+	ncmLog(LOG_NOTICE, "article %s: notice %s by %s for %s refused: %s",
+	    n.n_ArtId, n.n_NoticeId, n.n_Issuer, n.n_Type, why);
+	FreeNotice(&n);
+	return;
+    }
+
+    if (HistoryOpt || RefuseOpt || SpoolOpt)
+	FeederActions(&n, &st);
+    if (ReaderOpt)
+	ReaderActions(&n, &st);
+
+    l = snprintf(line, sizeof(line), "%sarticle %s: notice %s by %s for %s: %d ids, %d skipped",
+	DryRun ? "dry run: " : "", n.n_ArtId, n.n_NoticeId, n.n_Issuer, n.n_Type,
+	n.n_NIds, n.n_Skipped);
+    if (n.n_BadGroups && l < sizeof(line))
+	l += snprintf(line + l, sizeof(line) - l, ", %d invalid groups", n.n_BadGroups);
+    if (ReaderOpt && l < sizeof(line))
+	l += snprintf(line + l, sizeof(line) - l,
+	    "; reader: %d cancelled, %d not found, %d other Message-ID, %d unverified, %d groups not here%s",
+	    st.rd_Cancelled, st.rd_NotFound, st.rd_Collision, st.rd_Unverified,
+	    st.rd_NoGroup, st.rd_Errors ? ", errors" : "");
+    if ((HistoryOpt || RefuseOpt) && l < sizeof(line))
+	l += snprintf(line + l, sizeof(line) - l,
+	    "; history: %d expired, %d not in history, %d refused ahead%s",
+	    st.hi_Expired, st.hi_Missing, st.hi_Refused, st.hi_Errors ? ", errors" : "");
+    if (SpoolOpt && l < sizeof(line))
+	l += snprintf(line + l, sizeof(line) - l, "; spool: %d to dcancel -s", st.sp_Handed);
+    ncmLog((st.rd_Errors || st.hi_Errors) ? LOG_ERR : LOG_NOTICE, "%s", line);
+    FreeNotice(&n);
+}
+
+/*
+ * FeederActions() - -h, -p and -s for each Message-ID (the groups play
+ *		     no part): -h marks the history entry expired
+ *		     (HistoryExpire(), as dcancel -h); -p adds an expired
+ *		     entry for a Message-ID not in the history (HistoryAdd(),
+ *		     the entry diablo itself adds for an article it rejects:
+ *		     iter -1, no location, gmt now), so diablo refuses the
+ *		     article when it is offered, until dhisexpire drops the
+ *		     entry after "remember" days; -s hands the Message-IDs
+ *		     whose entry has a spool location to dcancel -s.
+ */
+static void
+FeederActions(Notice *n, NcmStats *st)
+{
+    int i;
+    char **spool = NULL;
+    int nspool = 0;
+
+    if (!HistoryIsOpen) {
+	struct stat sb;
+	const char *path = PatDbExpand(DHistoryPat);
+
+	/* HistoryOpen() would make a new history (a reader-only host) */
+	if (stat(path, &sb) < 0) {
+	    ncmLog(LOG_ERR, "no history %s: %s", path, strerror(errno));
+	    ++st->hi_Errors;
+	    ExitCode = 1;
+	    return;
+	}
+	HistoryOpen(NULL, DryRun ? HGF_READONLY : 0);
+	HistoryIsOpen = 1;
+    }
+    for (i = 0; i < n->n_NIds; ++i) {
+	const char *id = n->n_Ids[i].ni_Id;
+	History h = { 0 };
+	int found;
+
+	if (DryRun || !HistoryOpt) {
+	    found = (HistoryLookup(id, &h) == 0);
+	    if (found && HistoryOpt) {
+		++st->hi_Expired;
+		if (VerboseOpt)
+		    printf("would expire history entry: %s\n", id);
+	    }
+	} else {
+	    int r = HistoryExpire(id, &h, 0);
+
+	    if (r < 0) {
+		ncmLog(LOG_ERR, "cannot update the history entry of %s: %s", id, strerror(errno));
+		++st->hi_Errors;
+		ExitCode = 1;
+		continue;
+	    }
+	    found = (r == 1);
+	    if (found) {
+		++st->hi_Expired;
+		if (VerboseOpt)
+		    printf("expired history entry: %s\n", id);
+	    }
+	}
+	if (!found) {
+	    ++st->hi_Missing;
+	    if (RefuseOpt) {
+		if (DryRun) {
+		    ++st->hi_Refused;
+		    if (VerboseOpt)
+			printf("would add an expired history entry: %s\n", id);
+		} else {
+		    int r;
+
+		    bzero(&h, sizeof(h));
+		    h.hv = msgidhash(id);
+		    h.gmt = time(NULL) / 60;
+		    h.iter = (uint16)-1;
+		    h.exp = EXPF_EXPIRED;
+		    r = HistoryAdd(id, &h);
+		    if (r == RCOK) {
+			++st->hi_Refused;
+			if (VerboseOpt)
+			    printf("added an expired history entry: %s\n", id);
+		    } else if (r == RCALREADY) {
+			/* it came in meanwhile */
+			--st->hi_Missing;
+			if (HistoryOpt && HistoryExpire(id, &h, 0) == 1) {
+			    ++st->hi_Expired;
+			    if (VerboseOpt)
+				printf("expired history entry: %s\n", id);
+			}
+		    } else {
+			ncmLog(LOG_ERR, "cannot add a history entry for %s", id);
+			++st->hi_Errors;
+			ExitCode = 1;
+		    }
+		}
+	    }
+	    continue;
+	}
+	if (SpoolOpt && h.iter != (uint16)-1 && h.bsize > 0) {
+	    if (DryRun) {
+		if (VerboseOpt)
+		    printf("would remove from the spool: %s\n", id);
+		++st->sp_Handed;
+	    } else {
+		spool = xrealloc(spool, (nspool + 1) * sizeof(char *));
+		spool[nspool++] = n->n_Ids[i].ni_Id;
+	    }
+	}
+    }
+    if (nspool > 0) {
+	if (SpoolRemove(spool, nspool) == 0)
+	    st->sp_Handed = nspool;
+	else
+	    ++st->hi_Errors;
+    }
+    free(spool);
+}
+
+/*
+ * SpoolRemove() - run "dcancel -s" (diablo's home dbin/dcancel, with -C
+ *		   if dnocem got one) with the Message-IDs on its standard
+ *		   input; its output goes to dnocem's.  Returns 0 if it
+ *		   exited 0.
+ */
+static int
+SpoolRemove(char **ids, int nids)
+{
+    int pfd[2];
+    pid_t pid;
+    int status = 0;
+    int i;
+    char *argv[5];
+    int ac = 0;
+
+    argv[ac++] = "dcancel";
+    argv[ac++] = "-s";
+    if (ConfigArg != NULL) {
+	argv[ac++] = "-C";
+	argv[ac++] = (char *)ConfigArg;
+    }
+    argv[ac] = NULL;
+
+    if (pipe(pfd) < 0) {
+	ncmLog(LOG_ERR, "dcancel -s: pipe: %s", strerror(errno));
+	ExitCode = 1;
+	return(-1);
+    }
+    fflush(stdout);
+    fflush(stderr);
+    if ((pid = fork()) == 0) {
+	dup2(pfd[0], 0);
+	close(pfd[0]);
+	close(pfd[1]);
+	execv(DcancelPath, argv);
+	_exit(127);
+    }
+    close(pfd[0]);
+    if (pid < 0) {
+	close(pfd[1]);
+	ncmLog(LOG_ERR, "dcancel -s: fork: %s", strerror(errno));
+	ExitCode = 1;
+	return(-1);
+    }
+    {
+	void (*osig)(int) = signal(SIGPIPE, SIG_IGN);
+
+	for (i = 0; i < nids; ++i) {
+	    if (WriteAll(pfd[1], ids[i], strlen(ids[i])) < 0 ||
+		WriteAll(pfd[1], "\n", 1) < 0)
+		break;
+	}
+	close(pfd[1]);
+	signal(SIGPIPE, osig);
+    }
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+	;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+	ncmLog(LOG_ERR, "%s -s exited with status %d", DcancelPath,
+	    WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+	ExitCode = 1;
+	return(-1);
+    }
+    return(0);
+}
+
+static int
+cmpPair(const void *a, const void *b)
+{
+    const NcmPair *pa = a;
+    const NcmPair *pb = b;
+    int r = strcmp(pa->np_Group, pb->np_Group);
+
+    if (r == 0)
+	r = pa->np_Idx - pb->np_Idx;
+    return(r);
+}
+
+/*
+ * ReaderActions() - -r: for each group the notice names, one pass over
+ *		     its overview index (ReaderGroup()).
+ */
+static void
+ReaderActions(Notice *n, NcmStats *st)
+{
+    NcmPair *pairs = NULL;
+    int np = 0;
+    int i;
+    int g;
+    int o;
+
+    if (KDBActive == NULL &&
+	(KDBActive = KPDBOpen(PatDbExpand(ReaderDActivePat), O_RDWR)) == NULL) {
+	ncmLog(LOG_ERR, "cannot open the reader active file %s: %s",
+	    PatDbExpand(ReaderDActivePat), strerror(errno));
+	++st->rd_Errors;
+	ExitCode = 1;
+	return;
+    }
+    for (i = 0; i < n->n_NIds; ++i) {
+	for (g = 0; g < n->n_Ids[i].ni_NGroups; ++g) {
+	    if (np % 256 == 0)
+		pairs = xrealloc(pairs, (np + 256) * sizeof(NcmPair));
+	    pairs[np].np_Group = n->n_Ids[i].ni_Groups[g];
+	    pairs[np].np_Idx = i;
+	    pairs[np].np_Found = 0;
+	    ++np;
+	}
+    }
+    if (np == 0) {
+	free(pairs);
+	return;
+    }
+    qsort(pairs, np, sizeof(NcmPair), cmpPair);
+    /* a group named twice for a Message-ID counts once */
+    for (i = 1, o = 0; i < np; ++i) {
+	if (strcmp(pairs[i].np_Group, pairs[o].np_Group) == 0 &&
+	    pairs[i].np_Idx == pairs[o].np_Idx)
+	    continue;
+	pairs[++o] = pairs[i];
+    }
+    np = o + 1;
+    for (i = 0; i < np; i = g) {
+	for (g = i + 1; g < np && strcmp(pairs[g].np_Group, pairs[i].np_Group) == 0; ++g)
+	    ;
+	ReaderGroup(n, pairs + i, g - i, st);
+    }
+    free(pairs);
+}
+
+/*
+ * ReaderGroup() - cancel the overview records of the Message-IDs of pairs
+ *		   (all of one group) in that group.
+ *
+ *	As FindCanceledMsg() (dreaderd/group.c): NB and NE are read under
+ *	the active record's read lock, which is let go before the index is
+ *	walked, from NE down to NB (at most the index size).  The walk is
+ *	one pass for all the Message-IDs of the group, looked up in a hash
+ *	table of their msgidhash() values (as dgrpctl masscancel).  A
+ *	record whose hash matches is cancelled only if the article's own
+ *	Message-ID: header, kept in the overview data, is the Message-ID
+ *	(OverMsgIdCheck()): one with another Message-ID (a hash collision)
+ *	or whose header cannot be read is left alone.  The cancel is
+ *	CancelOverArt()'s: oa_ArtNo -1 written under the index lock
+ *	(CancelSlot()).
+ */
+static void
+ReaderGroup(Notice *n, NcmPair *pairs, int np, NcmStats *st)
+{
+    const char *group = pairs[0].np_Group;
+    const char *rec;
+    int recLen;
+    int iter;
+    NcmOver ov;
+    artno_t artBeg;
+    artno_t artEnd;
+    int hsize;
+    int *head;
+    int *next;
+    int i;
+    int r;
+
+    if ((rec = KPDBReadRecord(KDBActive, group, KP_LOCK_RO, &recLen)) == NULL) {
+	++st->rd_NoGroup;
+	if (VerboseOpt)
+	    printf("group %s is not in the active file\n", group);
+	return;
+    }
+    iter = strtol(KPDBGetField(rec, recLen, "ITER", NULL, "0"), NULL, 10);
+    KPDBUnlock(KDBActive, rec);
+    if ((r = OverOpen(&ov, group, iter)) <= 0) {
+	if (r < 0) {
+	    ++st->rd_Errors;
+	    ExitCode = 1;
+	}
+	st->rd_NotFound += np;
+	return;
+    }
+    if ((rec = KPDBReadRecord(KDBActive, group, KP_LOCK_RO, &recLen)) == NULL) {
+	OverClose(&ov);
+	st->rd_NotFound += np;
+	return;
+    }
+    artBeg = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "-1"), NULL, 10);
+    artEnd = strtoll(KPDBGetField(rec, recLen, "NE", NULL, "-1"), NULL, 10);
+    KPDBUnlock(KDBActive, rec);
+    if (artEnd - artBeg > ov.ov_MaxArts)
+	artBeg = artEnd - ov.ov_MaxArts;
+
+    for (hsize = 16; hsize < np * 2; hsize <<= 1)
+	;
+    head = malloc(hsize * sizeof(int));
+    next = malloc(np * sizeof(int));
+    if (head == NULL || next == NULL) {
+	fprintf(stderr, "dnocem: out of memory\n");
+	exit(1);
+    }
+    for (i = 0; i < hsize; ++i)
+	head[i] = -1;
+    for (i = 0; i < np; ++i) {
+	hash_t hv = n->n_Ids[pairs[i].np_Idx].ni_Hv;
+	int b = (int)(((uint32)hv.h1 ^ (uint32)hv.h2) & (uint32)(hsize - 1));
+
+	next[i] = head[b];
+	head[b] = i;
+    }
+
+    for (; artEnd >= artBeg && artEnd >= 0; --artEnd) {
+	const OverArt *oa = (const OverArt *)(ov.ov_Map + ov.ov_HeadSize +
+	    ((artEnd & 0x7FFFFFFFFFFFFFFFLL) % ov.ov_MaxArts) * sizeof(OverArt));
+	OverArt copy;
+	int b;
+
+	copy = *oa;
+	if (!OA_ARTNOEQ(artEnd, copy.oa_ArtNo))
+	    continue;
+	b = (int)(((uint32)copy.oa_MsgHash.h1 ^ (uint32)copy.oa_MsgHash.h2) &
+	    (uint32)(hsize - 1));
+	for (i = head[b]; i >= 0; i = next[i]) {
+	    NcmId *id = &n->n_Ids[pairs[i].np_Idx];
+	    int c;
+
+	    if (id->ni_Hv.h1 != copy.oa_MsgHash.h1 || id->ni_Hv.h2 != copy.oa_MsgHash.h2)
+		continue;
+	    c = OverMsgIdCheck(&ov, artEnd, copy.oa_SeekPos, copy.oa_Bytes, id->ni_Id);
+	    if (c == OMC_OTHER) {
+		++st->rd_Collision;
+		if (VerboseOpt)
+		    printf("%s:%lld has the hash of %s but another Message-ID: left alone\n",
+			group, (long long)artEnd, id->ni_Id);
+		continue;
+	    }
+	    if (c == OMC_UNKNOWN) {
+		++st->rd_Unverified;
+		if (VerboseOpt)
+		    printf("%s:%lld has the hash of %s, its header cannot be read: left alone\n",
+			group, (long long)artEnd, id->ni_Id);
+		continue;
+	    }
+	    if (DryRun) {
+		pairs[i].np_Found = 1;
+		++st->rd_Cancelled;
+		if (VerboseOpt)
+		    printf("would cancel %s:%lld %s\n", group, (long long)artEnd, id->ni_Id);
+	    } else if (CancelSlot(&ov, artEnd, id->ni_Hv)) {
+		pairs[i].np_Found = 1;
+		++st->rd_Cancelled;
+		if (VerboseOpt)
+		    printf("cancelled %s:%lld %s\n", group, (long long)artEnd, id->ni_Id);
+	    }
+	}
+    }
+    for (i = 0; i < np; ++i) {
+	if (!pairs[i].np_Found)
+	    ++st->rd_NotFound;
+    }
+    free(head);
+    free(next);
+    OverClose(&ov);
+}
+
+/*
+ * OverOpen() - open the overview index of group read-write without
+ *		creating or fixing anything: no index (or an empty one) is
+ *		no article.  As OpenOverInfo() (dreaderd/group.c): a shared
+ *		lock on byte 4 while it is open (dexpireover resizes only
+ *		without one), reopened if it was renamed over, and a file of
+ *		another group (oh_Gname) means the next iteration.  Unlike
+ *		dreaderd it does not write the iteration to the active file.
+ *		Returns 1 open, 0 no index, -1 error.
+ */
+static int
+OverOpen(NcmOver *ov, const char *group, int iter)
+{
+    const char *home = PatExpand(GroupHomePat);
+    char path[PATH_MAX];
+    int tries = 0;
+    int last = iter + NCM_MAXITER;
+
+    bzero(ov, sizeof(*ov));
+    ov->ov_Fd = -1;
+    ov->ov_DFd = -1;
+    ov->ov_Group = group;
+    while (iter < last) {
+	const char *gfname = GFName(group, GRPFTYPE_OVER, 0, 1, iter,
+					&DOpts.ReaderGroupHashMethod);
+	struct stat st;
+	OverHead oh;
+	char gname[sizeof(oh.oh_Gname) + 1];
+	int fd;
+
+	if (snprintf(path, sizeof(path), "%s/%s", home, gfname) >= (int)sizeof(path)) {
+	    ncmLog(LOG_ERR, "overview path too long for group %s", group);
+	    return(-1);
+	}
+	if ((fd = open(path, O_RDWR)) < 0) {
+	    if (errno == ENOENT)
+		return(0);
+	    ncmLog(LOG_ERR, "cannot open %s: %s", path, strerror(errno));
+	    return(-1);
+	}
+	if (hflock(fd, 4, XLOCK_SH) < 0) {
+	    ncmLog(LOG_ERR, "cannot lock %s: %s", path, strerror(errno));
+	    close(fd);
+	    return(-1);
+	}
+	if (fstat(fd, &st) < 0 || st.st_nlink == 0) {
+	    hflock(fd, 4, XLOCK_UN);
+	    close(fd);
+	    if (++tries > 10) {
+		ncmLog(LOG_ERR, "%s keeps being replaced", path);
+		return(-1);
+	    }
+	    continue;
+	}
+	if (pread(fd, &oh, sizeof(oh), 0) != sizeof(oh) ||
+	    oh.oh_ByteOrder != OH_BYTEORDER ||
+	    oh.oh_HeadSize <= 0 ||
+	    (off_t)st.st_size - (off_t)oh.oh_HeadSize < (off_t)sizeof(OverArt)) {
+	    /* new or empty: no article in it */
+	    hflock(fd, 4, XLOCK_UN);
+	    close(fd);
+	    return(0);
+	}
+	if (oh.oh_Version > OH_VERSION) {
+	    ncmLog(LOG_ERR, "incorrect overview version in %s", path);
+	    hflock(fd, 4, XLOCK_UN);
+	    close(fd);
+	    return(-1);
+	}
+	memcpy(gname, oh.oh_Gname, sizeof(oh.oh_Gname));
+	gname[sizeof(oh.oh_Gname)] = 0;
+	if (oh.oh_Version > 1 && strcmp(gname, group) != 0) {
+	    hflock(fd, 4, XLOCK_UN);
+	    close(fd);
+	    ++iter;
+	    continue;
+	}
+	if (oh.oh_Version < 3)
+	    oh.oh_DataEntries = OD_HARTS;
+	if (oh.oh_DataEntries <= 0 ||
+	    (oh.oh_DataEntries & (oh.oh_DataEntries - 1)) != 0)
+	    oh.oh_DataEntries = OD_HARTS;
+	ov->ov_Fd = fd;
+	ov->ov_Iter = iter;
+	ov->ov_Size = st.st_size;
+	ov->ov_HeadSize = oh.oh_HeadSize;
+	ov->ov_MaxArts = (st.st_size - oh.oh_HeadSize) / sizeof(OverArt);
+	ov->ov_DataMask = oh.oh_DataEntries - 1;
+	ov->ov_Map = xmap(NULL, ov->ov_Size, PROT_READ, MAP_SHARED, fd, 0);
+	if (ov->ov_Map == NULL) {
+	    ncmLog(LOG_ERR, "cannot map %s: %s", path, strerror(errno));
+	    hflock(fd, 4, XLOCK_UN);
+	    close(fd);
+	    ov->ov_Fd = -1;
+	    return(-1);
+	}
+	return(1);
+    }
+    return(0);
+}
+
+static void
+OverDataClose(NcmOver *ov)
+{
+    if (ov->ov_DOpen == 1) {
+	if (ov->ov_DFd >= 0)
+	    close(ov->ov_DFd);
+#ifdef USE_ZLIB
+	if (ov->ov_DGz != NULL)
+	    gzclose(ov->ov_DGz);
+	ov->ov_DGz = NULL;
+#endif
+    }
+    ov->ov_DFd = -1;
+    ov->ov_DOpen = 0;
+}
+
+static void
+OverClose(NcmOver *ov)
+{
+    OverDataClose(ov);
+    if (ov->ov_Map != NULL)
+	xunmap((void *)ov->ov_Map, ov->ov_Size);
+    if (ov->ov_Fd >= 0) {
+	hflock(ov->ov_Fd, 4, XLOCK_UN);
+	close(ov->ov_Fd);
+    }
+    ov->ov_Map = NULL;
+    ov->ov_Fd = -1;
+}
+
+/* read exactly len bytes at off of the open data file, 0 if done */
+static int
+overDataRead(NcmOver *ov, char *buf, size_t len, off_t off)
+{
+#ifdef USE_ZLIB
+    if (ov->ov_DGz != NULL) {
+	size_t got = 0;
+
+	if (gzseek(ov->ov_DGz, off, SEEK_SET) != off)
+	    return(-1);
+	while (got < len) {
+	    int r = gzread(ov->ov_DGz, buf + got, (unsigned)(len - got));
+
+	    if (r <= 0)
+		return(-1);
+	    got += r;
+	}
+	return(0);
+    }
+#endif
+    while (len > 0) {
+	ssize_t r = pread(ov->ov_DFd, buf, len, off);
+
+	if (r < 0 && errno == EINTR)
+	    continue;
+	if (r <= 0)
+	    return(-1);
+	buf += r;
+	len -= r;
+	off += r;
+    }
+    return(0);
+}
+
+/*
+ * OverMsgIdCheck() - is the article artNo (its record's seekPos and bytes)
+ *		      the article msgid?  As OverMsgIdCheck() and
+ *		      GetOverRecord() of dreaderd/group.c: the header kept
+ *		      in the overview data file (d.*, or d.*.gz written by
+ *		      dexpireover -z), with its guard NULs checked; the last
+ *		      Message-ID: header before the blank line (the one the
+ *		      index hash is made from) is compared byte for byte.
+ *		      OMC_MATCH, OMC_OTHER, or OMC_UNKNOWN when there is no
+ *		      header (seekPos -1: readerxover trackonly) or it cannot
+ *		      be read.
+ */
+static int
+OverMsgIdCheck(NcmOver *ov, artno_t artNo, int seekPos, int bytes, const char *msgid)
+{
+    static char *hbuf = NULL;
+    static size_t hcap = 0;
+    artno_t base = artNo & ~(artno_t)ov->ov_DataMask;
+    size_t want;
+    off_t off;
+    const char *data;
+    size_t off2;
+    size_t nl;
+    long last = -1;
+
+    if (seekPos < 0 || bytes <= 0 || bytes > OVER_HMAPSIZE / 2)
+	return(OMC_UNKNOWN);
+    if (ov->ov_DOpen == 0 || ov->ov_DBase != base) {
+	const char *gfname;
+	char path[PATH_MAX];
+
+	OverDataClose(ov);
+	ov->ov_DBase = base;
+	ov->ov_DOpen = -1;
+	gfname = GFName(ov->ov_Group, GRPFTYPE_DATA, base, 1, ov->ov_Iter,
+			&DOpts.ReaderGroupHashMethod);
+	if (snprintf(path, sizeof(path), "%s/%s", PatExpand(GroupHomePat), gfname) <
+	    (int)sizeof(path) - 3) {
+	    if ((ov->ov_DFd = open(path, O_RDONLY)) >= 0) {
+		ov->ov_DOpen = 1;
+	    }
+#ifdef USE_ZLIB
+	    else if (errno == ENOENT) {
+		strcat(path, ".gz");
+		if ((ov->ov_DGz = gzopen(path, "r")) != NULL)
+		    ov->ov_DOpen = 1;
+	    }
+#endif
+	}
+    }
+    if (ov->ov_DOpen != 1)
+	return(OMC_UNKNOWN);
+
+    /* the record and its guard NULs: one before (unless at 0), one after */
+    want = (size_t)bytes + 1 + (seekPos > 0 ? 1 : 0);
+    off = (seekPos > 0) ? (off_t)seekPos - 1 : 0;
+    if (want > hcap) {
+	hbuf = xrealloc(hbuf, want);
+	hcap = want;
+    }
+    if (overDataRead(ov, hbuf, want, off) < 0)
+	return(OMC_UNKNOWN);
+    data = hbuf + (seekPos > 0 ? 1 : 0);
+    if ((seekPos > 0 && hbuf[0] != 0) || data[0] == 0 || data[bytes] != 0)
+	return(OMC_UNKNOWN);
+
+    for (off2 = 0; off2 < (size_t)bytes; off2 = nl + 1) {
+	for (nl = off2; nl < (size_t)bytes && data[nl] != '\n'; ++nl)
+	    ;
+	if (nl == off2 || (nl == off2 + 1 && data[off2] == '\r'))
+	    break;
+	if (nl - off2 >= 11 && strncasecmp(data + off2, "Message-ID:", 11) == 0)
+	    last = (long)off2;
+    }
+    if (last >= 0 && HeaderMsgIdIs(data + last, (size_t)bytes - last, msgid))
+	return(OMC_MATCH);
+    return(OMC_OTHER);
+}
+
+#define CMI_SKIP(c)	((c) == ' ' || (c) == '\t' || (c) == '\r')
+
+/*
+ * HeaderMsgIdIs() - does the first Message-ID: header of map[0..n) have
+ *		     the value msgid?  The same rules as CacheMsgIdMatches()
+ *		     (dreaderd/cache.c): blanks and CRs before '<' skipped,
+ *		     a folded value followed, the value from '<' to '>' with
+ *		     no '<', blank or CR inside, then the end of the line, a
+ *		     blank or a CR; compared byte for byte.
+ */
+static int
+HeaderMsgIdIs(const char *map, size_t n, const char *msgid)
+{
+    size_t idlen = strlen(msgid);
+    size_t b = 0;
+
+    while (b < n) {
+	size_t i;
+	size_t e;
+
+	for (i = b; i < n && map[i] != '\n'; ++i)
+	    ;
+	e = i;
+	if (e > b && map[e - 1] == '\r')
+	    --e;
+	if (e == b)
+	    return(0);
+	if (e - b >= 11 && strncasecmp(map + b, "Message-ID:", 11) == 0) {
+	    size_t p = b + 11;
+	    size_t q;
+
+	    for (;;) {
+		while (p < e && CMI_SKIP(map[p]))
+		    ++p;
+		if (p < e)
+		    break;
+		if (i < n && i + 1 < n &&
+		    (map[i + 1] == ' ' || map[i + 1] == '\t')) {
+		    p = b = i + 1;
+		    for (i = b; i < n && map[i] != '\n'; ++i)
+			;
+		    e = i;
+		    if (e > b && map[e - 1] == '\r')
+			--e;
+		    continue;
+		}
+		return(0);
+	    }
+	    if (map[p] != '<')
+		return(0);
+	    for (q = p + 1; q < e && map[q] != '>'; ++q) {
+		if (map[q] == '<' || CMI_SKIP(map[q]))
+		    return(0);
+	    }
+	    if (q >= e)
+		return(0);
+	    ++q;
+	    if (q < e && !CMI_SKIP(map[q]))
+		return(0);
+	    return(q - p == idlen && memcmp(map + p, msgid, idlen) == 0);
+	}
+	if (i >= n)
+	    break;
+	b = i + 1;
+    }
+    return(0);
+}
+
+/*
+ * CancelSlot() - CancelOverArt() of dreaderd/group.c: under the index's
+ *		  exclusive lock, if the slot still holds article artNo with
+ *		  the hash hv (it may have been reused while its header was
+ *		  read), write it back with oa_ArtNo -1.  Returns 1 if done.
+ */
+static int
+CancelSlot(NcmOver *ov, artno_t artNo, hash_t hv)
+{
+    off_t ovpos = ov->ov_HeadSize +
+	((artNo & 0x7FFFFFFFFFFFFFFFLL) % ov->ov_MaxArts) * sizeof(OverArt);
+    const OverArt *oa = (const OverArt *)(ov->ov_Map + ovpos);
+    int r = 0;
+
+    if (hflock(ov->ov_Fd, 0, XLOCK_EX) < 0) {
+	ncmLog(LOG_ERR, "cannot lock the overview index of %s: %s",
+	    ov->ov_Group, strerror(errno));
+	ExitCode = 1;
+	return(0);
+    }
+    if (OA_ARTNOEQ(artNo, oa->oa_ArtNo) &&
+	oa->oa_MsgHash.h1 == hv.h1 && oa->oa_MsgHash.h2 == hv.h2) {
+	OverArt copy = *oa;
+	const char *p = (const char *)&copy;
+	size_t left = sizeof(copy);
+	off_t pos = ovpos;
+
+	copy.oa_ArtNo = -1;		/* CANCELED! */
+	while (left > 0) {
+	    ssize_t w = pwrite(ov->ov_Fd, p, left, pos);
+
+	    if (w < 0 && errno == EINTR)
+		continue;
+	    if (w <= 0)
+		break;
+	    p += w;
+	    left -= w;
+	    pos += w;
+	}
+	if (left == 0) {
+	    r = 1;
+	} else {
+	    ncmLog(LOG_ERR, "cannot cancel the overview record %s:%lld: %s",
+		ov->ov_Group, (long long)artNo, strerror(errno));
+	    ExitCode = 1;
+	}
+    }
+    hflock(ov->ov_Fd, 0, XLOCK_UN);
+    return(r);
+}
