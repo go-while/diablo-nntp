@@ -493,9 +493,14 @@ MoveGroupFile(char *path1, char *path2)
  * the moved file for another file at the name of the variant the group does
  * not have (ConvertAltFree()).  With -m both files are copied before either
  * source is removed, and a failed second copy removes the first; with rename()
- * a failed second rename renames the first back.  If that undo fails too, the
- * message names both files, the block stays split and the admin moves the
- * file back by hand.  0, or -1 with a message (failures counted).
+ * a failed second rename renames the first back.  So a failed copy or rename
+ * leaves the whole block at its old names, as long as the undo works.  If
+ * the undo fails too, the message names both files, the block stays split
+ * and the admin moves the file back by hand.  With -m, once both copies are
+ * made the sources are removed: when removing the plain one fails, both
+ * copies are removed again; when only removing the .gz one fails, both copies
+ * stay at the new names and the old .gz file stays too, and the message says
+ * to remove it by hand.  0, or -1 with a message (failures counted).
  */
 static int
 MoveGroupBlock(char *src, char *dst, char *srcGz, char *dstGz, int hasPlain, int hasGz)
