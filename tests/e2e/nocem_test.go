@@ -670,3 +670,37 @@ func TestDnocemUsage(t *testing.T) {
 		t.Errorf("no keyring: %v, want exit 1 naming ncmring.gpg", err)
 	}
 }
+
+// TestDnocemIssuerName (F-04 part 2): an Issuer written as "Name <address>" is compared by the
+// address inside <...>: "E2E NoCeM <NoCeM@e2e.test>" is the listed issuer nocem@e2e.test (case
+// does not matter) and hides its article; "E2E <unknown@e2e.test>" is not listed; "Other
+// <other@e2e.test>" is listed but the key's user id is nocem@e2e.test's; a value with text
+// after the '>' is malformed.
+func TestDnocemIssuerName(t *testing.T) {
+	k := newNocemKeys(t)
+	ids := []string{msgID(t), msgID(t), msgID(t), msgID(t)}
+	var arts [][]string
+	for i, id := range ids {
+		arts = append(arts, newArticle(id, "e2e.test", fmt.Sprintf("article %d", i+1), "body"))
+	}
+	s, _, c := nocemReader(t, k, nil, arts...)
+	waitCount(t, c, "e2e.test", len(ids))
+	for i, tc := range []struct {
+		issuer, want string
+		hidden       bool
+	}{
+		{"E2E NoCeM <NoCeM@e2e.test>", "reader: 1 cancelled", true},
+		{"E2E <unknown@e2e.test>", "unwanted notice", false},
+		{"Other <other@e2e.test>", "instead of other@e2e.test", false},
+		{"E2E NoCeM <nocem@e2e.test> x", "malformed Issuer", false},
+	} {
+		notice := nocemArticle(k.clearsign(t, nocemIssuer, nocemText(nocemFields{issuer: tc.issuer}, ids[i]+" e2e.test")))
+		out := mustDnocem(t, s, k, notice, "-r")
+		if !strings.Contains(out, tc.want) {
+			t.Errorf("Issuer %q: output does not say %q", tc.issuer, tc.want)
+		}
+		if got, _ := readerIds(t, c, "e2e.test"); hasString(got, ids[i]) == tc.hidden {
+			t.Errorf("Issuer %q: %s hidden %v, want %v", tc.issuer, ids[i], !tc.hidden, tc.hidden)
+		}
+	}
+}

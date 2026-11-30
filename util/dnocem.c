@@ -73,6 +73,7 @@ typedef struct Notice {
     char	n_ArtId[MAXMSGIDLEN + 1];	/* Message-ID of the article */
     char	n_Version[NCM_MAXVAL];
     char	n_Issuer[NCM_MAXVAL];
+    char	n_IssuerAddr[NCM_MAXVAL];	/* its address (IssuerAddress()) */
     char	n_Type[NCM_MAXVAL];
     char	n_Action[NCM_MAXVAL];
     char	n_NoticeId[NCM_MAXVAL];
@@ -136,6 +137,8 @@ static void ProcessNotice(char *buf, size_t len, const char *source);
 static int ParseNotice(char *buf, size_t len, Notice *n, char *why, size_t whysz);
 static int ParseIds(Notice *n, int first);
 static int WantNotice(const Notice *n);
+static int IssuerAddress(const char *issuer, char *addr, size_t size);
+static int QueueRun(const char *dir);
 static int CheckSignature(const char *buf, const Notice *n, char *why, size_t whysz);
 static int UidHasAddress(const char *uid, size_t len, const char *addr);
 static void MergeIds(Notice *n);
@@ -175,6 +178,7 @@ const char *CtlPath = NULL;	/* -c */
 const char *KeyringPath = NULL;	/* -k */
 const char *GpgvPath = NULL;	/* -G */
 const char *ConfigArg = NULL;	/* -C, passed on to dcancel */
+const char *QueueDir = NULL;	/* -Q: process the queue in this directory */
 char *DcancelPath = NULL;
 CtlEnt *Ctl = NULL;
 int NCtl = 0;
@@ -183,7 +187,7 @@ static void
 Usage(void)
 {
     printf("dnocem [-r] [-h] [-p] [-s] [-n] [-v] [-c nocem.ctl] [-k keyring]\n");
-    printf("       [-G gpgv] [-C diablo.config] [-d[n]] [-V] [file ...]\n");
+    printf("       [-G gpgv] [-C diablo.config] [-d[n]] [-V] [-Q dir | file ...]\n");
     printf("\t-r\treader: cancel the overview records (in every group of the article)\n");
     printf("\t-h\tfeeder: expire the history entries\n");
     printf("\t-p\tfeeder: add an expired history entry for a Message-ID\n");
@@ -195,6 +199,7 @@ Usage(void)
     printf("\t-k file\tgpgv keyring (default %s)\n", PatExpand("%s/pgp/ncmring.gpg"));
     printf("\t-G path\tgpgv program (default: gpgv2, gpgv or gpgv1 found\n");
     printf("\t\tin /usr/bin, /usr/local/bin, /opt/local/bin, /usr/pkg/bin, /opt/ooce/bin)\n");
+    printf("\t-Q dir\tprocess the notices queued in dir (diablo and dreaderd start this)\n");
     printf("\t-C file\tdiablo.config to use\n");
     printf("\t-d[n]\tset debug [with optional level]\n");
     printf("\t-V\tprint version and exit\n");
@@ -226,7 +231,7 @@ main(int ac, char **av)
 	}
 	/* flags can be combined (-rhp); an argument may follow (-cfile) */
 	if (ptr[1] != 'C' && strchr(ptr, 'C') != NULL &&
-	    strcspn(ptr, "ckG") > strcspn(ptr, "C")) {
+	    strcspn(ptr, "ckGQ") > strcspn(ptr, "C")) {
 	    /* LoadDiabloConfig() sees -C only as the first letter */
 	    fprintf(stderr, "dnocem: give -C on its own\n");
 	    exit(1);
@@ -262,6 +267,7 @@ main(int ac, char **av)
 	    case 'c':
 	    case 'k':
 	    case 'G':
+	    case 'Q':
 	    case 'C':
 		if (*ptr == 0)
 		    ptr = (n + 1 < ac) ? av[++n] : NULL;
@@ -275,6 +281,8 @@ main(int ac, char **av)
 		    KeyringPath = ptr;
 		else if (opt == 'G')
 		    GpgvPath = ptr;
+		else if (opt == 'Q')
+		    QueueDir = ptr;
 		else
 		    ConfigArg = ptr;	/* LoadDiabloConfig read it already */
 		ptr += strlen(ptr);
@@ -341,6 +349,13 @@ main(int ac, char **av)
 	}
     }
 
+    if (QueueDir != NULL) {
+	if (nfiles > 0) {
+	    fprintf(stderr, "dnocem: -Q takes no file\n");
+	    Usage();
+	}
+	exit(QueueRun(QueueDir));
+    }
     if (nfiles == 0)
 	files[nfiles++] = "-";
     for (n = 0; n < nfiles; ++n) {
@@ -852,6 +867,10 @@ ParseNotice(char *buf, size_t len, Notice *n, char *why, size_t whysz)
 	snprintf(why, whysz, "action %s not supported", n->n_Action);
 	return(0);
     }
+    if (IssuerAddress(n->n_Issuer, n->n_IssuerAddr, sizeof(n->n_IssuerAddr)) < 0) {
+	snprintf(why, whysz, "malformed Issuer %s", n->n_Issuer);
+	return(0);
+    }
 
     ParseIds(n, first);
     MergeIds(n);
@@ -1013,8 +1032,45 @@ MergeIds(Notice *n)
 }
 
 /*
+ * IssuerAddress() - the address of an Issuer pseudo header: the text
+ *		     inside the last <...> when it has one ("Name
+ *		     <address>"), else the whole value.  The address must
+ *		     not be empty nor have a blank, '<' or '>' in it, and
+ *		     nothing may follow the '>'.  Returns -1 if malformed.
+ */
+static int
+IssuerAddress(const char *issuer, char *addr, size_t size)
+{
+    const char *lt = strrchr(issuer, '<');
+    const char *s = issuer;
+    size_t l = strlen(issuer);
+    size_t i;
+
+    if (lt != NULL) {
+	const char *gt = strchr(lt, '>');
+
+	if (gt == NULL || gt[1] != 0)
+	    return(-1);
+	s = lt + 1;
+	l = gt - s;
+    } else if (strchr(issuer, '>') != NULL) {
+	return(-1);
+    }
+    if (l == 0 || l >= size)
+	return(-1);
+    for (i = 0; i < l; ++i) {
+	if (s[i] == ' ' || s[i] == '\t' || s[i] == '<' || s[i] == '>')
+	    return(-1);
+    }
+    memcpy(addr, s, l);
+    addr[l] = 0;
+    return(0);
+}
+
+/*
  * WantNotice() - is the notice's issuer and type in nocem.ctl?  The
- *		  issuer must equal the nocem.ctl issuer, ignoring case
+ *		  issuer's address (IssuerAddress()) must equal the
+ *		  nocem.ctl issuer, ignoring case
  *		  (INN takes a substring); the type likewise, or "*".
  */
 static int
@@ -1023,7 +1079,7 @@ WantNotice(const Notice *n)
     int i;
 
     for (i = 0; i < NCtl; ++i) {
-	if (strcasecmp(n->n_Issuer, Ctl[i].ce_Issuer) != 0)
+	if (strcasecmp(n->n_IssuerAddr, Ctl[i].ce_Issuer) != 0)
 	    continue;
 	if (strcmp(Ctl[i].ce_Type, "*") == 0 ||
 	    strcasecmp(n->n_Type, Ctl[i].ce_Type) == 0)
@@ -1208,7 +1264,7 @@ CheckSignature(const char *buf, const Notice *n, char *why, size_t whysz)
 	    if (uid != NULL) {
 		size_t ul = ll - (uid + 1 - l);
 
-		if (UidHasAddress(uid + 1, ul, n->n_Issuer))
+		if (UidHasAddress(uid + 1, ul, n->n_IssuerAddr))
 		    good = 1;
 		else
 		    safeCopy(goodUid, sizeof(goodUid), uid + 1, ul);
@@ -1238,7 +1294,7 @@ CheckSignature(const char *buf, const Notice *n, char *why, size_t whysz)
 	return(0);
     }
     if (!good && goodUid[0]) {
-	snprintf(why, whysz, "signed by %s instead of %s", goodUid, n->n_Issuer);
+	snprintf(why, whysz, "signed by %s instead of %s", goodUid, n->n_IssuerAddr);
 	return(0);
     }
     if (!good) {
@@ -2377,4 +2433,175 @@ CancelSlot(NcmOver *ov, artno_t artNo, hash_t hv)
     }
     hflock(ov->ov_Fd, 0, XLOCK_UN);
     return(r);
+}
+
+static int
+cmpName(const void *a, const void *b)
+{
+    return(strcmp(*(char * const *)a, *(char * const *)b));
+}
+
+static int
+inList(char **list, int n, const char *name)
+{
+    int i;
+
+    for (i = 0; i < n; ++i) {
+	if (strcmp(list[i], name) == 0)
+	    return(1);
+    }
+    return(0);
+}
+
+/*
+ * queueNames() - the queued notices in dir (names not starting with '.'),
+ * in name order (the time they were queued), less those in skip; a
+ * temporary file a writer left more than an hour ago is removed.
+ */
+static char **
+queueNames(const char *dir, char **skip, int nskip, int *pn)
+{
+    DIR *d;
+    struct dirent *de;
+    char **names = NULL;
+    int n = 0;
+    time_t now = time(NULL);
+
+    *pn = 0;
+    if ((d = opendir(dir)) == NULL) {
+	ncmLog(LOG_ERR, "queue %s: cannot read it: %s", dir, strerror(errno));
+	return(NULL);
+    }
+    while ((de = readdir(d)) != NULL) {
+	if (strncmp(de->d_name, ".tmp.", 5) == 0) {
+	    char path[PATH_MAX];
+	    struct stat st;
+
+	    if (snprintf(path, sizeof(path), "%s/%s", dir, de->d_name) < (int)sizeof(path) &&
+		stat(path, &st) == 0 && st.st_mtime < now - 3600)
+		unlink(path);
+	    continue;
+	}
+	if (de->d_name[0] == '.' || inList(skip, nskip, de->d_name))
+	    continue;
+	names = xrealloc(names, (n + 1) * sizeof(char *));
+	names[n++] = xstrdup(de->d_name);
+    }
+    closedir(d);
+    if (n > 1)
+	qsort(names, n, sizeof(char *), cmpName);
+    *pn = n;
+    return(names);
+}
+
+/*
+ * QueueRun() - -Q: process the notices queued in dir by diablo or dreaderd
+ *		(lib/nocem.c), one dnocem at a time.
+ *
+ *	The run takes a lock on dir/.lock without waiting: when another
+ *	dnocem holds it, this one exits 0 at once, as that one will see the
+ *	notice.  The runner handles every queued file once, in name order,
+ *	and removes it when it was handled, accepted or refused.  A notice
+ *	that met an error (gpgv not runnable, the history or an overview
+ *	index not updated) is left in the queue, logged, and not tried again
+ *	in this run (the next one tries it).  Then the runner lets the lock
+ *	go and only THEN looks at the queue again: a writer renames its file
+ *	into the queue before it starts dnocem, so a notice whose dnocem
+ *	found the lock held was in the queue before that unlock and is seen
+ *	by this look; if there is one, the runner takes the lock again (or,
+ *	when a new dnocem has it now, leaves the notice to that one).
+ *	Returns the exit status.
+ */
+static int
+QueueRun(const char *dir)
+{
+    char lockPath[PATH_MAX];
+    char **skip = NULL;
+    int nskip = 0;
+    int lockFd;
+    int status = 0;
+
+    if (snprintf(lockPath, sizeof(lockPath), "%s/.lock", dir) >= (int)sizeof(lockPath)) {
+	ncmLog(LOG_ERR, "queue %s: path too long", dir);
+	return(1);
+    }
+    if ((lockFd = open(lockPath, O_RDWR|O_CREAT, 0644)) < 0) {
+	ncmLog(LOG_ERR, "queue %s: cannot open %s: %s", dir, lockPath, strerror(errno));
+	return(1);
+    }
+    for (;;) {
+	char **names;
+	int n;
+	int i;
+	int done = 0;
+	int left = 0;
+
+	if (hflock(lockFd, 0, XLOCK_EX|XLOCK_NB) < 0) {
+	    if (errno == EAGAIN || errno == EACCES)
+		break;		/* the runner that has it sees our notice */
+	    ncmLog(LOG_ERR, "queue %s: cannot lock %s: %s", dir, lockPath, strerror(errno));
+	    status = 1;
+	    break;
+	}
+	logit(LOG_INFO, "queue %s: run started", dir);
+	names = queueNames(dir, skip, nskip, &n);
+	for (i = 0; i < n; ++i) {
+	    char path[PATH_MAX];
+	    FILE *fi;
+	    char *buf = NULL;
+	    size_t len = 0;
+	    char why[256];
+	    int saved = ExitCode;
+
+	    ExitCode = 0;
+	    if (snprintf(path, sizeof(path), "%s/%s", dir, names[i]) >= (int)sizeof(path) ||
+		(fi = fopen(path, "r")) == NULL) {
+		if (errno != ENOENT)
+		    ExitCode = 1;
+	    } else {
+		if (ReadInput(fi, &buf, &len, why, sizeof(why)) < 0) {
+		    ncmLog(LOG_NOTICE, "%s: %s", path, why);
+		    if (strncmp(why, "read error", 10) == 0)
+			ExitCode = 1;
+		} else {
+		    ProcessNotice(buf, len, path);
+		}
+		free(buf);
+		fclose(fi);
+	    }
+	    if (ExitCode) {
+		/* an error, not the notice's fault: tried again next run */
+		ncmLog(LOG_ERR, "queue %s: %s left in the queue after an error", dir, names[i]);
+		skip = xrealloc(skip, (nskip + 1) * sizeof(char *));
+		skip[nskip++] = xstrdup(names[i]);
+		++left;
+		status = 1;
+	    } else {
+		if (unlink(path) < 0 && errno != ENOENT)
+		    ncmLog(LOG_ERR, "queue %s: cannot remove %s: %s", dir, names[i], strerror(errno));
+		++done;
+	    }
+	    ExitCode = saved;
+	    free(names[i]);
+	}
+	free(names);
+	logit(LOG_INFO, "queue %s: run done, %d notices, %d left", dir, done, left);
+	if (HistoryIsOpen) {
+	    HistoryClose();
+	    HistoryIsOpen = 0;
+	}
+	hflock(lockFd, 0, XLOCK_UN);
+	/* after the unlock: a notice queued meanwhile is seen here */
+	names = queueNames(dir, skip, nskip, &n);
+	for (i = 0; i < n; ++i)
+	    free(names[i]);
+	free(names);
+	if (n == 0)
+	    break;
+    }
+    close(lockFd);
+    for (; nskip > 0; --nskip)
+	free(skip[nskip - 1]);
+    free(skip);
+    return(status);
 }

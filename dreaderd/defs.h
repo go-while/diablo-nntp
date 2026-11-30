@@ -605,7 +605,20 @@ typedef struct Connection {
     int 		co_ByteCountType; /* Temp for by-type byte count */
 
     MBufHead	co_ArtBuf;	/* article buffer		*/
+
+    /* readernocem (F-04): a fed article that may be a NoCeM notice */
+    int		co_NcmState;	/* NCMS_* of the article coming in	*/
+    FILE	*co_NcmFo;	/* its copy in the queue (temporary name) */
+    char	*co_NcmTmp;	/* that name (malloc)			*/
+    long	co_NcmBytes;	/* bytes written to it			*/
 } Connection;
+
+#define NCMS_GROUP	0x01	/* a group nocemgroups matches		*/
+#define NCMS_SUBJ	0x02	/* Subject: "@@" and a word character	*/
+#define NCMS_SUBJSEEN	0x04	/* the first Subject: was read		*/
+#define NCMS_REFS	0x08	/* a References: header			*/
+#define NCMS_INNG	0x10	/* the header line is Newsgroups: (folded) */
+#define NCMS_MARK	0x20	/* "@@BEGIN NCM HEADERS" in the body	*/
 
 #define COF_SERVER	0x00000001
 #define COF_HEADFEED	0x00000002

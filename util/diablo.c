@@ -3230,6 +3230,9 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	int bodyLines = 0;
 	int artLines = 0;	/* body lines, for the queue's L<lines> */
 	int addRejectToHistory = 0;
+	int hdrReferences = 0;	/* a References: header (no NoCeM notice) */
+	char ncmTmp[PATH_MAX];	/* a NoCeM notice saved for dnocem (F-04) */
+	int ncmCommitted = 0;	/* the article was stored: queue ncmTmp */
 	int arttype = ARTTYPE_DEFAULT;
 	long tbSize = -1;	/* a binary in a text article: its encoded bytes, see ArticleTypeTextBinarySize() */
 	int tbAlt = -1;		/* and the type it has without its binary types */
@@ -3824,6 +3827,10 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 			   strncasecmp(p, "Approved:", 9) == 0) {
 		    haveApproved = 1;
 		    /* write thru */
+		} else if (hch == 'r' && bytes >= 11 &&
+			   strncasecmp(p, "References:", 11) == 0) {
+		    hdrReferences = 1;
+		    /* write thru */
 		}
 	    } /* inHeader */
 
@@ -4040,6 +4047,23 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		artError |= LAERR_INTSPAM;
 	    }
 	}
+
+	/*
+	 * feedernocem (F-04): a NoCeM notice for dnocem.  Only an article
+	 * of a nocemgroups group whose Subject starts with "@@" and a word
+	 * character, without References, and with "@@BEGIN NCM HEADERS" in
+	 * its body is saved, before it goes to the spool (buffer still holds
+	 * all of it: LF line ends and no dot-stuffing, or wire format); it is
+	 * queued, and dnocem started, only once it is stored (below).
+	 */
+	ncmTmp[0] = 0;
+	if (DOpts.FeederNocem && retcode == RCOK && !artError &&
+	    buffer != NULL && !headerOnly && !hdrReferences &&
+	    NocemSubjectOK(subject) && NocemGroupsMatch(nglist) &&
+	    headerLen <= bsize(buffer) &&
+	    NocemBodyHasMarker(bstart(buffer) + headerLen, bsize(buffer) - headerLen))
+	    (void)NocemQueueSave("feeder", bstart(buffer), bsize(buffer),
+				DOpts.WireFormat, ncmTmp, sizeof(ncmTmp));
 
 	/*
 	 * Find which spool the article should reside on and open up
@@ -4409,6 +4433,7 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	    } else if (rhist == RCOK) {
 		char cSize[20];
 
+		ncmCommitted = 1;
 		SpoolFailRun = 0;	/* the spool takes articles again */
 		if (compressedSize != -1)
 		    sprintf(cSize, "%d", compressedSize);
@@ -4542,6 +4567,14 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 
 	if (retcode != RCOK && artFd >= 0) {
 	    ArticleFileTrunc(artFd, bpos);
+	}
+
+	/* a NoCeM notice: to dnocem if the article was stored, else dropped */
+	if (ncmTmp[0]) {
+	    if (retcode == RCOK && ncmCommitted)
+		(void)NocemQueueCommit("feeder", ncmTmp);
+	    else
+		NocemQueueAbort(ncmTmp);
 	}
     }
     return(retcode);

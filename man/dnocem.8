@@ -32,6 +32,9 @@ dnocem \- Diablo program to act on NoCeM notices
 ] [
 .B \-V
 ] [
+.B \-Q
+.I dir
+|
 .IR file ...
 ]
 .SH DESCRIPTION
@@ -96,12 +99,23 @@ with its
 .B Type
 (or
 .BR * ).
-The Issuer must equal the issuer of the line, ignoring case.
+The Issuer's address must equal the issuer of the line, ignoring case.
+The address is the text inside the last
+.BR < ... >
+when the Issuer has one (an Issuer written as
+.BR "Name <address>" ),
+else the whole Issuer; an address that is empty or has a blank,
+.B <
+or
+.B >
+in it, or text after the
+.BR > ,
+makes the notice malformed.
 .IP \(bu 2
 .IR gpgv (1)
 reports a good signature
 .RB ( GOODSIG )
-whose user id holds the Issuer as a whole address (ignoring case:
+whose user id holds the Issuer's address as a whole address (ignoring case:
 .B <nocem@example.org>
 holds
 .BR nocem@example.org ,
@@ -223,6 +237,12 @@ The gpgv program; default the first of gpgv2, gpgv and gpgv1 found in
 with only HOME (diablo's home) in its environment; the file is the signed
 block alone, in TMPDIR (default /tmp).
 .TP
+.BI \-Q " dir"
+Process the notices queued in
+.I dir
+(see
+.BR "QUEUE MODE" ).
+.TP
 .BI \-C " diablo.config"
 Use this diablo.config instead of the default.
 .TP
@@ -232,6 +252,32 @@ or more its input file is kept.
 .TP
 .B \-V
 Print the version and exit.
+.SH "QUEUE MODE"
+With
+.BI \-Q " dir"
+dnocem processes the notices queued in
+.I dir
+by diablo (feedernocem) or dreaderd (readernocem), which start it so
+(see
+.BR diablo (8)
+and
+.BR dreaderd (8)),
+and takes no file.  It first takes a lock on
+.IR dir /.lock
+without waiting: when another dnocem holds it, it exits 0 at once,
+because that one sees the notice.  The one with the lock handles every
+queued file once, in name order (the order they were queued), and
+removes it when it was handled, whether the notice was accepted or
+refused.  A notice that met an error (for example gpgv could not be run,
+or the history or an overview index could not be updated) is left in the
+queue, logged, and not tried again in that run; the next run tries it.
+Then dnocem lets the lock go and looks at the queue once more, and takes
+the lock again when a notice is waiting.  The daemons rename a notice
+into the queue before they start dnocem, so a notice queued while a run
+held the lock is seen by that look after the unlock.  Each run is logged
+("run started", "run done" with the number of notices handled and left).
+Names starting with a dot are not notices; a temporary file left more
+than an hour is removed.
 .SH "NOCEM.CTL"
 One line per issuer,
 .IR issuer : type [, type ...],
@@ -266,7 +312,12 @@ refused (a notice larger than 16 MB or with a NUL byte counts as refused);
 an input file that cannot be opened or read, and for an error while acting:
 gpgv or its temporary file, no history for a feeder action, the history,
 the reader's active file or an overview index that cannot be opened or
-updated, or dcancel exiting with another status than 0.
+updated, or dcancel exiting with another status than 0.  With
+.B \-Q
+also 1 when the queue or its lock file cannot be opened, and when a
+notice was left in the queue; 0 when another dnocem holds the lock.  A
+configuration error (nocem.ctl, keyring, gpgv) ends it before any queued
+notice is touched.
 .SH EXAMPLES
 .nf
 dnocem -r -v notice.txt
