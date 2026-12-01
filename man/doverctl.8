@@ -49,11 +49,15 @@ After a
 .B convert
 to another hash method, a directory of the old method is entered only
 when its name also fits the new one.
-Remove the other old directories by hand only after
+Remove the other old directories by hand only after a
 .B convert
+of every group (without
+.BR \-w )
 exited 0 and readergrouphash in diablo.config names the new method: a
 failed
-.B convert
+.BR convert ,
+or one limited by
+.BR \-w ,
 leaves the groups it did not move in those directories, and the files
 there are then their only copy.
 After crc to md5-32\\1, none of the two-digit crc directories is
