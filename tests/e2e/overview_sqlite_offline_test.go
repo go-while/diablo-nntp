@@ -66,6 +66,7 @@ func TestOfflineOverviewSQLite(t *testing.T) {
 		{"crc_with_ocrc", "crc", "ocrc"},
 		{"hierarchy", "hierarchy", "crc"},
 		{"md5_32_with_prime", "md5-32/32/32", "prime"},
+		{"md5_32_at_group_root", `md5-32:1\1`, "crc"},
 		{"md5_64", "md5-64/32/32", "crc"},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {

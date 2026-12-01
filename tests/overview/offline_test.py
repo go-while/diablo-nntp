@@ -2,15 +2,35 @@
 """Test the SQLite page boundary with two connections."""
 
 from contextlib import closing
+import errno
+from io import BytesIO
 from itertools import islice
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "util"))
-from doverstore import PAGE_SIZE, SCHEMA, sqlite_rows
+from doverstore import PAGE_SIZE, SCHEMA, convert, sqlite_rows
+
+
+class PublicationTest(unittest.TestCase):
+    def test_directory_sync_failure_reports_published_snapshot(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            target = root / "overview.sqlite"
+            args = SimpleNamespace(as_of=123, database=target, group_root=root / "group")
+            with patch("doverstore.native_stream", return_value=closing(BytesIO(b"Z\n"))), \
+                 patch("doverstore.os.fsync", side_effect=OSError(errno.EIO, "directory sync error")):
+                with self.assertRaisesRegex(OSError, r"snapshot published at .*overview\.sqlite.*sync"):
+                    convert(args)
+            with closing(sqlite3.connect(target.as_uri() + "?mode=ro", uri=True)) as database:
+                self.assertEqual(database.execute("SELECT as_of FROM snapshot").fetchone(), (123,))
+            with self.assertRaises(FileExistsError):
+                convert(args)
 
 
 class KeysetTest(unittest.TestCase):
