@@ -34,24 +34,41 @@ method. This option can be used at any time.
 .PP
 .B clean
 enters only the top-level directories of the group home whose names the
-configured hash method can make: for crc two lowercase hex digits, for
-md5-32\\N and md5-64\\N the first N characters of the hash, for md5 /N a
-bucket number, and for hierarchy and hierarchy-full a name that either
-of these two layouts makes from a group name of RFC 5536 (letters,
-digits, +, \- and _ only, and a dot only after a one-character first
-component, as in
-.IR a.bcd ).
+configured readergrouphash can make: for crc two lowercase hex digits;
+for md5-32\\N and md5-64\\N the first N characters of the hash (at most
+22, and at most :B minus 1); for md5 /N a bucket number below N in
+lowercase hex, zero-padded to as many digits as N\-1 has in decimal
+(md5-32/16 makes 00 to 0f); for hierarchy and hierarchy-full a name of
+letters, digits, +, \- and _ only, with one dot allowed after a
+one-character first component (as in
+.IR a.bcd ),
+and also the directory of any group in the active file.
+.I lost+found
+is never entered.
 After a
 .B convert
 to another hash method, a directory of the old method is entered only
-when its name also fits the new one. The other old directories, and any
-files left in them, are not touched and must be removed by hand: after
-crc to md5-32\\1, none of the two-digit crc directories is entered, and
-after hierarchy to crc, directories such as
+when its name also fits the new one.
+Remove the other old directories by hand only after
+.B convert
+exited 0 and readergrouphash in diablo.config names the new method: a
+failed
+.B convert
+leaves the groups it did not move in those directories, and the files
+there are then their only copy.
+After crc to md5-32\\1, none of the two-digit crc directories is
+entered; after hierarchy to crc, directories such as
 .I e2e
 and
 .I a.bcd
-are not. In the top-level directory scan, a symlink whose name passes the
+are not.
+Run
+.B clean
+alone only once readergrouphash names the new method:
+.B clean
+judges files by the configured method and removes the converted files
+in every directory whose name also fits the old one.
+In the top-level directory scan, a symlink whose name passes the
 directory-name filter can be followed only if its first two characters
 are letters or digits. With
 .BR \-v ,
