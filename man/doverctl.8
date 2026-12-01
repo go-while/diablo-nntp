@@ -49,33 +49,35 @@ After a
 .B convert
 to another hash method, a directory of the old method is entered only
 when its name also fits the new one.
-Remove the other old directories by hand only after a
-.B convert
-of every group (without
-.B \-n
-or
-.BR \-w )
-exited 0 and readergrouphash in diablo.config names the new method: a
-failed
-.BR convert ,
-or one run with
-.B \-n
-or limited by
-.BR \-w ,
-leaves the groups it did not move in those directories, and the files
-there are then their only copy.
 After crc to md5-32\\1, none of the two-digit crc directories is
 entered; after hierarchy to crc, directories such as
 .I e2e
 and
 .I a.bcd
 are not.
-Run
+Before removing old directories by hand, or running
 .B clean
-alone only once readergrouphash names the new method:
-.B clean
-judges files by the configured method and removes the converted files
-in every directory whose name also fits the old one.
+on its own after a
+.BR convert ,
+complete a
+.B convert
+of every group (without
+.B \-n
+or
+.BR \-w )
+that exited 0, and set readergrouphash in diablo.config to the new
+method.
+A failed
+.BR convert ,
+or one run with
+.B \-n
+or limited by
+.BR \-w ,
+leaves the groups it did not move in the old directories, where their
+files are the only copy; and
+.BR clean ,
+which judges files by the configured method, removes the files it does
+not recognize in every directory whose name fits both methods.
 In the top-level directory scan, a symlink whose name passes the
 directory-name filter can be followed only if its first two characters
 are letters or digits. With
