@@ -460,6 +460,7 @@ TestDoverctlCleanOtherLayoutRemoveFails 1.10
 TestDoverctlCleanOtherLayoutRunning 2.70
 TestDoverctlCleanOtherLayoutSingle 1.80
 TestDoverctlCleanOtherLayoutStartDuringRun 2.10
+TestDoverctlCleanOtherLayoutStrayOver 1.50
 TestDoverctlCleanOtherLayoutWildPair 0.30
 TestDoverctlCleanOtherLayoutWildSecond 0.25
 TestDoverctlCleanRemovesUnknownEntries 0.02

@@ -1549,3 +1549,105 @@ func TestDoverctlCleanOtherLayoutBacklog(t *testing.T) {
 		coCheckFiles(t, what, home, snap, nil)
 	}
 }
+
+// TestDoverctlCleanOtherLayoutStrayOver: #530 r3. A hierarchy over file name parses as
+// "o.<number>.<group>", so o.00.<g> and o.1.<g> read as group g's over file too, but dreaderd
+// writes only o.0.<g>. clean -o took the removal of any such name in g's directory of the other
+// layout as the removal of g's old over file (OtherGone) and then removed g's data files there,
+// also when the real o.0.<g> stayed because its removal failed. Now only the removal of o.0.<g>
+// itself counts, and in a run that is not -n the file system decides (lstat() / stat() of the
+// old over file), not that record.
+//
+// Input: copies of the old over file as o.00.<g> and o.1.<g> beside it, and a preloaded library
+// that makes remove() and unlink() of o.0.<g> fail with EPERM; `doverctl -v clean -o`. Subtests:
+//   - single/to_full, single/to_hier: coSingleSite (a.b.c). Expected: exit 1 with "Unable to
+//     remove <old over file>: ", the two copies removed ("Removing file of a.b.c ..."), the old
+//     over file, d.0 and d.4 there unchanged, the data files each with "data file of a.b.c in
+//     the directory of the other hierarchy layout kept: its over file there was not removed:
+//     <path>" and no "Removing file of" line;
+//   - pair: coPairSite (e2e.x and e2e.x.gz, the D-318 pair bypass). Expected: exit 1, the two
+//     copies removed, the old over file, d.0, d.4 and the 38 copies of d.4 there unchanged, each
+//     data file with "file of e2e.x.gz ... left alone" and no "Deleting" line.
+//
+// On 542c5038 single/* removes d.0 and d.4 and pair removes d.4 and the 38 copies. Skipped
+// where LD_PRELOAD shims do not run.
+func TestDoverctlCleanOtherLayoutStrayOver(t *testing.T) {
+	// strays copies over (the old o.0.<g>) as o.00.<g> and o.1.<g> and returns their paths.
+	strays := func(t *testing.T, over, g string) []string {
+		t.Helper()
+		b, err := os.ReadFile(over)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, p := range []string{"o.00.", "o.1."} {
+			f := filepath.Join(filepath.Dir(over), p+g)
+			if err := os.WriteFile(f, b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, f)
+		}
+		return out
+	}
+	// run runs `doverctl -v clean -o` with the removal of o.0.<g> failing and checks what is
+	// common to the subtests: exit 1, the over file there, the copies removed, no data file
+	// removed, every other file unchanged.
+	run := func(t *testing.T, so string, s *Site, home, g, over string, stray []string) string {
+		t.Helper()
+		snap := swFiles(t, home)
+		base := s.Env
+		s.Env = append(slices.Clone(base), lockFaultEnv(so), "REMOVEFAIL_NAME=o.0."+g)
+		out, hung, err := tlRunLimit(s, 30*time.Second, "doverctl", "-v", "clean", "-o")
+		s.Env = base
+		t.Logf("doverctl -v clean -o, the removal of %s failing: %v\n%s", over, err, out)
+		if hung {
+			t.Fatalf("doverctl -v clean -o did not finish in 30s")
+		}
+		if err == nil {
+			t.Errorf("doverctl -v clean -o: exit 0, want 1")
+		}
+		if !hfxExists(over) || !strings.Contains(out, "Unable to remove "+over+": ") {
+			t.Fatalf("the removal of %s did not fail: the shim did not work", over)
+		}
+		for _, f := range stray {
+			if l := "Removing file of " + g + coRemoveLine + f + "\n"; strings.Count(out, l) != 1 {
+				t.Errorf("not once: %q", strings.TrimSpace(l))
+			}
+		}
+		if strings.Contains(out, "Deleting") {
+			t.Errorf("doverctl -v clean -o removes data files although %s stays", over)
+		}
+		coCheckFiles(t, "doverctl -v clean -o", home, snap, stray)
+		return out
+	}
+	for _, sw := range []struct{ name, from, to string }{
+		{"to_full", "hierarchy", "hierarchy-full"},
+		{"to_hier", "hierarchy-full", "hierarchy"},
+	} {
+		t.Run("single/"+sw.name, func(t *testing.T) {
+			so := preloadShim(t, "removefail", tlRemoveFailSource)
+			s, home, old := coSingleSite(t, sw.from, sw.to)
+			stray := strays(t, old[0], "a.b.c")
+			out := run(t, so, s, home, "a.b.c", old[0], stray)
+			for _, f := range old[1:] {
+				if l := "data file of a.b.c" + coKeptLine + f + "\n"; !strings.Contains(out, l) {
+					t.Errorf("no %q", strings.TrimSpace(l))
+				}
+				if l := "Removing file of a.b.c" + coRemoveLine + f + "\n"; strings.Contains(out, l) {
+					t.Errorf("%q although the over file stays", strings.TrimSpace(l))
+				}
+			}
+		})
+	}
+	t.Run("pair", func(t *testing.T) {
+		so := preloadShim(t, "removefail", tlRemoveFailSource)
+		s, home, over, d0, stale := coPairSite(t)
+		stray := strays(t, over, "e2e.x.gz")
+		out := run(t, so, s, home, "e2e.x.gz", over, stray)
+		for _, f := range append([]string{d0}, stale...) {
+			if l := "file of e2e.x.gz" + swAloneLine + f + "\n"; !strings.Contains(out, l) {
+				t.Errorf("no %q", strings.TrimSpace(l))
+			}
+		}
+	})
+}

@@ -1581,8 +1581,9 @@ ProcessFile(const char *dirPath, const char *name, int top)
 	 * other layout is left once the over file there of a group this run
 	 * removes the files of (CleanOtherGroup(): also -w) is gone: the file
 	 * is then judged as without it, by both readings (D-337).  Gone is a
-	 * fact, not a prediction (#527 r2): its removal worked (-n: would
-	 * have been made), OtherGone(); scanDirectory() and CleanTop() take
+	 * fact, not a prediction (#527 r2): its removal worked, the file is
+	 * not there (OtherOverGone(); -n: would have been made, OtherGone(),
+	 * #530 r3); scanDirectory() and CleanTop() take
 	 * the over files of a directory first.  A failed removal, or a group
 	 * -w leaves out, keeps the over file there, and so the D-336 rule.
 	 */
@@ -1645,8 +1646,17 @@ ProcessFile(const char *dirPath, const char *name, int top)
 		CleanOtherCheck();
 		printf("Removing file of %s in the directory of the other hierarchy layout: %s\n",
 							og->gr_GroupName, path);
-		/* DeleteFile() gives 0 with -n: -n reports what a run would do */
-		if (DeleteFile(dirPath, name) == 0 && (type & HASHGRPTYPE_OVER))
+		/*
+		 * DeleteFile() gives 0 with -n: -n reports what a run would
+		 * do.  Only the group's real over file name, o.0.<group>
+		 * (dreaderd writes no other, GFName() with base 0), records
+		 * the group as gone: o.00.<group> or o.1.<group> parse as
+		 * its over file too (extractHier()), and the removal of
+		 * such a stray copy says nothing of the old index (#530 r3).
+		 */
+		if (DeleteFile(dirPath, name) == 0 && (type & HASHGRPTYPE_OVER) &&
+		    strcmp(name, GFName(og->gr_GroupName, GRPFTYPE_OVER, 0, 0, 0,
+					&DOpts.ReaderGroupHashMethod)) == 0)
 		    OtherGoneAdd(og->gr_GroupName);
 		return;
 	    }
@@ -1849,27 +1859,30 @@ OtherGone(const char *name)
 
 /*
  * OtherOverGone() - clean -o: no writer of the other hierarchy layout is left
- * for the group name, the pair bypass of ProcessFile() (D-318, D-337): this
- * run removed its over file in its directory of the other layout
- * (OtherGone(), only for a group it removes the files of,
- * CleanOtherGroup()), or there is no such over file of its own
+ * for the group name, the pair bypass of ProcessFile() (D-318, D-337): there
+ * is no over file of its own in its directory of the other layout
  * (HierOtherOver(): one that is the configured over file by a link is
- * none).  Not for holding back data files: OtherOverEntryGone().
+ * none), or, with -n, this run would have removed it (OtherGone(), only
+ * for a group it removes the files of, CleanOtherGroup()).  In a real run
+ * the file system decides, not the record (#530 r3): a removal that
+ * worked leaves no file there.  Not for holding back data files:
+ * OtherOverEntryGone().
  */
 static int
 OtherOverGone(const char *name)
 {
     Group *og = CleanOtherGroup(name);
 
-    return((og != NULL && OtherGone(og->gr_GroupName)) || !HierOtherOver(name));
+    return((!ForReal && og != NULL && OtherGone(og->gr_GroupName)) ||
+	   !HierOtherOver(name));
 }
 
 /*
  * OtherOverEntryGone() - clean -o: the directory entry of the over file of
  * the group name in its directory of the other hierarchy layout, the old
  * index that covers the data files there, is gone (#527 r3 N1, #530 r2):
- * this run removed it (OtherGone(); -n: would have), or lstat() of its path
- * fails with ENOENT.  An entry that is the configured over file by a hard
+ * lstat() of its path fails with ENOENT, or, with -n, this run would have
+ * removed it (OtherGone(); in a real run the lstat() decides, #530 r3).  An entry that is the configured over file by a hard
  * link is not gone: on a switch back it is the index of the old data files
  * by its name (HierOtherOver() says no for it, as it asks about a writer).
  * Any other lstat() error, or a path too long: not gone, the data files
@@ -1887,8 +1900,8 @@ OtherOverEntryGone(const char *name)
     struct stat st;
     int n;
 
-    if (og != NULL && OtherGone(og->gr_GroupName))
-	return(1);
+    if (!ForReal && og != NULL && OtherGone(og->gr_GroupName))
+	return(1);			/* -n: would have been removed */
     if (DOpts.ReaderGroupHashMethod.gh_type != HASHGRP_HIER)
 	return(1);
     other.gh_hierfull = !other.gh_hierfull;
