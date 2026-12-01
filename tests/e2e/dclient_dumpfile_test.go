@@ -15,17 +15,26 @@ import (
 	"time"
 )
 
-// dumpSent runs "dclient -f" on a dump file against a raw listener that sends the greeting,
-// collects the bytes up to the QUIT line and answers 205; it returns what the server got.
+// dumpSent returns the bytes sent by dclient -f for a regular dump file.
 func dumpSent(t *testing.T, file string) string {
+	t.Helper()
+	dump := filepath.Join(t.TempDir(), "dump.txt")
+	if err := os.WriteFile(dump, []byte(file), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sent, out, err := runDumpFile(t, dump)
+	if err != nil {
+		t.Fatalf("dclient -f: %v\n%s", err, out)
+	}
+	return sent
+}
+
+// runDumpFile serves a local greeting and records the data sent by dclient -f.
+func runDumpFile(t *testing.T, dump string) (string, []byte, error) {
 	t.Helper()
 	dclient := filepath.Join(bin(t), "dclient")
 	if _, err := os.Stat(dclient); err != nil {
 		t.Skipf("no dclient in %s", bin(t))
-	}
-	dump := filepath.Join(t.TempDir(), "dump.txt")
-	if err := os.WriteFile(dump, []byte(file), 0o644); err != nil {
-		t.Fatal(err)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -57,10 +66,23 @@ func dumpSent(t *testing.T, file string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, dclient, "-f", dump, "-p", strconv.Itoa(ln.Addr().(*net.TCPAddr).Port), "127.0.0.1").CombinedOutput()
-	if err != nil {
-		t.Fatalf("dclient -f: %v\n%s", err, out)
+	ln.Close()
+	return string(<-got), out, err
+}
+
+func TestDclientDumpFileReadError(t *testing.T) {
+	dump := t.TempDir()
+	sent, out, err := runDumpFile(t, dump)
+	exit, ok := err.(*exec.ExitError)
+	if !ok || exit.ExitCode() != 1 {
+		t.Fatalf("dclient -f exited with %v, want status 1\n%s", err, out)
 	}
-	return string(<-got)
+	if !strings.Contains(string(out), dump) {
+		t.Errorf("dclient did not name the unreadable file: %q", out)
+	}
+	if sent != "" {
+		t.Errorf("dclient sent data after the file read failed: %q", sent)
+	}
 }
 
 func diffAt(g, want string) (int, string, string) {
