@@ -173,6 +173,11 @@ A record is cancelled only if the article's own Message-ID header, kept in
 the overview data, is the Message-ID: an article with another Message-ID
 of the same hash is left alone, and so is one whose header the overview
 does not keep (readerxover trackonly) or that cannot be read.
+A record an earlier run cancelled already (one that met an error before
+it was done) counts as found when its hash and Message-ID header are the
+Message-ID's: it is not cancelled again, and the article's other groups
+are taken from its Xref again, so a second run finishes what the first
+one left.
 .IP
 A reader that carries none of the groups the notice names cannot find the
 article.  If its spool is a feeder that runs
@@ -313,7 +318,8 @@ Message-IDs and of skipped lines, and per action the counts (reader:
 records cancelled, of them in the groups named, by Xref number and by the
 second pass; Message-IDs not found in a group named; records left alone
 for another Message-ID of the same hash or a header that cannot be read;
-groups named and other groups not in the active file; history: expired,
+groups named and other groups not in the active file; records found
+cancelled by an earlier run; history: expired,
 not in the history, refused ahead; spool: handed to dcancel); for a
 refused notice the reason.  A dry run's lines
 start with "dry run:".
