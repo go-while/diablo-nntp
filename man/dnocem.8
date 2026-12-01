@@ -212,7 +212,10 @@ history file.
 .SH OPTIONS
 .TP
 .B \-n
-Report what would be done, change nothing (the history is opened read-only).
+Report what would be done, change nothing (the history is opened
+read-only; with
+.B \-Q
+the queued notices and the temporary files stay in the queue).
 .TP
 .BR \-v [\fIn\fP]
 Print each action (each record cancelled or left alone, each other group
@@ -270,9 +273,13 @@ without waiting: when another dnocem holds it, it exits 0 at once,
 because that one sees the notice.  The one with the lock handles every
 queued file once, in name order (the order they were queued), and
 removes it when it was handled, whether the notice was accepted or
-refused.  A notice that met an error (for example gpgv could not be run,
-or the history or an overview index could not be updated) is left in the
-queue, logged, and not tried again in that run; the next run tries it.
+refused (with
+.B \-n
+it stays).  A notice that met an error (for example gpgv could not be
+run, was killed by a signal or failed without saying anything about a
+signature, the history or an overview index could not be updated, or the
+file could not be removed) is left in the queue, logged, and not tried
+again in that run; the next run tries it.
 Then dnocem lets the lock go and looks at the queue once more, and takes
 the lock again when a notice is waiting.  The daemons rename a notice
 into the queue before they start dnocem, so a notice queued while a run
@@ -280,7 +287,9 @@ held the lock is seen by that look after the unlock.  Each run is logged
 ("run started", "run done" with the number of notices handled and left).
 Names starting with a dot are not notices; a temporary file
 .RB ( .tmp. *,
-a regular file, not a symbolic link) left more than an hour is removed.
+a regular file, not a symbolic link) left more than an hour is removed
+(not with
+.BR \-n ).
 .SH "NOCEM.CTL"
 One line per issuer,
 .IR issuer : type [, type ...],
@@ -314,7 +323,8 @@ refused (a notice larger than feedermaxartsize or with a NUL byte counts as
 refused);
 1 for a usage error, a missing or unreadable nocem.ctl or keyring, no gpgv,
 an input file that cannot be opened or read, and for an error while acting:
-gpgv or its temporary file, no history for a feeder action, the history,
+gpgv (not runnable, killed by a signal, or exiting with another status than
+0 or 1 without a signature status line) or its temporary file, no history for a feeder action, the history,
 the reader's active file or an overview index that cannot be opened or
 updated, or dcancel exiting with another status than 0.  With
 .B \-Q
