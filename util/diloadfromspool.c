@@ -501,11 +501,25 @@ ScanSpoolFileMap(const char *base, int bytes, int gmt, int iter, char *dpath, ui
 	    artbase = (char *)malloc(ah.ArtLen + 2);
 	    bzero(artbase, ah.ArtLen + 2);
 	    lseek(fd, b + ah.HeadLen, 0);
-	    if ((gzf = gzdopen(dup(fd), "r")) != NULL) {
-		if (gzread(gzf, artbase, len) != len)
+	    /*
+	     * "G": gzip only.  In the auto-detect mode zlib 1.3.2 reads a
+	     * damaged first block as the end of an empty stream (D-347).
+	     */
+	    if ((gzf = gzdopen(dup(fd), "rG")) != NULL) {
+		int n = gzread(gzf, artbase, len);
+
+		if (n != len) {
+		    int zerr = Z_OK;
+		    const char *zmsg = gzerror(gzf, &zerr);
+
+		    printf("\tFailed at offset %d: cannot uncompress the article: %s\n",
+			b, (zerr != Z_OK) ? zmsg : "it ends early");
 		    arthdrlen = 0;
+		}
 		gzclose(gzf);
 	    } else {
+		printf("\tFailed at offset %d: cannot uncompress the article: %s\n",
+		    b, strerror(errno ? errno : ENOMEM));
 		arthdrlen = 0;
 	    }
 #else

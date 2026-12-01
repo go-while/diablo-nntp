@@ -374,7 +374,15 @@ ArticleHeader(const char *path, const History *h, char *buf, int bufSize, long *
 	/* gzclose() closes its descriptor: give it a copy of ours */
 	if (lseek(fd, h->boffset + ah.HeadLen, 0) < 0 || (dfd = dup(fd)) < 0)
 	    return(-1);
-	if ((gzf = gzdopen(dfd, "r")) == NULL) {
+	/*
+	 * An article whose header says gzip is read as gzip only ("G"): in
+	 * the auto-detect mode zlib 1.3.2 reads a damaged first block as
+	 * the end of an empty stream (D-347).  Others (no spool article
+	 * header, or stored before the spool was compressed) are read as
+	 * before, plain data as it is.
+	 */
+	if ((gzf = gzdopen(dfd, (ah.HeadLen != 0 &&
+	    (ah.StoreType & STORETYPE_GZIP)) ? "rG" : "r")) == NULL) {
 	    close(dfd);
 	    return(-1);
 	}
@@ -386,7 +394,7 @@ ArticleHeader(const char *path, const History *h, char *buf, int bufSize, long *
 	 */
 	{
 	    long left = (long)ah.ArtLen;
-	    int m;
+	    int m = 0;
 
 	    if (ah.HeadLen == 0)	/* no spool article header */
 		left = (long)h->bsize;
@@ -399,6 +407,21 @@ ArticleHeader(const char *path, const History *h, char *buf, int bufSize, long *
 		    countLines(&lc, more, m);
 		    left -= m;
 		}
+	    }
+	    /*
+	     * A read error, or (with a spool article header, which gives
+	     * the uncompressed length) an article that ends early: it
+	     * cannot be counted, so it is left out like an unreadable one.
+	     */
+	    if (n < 0 || m < 0 || (ah.HeadLen != 0 && left > 0)) {
+		int zerr = Z_OK;
+		const char *zmsg = gzerror(gzf, &zerr);
+
+		fprintf(stderr, "dspoolrefeed: %s @ %lld: cannot uncompress the article: %s\n",
+		    path, (long long)h->boffset,
+		    (zerr != Z_OK) ? zmsg : "it ends early");
+		gzclose(gzf);
+		return(-1);
 	    }
 	}
 	gzclose(gzf);

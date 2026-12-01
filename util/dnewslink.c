@@ -4522,7 +4522,13 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 	    cdfault(SPOOL_ERR, errno);
 	    return(NULL);
 	}
-	if ((gzf = gzdopen(dfd, "r")) == NULL) {
+	/*
+	 * An article whose header says gzip is read as gzip only ("G"): in
+	 * the auto-detect mode zlib 1.3.2 reads a damaged first block as
+	 * the end of an empty stream (D-347).  Others (no spool article
+	 * header: STORETYPE_TEXT above) are read as before.
+	 */
+	if ((gzf = gzdopen(dfd, (tah.StoreType & STORETYPE_GZIP) ? "rG" : "r")) == NULL) {
 	    cdfault(SPOOL_ERR, errno ? errno : ENOMEM);
 	    close(dfd);
 	    return(NULL);
@@ -4544,12 +4550,15 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 	p += tah.HeadLen;
 	if ((n = gzread(gzf, p, tah.ArtLen)) != (int)tah.ArtLen) {
 	    int zerr = Z_OK;
+	    const char *zmsg = gzerror(gzf, &zerr);
 
-	    (void)gzerror(gzf, &zerr);
-	    if (n < 0 && zerr == Z_ERRNO)
+	    if (n < 0 && zerr == Z_ERRNO) {
 		cdfault(SPOOL_ERR, errno);
-	    else
+	    } else {
+		dl_logit("cannot uncompress article: %s @ %lld: %s",
+		    path, (long long)off, (zerr != Z_OK) ? zmsg : "it ends early");
 		cdfault(SPOOL_BAD, 0);
+	    }
 	    free(ptr);
 	    gzclose(gzf);
 	    return(NULL);

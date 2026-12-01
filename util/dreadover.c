@@ -292,7 +292,12 @@ DReadOver(char *data)
 #ifdef USE_ZLIB
 	    snprintf(path, sizeof(path), "%s/%s.gz",
 				    PatExpand(GroupHomePat), gfname);
-	    zfd2 = gzopen(path, "r");
+	    /*
+	     * "G": gzip only, no transparent reading.  In that auto-detect
+	     * mode zlib 1.3.2 reads a damaged first block as the end of an
+	     * empty file (D-347); older zlibs ignore the letter.
+	     */
+	    zfd2 = gzopen(path, "rG");
 #endif
 	    if (! (zfd2)) {
 		printf("\t(data open fail)\n");
@@ -335,9 +340,28 @@ DReadOver(char *data)
 		gzclose(zfd2);
 		return;
 	    }
+	    r = 0;
 	    while (n > 0 && (r = gzread(zfd2, buf, n)) > 0) {
 		fwrite(buf, 1, r, stdout);
 		n -= r;
+	    }
+	    if (n > 0) {
+		/* a read error, or the data file ends inside the record */
+#ifdef USE_ZLIB
+		int zerr = Z_OK;
+		const char *zmsg = gzerror(zfd2, &zerr);
+
+		if (r < 0 || zerr != Z_OK)	/* zlib's text names the file */
+		    fprintf(stderr, "\nCannot read overview data: %s\n", zmsg);
+		else
+#else
+		if (ferror((FILE *)zfd2))
+		    fprintf(stderr, "\nCannot read overview data: %s: %s\n",
+						path, strerror(errno));
+		else
+#endif
+		    fprintf(stderr, "\nCannot read overview data: %s: "
+					"%d bytes missing\n", path, n);
 	    }
 	}
 	close(fd1);
