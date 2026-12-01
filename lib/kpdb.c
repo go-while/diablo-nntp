@@ -266,6 +266,9 @@ KPDBReOpen(KPDB *kpdb)
     int failed = 0;
     int nosort = 0;
     int dosort = (kpdb->kp_ReSize) ? 0 : -1;
+    int openSort;
+    int newFd;
+    int openAttempts = 0;
 
     /*
      * free resources.  Write timestamp on close if modified prior to
@@ -306,12 +309,16 @@ KPDBReOpen(KPDB *kpdb)
      * Open, mmap, and resort the database if necessary.
      */
     kpdb->kp_CloseMe = 1;
+    newFd = kpdb->kp_Fd < 0;
+    openSort = dosort;
 
-    if (kpdb->kp_Fd < 0)
+retryOpen:
+    if (newFd)
 	kpdb->kp_Fd = open(kpdb->kp_FileName, kpdb->kp_OFlags, 0666);
 
     if (kpdb->kp_Fd >= 0) {
 	struct stat st;
+	int readLocked;
 
 	/*
 	 * locks
@@ -324,19 +331,51 @@ KPDBReOpen(KPDB *kpdb)
 	    nosort = 1;
 	}
 
+	/*
+	 * Only a first open can sort. In particular, keep the shared
+	 * lock for the lifetime of an fd that KPDBReSize() is reusing.
+	 */
+	if (dosort == -1 && hflock(kpdb->kp_Fd, 0, XLOCK_EX|XLOCK_NB) == 0) {
+	    dosort = 2;	/* first locker, possible sort */
+	    hflock(kpdb->kp_Fd, 0, XLOCK_UN);
+	} else {
+	    dosort = 0;
+	}
+	/* leave read lock: tells later openers not to sort */
+	readLocked = hflock(kpdb->kp_Fd, 0, XLOCK_SH) == 0;
+	if (!readLocked)
+	    logit(LOG_ERR, "KPDB read lock failed for %s: %s",
+		kpdb->kp_FileName, strerror(errno));
+
 	if (fstat(kpdb->kp_Fd, &st) == 0) {
-	    KPDBCheckSize(kpdb, st.st_size, 0);
-	    if (hflock(kpdb->kp_Fd, 0, XLOCK_EX|XLOCK_NB) < 0) {
-		dosort = 0;
-	    } else {
-		if (dosort == -1)
-		    dosort = 2;		/* first locker, possible sort */
-		hflock(kpdb->kp_Fd, 0, XLOCK_UN);
+	    /*
+	     * dkp -t can replace the file while a new opener waits for
+	     * the shared lock. Verify the name now, while a trimmer
+	     * cannot take the exclusive lock on this inode.
+	     */
+	    if (newFd && readLocked) {
+		struct stat named;
+		int haveName = stat(kpdb->kp_FileName, &named) == 0;
+
+		if (!haveName || st.st_nlink == 0 ||
+		    st.st_dev != named.st_dev || st.st_ino != named.st_ino) {
+		    int error = haveName ? EAGAIN : errno;
+
+		    close(kpdb->kp_Fd);
+		    kpdb->kp_Fd = -1;
+		    if ((error == EAGAIN || error == ENOENT) &&
+			++openAttempts < 5) {
+			nosort = 0;
+			dosort = openSort;
+			goto retryOpen;
+		    }
+		    logit(LOG_ERR, "KPDB could not open current file %s: %s",
+			kpdb->kp_FileName, strerror(error));
+		    errno = error;
+		    goto openFailed;
+		}
 	    }
-	    /* leave read lock: tells later openers not to sort */
-	    if (hflock(kpdb->kp_Fd, 0, XLOCK_SH) < 0)
-		logit(LOG_ERR, "KPDB read lock failed for %s: %s",
-		    kpdb->kp_FileName, strerror(errno));
+	    KPDBCheckSize(kpdb, st.st_size, 0);
 
 	    if (st.st_size == 0) {
 		const char *s = "$V" KPVERSION " 00000000 00000000 0FFFFFFF\n";
@@ -385,6 +424,7 @@ KPDBReOpen(KPDB *kpdb)
 	if (kpdb->kp_Lock4 == 0)
 	    hflock(kpdb->kp_Fd, 4, XLOCK_UN);
     }
+openFailed:
     if (kpdb->kp_CloseMe)
 	kpdb = KPDBReOpen(kpdb);
     return(kpdb);

@@ -268,7 +268,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-252](#d-252-dexpireover--o-deletes-a-group-that-got-an-article-during-the-run) | Low | dexpireover -O deletes a group that got an article during the run | fixed (#431) |
 | [D-253](#d-253-xzver-leaks-its-deflate-state-when-a-timeout-closes-the-connection) | Low | XZVER leaks its deflate state when a timeout closes the connection | open |
 | [D-254](#d-254-group-creation-can-reset-ne-of-a-numbered-group) | Low | Group creation can reset NE of a numbered group | fixed (#507) |
-| [D-255](#d-255-an-opener-waiting-for-dkp--t-keeps-the-old-dactivekp) | Low | An opener waiting for dkp -t keeps the old dactive.kp | open |
+| [D-255](#d-255-an-opener-waiting-for-dkp--t-keeps-the-old-dactivekp) | Low | An opener waiting for dkp -t keeps the old dactive.kp | fixed (this change) |
 | [D-256](#d-256-a-power-loss-can-leave-history-chain-heads-past-the-end-of-the-file) | Low | A power loss can leave history chain heads past the end of the file | open |
 | [D-257](#d-257-dnewslink-removes-a-rotated-queue-file-before-its-deferred-entries-are-sent) | Low | dnewslink removes a rotated queue file before its deferred entries are sent | open |
 | [D-258](#d-258-a-look-ahead-dnewslink-takes-a-queue-file-before-the-master-flushes-it) | Low | A look-ahead dnewslink takes a queue file before the master flushes it | open |
@@ -1661,7 +1661,7 @@ Fixed (#507): `KPDBCreate()` (`lib/kpdb.c`) makes a record with its first field 
 
 ### D-255 An opener waiting for dkp -t keeps the old dactive.kp
 `lib/kpdb.c:307-336` and `util/dkp.c:139-199`: a process that waits for `dkp -t`'s lock keeps the unlinked old file and writes into it, so Xref numbers are given twice. Lines are at main 9dc51c18. Who: the local admin (`dkp -t`), race. Crash: none. Effect: wrong data. Conditions: a narrow window. Found in go-while's deep review round 2 of main 1c80d48f; shown from the code, not run. Effort: M.
-Plan: after the shared lock compare `fstat()` with `stat()` (inode, nlink) and reopen a replaced file.
+Fixed. The opener checks that the locked file still matches the database path before using it. If trim installed a replacement, it opens and locks that file instead. Test `TestKPDBOpenAfterTrim`.
 
 ### D-256 A power loss can leave history chain heads past the end of the file
 `lib/history.c:1089-1124` writes the head before the record is on disk; after a power loss on ext4 or XFS a head can point past EOF, and older entries of that chain are unreachable until dhisexpire (duplicates can be accepted again). Who: nobody (power loss). Crash: none. Effect: wrong data. Conditions: a crash of an ext4 or XFS host. Found in go-while's deep review round 2 of main 1c80d48f; shown from the code, not run. Effort: M.
