@@ -52,11 +52,15 @@ when its name also fits the new one.
 Remove the other old directories by hand only after a
 .B convert
 of every group (without
+.B \-n
+or
 .BR \-w )
 exited 0 and readergrouphash in diablo.config names the new method: a
 failed
 .BR convert ,
-or one limited by
+or one run with
+.B \-n
+or limited by
 .BR \-w ,
 leaves the groups it did not move in those directories, and the files
 there are then their only copy.
