@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"maps"
 	"os"
@@ -1091,6 +1092,128 @@ func TestDoverctlConvertRerunOtherGroup(t *testing.T) {
 				{filepath.Join(home, hierOver), yFiles[0].want},
 				{filepath.Join(home, filepath.Dir(hierOver), "d.0."+tc.y), yFiles[1].want},
 			})
+		})
+	}
+}
+
+// treeState returns the files below dir (filesBelow) with their mode, size and, where they can
+// be read, their bytes: the state of a tree that holds a file of mode 000.
+func treeState(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	m := map[string]string{}
+	for _, f := range filesBelow(t, dir) {
+		fi, err := os.Lstat(filepath.Join(dir, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := fmt.Sprintf("%v %d", fi.Mode(), fi.Size())
+		if b, err := os.ReadFile(filepath.Join(dir, f)); err == nil {
+			v += " " + string(b)
+		}
+		m[f] = v
+	}
+	return m
+}
+
+// TestDoverctlConvertUnreadableSource (D-317, #537 r5): the check of the source over file's
+// header (TestDoverctlConvertRerunOtherGroup) moved the file when the header could not be read:
+// a file the converting user cannot open, a file shorter than a header, a header of an unknown
+// version or byte order were taken as a header without a name (version 1), and the files of
+// another group at the group's old names went to the group's new names. Nothing tells whose such
+// a file is, so it is not moved.
+//
+// Input: as in TestDoverctlConvertRerunOtherGroup (crc case): crcCollideA (X) and crcCollideB
+// (Y), both ITER=000001, a data file of base 0 and an over file at the crc names of iteration 1;
+// `doverctl -n -v -w X convert crc hierarchy`, then without -n. Cases: mode_000 (Y's over file,
+// mode 000; skipped as root, who can read it), short (10 bytes), unknown_version (Y's header
+// with version 5). Expected, both runs: exit 1, "Cannot convert X: cannot read the over file
+// <name> (...), nothing moved", no "Converted X", every file below the group home as it was
+// (mode, size, bytes), X's ITER 000001. Control version1: a header of version 1 (no group name)
+// is moved as before: exit 0, "Converted X", both files at X's hierarchy names.
+// **Fails** on 08e6dbb5: the three cases exit 0 and the files move to X's hierarchy names.
+func TestDoverctlConvertUnreadableSource(t *testing.T) {
+	const x, y = crcCollideA, crcCollideB
+	header := func(version uint32) []byte {
+		b := overHead(y)
+		binary.NativeEndian.PutUint32(b[0:], version)
+		return b
+	}
+	for _, tc := range []struct {
+		name  string
+		over  []byte
+		mode  os.FileMode
+		moved bool // the control: a header of version 1 is moved as before
+	}{
+		{"mode_000", overHead(y), 0, false},
+		{"short", []byte("short over"), 0o644, false},
+		{"unknown_version", header(5), 0o644, false},
+		{"version1", header(1), 0o644, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.mode == 0 && os.Geteuid() == 0 {
+				t.Skip("root can read a file of mode 000")
+			}
+			s := NewReaderSite(t, ReaderOptions{SpoolAddr: "127.0.0.1:1", Groups: []string{x, y}, NoStart: true})
+			db := filepath.Join(s.Dir, "dactive.kp")
+			home := strings.TrimSpace(s.Run(t, "dpath", "group"))
+			for _, g := range []string{x, y} {
+				s.Run(t, "dgrpctl", "adjust", g, "NB", "=1")
+				s.Run(t, "dgrpctl", "adjust", g, "NE", "=300")
+				if o := dkpRun(t, "", "-w", db, g, "ITER=000001"); strings.Contains(o, "rror") {
+					t.Fatalf("dkp -w ITER: %s", o)
+				}
+			}
+			dir, hash := groupFiles(t, s, x)
+			if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			over1 := dir + "/over.0." + hash + ".1"
+			data := []byte("data of base 0")
+			writeOver(t, filepath.Join(home, over1), tc.over)
+			writeOver(t, filepath.Join(home, dir, "data.0."+hash+".1"), data)
+			if err := os.Chmod(filepath.Join(home, over1), tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(filepath.Join(home, over1), 0o644) })
+			before := treeState(t, home)
+
+			for _, args := range [][]string{{"-n", "-v"}, {"-v"}} {
+				a := append(slices.Clone(args), "-w", x, "convert", "crc", "hierarchy")
+				out, err := s.TryRun("doverctl", a...)
+				if tc.moved {
+					if err != nil || !strings.Contains(out, "Converted "+x+"\n") {
+						t.Errorf("doverctl %v: %v, want exit 0 and %s converted", a, err, x)
+					}
+				} else {
+					if err == nil {
+						t.Errorf("doverctl %v exits 0", a)
+					}
+					if want := fmt.Sprintf("Cannot convert %s: cannot read the over file %s (", x, over1); !strings.Contains(out, want) {
+						t.Errorf("doverctl %v: no %q", a, want)
+					}
+					if strings.Contains(out, "Converted "+x) {
+						t.Errorf("doverctl %v: %s is reported converted", a, x)
+					}
+				}
+				if (!tc.moved || args[0] == "-n") && !maps.Equal(treeState(t, home), before) {
+					t.Errorf("doverctl %v changed the files below the group home:\n%q\nbefore:\n%q", a, treeState(t, home), before)
+				}
+				if got := activeIter(t, db, x); got != "000001" {
+					t.Errorf("ITER of %s: %q, want 000001", x, got)
+				}
+				if t.Failed() {
+					t.Logf("doverctl %v:\n%s", a, out)
+					return
+				}
+			}
+			if tc.moved {
+				setReaderHash(t, s, "hierarchy")
+				hierOver := cleanDirsOver(t, s, x)
+				hierCheckKept(t, home, []hierFile{
+					{filepath.Join(home, hierOver), tc.over},
+					{filepath.Join(home, filepath.Dir(hierOver), "d.0."+x), data},
+				})
+			}
 		})
 	}
 }

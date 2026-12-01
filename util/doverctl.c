@@ -42,7 +42,8 @@ static int HierDirClass(const char *name, const char *dirPath);
 static int HierGroupKnown(const char *name, const char *dirPath);
 static int HierOtherOver(const char *name);
 int OverFileIsGroups(const Group *group, int iter);
-static int OverPathGroup(const char *path, const char *group, char *other, size_t otherSize);
+static int OverPathGroup(const char *path, const char *group, char *other, size_t otherSize,
+			char *why, size_t whySize);
 Group *FindGroupByName(const char *groupName);
 int IterInProgress(char *Hash, int iter);
 int ScanActive(int convert, int newOnly);
@@ -721,15 +722,26 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
      * earlier run raised for the new layout, and the old layout's over file
      * of that iteration then belongs to a group with the same old hash (#537
      * r4).  Its header tells: a file that names another group is not moved,
-     * nor are the data files of that name.  A header without a group name
-     * (version 1) tells nothing, and the file is moved as before.
+     * nor are the data files of that name.  A file whose header cannot be
+     * read (not readable by us, short, an unknown version or byte order) is
+     * not moved either: nothing tells that it is the group's (#537 r5).  A
+     * header of version 1 has no group name and tells nothing, and the file
+     * is moved as before.
      */
     if (srcHash->gh_type != HASHGRP_HIER) {
 	char owner[sizeof(((OverHead *)0)->oh_Gname) + 1];
+	char why[256];
+	int r = OverPathGroup(path1, group, owner, sizeof(owner), why, sizeof(why));
 
-	if (OverPathGroup(path1, group, owner, sizeof(owner)) == 0) {
+	if (r == 0) {
 	    printf("Cannot convert %s: the over file %s names the group %s, nothing moved\n",
 							group, path1, owner);
+	    ++Failures;
+	    return;
+	}
+	if (r < -1) {
+	    printf("Cannot convert %s: cannot read the over file %s (%s), nothing moved\n",
+							group, path1, why);
 	    ++Failures;
 	    return;
 	}
@@ -1078,33 +1090,54 @@ OverFileIsGroups(const Group *group, int iter)
     const char *ovpath = GFName(group->gr_GroupName, GRPFTYPE_OVER, 0, 0, iter,
 						&DOpts.ReaderGroupHashMethod);
 
-    return(OverPathGroup(ovpath, group->gr_GroupName, NULL, 0) == 1);
+    return(OverPathGroup(ovpath, group->gr_GroupName, NULL, 0, NULL, 0) == 1);
 }
 
 /*
  * OverPathGroup() - whose the over file at path is by its header: 1 when the
  * header names group, 0 when it names another group (copied to other when
- * other is not NULL), -1 when it names none: the file cannot be opened or
- * read, or its header is of version 1 (no name) or of an unknown version or
- * byte order.
+ * other is not NULL), -1 when the header is of version 1, which has no name.
+ * -2 when the file cannot be opened or read or is shorter than a header, -3
+ * when the header is of an unknown version or byte order: then nothing
+ * tells whose the file is, and why (when not NULL) says what went wrong
+ * (#537 r5).
  */
 static int
-OverPathGroup(const char *path, const char *group, char *other, size_t otherSize)
+OverPathGroup(const char *path, const char *group, char *other, size_t otherSize,
+			char *why, size_t whySize)
 {
     OverHead oh;
+    ssize_t n;
     int fd;
-    int r = -1;
+    int r;
 
-    if ((fd = open(path, O_RDONLY)) >= 0) {
-	if (read(fd, &oh, sizeof(oh)) == sizeof(oh) &&
-	    oh.oh_Version > 1 && oh.oh_Version <= OH_VERSION &&
-	    oh.oh_ByteOrder == OH_BYTEORDER) {
-	    r = (strncmp(oh.oh_Gname, group, sizeof(oh.oh_Gname)) == 0);
-	    if (r == 0 && other != NULL)
-		snprintf(other, otherSize, "%.*s", (int)sizeof(oh.oh_Gname), oh.oh_Gname);
-	}
-	close(fd);
+    if ((fd = open(path, O_RDONLY)) < 0) {
+	if (why != NULL)
+	    snprintf(why, whySize, "%s", strerror(errno));
+	return(-2);
     }
+    n = read(fd, &oh, sizeof(oh));
+    if (n < 0 && why != NULL)
+	snprintf(why, whySize, "%s", strerror(errno));
+    close(fd);
+    if (n != (ssize_t)sizeof(oh)) {
+	if (n >= 0 && why != NULL)
+	    snprintf(why, whySize, "%ld bytes, shorter than a header of %ld",
+						(long)n, (long)sizeof(oh));
+	return(-2);
+    }
+    if (oh.oh_ByteOrder != OH_BYTEORDER || oh.oh_Version < 1 ||
+	oh.oh_Version > OH_VERSION) {
+	if (why != NULL)
+	    snprintf(why, whySize, "header of an unknown version %d or byte order 0x%08x",
+				oh.oh_Version, (unsigned int)oh.oh_ByteOrder);
+	return(-3);
+    }
+    if (oh.oh_Version == 1)
+	return(-1);
+    r = (strncmp(oh.oh_Gname, group, sizeof(oh.oh_Gname)) == 0);
+    if (r == 0 && other != NULL)
+	snprintf(other, otherSize, "%.*s", (int)sizeof(oh.oh_Gname), oh.oh_Gname);
     return(r);
 }
 

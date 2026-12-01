@@ -57,6 +57,8 @@ With a crc or md5 source, the group's over file at its old name must
 name the group in its header (an over file without a name, of version 1,
 is moved as before); if it names another group, as can happen when a
 second run looks for a group under an ITER that the first run raised,
+or if its header cannot be read (the file cannot be opened, is shorter
+than a header, or has an unknown version or byte order),
 nothing of the group is moved, doverctl names the file and exits 1.
 .B convert
 with

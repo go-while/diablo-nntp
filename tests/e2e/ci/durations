@@ -472,6 +472,7 @@ TestDoverctlConvertRerunOtherGroup 0.30
 TestDoverctlConvertSamePath 3.99
 TestDoverctlConvertSymlinkReplaced 0.28
 TestDoverctlConvertTopRange 0.07
+TestDoverctlConvertUnreadableSource 0.20
 TestDreadartLongDumpLine 0.04
 TestDreadoverHeaderOnlyOver 0.02
 TestDrequeueLongCSize 0.00
