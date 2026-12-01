@@ -35,6 +35,27 @@ func overviewFileHashes(t *testing.T, root string) map[string][32]byte {
 	return hashes
 }
 
+func gzipOverviewFixture(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	zip := gzip.NewWriter(&buf)
+	if _, err := zip.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := zip.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writeOver(t, path+".gz", buf.Bytes())
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	return len(data)
+}
+
 func TestOfflineOverviewSQLite(t *testing.T) {
 	tool := os.Getenv("DIABLO_OVERVIEW_TOOL")
 	if tool == "" {
@@ -107,23 +128,7 @@ func testOfflineOverviewSQLite(t *testing.T, tool, layout, hash string) {
 	writeOver(t, indexPath, index)
 
 	if layout == "hierarchy" && builtWithZlib(t) {
-		dataPath := filepath.Join(filepath.Dir(indexPath), "d.0.e2e.test")
-		data, err := os.ReadFile(dataPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var buf bytes.Buffer
-		zip := gzip.NewWriter(&buf)
-		if _, err := zip.Write(data); err != nil {
-			t.Fatal(err)
-		}
-		if err := zip.Close(); err != nil {
-			t.Fatal(err)
-		}
-		writeOver(t, dataPath+".gz", buf.Bytes())
-		if err := os.Remove(dataPath); err != nil {
-			t.Fatal(err)
-		}
+		gzipOverviewFixture(t, filepath.Join(filepath.Dir(indexPath), "d.0.e2e.test"))
 		t.Log("using gzip overview data for e2e.test")
 	}
 
@@ -229,19 +234,19 @@ func testOfflineOverviewSQLite(t *testing.T, tool, layout, hash string) {
 		if err := os.Chmod(database, 0o644); err != nil {
 			t.Fatal(err)
 		}
-	editIndex := "import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.executescript(sys.argv[2]); db.close()"
-	for _, edit := range []struct{ name, sql string }{
-		{"missing", "DROP INDEX article_by_message_id"},
-		{"partial", "CREATE INDEX article_by_message_id ON article (message_id) WHERE message_id IS NOT NULL"},
-		{"nonbinary", "DROP INDEX article_by_message_id; CREATE INDEX article_by_message_id ON article (message_id COLLATE NOCASE)"},
-	} {
-		if out, err := exec.Command("python3", "-c", editIndex, database, edit.sql).CombinedOutput(); err != nil {
-			t.Fatalf("make index %s on archive copy: %v\n%s", edit.name, err, out)
-		}
-		if out, err := command("verify", active, snapshot, expire, "doverstore-export").CombinedOutput(); err == nil ||
-			!bytes.Contains(out, []byte("article_by_message_id")) {
-			t.Fatalf("verification accepted a %s SQLite index: %v\n%s", edit.name, err, out)
-		}
+		editIndex := "import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.executescript(sys.argv[2]); db.close()"
+		for _, edit := range []struct{ name, sql string }{
+			{"missing", "DROP INDEX article_by_message_id"},
+			{"partial", "CREATE INDEX article_by_message_id ON article (message_id) WHERE message_id IS NOT NULL"},
+			{"nonbinary", "DROP INDEX article_by_message_id; CREATE INDEX article_by_message_id ON article (message_id COLLATE NOCASE)"},
+		} {
+			if out, err := exec.Command("python3", "-c", editIndex, database, edit.sql).CombinedOutput(); err != nil {
+				t.Fatalf("make index %s on archive copy: %v\n%s", edit.name, err, out)
+			}
+			if out, err := command("verify", active, snapshot, expire, "doverstore-export").CombinedOutput(); err == nil ||
+				!bytes.Contains(out, []byte("article_by_message_id")) {
+				t.Fatalf("verification accepted a %s SQLite index: %v\n%s", edit.name, err, out)
+			}
 		}
 		database = original
 	}
@@ -263,6 +268,25 @@ with sqlite3.connect(sys.argv[1]) as db:
 	}
 	if out, err := command("verify", active, snapshot, expire, "doverstore-export").CombinedOutput(); err == nil || !bytes.Contains(out, []byte("row mismatch")) {
 		t.Errorf("verification did not find the changed payload: %v\n%s", err, out)
+	}
+	if layout == "hierarchy" && builtWithZlib(t) {
+		dataDir := filepath.Dir(overIndexPath(t, s, "e2e.other"))
+		paths, err := filepath.Glob(filepath.Join(dataDir, "d.*.e2e.other"))
+		if err != nil || len(paths) != 1 {
+			t.Fatalf("expected one crosspost overview extent: %v, %v", paths, err)
+		}
+		if size := gzipOverviewFixture(t, paths[0]); size < 1 || size >= 256 {
+			t.Fatalf("expected an overview extent smaller than 256 bytes, got %d", size)
+		}
+		database = filepath.Join(work, "short-gzip.sqlite")
+		siteActive := filepath.Join(s.Dir, "dactive.kp")
+		siteRoot := filepath.Join(s.Dir, "spool", "group")
+		siteExpire := filepath.Join(s.Dir, "dexpire.ctl")
+		out := run("convert", siteActive, siteRoot, siteExpire, "doverstore-export", "--as-of", fmt.Sprint(asOf))
+		if !strings.Contains(out, "rows skipped") || !strings.Contains(out, "converted 3 groups and 68 rows") {
+			t.Fatalf("short gzip extent did not leave exactly one overview hole: %s", out)
+		}
+		run("verify", siteActive, siteRoot, siteExpire, "ovlegacy-test")
 	}
 	// Reuse the group files with a separate copy of the active file in which
 	// the high-number group's original low bound still includes the gap.
