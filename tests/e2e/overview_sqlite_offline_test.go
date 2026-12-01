@@ -92,23 +92,16 @@ func testOfflineOverviewSQLite(t *testing.T, tool, layout, hash string) {
 		}
 		id := msgID(t)
 		groups := "e2e.test"
-		subject := fmt.Sprintf("snapshot article %d", number)
 		xref := fmt.Sprintf("Xref: %s e2e.test:%d", PathHost, number)
-		extraHeaders := []string{"X-Extra: café", "\tfolded value"}
 		if number == 1 {
-			// The crosspost is the only article in the short gzip extent.
-			id = fmt.Sprintf("<crosspost.%d@%s>", idSeq.Add(1), PathHost)
 			groups += ",e2e.other"
-			subject = "crosspost"
 			xref += " e2e.other:" + crosspostNumber
-			extraHeaders = nil
 		}
 		if number == 3 {
 			cancelID = id
 		}
-		headers := append([]string{xref}, extraHeaders...)
-		article := newArticle(id, groups, subject, "body", "second line")
-		articles = append(articles, append(headers, article...))
+		article := newArticle(id, groups, fmt.Sprintf("snapshot article %d", number), "body", "second line")
+		articles = append(articles, append([]string{xref, "X-Extra: café", "\tfolded value"}, article...))
 	}
 	feedReader(t, s, st, "e2e.test", articles...)
 	waitGroup(t, s, "211 72 1 72")
@@ -276,25 +269,6 @@ with sqlite3.connect(sys.argv[1]) as db:
 	if out, err := command("verify", active, snapshot, expire, "doverstore-export").CombinedOutput(); err == nil || !bytes.Contains(out, []byte("row mismatch")) {
 		t.Errorf("verification did not find the changed payload: %v\n%s", err, out)
 	}
-	if layout == "hierarchy" && builtWithZlib(t) {
-		dataDir := filepath.Dir(overIndexPath(t, s, "e2e.other"))
-		paths, err := filepath.Glob(filepath.Join(dataDir, "d.*.e2e.other"))
-		if err != nil || len(paths) != 1 {
-			t.Fatalf("expected one crosspost overview extent: %v, %v", paths, err)
-		}
-		if size := gzipOverviewFixture(t, paths[0]); size < 1 || size >= 256 {
-			t.Fatalf("expected an overview extent smaller than 256 bytes, got %d", size)
-		}
-		database = filepath.Join(work, "short-gzip.sqlite")
-		siteActive := filepath.Join(s.Dir, "dactive.kp")
-		siteRoot := filepath.Join(s.Dir, "spool", "group")
-		siteExpire := filepath.Join(s.Dir, "dexpire.ctl")
-		out := run("convert", siteActive, siteRoot, siteExpire, "doverstore-export", "--as-of", fmt.Sprint(asOf))
-		if !strings.Contains(out, "rows skipped") || !strings.Contains(out, "converted 3 groups and 68 rows") {
-			t.Fatalf("short gzip extent did not leave exactly one overview hole: %s", out)
-		}
-		run("verify", siteActive, siteRoot, siteExpire, "ovlegacy-test")
-	}
 	// Reuse the group files with a separate copy of the active file in which
 	// the high-number group's original low bound still includes the gap.
 	s.Run(t, "dgrpctl", "adjust", "e2e.other", "NB", "=1")
@@ -324,5 +298,54 @@ with sqlite3.connect(sys.argv[1]) as db:
 	}
 	if after := overviewFileHashes(t, snapshot); !maps.Equal(before, after) {
 		t.Errorf("offline conversion or verification changed the native source")
+	}
+}
+
+func TestOfflineOverviewSQLiteShortGzip(t *testing.T) {
+	tool := os.Getenv("DIABLO_OVERVIEW_TOOL")
+	if tool == "" {
+		t.Skip("set DIABLO_OVERVIEW_TOOL to the path of util/doverstore.py for the optional tool test")
+	}
+	if !builtWithZlib(t) {
+		t.Skip("short gzip extent requires zlib")
+	}
+	st, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{
+		Spool:  spool,
+		Groups: []string{"e2e.test", "e2e.short"},
+		Config: map[string]string{"readergrouphash": "hierarchy"},
+		Files:  map[string]string{"dexpire.ctl": "*:x30:l1:a128:e32\n"},
+	})
+	feedReader(t, s, st, "e2e.short", newArticle("<short@gzip.test>", "e2e.short", "short", "body"))
+	feedReader(t, s, st, "e2e.test", newArticle(msgID(t), "e2e.test", "unaffected", "body"))
+	waitGroup(t, s, "211 1 1 1")
+	s.Proc.Stop()
+
+	run := func(action, exporter, database string) string {
+		t.Helper()
+		out, err := exec.Command("python3", tool, action, "--layout", "hierarchy",
+			"--active", filepath.Join(s.Dir, "dactive.kp"),
+			"--group-root", filepath.Join(s.Dir, "spool", "group"),
+			"--expire-ctl", filepath.Join(s.Dir, "dexpire.ctl"),
+			"--exporter", filepath.Join(s.Bin, exporter), database).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s with %s: %v\n%s", action, exporter, err, out)
+		}
+		return string(out)
+	}
+	work := t.TempDir()
+	if out := run("convert", "doverstore-export", filepath.Join(work, "plain.sqlite")); !strings.Contains(out, "converted 2 groups and 2 rows") {
+		t.Fatalf("expected both rows before compression: %s", out)
+	}
+	dataPath := filepath.Join(filepath.Dir(overIndexPath(t, s, "e2e.short")), "d.0.e2e.short")
+	if size := gzipOverviewFixture(t, dataPath); size < 1 || size >= 256 {
+		t.Fatalf("expected an overview extent smaller than 256 bytes, got %d", size)
+	}
+	database := filepath.Join(work, "short-gzip.sqlite")
+	if out := run("convert", "doverstore-export", database); !strings.Contains(out, "rows skipped") || !strings.Contains(out, "converted 2 groups and 1 rows") {
+		t.Fatalf("short gzip extent did not leave exactly one overview hole: %s", out)
+	}
+	if out := run("verify", "ovlegacy-test", database); !strings.Contains(out, "verified 2 groups and 1 rows") {
+		t.Fatalf("legacy reader did not verify the retained overview row: %s", out)
 	}
 }
