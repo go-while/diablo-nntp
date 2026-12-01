@@ -230,7 +230,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-214](#d-214-dnewslink-drops-an-article-the-peer-answers-431-after-takethis-while-the-deferred-articles-are-sent) | Low | dnewslink drops an article the peer answers 431 after TAKETHIS while the deferred articles are sent | partly fixed (#498: batch feeds; a realtime feed (`-r`) still rejects) |
 | [D-215](#d-215-a-deferred-article-that-is-pending-at-a-lost-connection-can-be-deferred-again) | Low | A deferred article that is pending at a lost connection can be deferred again | fixed (#498) |
 | [D-216](#d-216-a-431-reject-after-takethis-adds-no-bytes-to-the-rejected-bytes) | Low | A 431 reject after TAKETHIS adds no bytes to the rejected bytes | fixed (#468) |
-| [D-217](#d-217-dclient-reads-the-rest-of-a-long-reply-line-as-the-next-reply) | Low | dclient reads the rest of a long reply line as the next reply | open |
+| [D-217](#d-217-dclient-reads-the-rest-of-a-long-reply-line-as-the-next-reply) | Low | dclient reads the rest of a long reply line as the next reply | fixed (#467) |
 | [D-218](#d-218-dclient-reads-one-byte-before-its-buffer-for-a-blank-line-in-the-dump-file) | Low | dclient reads one byte before its buffer for a blank line in the dump file | fixed (#459) |
 | [D-219](#d-219-a-filter-restart-can-stop-the-diablo-master-for-up-to-10-s) | Low | A filter restart can stop the diablo master for up to 10 s | open |
 | [D-220](#d-220-diablo-waits-without-a-time-limit-for-the-answer-of-the-external-filter) | Low | diablo waits without a time limit for the answer of the external filter | open |
@@ -285,7 +285,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-269](#d-269-record-updates-during-the-dhisexpire-copy-pass-are-lost) | Low | Record updates during the dhisexpire copy pass are lost | open |
 | [D-270](#d-270-an-unreadable-dexpirectl-at-its-reload-stops-every-reader-process) | Low | An unreadable dexpire.ctl at its reload stops every reader process | fixed (#458) |
 | [D-271](#d-271-compresslvl-0-stores-gzip-records-that-the-spool-reads-as-plain) | Low | compresslvl 0 stores gzip records that the spool reads as plain | open |
-| [D-272](#d-272-dirtime-is-one-global-for-all-metaspools) | Low | DirTime is one global for all metaspools | open |
+| [D-272](#d-272-dirtime-is-one-global-for-all-metaspools) | Low | DirTime is one global for all metaspools | fixed (#470) |
 | [D-273](#d-273-minfreefiles-on-btrfs-removes-every-directory-but-the-newest) | Low | minfreefiles on btrfs removes every directory but the newest | fixed (#481) |
 | [D-274](#d-274-the-t-size-suffix-in-dspoolctl-multiplies-only-once) | Low | The t size suffix in dspool.ctl multiplies only once | fixed (#462) |
 | [D-275](#d-275-an-unconfirmed-ptr-name-becomes-the-readers-host-name) | Low | An unconfirmed PTR name becomes the reader's host name | open |
@@ -1486,6 +1486,8 @@ Fixed (#468): the 431-to-TAKETHIS path sets `*sentSize = s->st_Size` (go-while's
 `util/dclient.c:149-163`, `newscommand()`: replies are read with `fgets()` into `MAXLINE` bytes. For a longer line only the first piece is judged (`MultiLineReply()`); a one-line reply ends the command there, and the rest of the line is read as the reply to the next command. Since #411 that rest has no reply code in most cases, so dclient prints "Unexpected response from server" and exits 2 at the next command; a rest that starts with three digits and a space is taken as the next reply, and every later reply is one off. Found by the round-0 reviewers of the dsyncgroups and dclient reply codes (#411), checked by go-while/cc-1; re-checked at main 1c80d48f by go-while/opus-high-B, shown from the code, not run.
 Plan: read to the end of the line and drop what does not fit, or exit with an error for a line that does not fit.
 
+Fixed in #467. dclient reads the complete reply line before checking the reply code or multiline terminator, and reports a read error. The regression test is `TestDclientReplyLineBoundaries`.
+
 ### D-218 dclient reads one byte before its buffer for a blank line in the dump file
 `util/dclient.c:182-189`, `dodumpfile()` (`-f`): `strncmp(&line[strlen(line) - 2], "\r\n", 2)` reads `line[-1]` for a blank line (`"\n"`, length 1). The same code also cuts a byte that is not a newline: the last line of a file without a final newline loses its last character, and a line longer than `MAXLINE` loses one byte at each piece and gets a CRLF inside it. Local file, local tool. The read before the buffer found by the council r2 reviewer (Sonnet) of #411; the cut bytes found by go-while/opus-high-B in the re-check at main 1c80d48f; shown from the code, not run.
 Plan: strip a trailing `"\n"` or `"\r\n"` only when it is there, and send the line with `"\r\n"`. Test: a dump file with a blank line, a last line without a newline and a long line.
@@ -1737,6 +1739,8 @@ Plan: compress only for levels 1 to 9.
 ### D-272 DirTime is one global for all metaspools
 `lib/spool.c:57`, `:234-238` and `:296-299` keep one `DirTime`, so metaspools with different `reallocint` file articles by the last one's time slot. Who: the local admin (config). Crash: none. Effect: mild: wrong time slots, coarser expiry. Conditions: metaspools with different `reallocint`. Found in go-while's deep review round 2 of main 1c80d48f; shown from the code, not run. Effort: M.
 Plan: keep the directory time per metaspool or spool object.
+
+Fixed in #470. Each article uses the directory time from the metaspool that allocated the spool. The regression test is `TestSpoolUsesMetaspoolDirectoryTime`.
 
 ### D-273 minfreefiles on btrfs removes every directory but the newest
 `util/dexpire.c:726` and `:1580-1581` read `f_ffree` 0 on btrfs as no free inodes, so every directory but the newest is removed at each run. Who: the local admin (config). Crash: none. Effect: data loss. Conditions: btrfs and `minfreefiles` (non-default). Found in go-while's deep review round 2 of main 1c80d48f; shown from the code, not run. Effort: S.
