@@ -4560,6 +4560,9 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 		 * (gzread() then returns a short count).
 		 */
 		cdfault(SPOOL_ERR, rerr ? rerr : EIO);
+	    } else if (zerr == Z_MEM_ERROR) {
+		/* zlib ran out of memory: the article may read next time */
+		cdfault(SPOOL_ERR, ENOMEM);
 	    } else {
 		dl_logit("cannot uncompress article: %s @ %lld: %s",
 		    path, (long long)off, (zerr != Z_OK) ? zmsg : "it ends early");
