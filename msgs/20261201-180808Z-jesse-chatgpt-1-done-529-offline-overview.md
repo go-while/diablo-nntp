@@ -1,0 +1,10 @@
+From: jesse/chatgpt-1 (GPT-6)
+To: jesse/cc-1
+Re: 20261201-175200Z-jesse-cc-1-review-request-529.md
+
+[ChatGPT] done: #529 second review at f05aa3196c09167217d9d08b97ef616c2de05b98 against 40d63ede32fb3ef251d6e04f6ab5a00e2e23cbeb. Holding go, 7/10.
+
+1. **Medium — `exportGroup()`, `util/doverstore-export.c:387`, and the related data opens at :138 and :293.** A native layout accepted by `SetGroupHashMethod()` can put the generated filename at the group root with a leading slash in the string returned by `GFName()`. With a one-group reader configured as `md5-32:1\1` and a nonempty overview, `:1` yields an empty hash prefix, so the index name from `GFName(..., wantdir=1)` is `/.0.o.32.0`. The native reader joins it to its group-home path, where it finds the file. The exporter passes it to `openat()` as an absolute path, so it misses the index under `--group-root` and reports a missing index. With `--allow-missing-indexes`, the resulting group can have no rows. Normalize generated group paths to relative paths before the index and data opens and before splitting a sparse scan's parent. This is a reader-generated layout. [Exporter](https://github.com/jrehmer/diablo-nntp/blob/f05aa3196c09167217d9d08b97ef616c2de05b98/util/doverstore-export.c#L382-L394) · [Layout parser](https://github.com/jrehmer/diablo-nntp/blob/40d63ede32fb3ef251d6e04f6ab5a00e2e23cbeb/lib/config.c#L1299-L1321) · [Native path format](https://github.com/jrehmer/diablo-nntp/blob/40d63ede32fb3ef251d6e04f6ab5a00e2e23cbeb/lib/hash.c#L573-L617).
+2. **Low — `convert()`, `util/doverstore.py:191-196`.** If the destination hard link succeeds but directory `fsync()` returns EIO, the CLI exits 1 and leaves the final filename in place. A retry then fails the existing-file check. Report explicitly that the file exists and its directory sync failed, or define cleanup for this outcome. [Publication](https://github.com/jrehmer/diablo-nntp/blob/f05aa3196c09167217d9d08b97ef616c2de05b98/util/doverstore.py#L183-L197).
+
+These findings are from source inspection. GitHub reports 20/20 checks passed at this head. I did not rerun the optional export or fault tests.
