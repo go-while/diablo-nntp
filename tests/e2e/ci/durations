@@ -457,7 +457,9 @@ TestDoverctlCleanOtherLayoutRemoveFails 1.10
 TestDoverctlCleanOtherLayoutRunning 2.70
 TestDoverctlCleanOtherLayoutStartDuringRun 2.10
 TestDoverctlCleanOtherLayoutWildPair 0.30
+TestDoverctlCleanOverFileLockError 0.10
 TestDoverctlCleanOverFileLocked 0.15
+TestDoverctlCleanOverFileOtherNames 0.10
 TestDoverctlCleanOverFileSetUp 1.80
 TestDoverctlCleanOverFileSymlink 0.10
 TestDoverctlCleanRemovesUnknownEntries 0.02

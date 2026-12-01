@@ -34,6 +34,10 @@ import (
 //
 // In doverctl (OVERHOLD_RM): the first remove() of a path containing OVERHOLD_RM makes the
 // marker "rmheld" and waits until "rmgo" exists (60 s at most), then removes.
+//
+// In doverctl (OVERHOLD_LOCKERR): the exclusive F_SETLK lock at offset 4 of a file whose
+// path contains OVERHOLD_LOCKERR fails with ENOLCK (as on an NFS mount without a lock
+// manager).
 const overHoldSource = `#define _GNU_SOURCE
 #define __EXTENSIONS__
 #include <dlfcn.h>
@@ -103,6 +107,16 @@ call(const char *name, int fd, int cmd, void *arg)
 
     if (real == NULL)
 	real = (fcntl_fn)dlsym(RTLD_NEXT, "fcntl");
+    if (getenv("OVERHOLD_DIR") && getenv("OVERHOLD_LOCKERR") && cmd == F_SETLK &&
+	fl->l_type == F_WRLCK && fl->l_start == 4) {
+	char path[4096];
+
+	fdpath(fd, path, sizeof(path));
+	if (strstr(path, getenv("OVERHOLD_LOCKERR")) != NULL) {
+	    errno = ENOLCK;
+	    return -1;
+	}
+    }
     if (getenv("OVERHOLD_DIR") && at && file && cmd == F_SETLKW && fl->l_type != F_UNLCK) {
 	int want;
 
@@ -451,19 +465,94 @@ func TestDoverctlCleanOverFileLocked(t *testing.T) {
 	})
 }
 
-// TestDoverctlCleanOverFileSymlink (D-310, review of #536): in the trees where the scan follows
-// symlinks (a top-level directory whose name starts with two alphanumerics, D-326), the over
-// file name of a live group may be a link to an over file; open() follows it, so the fd is the
-// target. The identity check after the lock compared fstat() of the fd with lstat() of the
-// path, which never match for a link, so clean kept such a file on every run.
+// TestDoverctlCleanOverFileOtherNames (D-310, #536 council): an over file with a bad header
+// that has a second name was removed. A dreaderd that opened the file just before waits for
+// clean's lock and then checks st_nlink 0 to see that the file was removed; with a hard link
+// st_nlink is still 1 after the remove(), so dreaderd would set up a file no reader path
+// reaches. Now such a file is kept ("other names").
+//
+// Input: readergrouphash hierarchy; an empty over file of e2e.test (range 1..300) with a hard
+// link outside the group home (as a cp -al snapshot makes); no dreaderd; `doverctl -v -n
+// clean`, then `doverctl -v clean`. Expected: both report `group e2e.test, file "<path>" bad
+// file header, other names - kept` and no "removing", exit 0, the file stays. Once the link
+// is gone, `doverctl -v clean` removes it (control). **Fails** on 9cb59c27: `bad file header
+// - removing` and the file is gone.
+func TestDoverctlCleanOverFileOtherNames(t *testing.T) {
+	s, home := overSite(t, map[string]string{"readergrouphash": "hierarchy"})
+	over := filepath.Join(home, "e2e", "o.0.e2e.test")
+	writeOver(t, over, nil)
+	snap := filepath.Join(s.Dir, "o.0.e2e.test.snapshot")
+	if err := os.Link(over, snap); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"-v", "-n", "clean"}, {"-v", "clean"}} {
+		cmd := strings.Join(args, " ")
+		out, err := s.TryRun("doverctl", args...)
+		if err != nil {
+			t.Errorf("doverctl %s: %v", cmd, err)
+		}
+		if !strings.Contains(out, `e2e/o.0.e2e.test" bad file header, other names - kept`) ||
+			strings.Contains(out, "bad file header - removing") {
+			t.Errorf("doverctl %s: the over file with a hard link is not reported as kept:\n%s", cmd, out)
+		}
+		if _, err := os.Stat(over); err != nil {
+			t.Fatalf("doverctl %s removed the over file with a hard link: %v", cmd, err)
+		}
+	}
+	if err := os.Remove(snap); err != nil {
+		t.Fatal(err)
+	}
+	out := s.Run(t, "doverctl", "-v", "clean")
+	if !strings.Contains(out, "bad file header - removing") {
+		t.Errorf("doverctl -v clean: the over file with one name is not removed:\n%s", out)
+	}
+	if _, err := os.Stat(over); err == nil {
+		t.Errorf("the over file with one name is still there")
+	}
+}
+
+// TestDoverctlCleanOverFileLockError (D-310, #536 council): a lock error other than
+// EAGAIN/EACCES at clean's lock of an over file with a bad header kept the file but was
+// printed only with -v and did not count as a failure (exit 0).
+//
+// Input: readergrouphash hierarchy; an empty over file of e2e.test; the preloaded shim makes
+// doverctl's exclusive F_SETLK at offset 4 of that file fail with ENOLCK; `doverctl clean`
+// (no -v). Expected: `group e2e.test, file "<path>" bad file header, lock failed (<ENOLCK
+// text>) - kept`, `1 file operations failed`, exit status 1, the file stays. **Fails** on
+// 9cb59c27: nothing printed, exit 0.
+func TestDoverctlCleanOverFileLockError(t *testing.T) {
+	so := preloadShim(t, "overhold", overHoldSource)
+	s, home := overSite(t, map[string]string{"readergrouphash": "hierarchy"})
+	over := filepath.Join(home, "e2e", "o.0.e2e.test")
+	writeOver(t, over, nil)
+	s.Env = append(s.Env, lockFaultEnv(so), "OVERHOLD_DIR="+t.TempDir(), "OVERHOLD_LOCKERR=o.0.e2e.test")
+	out, err := s.TryRun("doverctl", "clean")
+	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 1 {
+		t.Errorf("doverctl clean: %v, want exit status 1", err)
+	}
+	if !strings.Contains(out, `e2e/o.0.e2e.test" bad file header, lock failed (`) ||
+		!strings.Contains(out, ") - kept") || !strings.Contains(out, "1 file operations failed") {
+		t.Errorf("doverctl clean: the lock error is not reported:\n%s", out)
+	}
+	if _, err := os.Stat(over); err != nil {
+		t.Errorf("doverctl clean removed the over file it could not lock: %v", err)
+	}
+}
+
+// TestDoverctlCleanOverFileSymlink (D-310, review of #536, #536 council): in the trees where
+// the scan follows symlinks (a top-level directory whose name starts with two alphanumerics,
+// D-326), the over file name of a live group may be a link to an over file; open() follows
+// it, so the fd is the target. Removing the link leaves the target's st_nlink 1, so a dreaderd
+// waiting for clean's lock would find it not removed and set up a file no reader path reaches
+// once the name is gone; such a name is kept ("other names").
 //
 // Input: readergrouphash hierarchy-full, hierarchy or crc; the over file name of e2e.test (range
 // 1..300, from `dgrpctl listgrouphashfile`) a symlink to an over file outside the group home
 // whose header names e2e.other (idle: nobody has it open); no dreaderd; `doverctl -v -n clean`,
-// then `doverctl -v clean`. Expected, as on main 40d63ede: both report `group e2e.test, file
-// "<path>" bad file header - removing` and nothing kept; -n leaves the link, the run removes
-// it (the link, not the target); the target is unchanged; exit 0. **Fails** on 52abc5ca: `bad
-// file header, replaced meanwhile - kept` and the link is still there after the run.
+// then `doverctl -v clean`. Expected: both report `group e2e.test, file "<path>" bad file
+// header, other names - kept` and no "removing"; the link stays; the target is unchanged;
+// exit 0. **Fails** on 9cb59c27: `bad file header - removing` and the link is removed (on
+// 52abc5ca, which compared with lstat(): `replaced meanwhile - kept`).
 func TestDoverctlCleanOverFileSymlink(t *testing.T) {
 	for _, layout := range []string{"hierarchy-full", "hierarchy", "crc"} {
 		t.Run(layout, func(t *testing.T) {
@@ -479,20 +568,19 @@ func TestDoverctlCleanOverFileSymlink(t *testing.T) {
 			if err := os.Symlink(target[0].path, link); err != nil {
 				t.Fatal(err)
 			}
-			removing := rel + `" bad file header - removing`
+			kept := rel + `" bad file header, other names - kept`
 			for _, args := range [][]string{{"-v", "-n", "clean"}, {"-v", "clean"}} {
 				cmd := strings.Join(args, " ")
 				out, err := s.TryRun("doverctl", args...)
 				if err != nil {
 					t.Errorf("doverctl %s: %v", cmd, err)
 				}
-				if !strings.Contains(out, `group e2e.test, file "`) || !strings.Contains(out, removing) ||
-					strings.Contains(out, "kept") {
-					t.Errorf("doverctl %s: the link with a bad header is not reported as removed:\n%s", cmd, out)
+				if !strings.Contains(out, `group e2e.test, file "`) || !strings.Contains(out, kept) ||
+					strings.Contains(out, "bad file header - removing") {
+					t.Errorf("doverctl %s: the link with a bad header is not reported as kept:\n%s", cmd, out)
 				}
-				_, err = os.Lstat(link)
-				if gone, want := err != nil, args[1] != "-n"; gone != want {
-					t.Errorf("doverctl %s: link %s gone: %v, want %v", cmd, rel, gone, want)
+				if _, err := os.Lstat(link); err != nil {
+					t.Errorf("doverctl %s: link %s removed: %v", cmd, rel, err)
 				}
 				hierCheckKept(t, home, target)
 			}

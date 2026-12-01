@@ -1542,35 +1542,58 @@ OverHeadBad(int fd, const Group *group, OverHead *oh)
  * file under it and close() drops it.  Removing under the lock closes the
  * window between this test and remove(): a dreaderd that opened the file
  * just before waits in its hflock(4, XLOCK_SH), then finds st_nlink 0 and
- * creates the file again (OpenOverInfo() "again").  Gives 0, why set, when
- * another process holds the lock ("in use"), the lock fails otherwise
- * (kept on the safe side) or the path names another file now.  The path is
- * compared by stat(), as open() follows a symlink: in the trees where the
- * scan follows links (OldDirName()) the name may be a link to an over file,
- * fd is then its target, and a stable link is removed as on main (remove()
- * unlinks the link, never the target).  A link swapped after the open()
- * resolves to another file and is kept.
+ * creates the file again (OpenOverInfo() "again").  That check looks at
+ * st_nlink only: a file that has another name (a hard link, st_nlink above
+ * 1, e.g. a cp -al snapshot of the spool) or whose name at path is a
+ * symlink (the trees where the scan follows links, OldDirName()) keeps
+ * st_nlink 1 or more after the remove(), so that dreaderd would set up a
+ * file no reader reaches and the overview written to it is lost.  Such a
+ * file is kept ("other names"): it is removed only when lstat() of the
+ * path shows a regular file, the one of fd, and fstat() of fd shows
+ * st_nlink 1.  Gives 0, why set, when another process holds the lock ("in
+ * use"), the file has other names, or the path names another file now or
+ * none ("replaced meanwhile").  A lock or stat error other than ENOENT
+ * keeps the file too, on the safe side, and sets *failed: the caller
+ * reports it also without -v and counts it in Failures.
  */
 static int
-OverFileFree(int fd, const char *path, char *why, size_t size)
+OverFileFree(int fd, const char *path, char *why, size_t size, int *failed)
 {
     struct stat st;
     struct stat pst;
 
+    *failed = 0;
     if (hflock(fd, 4, XLOCK_EX|XLOCK_NB) < 0) {
-	if (errno == EAGAIN || errno == EACCES)
+	if (errno == EAGAIN || errno == EACCES) {
 	    snprintf(why, size, "in use");
-	else
+	} else {
 	    snprintf(why, size, "lock failed (%s)", strerror(errno));
+	    *failed = 1;
+	}
 	return(0);
     }
-    if (fstat(fd, &st) != 0 || stat(path, &pst) != 0 || st.st_nlink == 0 ||
+    if (fstat(fd, &st) != 0) {
+	snprintf(why, size, "fstat failed (%s)", strerror(errno));
+	*failed = 1;
+    } else if (lstat(path, &pst) != 0) {
+	if (errno == ENOENT) {
+	    snprintf(why, size, "replaced meanwhile");
+	} else {
+	    snprintf(why, size, "lstat failed (%s)", strerror(errno));
+	    *failed = 1;
+	}
+    } else if (S_ISLNK(pst.st_mode)) {
+	snprintf(why, size, "other names");
+    } else if (st.st_nlink == 0 ||
 	st.st_dev != pst.st_dev || st.st_ino != pst.st_ino) {
-	hflock(fd, 4, XLOCK_UN);
 	snprintf(why, size, "replaced meanwhile");
-	return(0);
+    } else if (st.st_nlink != 1 || !S_ISREG(pst.st_mode)) {
+	snprintf(why, size, "other names");
+    } else {
+	return(1);
     }
-    return(1);
+    hflock(fd, 4, XLOCK_UN);
+    return(0);
 }
 
 /*
@@ -1809,6 +1832,7 @@ ProcessFile(const char *dirPath, const char *name, int top)
 
 	if ((fd = open(path, O_RDWR)) >= 0) {
 	    char why[128];
+	    int failed = 0;
 
 	    /*
 	     * A bad header is removed only when no process has the file
@@ -1819,7 +1843,7 @@ ProcessFile(const char *dirPath, const char *name, int top)
 	     */
 	    why[0] = 0;
 	    if (OverHeadBad(fd, group, &oh) &&
-		OverFileFree(fd, path, why, sizeof(why)) &&
+		OverFileFree(fd, path, why, sizeof(why), &failed) &&
 		OverHeadBad(fd, group, &oh)) {
 		printf("group %s, file \"%s\" bad file header - removing\n",
 		    group->gr_GroupName,
@@ -1829,9 +1853,11 @@ ProcessFile(const char *dirPath, const char *name, int top)
 		    printf("   expected version %d, got version %d\n",
 						OH_VERSION, oh.oh_Version);
 		DeleteFile(dirPath, name);	/* under the lock */
-	    } else if (why[0] && VerboseOpt) {
+	    } else if (why[0] && (VerboseOpt || failed)) {
 		printf("group %s, file \"%s\" bad file header, %s - kept\n",
 		    group->gr_GroupName, path, why);
+		if (failed)
+		    ++Failures;
 	    }
 	    close(fd);	/* drops the lock */
 	}
