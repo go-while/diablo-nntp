@@ -31,8 +31,12 @@ The command refuses existing database, WAL, shared memory, or journal files
 at the destination. Conversion uses WAL and `synchronous=FULL`.
 It commits groups in a private temporary database, then records completion,
 checkpoints, switches back to rollback journal mode, closes and publishes
-the self-contained file without replacing an existing destination. The destination directory must support hard links. This tool is
-an opt-in build target and has no daemon configuration or install step.
+the self-contained file without replacing an existing destination. The
+destination directory must support hard links. If syncing that directory
+fails after publication, conversion reports the error and the path at
+which the finished snapshot remains available for verification.
+This tool is an opt-in build target and has no daemon configuration or
+install step.
 
 The format has SQLite application ID `DOVS` and `user_version` 1. A snapshot
 records its conversion time so verification uses the same legacy read-age

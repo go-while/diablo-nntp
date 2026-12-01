@@ -188,10 +188,15 @@ def convert(args):
                 raise ValueError("could not close SQLite snapshot in rollback journal mode")
         # Publish a closed, checkpointed file without replacing an existing file.
         check_destination(target)
-        os.link(temporary, target)
         directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            os.fsync(directory)
+            os.link(temporary, target.name, dst_dir_fd=directory)
+            try:
+                os.fsync(directory)
+            except OSError as error:
+                raise OSError(error.errno,
+                              f"snapshot published at {target}. Could not sync its parent directory: "
+                              f"{error.strerror}") from error
         finally:
             os.close(directory)
     print(f"converted {groups} groups and {rows} rows")

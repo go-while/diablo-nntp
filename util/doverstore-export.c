@@ -35,6 +35,16 @@ sourceError(const char *path, const char *what)
     exit(1);
 }
 
+/* GFName can prefix a group-root filename with '/' for an empty MD5 directory. */
+static const char *
+relativeGroupPath(const char *group, int type, artno_t base, int iteration,
+		  GroupHashType *layout)
+{
+    const char *path = GFName(group, type, base, 1, iteration, layout);
+
+    return(path + strspn(path, "/"));
+}
+
 static int
 openFile(int directory, const char *path, struct stat *st)
 {
@@ -135,7 +145,7 @@ static void
 openData(DataFile *data, int directory, const char *group, int iteration,
 	 artno_t base, GroupHashType *layout)
 {
-    const char *name = GFName(group, GRPFTYPE_DATA, base, 1, iteration, layout);
+    const char *name = relativeGroupPath(group, GRPFTYPE_DATA, base, iteration, layout);
     struct stat st;
     char path[PATH_MAX + 3];
     int fd;
@@ -290,8 +300,8 @@ exportSparse(NativeGroup *group, uint64_t low, uint64_t high)
     int fd;
     DIR *dir;
 
-    snprintf(path, sizeof(path), "%s", GFName(group->name, GRPFTYPE_DATA, 0, 1,
-						 group->iteration, group->layout));
+    snprintf(path, sizeof(path), "%s", relativeGroupPath(group->name, GRPFTYPE_DATA, 0,
+							    group->iteration, group->layout));
     filename = strrchr(path, '/');
     if (filename != NULL) {
 	*filename++ = '\0';
@@ -384,7 +394,7 @@ exportGroup(int directory, GroupHashType *layout, const char *group,
     limit = (int)seconds;
 
     for (;;) {
-	const char *path = GFName(group, GRPFTYPE_OVER, 0, 1, iter, layout);
+	const char *path = relativeGroupPath(group, GRPFTYPE_OVER, 0, iter, layout);
 	int fd = openFile(directory, path, &st);
 	if (fd < 0)
 	    break;
