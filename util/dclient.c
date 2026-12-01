@@ -280,6 +280,11 @@ dodumpfile(char *filename)
 	if (!full)
 	    fputs("\r\n", fp);
     }
+    if (ferror(f)) {
+	fprintf(stderr, "Unable to read %s: %s\n", filename, strerror(errno));
+	fclose(f);
+	exit(1);
+    }
     /* the file ended in the middle of a long line, or after a held CR */
     if (heldcr)
 	fputc('\r', fp);
