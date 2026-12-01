@@ -206,29 +206,63 @@ func testOfflineOverviewSQLite(t *testing.T, tool, layout, hash string) {
 		}
 		run("verify", active, snapshot, expire, "doverstore-export", allow...)
 
-		archive := filepath.Join(work, "archive")
-		if err := os.Mkdir(archive, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		database = filepath.Join(archive, "overview.sqlite")
 		payload, err := os.ReadFile(original)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(database, payload, 0o444); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(archive, 0o555); err != nil {
-			t.Fatal(err)
-		}
-		defer os.Chmod(archive, 0o755)
-		run("verify", active, snapshot, expire, "doverstore-export")
-		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-			if _, err := os.Lstat(database + suffix); !os.IsNotExist(err) {
-				t.Fatalf("read-only verification created a sidecar %s: %v", suffix, err)
+		const enableWAL = `import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+try:
+    assert db.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+finally:
+    db.close()
+`
+		assertNoSidecars := func(phase string) {
+			t.Helper()
+			for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+				if _, err := os.Lstat(database + suffix); !os.IsNotExist(err) {
+					t.Fatalf("archive sidecar %s %s verification: %v", database+suffix, phase, err)
+				}
 			}
 		}
-		if err := os.Chmod(archive, 0o755); err != nil {
+		for _, journal := range []struct {
+			mode    string
+			version byte
+		}{{"delete", 1}, {"wal", 2}} {
+			archive := filepath.Join(work, journal.mode+"-archive")
+			if err := os.Mkdir(archive, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			database = filepath.Join(archive, "overview.sqlite")
+			if err := os.WriteFile(database, payload, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if journal.mode == "wal" {
+				if out, err := exec.Command("python3", "-c", enableWAL, database).CombinedOutput(); err != nil {
+					t.Fatalf("prepare WAL archive: %v\n%s", err, out)
+				}
+			}
+			header, err := os.ReadFile(database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The SQLite header stores the write and read format versions at offsets 18 and 19.
+			if len(header) < 20 || header[18] != journal.version || header[19] != journal.version {
+				t.Fatalf("archive does not have %s journal mode", journal.mode)
+			}
+			assertNoSidecars("before")
+			if err := os.Chmod(database, 0o444); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(archive, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Chmod(archive, 0o755)
+			run("verify", active, snapshot, expire, "doverstore-export")
+			assertNoSidecars("after")
+		}
+		database = filepath.Join(work, "delete-archive", "overview.sqlite")
+		if err := os.Chmod(filepath.Dir(database), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Chmod(database, 0o644); err != nil {

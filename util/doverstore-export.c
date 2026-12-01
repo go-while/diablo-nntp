@@ -463,7 +463,8 @@ main(int argc, char **argv)
 
     if ((argc != 7 && !allowMissing) || SetGroupHashMethod(argv[4], &layout) != 0 ||
 	SetHashMethod(argv[5], &DOpts.HashMethod) != 0) {
-	fprintf(stderr, "usage: %s ACTIVE GROUP_ROOT EXPIRE_CTL LAYOUT HASH AS_OF\n", argv[0]);
+	fprintf(stderr, "usage: %s ACTIVE GROUP_ROOT EXPIRE_CTL LAYOUT HASH AS_OF"
+	    " [--allow-missing-indexes]\n", argv[0]);
 	return(1);
     }
     asOf = parseNumber(argv[6], strlen(argv[6]), "as-of time");
