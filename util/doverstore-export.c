@@ -365,6 +365,7 @@ exportGroup(int directory, GroupHashType *layout, const char *group,
     int limit;
     int maxArts = DEFMAXARTSINGROUP;
     int entries = OD_HARTS;
+    int activeIter = iter;
     artno_t first = low > high ? high : low;
     const char *map = NULL;
     size_t slots = 0;
@@ -414,7 +415,8 @@ exportGroup(int directory, GroupHashType *layout, const char *group,
 	first = high - maxArts;
     if (high == 0)
 	first = 1;
-    printf("G\t%s\t%lld\t%lld\t%lld\t%d\n", group, low, high, first, iter);
+    printf("G\t%s\t%lld\t%lld\t%lld\t%d\n", group, low, high, first,
+	   map != NULL ? iter : activeIter);
 
     if (map != NULL) {
 	NativeGroup source = {
@@ -452,8 +454,9 @@ main(int argc, char **argv)
     unsigned char *buf;
     artno_t asOf;
     size_t missing = 0;
+    int allowMissing = argc == 8 && strcmp(argv[7], "--allow-missing-indexes") == 0;
 
-    if (argc != 7 || SetGroupHashMethod(argv[4], &layout) != 0 ||
+    if ((argc != 7 && !allowMissing) || SetGroupHashMethod(argv[4], &layout) != 0 ||
 	SetHashMethod(argv[5], &DOpts.HashMethod) != 0) {
 	fprintf(stderr, "usage: %s ACTIVE GROUP_ROOT EXPIRE_CTL LAYOUT HASH AS_OF\n", argv[0]);
 	return(1);
@@ -507,7 +510,8 @@ main(int argc, char **argv)
     if (ferror(active))
 	sourceError(argv[1], "unable to read native active file");
     if (missing != 0)
-	fprintf(stderr, "warning: %zu nonempty active ranges have no matching overview index; check layout and hash\n", missing);
+	fprintf(stderr, "%s: %zu nonempty active ranges have no matching overview index; check layout and hash\n",
+		allowMissing ? "warning" : "error", missing);
     puts("Z");
     if (fflush(stdout) != 0)
 	sourceError("stdout", "unable to finish overview export");
@@ -515,5 +519,5 @@ main(int argc, char **argv)
     free(record);
     fclose(active);
     close(root);
-    return(0);
+    return(missing != 0 && !allowMissing);
 }

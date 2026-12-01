@@ -3,9 +3,10 @@
 The offline tool builds one SQLite database from a consistent copy of a
 stopped reader's `dactive.kp`, group tree and `dexpire.ctl`. Keep that copy
 unchanged through conversion and verification. Supply the reader's
-`readergrouphash` value explicitly. For the `crc` layout, supply `--hash`
-if the reader's `hash` setting differs from `crc`. If that setting has a
-compatibility method after a slash, use the first method. The exporter uses
+`readergrouphash` value explicitly. Supply `--hash` if the reader's
+`hash` setting differs from `crc`. It affects the CRC layout and MD5
+layouts with numeric directories. If that setting has a compatibility
+method after a slash, use the first method. The exporter uses
 the native index ABI, so build it on a system that can read the source's byte
 order and layout.
 Compressed data files require a build with zlib. Python 3.9 or newer with
@@ -29,8 +30,8 @@ outside the group tree and reserve it for the converter until publication.
 The command refuses existing database, WAL, shared memory, or journal files
 at the destination. Conversion uses WAL and `synchronous=FULL`.
 It commits groups in a private temporary database, then records completion,
-checkpoints, closes and publishes the file without replacing an existing
-destination. The destination directory must support hard links. This tool is
+checkpoints, switches back to rollback journal mode, closes and publishes
+the self-contained file without replacing an existing destination. The destination directory must support hard links. This tool is
 an opt-in build target and has no daemon configuration or install step.
 
 The format has SQLite application ID `DOVS` and `user_version` 1. A snapshot
@@ -47,10 +48,12 @@ active range exceeds the number of index slots, it visits existing data
 blocks and skips the gaps between them. Missing,
 cancelled, expired, track-only and age-hidden rows remain holes. The exporter
 uses the default legacy point-read rules and reports unsupported index
-headers. It reports nonempty active ranges without a matching index so the
-operator can check the source path and hash settings. Verification compares group bounds and
-the ordered numbers, metadata and header bytes of every row. It also checks
-SQLite integrity, references, article index keys and completion.
+headers. Conversion and verification fail if a nonempty active range lacks
+a matching index. Check the source path, layout and hash, or pass
+`--allow-missing-indexes` to accept those gaps explicitly on each command.
+Verification compares group bounds and the ordered numbers, metadata and
+header bytes of every row. It also checks SQLite integrity, references,
+required indexes, article index keys and completion.
 
 For independent verification, build `dbin/ovlegacy-test` with GNU make and
 repeat `verify` with `--exporter dbin/ovlegacy-test` and source paths from a

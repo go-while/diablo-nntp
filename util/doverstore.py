@@ -90,6 +90,8 @@ def native_groups(stream):
 def native_stream(args, as_of):
     command = [args.exporter, args.active, args.group_root, args.expire_ctl,
                args.layout, args.hash, str(as_of)]
+    if args.allow_missing_indexes:
+        command.append("--allow-missing-indexes")
     with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
         try:
             yield process.stdout
@@ -182,6 +184,8 @@ def convert(args):
                 database.execute("INSERT INTO snapshot VALUES (1, ?)", (as_of,))
             if database.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() != (0, 0, 0):
                 raise ValueError("could not checkpoint finished SQLite snapshot")
+            if database.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                raise ValueError("could not close SQLite snapshot in rollback journal mode")
         # Publish a closed, checkpointed file without replacing an existing file.
         check_destination(target)
         os.link(temporary, target)
@@ -216,7 +220,12 @@ def sqlite_rows(database, group_id, first, last):
 
 
 def verify(args):
-    uri = args.database.resolve().as_uri() + "?mode=ro"
+    path = args.database.resolve()
+    uri = path.as_uri() + "?mode=ro"
+    if not any(os.path.lexists(path.with_name(path.name + suffix)) for suffix in ("-wal", "-journal")):
+        # A closed snapshot has no journal to replay. This also permits
+        # archives published in WAL mode by earlier versions of the converter.
+        uri += "&immutable=1"
     groups = rows = 0
     with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as database:
         app_id = database.execute("PRAGMA application_id").fetchone()
@@ -226,8 +235,16 @@ def verify(args):
         snapshot = database.execute("SELECT as_of FROM snapshot WHERE id = 1").fetchone()
         if snapshot is None:
             raise ValueError("incomplete SQLite overview snapshot")
-        if database.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+        if database.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("SQLite integrity check failed")
+        indexes = {
+            "article_by_message_id": ("message_id",),
+            "membership_by_article": ("article_id", "group_id", "number"),
+        }
+        for name, columns in indexes.items():
+            found = tuple(row[2] for row in database.execute(f"PRAGMA index_info({name})"))
+            if found != columns:
+                raise ValueError(f"missing or incompatible SQLite overview index {name}")
         if database.execute("PRAGMA foreign_key_check").fetchone() is not None:
             raise ValueError("SQLite overview contains broken references")
         with native_stream(args, snapshot[0]) as stream:
@@ -271,6 +288,8 @@ def main():
         sub.add_argument("--layout", required=True)
         sub.add_argument("--hash", default="crc", choices=("crc", "ocrc", "prime"))
         sub.add_argument("--exporter", default=EXPORTER, type=Path)
+        sub.add_argument("--allow-missing-indexes", action="store_true",
+                         help="allow nonempty active ranges with no overview index")
         sub.add_argument("database", type=Path)
         if command == "convert":
             sub.add_argument("--as-of", type=int, help="Unix timestamp for the legacy read age limit")

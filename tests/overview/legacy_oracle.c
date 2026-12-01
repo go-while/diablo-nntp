@@ -21,8 +21,10 @@ main(int argc, char **argv)
     int length;
     GroupDef groups = {0};
     Connection conn = {0};
+    size_t missing = 0;
+    int allowMissing = argc == 8 && strcmp(argv[7], "--allow-missing-indexes") == 0;
 
-    if (argc != 7 || SetGroupHashMethod(argv[4], &DOpts.ReaderGroupHashMethod) != 0 ||
+    if ((argc != 7 && !allowMissing) || SetGroupHashMethod(argv[4], &DOpts.ReaderGroupHashMethod) != 0 ||
 	SetHashMethod(argv[5], &DOpts.HashMethod) != 0)
 	return(1);
     MyGroupHome = argv[2];
@@ -55,6 +57,8 @@ main(int argc, char **argv)
 	if ((info = GetOverInfo(group)) != NULL) {
 	    iter = info->ov_Iter;
 	    PutOverInfo(info);
+	} else if (high > 0 && low <= high) {
+	    ++missing;
 	}
 	printf("G\t%s\t%lld\t%lld\t%lld\t%d\n", group, low, high, conn.co_ArtBeg, iter);
 	for (artno_t number = low > 0 ? low : 1; number <= high; ++number) {
@@ -69,6 +73,9 @@ main(int argc, char **argv)
     zfreeStr(&conn.co_MemPool, &conn.co_GroupName);
     FlushOverCache();
     KPDBClose(KDBActive);
+    if (missing != 0)
+	fprintf(stderr, "%s: %zu nonempty active ranges have no matching overview index; check layout and hash\n",
+		allowMissing ? "warning" : "error", missing);
     puts("Z");
-    return(fflush(stdout) != 0);
+    return(fflush(stdout) != 0 || (missing != 0 && !allowMissing));
 }

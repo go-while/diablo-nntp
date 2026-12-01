@@ -44,7 +44,7 @@ func TestOfflineOverviewSQLite(t *testing.T) {
 		{"crc", "crc", "crc"},
 		{"crc_with_ocrc", "crc", "ocrc"},
 		{"hierarchy", "hierarchy", "crc"},
-		{"md5_32", "md5-32/32/32", "crc"},
+		{"md5_32_with_prime", "md5-32/32/32", "prime"},
 		{"md5_64", "md5-64/32/32", "crc"},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
@@ -182,6 +182,63 @@ func testOfflineOverviewSQLite(t *testing.T, tool, layout, hash string) {
 	}
 	run("convert", active, snapshot, expire, "doverstore-export", "--as-of", fmt.Sprint(asOf))
 	run("verify", active, snapshot, expire, "doverstore-export")
+	if layout == "crc" && hash == "crc" {
+		original := database
+		database = filepath.Join(work, "incomplete.sqlite")
+		wrongLayout := []string{"--layout", "hierarchy-full"}
+		if out, err := command("convert", active, snapshot, expire, "doverstore-export", wrongLayout...).CombinedOutput(); err == nil ||
+			!bytes.Contains(out, []byte("no matching overview index")) {
+			t.Fatalf("conversion accepted the wrong layout: %v\n%s", err, out)
+		}
+		if _, err := os.Lstat(database); !os.IsNotExist(err) {
+			t.Fatalf("conversion published an incomplete database: %v", err)
+		}
+		allow := append(wrongLayout, "--allow-missing-indexes")
+		run("convert", active, snapshot, expire, "doverstore-export", allow...)
+		if out, err := command("verify", active, snapshot, expire, "doverstore-export", wrongLayout...).CombinedOutput(); err == nil ||
+			!bytes.Contains(out, []byte("no matching overview index")) {
+			t.Fatalf("verification accepted missing indexes: %v\n%s", err, out)
+		}
+		run("verify", active, snapshot, expire, "doverstore-export", allow...)
+
+		archive := filepath.Join(work, "archive")
+		if err := os.Mkdir(archive, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		database = filepath.Join(archive, "overview.sqlite")
+		payload, err := os.ReadFile(original)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(database, payload, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(archive, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(archive, 0o755)
+		run("verify", active, snapshot, expire, "doverstore-export")
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			if _, err := os.Lstat(database + suffix); !os.IsNotExist(err) {
+				t.Fatalf("read-only verification created a sidecar %s: %v", suffix, err)
+			}
+		}
+		if err := os.Chmod(archive, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(database, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dropIndex := "import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.execute('DROP INDEX article_by_message_id'); db.close()"
+		if out, err := exec.Command("python3", "-c", dropIndex, database).CombinedOutput(); err != nil {
+			t.Fatalf("drop index from archive copy: %v\n%s", err, out)
+		}
+		if out, err := command("verify", active, snapshot, expire, "doverstore-export").CombinedOutput(); err == nil ||
+			!bytes.Contains(out, []byte("article_by_message_id")) {
+			t.Fatalf("verification accepted a missing SQLite index: %v\n%s", err, out)
+		}
+		database = original
+	}
 	if out := run("verify", filepath.Join(s.Dir, "dactive.kp"), filepath.Join(s.Dir, "spool", "group"),
 		filepath.Join(s.Dir, "dexpire.ctl"), "ovlegacy-test"); !strings.Contains(out, "verified 3 groups and 69 rows") {
 		t.Errorf("unexpected overview fixture size: %q", out)
