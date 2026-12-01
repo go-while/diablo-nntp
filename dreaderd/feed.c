@@ -652,11 +652,16 @@ NocemFeedEnd(Connection *conn, int accepted)
     }
     if (accepted && (conn->co_NcmState & NCMS_MARK)) {
 	int bad = (fflush(conn->co_NcmFo) != 0 || ferror(conn->co_NcmFo));
+	int err = errno;
 
-	fclose(conn->co_NcmFo);
+	/* a failed fclose (EIO, a deferred NFS write error) loses the copy too */
+	if (fclose(conn->co_NcmFo) != 0 && !bad) {
+	    bad = 1;
+	    err = errno;
+	}
 	conn->co_NcmFo = NULL;
 	if (bad) {
-	    logit(LOG_ERR, "nocem: cannot write %s: %s", conn->co_NcmTmp, strerror(errno));
+	    logit(LOG_ERR, "nocem: cannot write %s: %s", conn->co_NcmTmp, strerror(err));
 	    NocemQueueAbort(conn->co_NcmTmp);
 	} else {
 	    (void)NocemQueueCommit("reader", conn->co_NcmTmp);

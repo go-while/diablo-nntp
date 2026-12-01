@@ -670,7 +670,14 @@ rewriteFile(HistoryList *hl_file)
 	}
     }
     close(oldf);
-    close(newf);
+    if (close(newf) < 0 && eof == 1) {
+	/*
+	 * A failed close can mean that the copy is incomplete (EIO, a
+	 * deferred NFS write error): handle it like a failed copy below.
+	 */
+	fprintf(stderr, "Cannot write %s : %s\n", npath, strerror(errno));
+	eof = 0;
+    }
     if (eof == 1) {
 	RewriteCount++;
 	if (ForReal) {
@@ -698,8 +705,9 @@ rewriteFile(HistoryList *hl_file)
     } else {
 	/*
 	 * The copy stopped at an error (reported above: a read, a damaged
-	 * or uncompressable article, no Message-ID, a write, memory): the
-	 * old file stays, its articles were not removed.
+	 * or uncompressable article, no Message-ID, a write or the close of
+	 * the copy, memory): the old file stays, its articles were not
+	 * removed.
 	 */
 	if (ForReal)
 	    remove(npath);

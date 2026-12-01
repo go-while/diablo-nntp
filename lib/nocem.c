@@ -491,6 +491,12 @@ NocemQueueSave(const char *role, const char *art, size_t len, int wire, char *tm
 	tmp[0] = 0;
 	return(-1);
     }
-    fclose(fo);
+    /* a failed fclose (EIO, a deferred NFS write error) loses the copy too */
+    if (fclose(fo) != 0) {
+	logit(LOG_ERR, "nocem: cannot write %s: %s", tmp, strerror(errno));
+	NocemQueueAbort(tmp);
+	tmp[0] = 0;
+	return(-1);
+    }
     return(0);
 }
