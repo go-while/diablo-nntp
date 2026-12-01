@@ -92,6 +92,7 @@ typedef struct NcmStats {
     int		rd_Named;	/*  in the groups the notice names,	*/
     int		rd_ByXref;	/*  in other groups, by the Xref number,	*/
     int		rd_ByScan;	/*  in other groups, by a scan		*/
+    int		rd_Already;	/* records found cancelled by a run before */
     int		rd_NotFound;	/* (id, group) pairs without a record	*/
     int		rd_Collision;	/* hash match, another Message-ID	*/
     int		rd_Unverified;	/* hash match, header not readable	*/
@@ -1406,10 +1407,11 @@ ProcessNotice(char *buf, size_t len, const char *source)
     if (ReaderOpt && l < sizeof(line))
 	l += snprintf(line + l, sizeof(line) - l,
 	    "; reader: %d cancelled (%d in the groups named, %d by Xref number, %d by scan of other groups), "
-	    "%d not found, %d other Message-ID, %d unverified, %d groups not here, %d other groups not here%s",
+	    "%d not found, %d other Message-ID, %d unverified, %d groups not here, %d other groups not here, "
+	    "%d cancelled before%s",
 	    st.rd_Cancelled, st.rd_Named, st.rd_ByXref, st.rd_ByScan,
 	    st.rd_NotFound, st.rd_Collision, st.rd_Unverified,
-	    st.rd_NoGroup, st.rd_OtherNoGroup, st.rd_Errors ? ", errors" : "");
+	    st.rd_NoGroup, st.rd_OtherNoGroup, st.rd_Already, st.rd_Errors ? ", errors" : "");
     if ((HistoryOpt || RefuseOpt) && l < sizeof(line))
 	l += snprintf(line + l, sizeof(line) - l,
 	    "; history: %d expired, %d not in history, %d refused ahead%s",
@@ -1501,12 +1503,20 @@ FeederActions(Notice *n, NcmStats *st)
 			if (VerboseOpt)
 			    printf("added an expired history entry: %s\n", id);
 		    } else if (r == RCALREADY) {
-			/* it came in meanwhile */
+			/*
+			 * it came in meanwhile: as found above, so that -s
+			 * gets it too when it has a spool location
+			 */
 			--st->hi_Missing;
-			if (HistoryOpt && HistoryExpire(id, &h, 0) == 1) {
-			    ++st->hi_Expired;
-			    if (VerboseOpt)
-				printf("expired history entry: %s\n", id);
+			if (HistoryOpt) {
+			    if (HistoryExpire(id, &h, 0) == 1) {
+				found = 1;
+				++st->hi_Expired;
+				if (VerboseOpt)
+				    printf("expired history entry: %s\n", id);
+			    }
+			} else {
+			    found = (HistoryLookup(id, &h) == 0);
 			}
 		    } else {
 			ncmLog(LOG_ERR, "cannot add a history entry for %s", id);
@@ -1515,7 +1525,8 @@ FeederActions(Notice *n, NcmStats *st)
 		    }
 		}
 	    }
-	    continue;
+	    if (!found)
+		continue;
 	}
 	if (SpoolOpt && h.iter != (uint16)-1 && h.bsize > 0) {
 	    if (DryRun) {
@@ -1842,7 +1853,10 @@ FollowOtherGroups(Notice *n, int idx, char *xref, char *ngroups, NcmPair **p2, i
 	    OverArt copy = *oa;
 	    int c = OMC_OTHER;
 
-	    if (OA_ARTNOEQ(num, copy.oa_ArtNo) &&
+	    /* a slot cancelled before (oa_ArtNo -1) is checked too */
+	    int gone = (copy.oa_ArtNo == -1);
+
+	    if ((OA_ARTNOEQ(num, copy.oa_ArtNo) || gone) &&
 		copy.oa_MsgHash.h1 == id->ni_Hv.h1 && copy.oa_MsgHash.h2 == id->ni_Hv.h2) {
 		c = OverMsgIdCheck(&ov, num, copy.oa_SeekPos, copy.oa_Bytes, id->ni_Id, NULL, NULL);
 		if (c == OMC_OTHER)
@@ -1850,7 +1864,13 @@ FollowOtherGroups(Notice *n, int idx, char *xref, char *ngroups, NcmPair **p2, i
 		else if (c == OMC_UNKNOWN)
 		    ++st->rd_Unverified;
 	    }
-	    if (c == OMC_MATCH && (DryRun || CancelSlot(&ov, num, id->ni_Hv))) {
+	    if (c == OMC_MATCH && gone) {
+		/* cancelled by an earlier run: done, not a new cancel */
+		++st->rd_Already;
+		IdMarkDone(id, g);
+		if (VerboseOpt)
+		    printf("%s:%lld %s was cancelled before (Xref)\n", g, (long long)num, id->ni_Id);
+	    } else if (c == OMC_MATCH && (DryRun || CancelSlot(&ov, num, id->ni_Hv))) {
 		++st->rd_Cancelled;
 		++st->rd_ByXref;
 		IdMarkDone(id, g);
@@ -1997,9 +2017,17 @@ ReaderGroup(Notice *n, NcmPair *pairs, int np, int phase, NcmPair **p2, int *np2
 	    ((artEnd & 0x7FFFFFFFFFFFFFFFLL) % ov.ov_MaxArts) * sizeof(OverArt));
 	OverArt copy;
 	int b;
+	int gone;
 
 	copy = *oa;
-	if (!OA_ARTNOEQ(artEnd, copy.oa_ArtNo))
+	/*
+	 * A slot cancelled before (oa_ArtNo -1, by an earlier run that met
+	 * an error further on) still counts when its hash and header are
+	 * the Message-ID's: found, not cancelled again, and its Xref is
+	 * followed again for the groups that run missed.
+	 */
+	gone = (copy.oa_ArtNo == -1);
+	if (!gone && !OA_ARTNOEQ(artEnd, copy.oa_ArtNo))
 	    continue;
 	b = (int)(((uint32)copy.oa_MsgHash.h1 ^ (uint32)copy.oa_MsgHash.h2) &
 	    (uint32)(hsize - 1));
@@ -2012,9 +2040,29 @@ ReaderGroup(Notice *n, NcmPair *pairs, int np, int phase, NcmPair **p2, int *np2
 
 	    if (id->ni_Hv.h1 != copy.oa_MsgHash.h1 || id->ni_Hv.h2 != copy.oa_MsgHash.h2)
 		continue;
+	    if (gone && IdDone(id, group))
+		continue;	/* the slot comes twice in a full index */
 	    follow = (phase == 1 && !id->ni_Chased);
 	    c = OverMsgIdCheck(&ov, artEnd, copy.oa_SeekPos, copy.oa_Bytes, id->ni_Id,
 		follow ? &xref : NULL, follow ? &ngroups : NULL);
+	    if (gone) {
+		/* only a confirmed one counts; another one is gone anyway */
+		if (c == OMC_MATCH) {
+		    pairs[i].np_Found = 1;
+		    ++st->rd_Already;
+		    IdMarkDone(id, group);
+		    if (VerboseOpt)
+			printf("%s:%lld %s was cancelled before\n",
+			    group, (long long)artEnd, id->ni_Id);
+		    if (follow) {
+			id->ni_Chased = 1;
+			FollowOtherGroups(n, pairs[i].np_Idx, xref, ngroups, p2, np2, st);
+		    }
+		}
+		free(xref);
+		free(ngroups);
+		continue;
+	    }
 	    if (c == OMC_OTHER) {
 		++st->rd_Collision;
 		if (VerboseOpt)
@@ -2490,7 +2538,7 @@ inList(char **list, int n, const char *name)
  * queueNames() - the queued notices in dir (names not starting with '.'),
  * in name order (the time they were queued), less those in skip; a
  * temporary file (a regular file .tmp.*) a writer left more than an hour
- * ago is removed.
+ * ago is removed.  *pn is -1 (logged) when dir cannot be read.
  */
 static char **
 queueNames(const char *dir, char **skip, int nskip, int *pn)
@@ -2504,6 +2552,7 @@ queueNames(const char *dir, char **skip, int nskip, int *pn)
     *pn = 0;
     if ((d = opendir(dir)) == NULL) {
 	ncmLog(LOG_ERR, "queue %s: cannot read it: %s", dir, strerror(errno));
+	*pn = -1;
 	return(NULL);
     }
     while ((de = readdir(d)) != NULL) {
@@ -2583,6 +2632,11 @@ QueueRun(const char *dir)
 	}
 	logit(LOG_INFO, "queue %s: run started", dir);
 	names = queueNames(dir, skip, nskip, &n);
+	if (n < 0) {
+	    /* not an empty queue: an error */
+	    status = 1;
+	    n = 0;
+	}
 	for (i = 0; i < n; ++i) {
 	    char path[PATH_MAX];
 	    FILE *fi;
@@ -2642,6 +2696,10 @@ QueueRun(const char *dir)
 	hflock(lockFd, 0, XLOCK_UN);
 	/* after the unlock: a notice queued meanwhile is seen here */
 	names = queueNames(dir, skip, nskip, &n);
+	if (n < 0) {
+	    status = 1;
+	    break;
+	}
 	for (i = 0; i < n; ++i)
 	    free(names[i]);
 	free(names);

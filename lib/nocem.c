@@ -161,6 +161,8 @@ NocemBodyHasMarker(const char *b, size_t len)
     return(0);
 }
 
+static int nocemRunner(const char *role, const char *dir);
+
 /* the queue directory of a role ("feeder", "reader"), made if missing */
 static const char *
 queueDir(const char *role, char *buf, size_t size)
@@ -180,7 +182,8 @@ queueDir(const char *role, char *buf, size_t size)
  * NocemQueueOpen() - a new temporary file in the queue of role, when the
  * queue has room (fewer than NOCEM_QUEUE_MAXFILES files and
  * NOCEM_QUEUE_MAXBYTES bytes waiting).  Its name goes to tmp.  Returns
- * the descriptor, or -1 (logged) when the notice is dropped.
+ * the descriptor, or -1 (logged) when the notice is dropped; for a full
+ * queue dnocem is started on it all the same.
  */
 int
 NocemQueueOpen(const char *role, char *tmp, size_t tmpSize)
@@ -217,6 +220,11 @@ NocemQueueOpen(const char *role, char *tmp, size_t tmpSize)
     if (files >= NOCEM_QUEUE_MAXFILES || bytes >= NOCEM_QUEUE_MAXBYTES) {
 	logit(LOG_NOTICE, "nocem: %s queue full (%d files, %lld bytes): notice dropped",
 	    dir, files, (long long)bytes);
+	/*
+	 * dnocem is started all the same (it exits at once when one runs):
+	 * a queue that filled up while it could not run drains
+	 */
+	(void)nocemRunner(role, dir);
 	return(-1);
     }
     if (snprintf(tmp, tmpSize, "%s/.tmp.%d.%d", dir, (int)getpid(), ++seq) >= (int)tmpSize)
@@ -252,13 +260,6 @@ NocemQueueCommit(const char *role, const char *tmp)
     static int seq;
     char dir[PATH_MAX];
     char final[PATH_MAX];
-    char prog[PATH_MAX];
-    char *argv[12];
-    int ac = 0;
-    pid_t pid;
-    int st[2];
-    int status = 0;
-    int reader = (strcmp(role, "reader") == 0);
 
     if (queueDir(role, dir, sizeof(dir)) == NULL ||
 	snprintf(final, sizeof(final), "%s/%010lu.%d.%d", dir,
@@ -268,10 +269,28 @@ NocemQueueCommit(const char *role, const char *tmp)
 	unlink(tmp);
 	return(-1);
     }
+    return(nocemRunner(role, dir));
+}
+
+/*
+ * nocemRunner() - start dbin/dnocem -Q on the queue dir of role, as
+ * NocemQueueCommit() describes.  Returns 0 if it was started.
+ */
+static int
+nocemRunner(const char *role, const char *dir)
+{
+    char prog[PATH_MAX];
+    char *argv[12];
+    int ac = 0;
+    pid_t pid;
+    int st[2];
+    int status = 0;
+    int reader = (strcmp(role, "reader") == 0);
+
     snprintf(prog, sizeof(prog), "%s/dbin/dnocem", NewsHome);
     argv[ac++] = "dnocem";
     argv[ac++] = "-Q";
-    argv[ac++] = dir;
+    argv[ac++] = (char *)dir;
     if (reader) {
 	argv[ac++] = "-r";
     } else {
