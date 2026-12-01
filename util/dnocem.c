@@ -45,6 +45,7 @@
 #define OMC_MATCH	1
 #define OMC_OTHER	0
 #define OMC_UNKNOWN	-1
+#define OMC_ERROR	-2	/* the data file cannot be opened or read */
 
 typedef struct NcmId {
     char	*ni_Id;		/* the Message-ID			*/
@@ -125,7 +126,9 @@ typedef struct NcmOver {
 #ifdef USE_ZLIB
     gzFile	ov_DGz;
 #endif
-    int		ov_DOpen;	/* 1 open, -1 cannot be opened		*/
+    int		ov_DOpen;	/* 1 open, -1 not there, -2 error	*/
+    int		ov_DErrno;	/* the error, for -2			*/
+    int		ov_DLogged;	/* an error of this data file was logged */
 } NcmOver;
 
 static void Usage(void);
@@ -1509,7 +1512,15 @@ FeederActions(Notice *n, NcmStats *st)
 			 */
 			--st->hi_Missing;
 			if (HistoryOpt) {
-			    if (HistoryExpire(id, &h, 0) == 1) {
+			    int r2 = HistoryExpire(id, &h, 0);
+
+			    if (r2 < 0) {
+				/* as for the first try above; no spool step */
+				ncmLog(LOG_ERR, "cannot update the history entry of %s: %s",
+				    id, strerror(errno));
+				++st->hi_Errors;
+				ExitCode = 1;
+			    } else if (r2 == 1) {
 				found = 1;
 				++st->hi_Expired;
 				if (VerboseOpt)
@@ -1863,6 +1874,11 @@ FollowOtherGroups(Notice *n, int idx, char *xref, char *ngroups, NcmPair **p2, i
 		    ++st->rd_Collision;
 		else if (c == OMC_UNKNOWN)
 		    ++st->rd_Unverified;
+		else if (c == OMC_ERROR) {
+		    /* logged; the notice is kept for another run */
+		    ++st->rd_Errors;
+		    ExitCode = 1;
+		}
 	    }
 	    if (c == OMC_MATCH && gone) {
 		/* cancelled by an earlier run: done, not a new cancel */
@@ -1877,7 +1893,7 @@ FollowOtherGroups(Notice *n, int idx, char *xref, char *ngroups, NcmPair **p2, i
 		if (VerboseOpt)
 		    printf("%s %s:%lld %s (Xref)\n", DryRun ? "would cancel" : "cancelled",
 			g, (long long)num, id->ni_Id);
-	    } else if (c != OMC_UNKNOWN) {
+	    } else if (c != OMC_UNKNOWN && c != OMC_ERROR) {
 		if (VerboseOpt)
 		    printf("%s:%lld of the Xref of %s is not that article: %s goes to a scan\n",
 			g, (long long)num, id->ni_Id, g);
@@ -2045,6 +2061,14 @@ ReaderGroup(Notice *n, NcmPair *pairs, int np, int phase, NcmPair **p2, int *np2
 	    follow = (phase == 1 && !id->ni_Chased);
 	    c = OverMsgIdCheck(&ov, artEnd, copy.oa_SeekPos, copy.oa_Bytes, id->ni_Id,
 		follow ? &xref : NULL, follow ? &ngroups : NULL);
+	    if (c == OMC_ERROR) {
+		/* logged; the notice is kept for another run */
+		++st->rd_Errors;
+		ExitCode = 1;
+		free(xref);
+		free(ngroups);
+		continue;
+	    }
 	    if (gone) {
 		/* only a confirmed one counts; another one is gone anyway */
 		if (c == OMC_MATCH) {
@@ -2223,6 +2247,7 @@ OverDataClose(NcmOver *ov)
     }
     ov->ov_DFd = -1;
     ov->ov_DOpen = 0;
+    ov->ov_DLogged = 0;
 }
 
 static void
@@ -2239,7 +2264,10 @@ OverClose(NcmOver *ov)
     ov->ov_Fd = -1;
 }
 
-/* read exactly len bytes at off of the open data file, 0 if done */
+/*
+ * read exactly len bytes at off of the open data file: 0 if done, -1 at
+ * the end of the file (a short record), -2 on a read error (errno)
+ */
 static int
 overDataRead(NcmOver *ov, char *buf, size_t len, off_t off)
 {
@@ -2252,8 +2280,10 @@ overDataRead(NcmOver *ov, char *buf, size_t len, off_t off)
 	while (got < len) {
 	    int r = gzread(ov->ov_DGz, buf + got, (unsigned)(len - got));
 
-	    if (r <= 0)
-		return(-1);
+	    if (r < 0)
+		return(-2);	/* a read or data error */
+	    if (r == 0)
+		return(-1);	/* the end: a short record */
 	    got += r;
 	}
 	return(0);
@@ -2264,8 +2294,10 @@ overDataRead(NcmOver *ov, char *buf, size_t len, off_t off)
 
 	if (r < 0 && errno == EINTR)
 	    continue;
-	if (r <= 0)
-	    return(-1);
+	if (r < 0)
+	    return(-2);		/* a read error */
+	if (r == 0)
+	    return(-1);		/* the end: a short record */
 	buf += r;
 	len -= r;
 	off += r;
@@ -2307,9 +2339,13 @@ fieldValue(const char *data, size_t bytes, long off, size_t nameLen)
  *		      dexpireover -z), with its guard NULs checked; the last
  *		      Message-ID: header before the blank line (the one the
  *		      index hash is made from) is compared byte for byte.
- *		      OMC_MATCH, OMC_OTHER, or OMC_UNKNOWN when there is no
- *		      header (seekPos -1: readerxover trackonly) or it cannot
- *		      be read.  For a match, if xref and ngroups are not
+ *		      OMC_MATCH, OMC_OTHER, OMC_UNKNOWN when there is no
+ *		      header (seekPos -1: readerxover trackonly, no data
+ *		      file, bad bounds or guard NULs, a record cut short), or
+ *		      OMC_ERROR (logged once per data file) when the data
+ *		      file cannot be opened (an errno other than ENOENT) or
+ *		      a read of it fails: the callers count that as an error
+ *		      so the notice is kept and tried again.  For a match, if xref and ngroups are not
  *		      NULL, they get a copy (malloc) of the value of the
  *		      last Xref: and Newsgroups: header (with its folded
  *		      lines), or NULL when there is none.
@@ -2349,15 +2385,33 @@ OverMsgIdCheck(NcmOver *ov, artno_t artNo, int seekPos, int bytes, const char *m
 	    (int)sizeof(path) - 3) {
 	    if ((ov->ov_DFd = open(path, O_RDONLY)) >= 0) {
 		ov->ov_DOpen = 1;
+	    } else if (errno != ENOENT) {
+		ov->ov_DOpen = -2;
+		ov->ov_DErrno = errno;
 	    }
 #ifdef USE_ZLIB
-	    else if (errno == ENOENT) {
+	    else {
 		strcat(path, ".gz");
-		if ((ov->ov_DGz = gzopen(path, "r")) != NULL)
+		errno = 0;
+		if ((ov->ov_DGz = gzopen(path, "r")) != NULL) {
 		    ov->ov_DOpen = 1;
+		} else if (errno != ENOENT) {
+		    ov->ov_DOpen = -2;
+		    ov->ov_DErrno = errno;
+		}
 	    }
 #endif
 	}
+    }
+    if (ov->ov_DOpen == -2) {
+	/* not a missing header: an error, the notice is to be tried again */
+	if (!ov->ov_DLogged) {
+	    ov->ov_DLogged = 1;
+	    ncmLog(LOG_ERR, "cannot open the overview data of %s for article %lld: %s",
+		ov->ov_Group, (long long)artNo,
+		ov->ov_DErrno ? strerror(ov->ov_DErrno) : "unknown error");
+	}
+	return(OMC_ERROR);
     }
     if (ov->ov_DOpen != 1)
 	return(OMC_UNKNOWN);
@@ -2369,8 +2423,20 @@ OverMsgIdCheck(NcmOver *ov, artno_t artNo, int seekPos, int bytes, const char *m
 	hbuf = xrealloc(hbuf, want);
 	hcap = want;
     }
-    if (overDataRead(ov, hbuf, want, off) < 0)
-	return(OMC_UNKNOWN);
+    {
+	int r = overDataRead(ov, hbuf, want, off);
+
+	if (r == -2) {
+	    if (!ov->ov_DLogged) {
+		ov->ov_DLogged = 1;
+		ncmLog(LOG_ERR, "cannot read the overview data of %s for article %lld: %s",
+		    ov->ov_Group, (long long)artNo, strerror(errno));
+	    }
+	    return(OMC_ERROR);
+	}
+	if (r < 0)
+	    return(OMC_UNKNOWN);
+    }
     data = hbuf + (seekPos > 0 ? 1 : 0);
     if ((seekPos > 0 && hbuf[0] != 0) || data[0] == 0 || data[bytes] != 0)
 	return(OMC_UNKNOWN);
@@ -2555,7 +2621,23 @@ queueNames(const char *dir, char **skip, int nskip, int *pn)
 	*pn = -1;
 	return(NULL);
     }
-    while ((de = readdir(d)) != NULL) {
+    for (;;) {
+	errno = 0;
+	if ((de = readdir(d)) == NULL) {
+	    if (errno != 0) {
+		/* an error, not the end of the queue */
+		int i;
+
+		ncmLog(LOG_ERR, "queue %s: cannot read it: %s", dir, strerror(errno));
+		closedir(d);
+		for (i = 0; i < n; ++i)
+		    free(names[i]);
+		free(names);
+		*pn = -1;
+		return(NULL);
+	    }
+	    break;
+	}
 	if (strncmp(de->d_name, ".tmp.", 5) == 0) {
 	    struct stat st;
 
