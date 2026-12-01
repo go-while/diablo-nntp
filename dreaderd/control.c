@@ -911,8 +911,10 @@ CtlCancel(Connection *conn, Control *ctl, const char **cmd, const char *art, con
 
     if (isValidCancel == 0) {
 	if (validGroups && mode == CANLOCK_ALL) {
-	    EnterCancelCache(cmd[1]);
-	    why = "target not here yet, pre-cancel cached";
+	    if (EnterCancelCache(cmd[1]) == 0)
+		why = "target not here yet, pre-cancel cached";
+	    else
+		why = "target not here yet, pre-cancel cache unavailable";
 	} else if (validGroups) {
 	    snprintf(whyBuf, sizeof(whyBuf),
 		"target not here yet, dropped (%s)", opt);

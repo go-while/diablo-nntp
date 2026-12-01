@@ -6,6 +6,7 @@ import (
 	"time"
 
 	testkit "github.com/go-while/nntp-testkit"
+	"github.com/go-while/nntp-testkit/client"
 	"github.com/go-while/nntp-testkit/fakeserver"
 )
 
@@ -86,6 +87,28 @@ func TestSupersedeLockSeparate(t *testing.T) {
 				t.Logf("general log:\n%s", log)
 			}
 		})
+	}
+}
+
+// TestSupersedeLockEarly remembers a supersede in all mode when the original
+// arrives later. Use the longest Message-ID accepted by MsgId().
+func TestSupersedeLockEarly(t *testing.T) {
+	s, st := supersedeLockSite(t, map[string]string{
+		"readercanlock": "require-auth", "readersupersedelock": "all",
+	})
+	r := s.Reader(t)
+	defer r.ExpectCmd(205, "QUIT")
+	target := msgID(t)
+	target = "<" + strings.Repeat("x", 249-len(target)) + target[1:]
+	replacement := newArticle(msgID(t), "e2e.test", "replacement", "body")
+	feedAndSettle(t, s, st, r, withHeaders(replacement, "Supersedes: "+target))
+
+	p := s.dialFrom(t, PeerIP)
+	defer p.ExpectCmd(205, "QUIT")
+	p.ExpectCmd(335, "IHAVE %s", target)
+	p.MustSend(client.Stuff(newArticle(target, "e2e.test", "late original", "body")))
+	if line := p.ExpectStatus(437, "IHAVE of the superseded article"); !strings.Contains(line, "Article Already Cancelled") {
+		t.Errorf("late article: %q, want Article Already Cancelled", line)
 	}
 }
 
