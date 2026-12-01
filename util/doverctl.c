@@ -44,6 +44,9 @@ static int HierOtherOver(const char *name);
 int OverFileIsGroups(const Group *group, int iter);
 static int OverPathGroup(const char *path, const char *group, char *other, size_t otherSize,
 			char *why, size_t whySize);
+static int ReadOverHead(const char *path, OverHead *oh, char *why, size_t whySize);
+static int OverHeadGroup(const OverHead *oh, const char *group, char *other, size_t otherSize);
+static int OverHeadDataEntries(const OverHead *oh);
 Group *FindGroupByName(const char *groupName);
 int IterInProgress(char *Hash, int iter);
 int ScanActive(int convert, int newOnly);
@@ -691,6 +694,9 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     char dir[PATH_MAX];
     char taken[PATH_MAX];
     char other[PATH_MAX];
+    char owner[sizeof(((OverHead *)0)->oh_Gname) + 1];
+    char why[256];
+    OverHead oh;
     struct stat st;
     artno_t artBase;
     int dataEntriesMask;
@@ -717,35 +723,39 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	return;
     }
     /*
+     * The header of the over file is read once, before anything moves: it
+     * gives the data block size and, with a crc or md5 source, the group the
+     * file is of.  A file whose header cannot be read (not readable by us,
+     * short, an unknown version or byte order) is not moved: nothing tells
+     * that it is the group's (#537 r5), nor how many articles a data file of
+     * it holds, so the data files to move are not known either (#537 r6:
+     * getDataEntries() opened the file O_RDWR and took 256 for a read-only
+     * file of 64 per block, and the blocks between were left behind).
+     */
+    if (ReadOverHead(path1, &oh, why, sizeof(why)) != 0) {
+	printf("Cannot convert %s: cannot read the over file %s (%s), nothing moved\n",
+							group, path1, why);
+	++Failures;
+	return;
+    }
+    /*
      * With a crc or md5 source the old name of the group's iteration can be
      * another group's file: the ITER read from dactive.kp may be one that an
      * earlier run raised for the new layout, and the old layout's over file
      * of that iteration then belongs to a group with the same old hash (#537
      * r4).  Its header tells: a file that names another group is not moved,
-     * nor are the data files of that name.  A file whose header cannot be
-     * read (not readable by us, short, an unknown version or byte order) is
-     * not moved either: nothing tells that it is the group's (#537 r5).  A
-     * header of version 1 has no group name and tells nothing, and the file
-     * is moved as before.
+     * nor are the data files of that name.  A header of version 1 has no
+     * group name and tells nothing, and the file is moved as before.
      */
-    if (srcHash->gh_type != HASHGRP_HIER) {
-	char owner[sizeof(((OverHead *)0)->oh_Gname) + 1];
-	char why[256];
-	int r = OverPathGroup(path1, group, owner, sizeof(owner), why, sizeof(why));
-
-	if (r == 0) {
-	    printf("Cannot convert %s: the over file %s names the group %s, nothing moved\n",
+    if (srcHash->gh_type != HASHGRP_HIER &&
+	OverHeadGroup(&oh, group, owner, sizeof(owner)) == 0) {
+	printf("Cannot convert %s: the over file %s names the group %s, nothing moved\n",
 							group, path1, owner);
-	    ++Failures;
-	    return;
-	}
-	if (r < -1) {
-	    printf("Cannot convert %s: cannot read the over file %s (%s), nothing moved\n",
-							group, path1, why);
-	    ++Failures;
-	    return;
-	}
+	++Failures;
+	return;
     }
+    /* the entry count is the old file's, read before it moves */
+    dataEntriesMask = OverHeadDataEntries(&oh) - 1;
     taken[0] = 0;
     if (dstHash->gh_type != HASHGRP_HIER) {
 	newIter = ConvertIter(group, dstHash, iter, path1, path2, sizeof(path2),
@@ -760,8 +770,6 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	if (newIter != iter && DebugOpt > 1)
 	    printf("Converting %s -> %s (iteration %d)\n", path1, path2, newIter);
     }
-    /* the entry count is read from the old file, before it moves */
-    dataEntriesMask = getDataEntries(path1) - 1;
     /*
      * Every new name of the group is checked before its first file moves,
      * also with -n (D-317): a refusal half-way would leave the group with
@@ -1094,51 +1102,92 @@ OverFileIsGroups(const Group *group, int iter)
 }
 
 /*
- * OverPathGroup() - whose the over file at path is by its header: 1 when the
- * header names group, 0 when it names another group (copied to other when
- * other is not NULL), -1 when the header is of version 1, which has no name.
- * -2 when the file cannot be opened or read or is shorter than a header, -3
- * when the header is of an unknown version or byte order: then nothing
- * tells whose the file is, and why (when not NULL) says what went wrong
- * (#537 r5).
+ * ReadOverHead() - read the header of the over file at path into oh: 0, -2
+ * when the file cannot be opened or read or is shorter than a header, -3
+ * when the header is of an unknown version or byte order.  why (when not
+ * NULL) says what went wrong.  The file is only read (O_RDONLY): a
+ * read-only over file is read as any other (#537 r6).
  */
 static int
-OverPathGroup(const char *path, const char *group, char *other, size_t otherSize,
-			char *why, size_t whySize)
+ReadOverHead(const char *path, OverHead *oh, char *why, size_t whySize)
 {
-    OverHead oh;
     ssize_t n;
     int fd;
-    int r;
 
     if ((fd = open(path, O_RDONLY)) < 0) {
 	if (why != NULL)
 	    snprintf(why, whySize, "%s", strerror(errno));
 	return(-2);
     }
-    n = read(fd, &oh, sizeof(oh));
+    n = read(fd, oh, sizeof(*oh));
     if (n < 0 && why != NULL)
 	snprintf(why, whySize, "%s", strerror(errno));
     close(fd);
-    if (n != (ssize_t)sizeof(oh)) {
+    if (n != (ssize_t)sizeof(*oh)) {
 	if (n >= 0 && why != NULL)
 	    snprintf(why, whySize, "%ld bytes, shorter than a header of %ld",
-						(long)n, (long)sizeof(oh));
+						(long)n, (long)sizeof(*oh));
 	return(-2);
     }
-    if (oh.oh_ByteOrder != OH_BYTEORDER || oh.oh_Version < 1 ||
-	oh.oh_Version > OH_VERSION) {
+    if (oh->oh_ByteOrder != OH_BYTEORDER || oh->oh_Version < 1 ||
+	oh->oh_Version > OH_VERSION) {
 	if (why != NULL)
 	    snprintf(why, whySize, "header of an unknown version %d or byte order 0x%08x",
-				oh.oh_Version, (unsigned int)oh.oh_ByteOrder);
+				oh->oh_Version, (unsigned int)oh->oh_ByteOrder);
 	return(-3);
     }
-    if (oh.oh_Version == 1)
+    return(0);
+}
+
+/*
+ * OverHeadGroup() - whose the over file of the header oh (ReadOverHead()
+ * returned 0) is: 1 when it names group, 0 when it names another group
+ * (copied to other when other is not NULL), -1 when the header is of
+ * version 1, which has no name.
+ */
+static int
+OverHeadGroup(const OverHead *oh, const char *group, char *other, size_t otherSize)
+{
+    int r;
+
+    if (oh->oh_Version == 1)
 	return(-1);
-    r = (strncmp(oh.oh_Gname, group, sizeof(oh.oh_Gname)) == 0);
+    r = (strncmp(oh->oh_Gname, group, sizeof(oh->oh_Gname)) == 0);
     if (r == 0 && other != NULL)
-	snprintf(other, otherSize, "%.*s", (int)sizeof(oh.oh_Gname), oh.oh_Gname);
+	snprintf(other, otherSize, "%.*s", (int)sizeof(oh->oh_Gname), oh->oh_Gname);
     return(r);
+}
+
+/*
+ * OverHeadDataEntries() - the number of articles per data file of the over
+ * file of the header oh (ReadOverHead() returned 0), as dreaderd's
+ * OpenOverInfo() takes it: OD_HARTS for a header of version 1 or 2, which
+ * has no such field (the format's fixed size then), and for a field that is
+ * not a power of two above 0.
+ */
+static int
+OverHeadDataEntries(const OverHead *oh)
+{
+    if (oh->oh_Version >= 3 && oh->oh_DataEntries > 0 &&
+	(oh->oh_DataEntries & (oh->oh_DataEntries - 1)) == 0)
+	return(oh->oh_DataEntries);
+    return(OD_HARTS);
+}
+
+/*
+ * OverPathGroup() - whose the over file at path is by its header: as
+ * OverHeadGroup(), or -2 and -3 as ReadOverHead() when the header cannot be
+ * read: then nothing tells whose the file is, and why (when not NULL) says
+ * what went wrong (#537 r5).
+ */
+static int
+OverPathGroup(const char *path, const char *group, char *other, size_t otherSize,
+			char *why, size_t whySize)
+{
+    OverHead oh;
+    int r = ReadOverHead(path, &oh, why, whySize);
+
+    return(r != 0 ? r : OverHeadGroup(&oh, group, other, otherSize));
 }
 
 /*
@@ -2420,20 +2469,16 @@ getDataEntries(const char *path)
 	/*
 	 * over. file	(fixed length file)
 	 */
-    int fd;
     OverHead oh;
-    int de = OD_HARTS;
 
-    if ((fd = open(path, O_RDWR)) >= 0) {
-	int r;
-	r = (read(fd, &oh, sizeof(oh)) == sizeof(oh));
-	if (oh.oh_Version > OH_VERSION ||
-		oh.oh_ByteOrder != OH_BYTEORDER)
-	    r = 0;
-	if (r == 1 && oh.oh_Version >= 3 && oh.oh_DataEntries > 0 &&
-	    (oh.oh_DataEntries & (oh.oh_DataEntries - 1)) == 0)
-	    de = oh.oh_DataEntries;
-	close(fd);
-    }
-    return(de);
+    /*
+     * Only for clean (DataFileStale()): a header that cannot be read gives
+     * OD_HARTS, a guess that is kept as it was (a data file is judged by it;
+     * the file was opened O_RDWR until #537 r6, so a read-only over file
+     * gave the guess too).  Convert reads the header itself and moves
+     * nothing of a group whose header it cannot read.
+     */
+    if (ReadOverHead(path, &oh, NULL, 0) != 0)
+	return(OD_HARTS);
+    return(OverHeadDataEntries(&oh));
 }

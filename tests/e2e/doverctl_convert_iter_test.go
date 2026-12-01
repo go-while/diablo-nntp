@@ -1217,3 +1217,70 @@ func TestDoverctlConvertUnreadableSource(t *testing.T) {
 		})
 	}
 }
+
+// TestDoverctlConvertReadOnlySource (D-317, #537 r6; pre-existing on main 40d63ede): convert
+// took the number of articles per data file (the header's oh_DataEntries) with getDataEntries(),
+// which opened the over file O_RDWR and took 256 when that failed. For a read-only over file
+// (mode 0444 in a writable directory, convert run as a user who is not root) whose header says
+// 64, convert looked only at the blocks of a 256-article layout: of the blocks 0 and 64 of the
+// range 1..128 it moved block 0 and the over file, reported the group converted, and left block
+// 64 at its old name, where the clean of the same command removed it. The header is now read
+// O_RDONLY, once, and gives the block size.
+//
+// Input: e2e.test with NB=1 NE=128, the crc files over.0.<hash> (header of e2e.test with 64
+// data entries), data.0.<hash> and data.64.<hash>; `doverctl -v convert crc hierarchy clean`.
+// Cases: readonly (the over file mode 0444; skipped as root, who can open it for writing) and
+// writable (0644, the control, which passes on 71678eef too). Expected: exit 0, "Converted
+// e2e.test", no "Clean skipped", e2e/o.0.e2e.test, e2e/d.0.e2e.test and e2e/d.64.e2e.test with
+// their bytes, nothing left at the crc names. **Fails** on 71678eef (readonly): data.64.<hash>
+// is not moved and clean removes it, d.64.e2e.test is missing, exit 0.
+func TestDoverctlConvertReadOnlySource(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{"readonly", 0o444},
+		{"writable", 0o644},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.mode == 0o444 && os.Geteuid() == 0 {
+				t.Skip("root can open a file of mode 0444 for writing")
+			}
+			s, home := overSite(t, nil)
+			s.Run(t, "dgrpctl", "adjust", "e2e.test", "NE", "=128")
+			dir, hash := groupFiles(t, s, "e2e.test")
+			if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			over := overHead("e2e.test")
+			binary.NativeEndian.PutUint32(over[16+256:], 64)
+			src := []hierFile{
+				{filepath.Join(home, dir, "over.0."+hash), over},
+				{filepath.Join(home, dir, "data.0."+hash), []byte("data of base 0")},
+				{filepath.Join(home, dir, "data.64."+hash), []byte("data of base 64")},
+			}
+			hierWrite(t, src)
+			if err := os.Chmod(src[0].path, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+
+			out, err := s.TryRun("doverctl", "-v", "convert", "crc", "hierarchy", "clean")
+			if err != nil || !strings.Contains(out, "Converted e2e.test\n") || strings.Contains(out, "Clean skipped") {
+				t.Errorf("doverctl -v convert crc hierarchy clean: %v, want exit 0, e2e.test converted, clean run", err)
+			}
+			hierCheckKept(t, home, []hierFile{
+				{filepath.Join(home, "e2e", "o.0.e2e.test"), src[0].want},
+				{filepath.Join(home, "e2e", "d.0.e2e.test"), src[1].want},
+				{filepath.Join(home, "e2e", "d.64.e2e.test"), src[2].want},
+			})
+			for _, f := range src {
+				if _, err := os.Lstat(f.path); err == nil {
+					t.Errorf("%s is still at its crc name", strings.TrimPrefix(f.path, home+"/"))
+				}
+			}
+			if t.Failed() {
+				t.Logf("doverctl -v convert crc hierarchy clean:\n%s", out)
+			}
+		})
+	}
+}
