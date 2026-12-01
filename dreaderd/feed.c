@@ -550,12 +550,17 @@ nocemHeaderLine(Connection *conn, const char *buf, int len)
     } else if (nocemIsHeader(buf, len, "Subject:")) {
 	if ((conn->co_NcmState & NCMS_SUBJSEEN) == 0) {
 	    char tmp[16];
-	    int l = len - 1 - 8;
+	    int s = 8;
+	    int l;
 
 	    conn->co_NcmState |= NCMS_SUBJSEEN;
+	    /* the blanks before the value, however many, then its start */
+	    while (s < len - 1 && (buf[s] == ' ' || buf[s] == '\t'))
+		++s;
+	    l = len - 1 - s;
 	    if (l > (int)sizeof(tmp) - 1)
 		l = sizeof(tmp) - 1;
-	    memcpy(tmp, buf + 8, l);
+	    memcpy(tmp, buf + s, l);
 	    tmp[l] = 0;
 	    if (NocemSubjectOK(tmp))
 		conn->co_NcmState |= NCMS_SUBJ;

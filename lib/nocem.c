@@ -242,7 +242,9 @@ NocemQueueAbort(const char *tmp)
  * home without waiting for it: a child forks dnocem and exits at once, and
  * is reaped here, so dnocem is no child of the daemon (dreaderd's master
  * stops on a child it does not know).  dnocem runs as the daemon's user
- * with its environment.  Returns 0 if dnocem was started.
+ * with its environment.  Waits only until dnocem's exec is done.  Returns
+ * 0 if dnocem was started; when dbin/dnocem is not executable, the second
+ * fork fails or the exec does, that is logged and the notice stays queued.
  */
 int
 NocemQueueCommit(const char *role, const char *tmp)
@@ -254,6 +256,8 @@ NocemQueueCommit(const char *role, const char *tmp)
     char *argv[12];
     int ac = 0;
     pid_t pid;
+    int st[2];
+    int status = 0;
     int reader = (strcmp(role, "reader") == 0);
 
     if (queueDir(role, dir, sizeof(dir)) == NULL ||
@@ -282,38 +286,93 @@ NocemQueueCommit(const char *role, const char *tmp)
     }
     argv[ac] = NULL;
 
+    /*
+     * dnocem must be there: else the notice stays queued, and the next
+     * one (or dnocem -Q by hand) takes it.
+     */
+    if (access(prog, X_OK) < 0) {
+	logit(LOG_ERR, "nocem: %s is not executable (%s): the notice stays in %s",
+	    prog, strerror(errno), dir);
+	return(-1);
+    }
+    /*
+     * The grandchild reports a failed exec through st (closed at a good
+     * exec, as openProg() in lib/log.c does): it cannot log itself, as it
+     * has closed the daemon's descriptors, the log's among them.
+     */
+    if (pipe(st) < 0) {
+	logit(LOG_ERR, "nocem: cannot start %s: pipe: %s", prog, strerror(errno));
+	return(-1);
+    }
     fflush(stdout);
     fflush(stderr);
     if ((pid = fork()) == 0) {
 	pid_t pid2;
 
+	close(st[0]);
 	if ((pid2 = fork()) != 0)
-	    _exit(pid2 < 0 ? 1 : 0);
+	    _exit(pid2 < 0 ? 2 : 0);
 	{
 	    long maxfd = sysconf(_SC_OPEN_MAX);
 	    int fd;
+	    int rep = st[1];
 
+	    /* the report pipe out of the way of 0, 1 and 2 */
+	    if (rep < 3 && (rep = fcntl(st[1], F_DUPFD, 3)) < 0)
+		_exit(127);
 	    if (maxfd < 0 || maxfd > 65536)
 		maxfd = 65536;
-	    for (fd = 0; fd < maxfd; ++fd)
-		close(fd);
+	    for (fd = 0; fd < maxfd; ++fd) {
+		if (fd != rep)
+		    close(fd);
+	    }
+	    (void)fcntl(rep, F_SETFD, FD_CLOEXEC);
 	    if ((fd = open("/dev/null", O_RDWR)) >= 0) {
 		if (fd != 0)
 		    dup2(fd, 0);
 		dup2(0, 1);
 		dup2(0, 2);
 	    }
+	    setsid();
+	    execv(prog, argv);
+	    {
+		int cerr = errno;
+
+		if (write(rep, &cerr, sizeof(cerr)) < 0)
+		    ;	/* nothing more it can do */
+	    }
+	    _exit(127);
 	}
-	setsid();
-	execv(prog, argv);
-	_exit(127);
     }
+    close(st[1]);
     if (pid < 0) {
-	logit(LOG_ERR, "nocem: cannot start %s: %s", prog, strerror(errno));
+	logit(LOG_ERR, "nocem: cannot start %s: fork: %s", prog, strerror(errno));
+	close(st[0]);
 	return(-1);
     }
-    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
 	;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+	logit(LOG_ERR, "nocem: cannot start %s: the second fork failed: the notice stays in %s",
+	    prog, dir);
+	close(st[0]);
+	return(-1);
+    }
+    /* end of file at the exec, or the errno of a failed one */
+    {
+	int cerr = 0;
+	ssize_t n;
+
+	do {
+	    n = read(st[0], &cerr, sizeof(cerr));
+	} while (n < 0 && errno == EINTR);
+	close(st[0]);
+	if (n == sizeof(cerr)) {
+	    logit(LOG_ERR, "nocem: cannot start %s: exec: %s: the notice stays in %s",
+		prog, strerror(cerr), dir);
+	    return(-1);
+	}
+    }
     return(0);
 }
 

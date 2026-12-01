@@ -1296,6 +1296,22 @@ CheckSignature(const char *buf, const Notice *n, char *why, size_t whysz)
 	snprintf(why, whysz, "signature not good: %s", badWhat);
 	return(0);
     }
+    /*
+     * gpgv killed, or failing (not 0 or 1) without saying anything about
+     * a signature: not the notice's fault, an error (-Q keeps the notice)
+     */
+    if (WIFSIGNALED(status)) {
+	snprintf(why, whysz, "%s killed by signal %d", GpgvPath, WTERMSIG(status));
+	ExitCode = 1;
+	return(0);
+    }
+    if (!good && !goodUid[0] &&
+	(!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 1))) {
+	snprintf(why, whysz, "%s exit status %d without a signature status",
+	    GpgvPath, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+	ExitCode = 1;
+	return(0);
+    }
     if (!good && goodUid[0]) {
 	snprintf(why, whysz, "signed by %s instead of %s", goodUid, n->n_IssuerAddr);
 	return(0);
@@ -1356,11 +1372,25 @@ ProcessNotice(char *buf, size_t len, const char *source)
 	FreeNotice(&n);
 	return;
     }
-    if (!CheckSignature(buf, &n, why, sizeof(why))) {
-	ncmLog(LOG_NOTICE, "article %s: notice %s by %s for %s refused: %s",
-	    n.n_ArtId, n.n_NoticeId, n.n_Issuer, n.n_Type, why);
-	FreeNotice(&n);
-	return;
+    {
+	int saved = ExitCode;
+	int ok;
+
+	ExitCode = 0;
+	ok = CheckSignature(buf, &n, why, sizeof(why));
+	if (!ok && ExitCode) {
+	    /* gpgv or its file failed: no verdict on the notice */
+	    ncmLog(LOG_ERR, "article %s: notice %s by %s for %s not checked: %s",
+		n.n_ArtId, n.n_NoticeId, n.n_Issuer, n.n_Type, why);
+	} else if (!ok) {
+	    ncmLog(LOG_NOTICE, "article %s: notice %s by %s for %s refused: %s",
+		n.n_ArtId, n.n_NoticeId, n.n_Issuer, n.n_Type, why);
+	}
+	ExitCode |= saved;
+	if (!ok) {
+	    FreeNotice(&n);
+	    return;
+	}
     }
 
     if (HistoryOpt || RefuseOpt || SpoolOpt)
@@ -2484,7 +2514,8 @@ queueNames(const char *dir, char **skip, int nskip, int *pn)
 	     * Relative to the open directory, not followed if a link: only
 	     * a regular file of its own is removed.
 	     */
-	    if (fstatat(dirfd(d), de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+	    if (!DryRun &&
+		fstatat(dirfd(d), de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
 		S_ISREG(st.st_mode) && st.st_mtime < now - 3600)
 		unlinkat(dirfd(d), de->d_name, 0);
 	    continue;
@@ -2583,9 +2614,20 @@ QueueRun(const char *dir)
 		skip[nskip++] = xstrdup(names[i]);
 		++left;
 		status = 1;
+	    } else if (DryRun) {
+		/* -n: reported only; the file stays, not looked at again */
+		skip = xrealloc(skip, (nskip + 1) * sizeof(char *));
+		skip[nskip++] = xstrdup(names[i]);
+		++done;
+	    } else if (unlink(path) < 0 && errno != ENOENT) {
+		/* as an error: the rescan would find it again without end */
+		ncmLog(LOG_ERR, "queue %s: cannot remove %s, left in the queue: %s",
+		    dir, names[i], strerror(errno));
+		skip = xrealloc(skip, (nskip + 1) * sizeof(char *));
+		skip[nskip++] = xstrdup(names[i]);
+		++left;
+		status = 1;
 	    } else {
-		if (unlink(path) < 0 && errno != ENOENT)
-		    ncmLog(LOG_ERR, "queue %s: cannot remove %s: %s", dir, names[i], strerror(errno));
 		++done;
 	    }
 	    ExitCode = saved;
