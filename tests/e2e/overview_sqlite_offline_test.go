@@ -92,16 +92,23 @@ func testOfflineOverviewSQLite(t *testing.T, tool, layout, hash string) {
 		}
 		id := msgID(t)
 		groups := "e2e.test"
+		subject := fmt.Sprintf("snapshot article %d", number)
 		xref := fmt.Sprintf("Xref: %s e2e.test:%d", PathHost, number)
+		extraHeaders := []string{"X-Extra: café", "\tfolded value"}
 		if number == 1 {
+			// The crosspost is the only article in the short gzip extent.
+			id = fmt.Sprintf("<crosspost.%d@%s>", idSeq.Add(1), PathHost)
 			groups += ",e2e.other"
+			subject = "crosspost"
 			xref += " e2e.other:" + crosspostNumber
+			extraHeaders = nil
 		}
 		if number == 3 {
 			cancelID = id
 		}
-		article := newArticle(id, groups, fmt.Sprintf("snapshot article %d", number), "body", "second line")
-		articles = append(articles, append([]string{xref, "X-Extra: café", "\tfolded value"}, article...))
+		headers := append([]string{xref}, extraHeaders...)
+		article := newArticle(id, groups, subject, "body", "second line")
+		articles = append(articles, append(headers, article...))
 	}
 	feedReader(t, s, st, "e2e.test", articles...)
 	waitGroup(t, s, "211 72 1 72")
