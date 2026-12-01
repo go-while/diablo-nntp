@@ -8,7 +8,6 @@ package e2e
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -98,24 +97,88 @@ func runnerLog(t *testing.T, s *Site) (runs, summaries int) {
 	return runs, summaries
 }
 
-// noZombies (Linux) fails when a diablo, dreaderd or dnocem process is a zombie.
-func noZombies(t *testing.T) {
+// siteZombies (Linux) returns the zombies whose parent is a process of the site s (a
+// descendant of its daemon, s.Proc) other than the daemon itself, from /proc: a child of a
+// diablo connection process or of a dreaderd worker that nobody reaps, such as the intermediate
+// child NocemQueueCommit() forks to start dnocem. The daemon's own children (a diablo
+// connection process that has ended and that the master reaps in its loop) are left out, and
+// so is every process of another site or test.
+func siteZombies(t *testing.T, s *Site) []string {
+	t.Helper()
+	master := s.Proc.Pid()
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		t.Logf("/proc: %v", err)
+		return nil
+	}
+	type pinfo struct {
+		ppid  int
+		state string
+		line  string
+	}
+	procs := map[int]pinfo{}
+	for _, e := range ents {
+		pid := 0
+		if _, err := fmt.Sscanf(e.Name(), "%d", &pid); err != nil || fmt.Sprint(pid) != e.Name() {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		// "pid (comm) state ppid ...": comm may hold blanks and parentheses
+		st := string(b)
+		r := strings.LastIndex(st, ")")
+		if r < 0 {
+			continue
+		}
+		f := strings.Fields(st[r+1:])
+		if len(f) < 2 {
+			continue
+		}
+		ppid := 0
+		fmt.Sscanf(f[1], "%d", &ppid)
+		procs[pid] = pinfo{ppid: ppid, state: f[0], line: strings.TrimSpace(st[:r+1]) + " " + f[0] + " ppid " + f[1]}
+	}
+	site := map[int]bool{master: true}
+	for changed := true; changed; {
+		changed = false
+		for pid, p := range procs {
+			if !site[pid] && site[p.ppid] {
+				site[pid] = true
+				changed = true
+			}
+		}
+	}
+	var z []string
+	for _, p := range procs {
+		if p.state == "Z" && p.ppid != master && site[p.ppid] {
+			z = append(z, p.line)
+		}
+	}
+	return z
+}
+
+// noZombies (Linux) fails when the site s has a zombie (siteZombies()) that is still there after
+// up to 5 s. Call it while the connection that fed the notice is open: when a diablo
+// connection process ends, its unreaped children go to init, which reaps them.
+func noZombies(t *testing.T, s *Site) {
 	t.Helper()
 	if runtime.GOOS != "linux" {
 		return
 	}
-	out, err := exec.Command("ps", "-A", "-o", "stat=,pid=,ppid=,comm=").Output()
-	if err != nil {
-		t.Logf("ps: %v", err)
-		return
-	}
-	for _, l := range strings.Split(string(out), "\n") {
-		f := strings.Fields(l)
-		if len(f) == 4 && strings.HasPrefix(f[0], "Z") &&
-			(f[3] == "diablo" || f[3] == "dreaderd" || f[3] == "dnocem") {
-			t.Errorf("zombie: %s", l)
+	var z []string
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if z = siteZombies(t, s); len(z) == 0 {
+			return
 		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
+	t.Errorf("zombies of this site after 5 s: %q", z)
 }
 
 // nocemFeeder starts a feeder with the issuer's key, nocem.ctl, dbin/ (dnocem) and config.
@@ -162,6 +225,7 @@ func TestNocemTriggerFeeder(t *testing.T) {
 			} else {
 				p.ReadDotLines()
 			}
+			noZombies(t, s) // with the connection that fed the notice still open
 			p.ExpectCmd(205, "QUIT")
 			testkit.WaitFor(t, testkit.Deadline(), "the queue empty", func() bool {
 				names, _ := queueFiles(t, s, "feeder")
@@ -176,7 +240,6 @@ func TestNocemTriggerFeeder(t *testing.T) {
 			if !strings.Contains(generalLog(s), "history: 1 expired, 1 not in history, 1 refused ahead") {
 				t.Errorf("general log has no summary with 1 expired, 1 refused ahead")
 			}
-			noZombies(t)
 		})
 	}
 }
@@ -249,8 +312,8 @@ func TestNocemTriggerFeederNotQueued(t *testing.T) {
 
 // TestNocemTriggerFeederBurst: 12 notices fed back to back, each for its own article: all are
 // acted on, by one runner at a time (the general log's runs never overlap), every notice once,
-// the feed answers each IHAVE within 5 s while dnocem works, the queue ends empty, and no
-// process is left a zombie.
+// the feed answers each IHAVE within 5 s while dnocem works, the queue ends empty, and the
+// connection process leaves no child a zombie (noZombies()).
 func TestNocemTriggerFeederBurst(t *testing.T) {
 	nocemDefaultGpgv(t)
 	k := newNocemKeys(t)
@@ -280,6 +343,7 @@ func TestNocemTriggerFeederBurst(t *testing.T) {
 		}
 		return true
 	})
+	noZombies(t, s) // with the connection that fed the notices still open
 	p.ExpectCmd(205, "QUIT")
 	testkit.WaitFor(t, testkit.Deadline(), "the queue empty and the last run done", func() bool {
 		names, _ := queueFiles(t, s, "feeder")
@@ -291,7 +355,6 @@ func TestNocemTriggerFeederBurst(t *testing.T) {
 	if sums != n {
 		t.Errorf("%d notice summary lines, want %d (each notice once)", sums, n)
 	}
-	noZombies(t)
 }
 
 // TestNocemTriggerReader: readernocem on; a notice fed to dreaderd's feed (news.lists.filters,
@@ -338,7 +401,7 @@ func TestNocemTriggerReader(t *testing.T) {
 				if !regexp.MustCompile(`reader: 1 cancelled`).MatchString(generalLog(s)) {
 					t.Errorf("general log has no summary with 1 cancelled")
 				}
-				noZombies(t)
+				noZombies(t, s) // dreaderd's feed worker lives on
 				return
 			}
 			// the copy of an article that lacks the "@@BEGIN NCM HEADERS" line is made
