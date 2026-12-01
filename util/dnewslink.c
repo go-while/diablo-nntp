@@ -4549,11 +4549,17 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 	bcopy(&tah, p, tah.HeadLen);
 	p += tah.HeadLen;
 	if ((n = gzread(gzf, p, tah.ArtLen)) != (int)tah.ArtLen) {
+	    int rerr = errno;	/* the read's, before anything else runs */
 	    int zerr = Z_OK;
 	    const char *zmsg = gzerror(gzf, &zerr);
 
-	    if (n < 0 && zerr == Z_ERRNO) {
-		cdfault(SPOOL_ERR, errno);
+	    if (zerr == Z_ERRNO) {
+		/*
+		 * The spool file could not be read: an error to keep the
+		 * entry for, also when some bytes were decoded before it
+		 * (gzread() then returns a short count).
+		 */
+		cdfault(SPOOL_ERR, rerr ? rerr : EIO);
 	    } else {
 		dl_logit("cannot uncompress article: %s @ %lld: %s",
 		    path, (long long)off, (zerr != Z_OK) ? zmsg : "it ends early");

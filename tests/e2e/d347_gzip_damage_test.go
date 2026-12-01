@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/binary"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -164,18 +165,34 @@ func TestD347DspoolrefeedGzipDataError(t *testing.T) {
 }
 
 // TestD347DiloadfromspoolGzipDataError: diloadfromspool -Q -a on the same spool lists the two
-// intact articles and reports the damaged one ("Failed at offset N: cannot uncompress the
-// article: ... invalid block type"). Before, it was skipped without a message.
+// intact articles (SOUT lines for drequeue, on standard output) and reports the damaged one on
+// standard error ("Failed at offset N: cannot uncompress the article: ... invalid block type"),
+// so that "diloadfromspool -Q -a > queue" does not put the message into the queue. Before, the
+// article was skipped without a message; then the message went to standard output.
 func TestD347DiloadfromspoolGzipDataError(t *testing.T) {
 	s, ids, _ := damagedSpoolSite(t)
-	out := s.Run(t, "diloadfromspool", "-Q", "-a")
-	for i, id := range ids {
-		if listed := strings.Contains(out, "\t"+id+"\t"); listed != (i != 1) {
-			t.Errorf("%s listed: %v, want %v:\n%s", id, listed, i != 1, out)
+	cmd := exec.Command(filepath.Join(s.Bin, "diloadfromspool"), "-Q", "-a")
+	cmd.Dir = s.Dir
+	cmd.Env = append(os.Environ(), s.Env...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("diloadfromspool -Q -a: %v\n%s%s", err, stdout.String(), stderr.String())
+	}
+	var sout []string
+	for _, l := range strings.Split(stdout.String(), "\n") {
+		if strings.Contains(l, "cannot uncompress") || strings.Contains(l, "Failed") {
+			t.Errorf("standard output has %q", l)
+		}
+		if f := strings.Split(l, "\t"); len(f) > 3 && strings.HasSuffix(f[0], "SOUT") {
+			sout = append(sout, f[3])
 		}
 	}
-	if !strings.Contains(out, "cannot uncompress the article: ") || !strings.Contains(out, "invalid block type") {
-		t.Errorf("the damaged article is not reported with zlib's error:\n%s", out)
+	if want := []string{ids[0], ids[2]}; !slices.Equal(sorted(sout), sorted(want)) {
+		t.Errorf("SOUT lines for %q, want %q:\n%s", sout, want, stdout.String())
+	}
+	if e := stderr.String(); !strings.Contains(e, "cannot uncompress the article: ") || !strings.Contains(e, "invalid block type") {
+		t.Errorf("the damaged article is not reported with zlib's error on standard error:\n%s", e)
 	}
 }
 

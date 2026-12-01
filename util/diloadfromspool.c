@@ -512,13 +512,13 @@ ScanSpoolFileMap(const char *base, int bytes, int gmt, int iter, char *dpath, ui
 		    int zerr = Z_OK;
 		    const char *zmsg = gzerror(gzf, &zerr);
 
-		    printf("\tFailed at offset %d: cannot uncompress the article: %s\n",
+		    fprintf(stderr, "\tFailed at offset %d: cannot uncompress the article: %s\n",
 			b, (zerr != Z_OK) ? zmsg : "it ends early");
 		    arthdrlen = 0;
 		}
 		gzclose(gzf);
 	    } else {
-		printf("\tFailed at offset %d: cannot uncompress the article: %s\n",
+		fprintf(stderr, "\tFailed at offset %d: cannot uncompress the article: %s\n",
 		    b, strerror(errno ? errno : ENOMEM));
 		arthdrlen = 0;
 	    }
