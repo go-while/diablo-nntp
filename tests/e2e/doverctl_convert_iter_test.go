@@ -926,3 +926,171 @@ func TestDoverctlConvertTopRange(t *testing.T) {
 		})
 	}
 }
+
+// TestDoverctlConvertCleanAfterRefusal (D-317, #537 r4): `doverctl convert <src> <dst> clean`
+// ran clean after the conversion whatever it did. A group that convert refused keeps its files
+// in the old layout, and clean, which looks files up in the new layout, found no group for them
+// and removed them ("Group for over file not found, removing") with their data files.
+//
+// Input: e2e.test (articles 1..300) with the crc files over.0.<hash>, data.0.<hash> and
+// data.256.<hash>, and an over file of e2e.test at its hierarchy name e2e/o.0.e2e.test (as a
+// dreaderd that ran with readergrouphash hierarchy makes it); `doverctl -v convert crc hierarchy
+// clean`, and the same with -n. Expected, both: exit 1, "Cannot convert e2e.test: another file is
+// at ...", "Clean skipped: the conversion failed, ...", nothing removed, every file below the
+// group home unchanged. Control: the file at the hierarchy name removed, `doverctl -v convert crc
+// hierarchy clean` exits 0, converts the group (its three files at their hierarchy names with
+// their bytes) and does not skip clean. **Fails** on 13ead85a: clean runs, the crc files of
+// e2e.test are removed (with -n reported as removed).
+func TestDoverctlConvertCleanAfterRefusal(t *testing.T) {
+	for _, args := range [][]string{{"-v"}, {"-n", "-v"}} {
+		t.Run(strings.Join(args, ""), func(t *testing.T) {
+			s, home := overSite(t, nil)
+			dir, hash := groupFiles(t, s, "e2e.test")
+			if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			crc := []hierFile{
+				{filepath.Join(home, dir, "over.0."+hash), overHead("e2e.test")},
+				{filepath.Join(home, dir, "data.0."+hash), []byte("data of base 0")},
+				{filepath.Join(home, dir, "data.256."+hash), []byte("data of base 256")},
+			}
+			hierWrite(t, crc)
+			stray := filepath.Join(home, "e2e", "o.0.e2e.test")
+			writeOver(t, stray, overHead("e2e.test"))
+			before := filesWithBytes(t, home)
+
+			a := append(slices.Clone(args), "convert", "crc", "hierarchy", "clean")
+			out, err := s.TryRun("doverctl", a...)
+			if err == nil {
+				t.Errorf("doverctl %v exits 0 after a refused group", a)
+			}
+			if !strings.Contains(out, "Cannot convert e2e.test: another file is at ") {
+				t.Errorf("doverctl %v: e2e.test not refused", a)
+			}
+			if !strings.Contains(out, "Clean skipped: the conversion failed, ") {
+				t.Errorf("doverctl %v: no \"Clean skipped\" line", a)
+			}
+			if strings.Contains(out, "removing") {
+				t.Errorf("doverctl %v: clean removed files after the refusal", a)
+			}
+			if after := filesWithBytes(t, home); !maps.Equal(after, before) {
+				t.Errorf("doverctl %v changed the files below the group home:\n%q\nbefore:\n%q", a, after, before)
+			}
+			if t.Failed() {
+				t.Logf("doverctl %v:\n%s", a, out)
+				return
+			}
+			if args[0] == "-n" {
+				return
+			}
+
+			// control: without the other file the conversion has no failure, and clean runs
+			if err := os.Remove(stray); err != nil {
+				t.Fatal(err)
+			}
+			out, err = s.TryRun("doverctl", "-v", "convert", "crc", "hierarchy", "clean")
+			if err != nil || !strings.Contains(out, "Converted e2e.test\n") || strings.Contains(out, "Clean skipped") {
+				t.Errorf("doverctl -v convert crc hierarchy clean without the other file: %v, want exit 0, e2e.test converted, clean run:\n%s", err, out)
+			}
+			hierCheckKept(t, home, []hierFile{
+				{filepath.Join(home, "e2e", "o.0.e2e.test"), crc[0].want},
+				{filepath.Join(home, "e2e", "d.0.e2e.test"), crc[1].want},
+				{filepath.Join(home, "e2e", "d.256.e2e.test"), crc[2].want},
+			})
+		})
+	}
+}
+
+// TestDoverctlConvertRerunOtherGroup (D-317, #537 r4): convert takes the group's files in a crc
+// or md5 source at the names of the ITER in dactive.kp. After a run that raised a group's ITER
+// for the new layout (a collision there), a second run (the first stopped, or refused another
+// group, or used -w) looks for the group's files at the old names of the raised ITER, and these
+// can be the files of another group with the same old hash: convert moved them to the group's
+// new names, so they were lost to their own group. The header of the over file names its group;
+// a file that names another group is now not moved.
+//
+// Input: two groups X and Y with one file name hash in the source layout, both with ITER=000001
+// in dactive.kp (X's raised by an earlier run, its files moved already) and Y's over file (header
+// of Y) and data file of base 0 at the source names of iteration 1; `doverctl -v -w X convert
+// <src> hierarchy`. Cases: crc (crcCollideA, crcCollideB) and md5-32:2/256 (e2e.m0021,
+// e2e.m0015). Expected: exit 1, "Cannot convert X: the over file <name> names the group Y,
+// nothing moved", every file below the group home unchanged, X's ITER unchanged. Control:
+// `doverctl -v -w Y convert <src> hierarchy` exits 0 and moves Y's two files to Y's hierarchy
+// names. **Fails** on 13ead85a: the first run exits 0 and moves Y's files to X's hierarchy names.
+func TestDoverctlConvertRerunOtherGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name, src string
+		x, y      string
+	}{
+		{"crc", "crc", crcCollideA, crcCollideB},
+		{"md5", "md5-32:2/256", md5CollideEmpty1, md5CollidePopulated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewReaderSite(t, ReaderOptions{SpoolAddr: "127.0.0.1:1", Groups: []string{tc.x, tc.y},
+				Config: map[string]string{"readergrouphash": tc.src}, NoStart: true})
+			db := filepath.Join(s.Dir, "dactive.kp")
+			home := strings.TrimSpace(s.Run(t, "dpath", "group"))
+			for _, g := range []string{tc.x, tc.y} {
+				s.Run(t, "dgrpctl", "adjust", g, "NB", "=1")
+				s.Run(t, "dgrpctl", "adjust", g, "NE", "=300")
+				if o := dkpRun(t, "", "-w", db, g, "ITER=000001"); strings.Contains(o, "rror") {
+					t.Fatalf("dkp -w ITER: %s", o)
+				}
+			}
+			overX, overY := cleanDirsOver(t, s, tc.x), cleanDirsOver(t, s, tc.y)
+			if overX != overY {
+				t.Fatalf("test setup: %s and %s have different over file names with %s: %s and %s", tc.x, tc.y, tc.src, overX, overY)
+			}
+			over1 := iterName(t, overY, 1)
+			dir, base := filepath.Split(over1)
+			var data1 string
+			if b, ok := strings.CutPrefix(base, "over."); ok {
+				data1 = dir + "data." + b // crc: data.0.<hash>.1
+			} else {
+				data1 = dir + strings.Replace(base, ".o.", ".d.", 1) // md5: <hash>.1.d.<bits>.0
+			}
+			if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			yFiles := []hierFile{
+				{filepath.Join(home, over1), overHead(tc.y)},
+				{filepath.Join(home, data1), []byte("data of base 0 of " + tc.y)},
+			}
+			hierWrite(t, yFiles)
+			before := filesWithBytes(t, home)
+
+			out, err := s.TryRun("doverctl", "-v", "-w", tc.x, "convert", tc.src, "hierarchy")
+			if err == nil {
+				t.Errorf("doverctl -w %s convert %s hierarchy exits 0", tc.x, tc.src)
+			}
+			if want := fmt.Sprintf("Cannot convert %s: the over file %s names the group %s, nothing moved\n", tc.x, over1, tc.y); !strings.Contains(out, want) {
+				t.Errorf("no %q", want)
+			}
+			if strings.Contains(out, "Converted "+tc.x) {
+				t.Errorf("%s is reported converted", tc.x)
+			}
+			if after := filesWithBytes(t, home); !maps.Equal(after, before) {
+				t.Errorf("the files below the group home were changed:\n%q\nbefore:\n%q", after, before)
+			}
+			if got := activeIter(t, db, tc.x); got != "000001" {
+				t.Errorf("ITER of %s: %q, want 000001", tc.x, got)
+			}
+			if t.Failed() {
+				t.Logf("doverctl -v -w %s convert %s hierarchy:\n%s", tc.x, tc.src, out)
+				return
+			}
+
+			// control: the group the files name converts them
+			out, err = s.TryRun("doverctl", "-v", "-w", tc.y, "convert", tc.src, "hierarchy")
+			if err != nil || !strings.Contains(out, "Converted "+tc.y+"\n") {
+				t.Errorf("doverctl -v -w %s convert %s hierarchy: %v, want exit 0 and %s converted:\n%s", tc.y, tc.src, err, tc.y, out)
+			}
+			setReaderHash(t, s, "hierarchy")
+			hierOver := cleanDirsOver(t, s, tc.y)
+			hierCheckKept(t, home, []hierFile{
+				{filepath.Join(home, hierOver), yFiles[0].want},
+				{filepath.Join(home, filepath.Dir(hierOver), "d.0."+tc.y), yFiles[1].want},
+			})
+		})
+	}
+}

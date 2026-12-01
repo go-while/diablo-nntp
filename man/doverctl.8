@@ -53,6 +53,17 @@ before it moves the first one; if another file is at one of them,
 nothing of the group is moved, doverctl names the file and exits 1, also
 with
 .BR \-n .
+With a crc or md5 source, the group's over file at its old name must
+name the group in its header (an over file without a name, of version 1,
+is moved as before); if it names another group, as can happen when a
+second run looks for a group under an ITER that the first run raised,
+nothing of the group is moved, doverctl names the file and exits 1.
+.B convert
+with
+.B clean
+skips the clean when a group was not converted or the run was
+interrupted, says so and exits 1: the files of that group are still in
+the old layout, and clean would remove them.
 The currently supported hash methods are:
 .PP
 .B crc

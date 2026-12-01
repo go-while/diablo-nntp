@@ -42,6 +42,7 @@ static int HierDirClass(const char *name, const char *dirPath);
 static int HierGroupKnown(const char *name, const char *dirPath);
 static int HierOtherOver(const char *name);
 int OverFileIsGroups(const Group *group, int iter);
+static int OverPathGroup(const char *path, const char *group, char *other, size_t otherSize);
 Group *FindGroupByName(const char *groupName);
 int IterInProgress(char *Hash, int iter);
 int ScanActive(int convert, int newOnly);
@@ -155,6 +156,7 @@ int
 main(int ac, char **av)
 {
     int i;
+    int cleanSkipped = 0;
     char *dbfile = NULL;
 
     LoadDiabloConfig(ac, av);
@@ -324,7 +326,17 @@ main(int ac, char **av)
 
     ScanActive(Action & ACT_CONVERT, 0);
 
-    if (Action & ACT_CLEAN)
+    /*
+     * A group that convert refused or did not reach keeps its files in the
+     * old layout, and clean, which looks them up in the new one (DstHash),
+     * would remove them as files of no group (#537 r4): clean runs only
+     * after a conversion without failures.
+     */
+    if ((Action & ACT_CLEAN) && (Action & ACT_CONVERT) && (Failures || MustExit)) {
+	printf("Clean skipped: the conversion %s, the files of a group it did not move are still in the old layout; run clean after a conversion without failures\n",
+				MustExit ? "was interrupted" : "failed");
+	cleanSkipped = 1;
+    } else if (Action & ACT_CLEAN)
 	CleanSpool(CleanDir);
 
     if (KDBActive)
@@ -335,7 +347,7 @@ main(int ac, char **av)
     if (Failures)
 	printf("%d file operations failed\n", Failures);
 
-    return(Failures ? 1 : 0);
+    return((Failures || cleanSkipped) ? 1 : 0);
 }
 
 /*
@@ -689,6 +701,7 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 
     if (chdir(PatExpand(GroupHomePat)) != 0) {
 	printf("Unable to chdir %s (%s)\n", PatExpand(GroupHomePat), strerror(errno));
+	++Failures;
 	return;
     }
 
@@ -701,6 +714,25 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	if (VerboseOpt > 2)
 	    printf("over file for %s not found - skipping conversion\n", group);
 	return;
+    }
+    /*
+     * With a crc or md5 source the old name of the group's iteration can be
+     * another group's file: the ITER read from dactive.kp may be one that an
+     * earlier run raised for the new layout, and the old layout's over file
+     * of that iteration then belongs to a group with the same old hash (#537
+     * r4).  Its header tells: a file that names another group is not moved,
+     * nor are the data files of that name.  A header without a group name
+     * (version 1) tells nothing, and the file is moved as before.
+     */
+    if (srcHash->gh_type != HASHGRP_HIER) {
+	char owner[sizeof(((OverHead *)0)->oh_Gname) + 1];
+
+	if (OverPathGroup(path1, group, owner, sizeof(owner)) == 0) {
+	    printf("Cannot convert %s: the over file %s names the group %s, nothing moved\n",
+							group, path1, owner);
+	    ++Failures;
+	    return;
+	}
     }
     taken[0] = 0;
     if (dstHash->gh_type != HASHGRP_HIER) {
@@ -734,6 +766,7 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 
 	if (r < 0) {
 	    printf("Path too long for data file of %s\n", group);
+	    ++Failures;
 	    return;
 	}
     }
@@ -762,6 +795,7 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	if (snprintf(srcGz, sizeof(srcGz), "%s.gz", path1) >= (int)sizeof(srcGz) ||
 	    snprintf(dstGz, sizeof(dstGz), "%s.gz", path2) >= (int)sizeof(dstGz)) {
 	    printf("Path too long for data file of %s\n", group);
+	    ++Failures;
 	    return;
 	}
 	hasPlain = (stat(path1, &st) == 0);
@@ -1043,15 +1077,32 @@ OverFileIsGroups(const Group *group, int iter)
 {
     const char *ovpath = GFName(group->gr_GroupName, GRPFTYPE_OVER, 0, 0, iter,
 						&DOpts.ReaderGroupHashMethod);
+
+    return(OverPathGroup(ovpath, group->gr_GroupName, NULL, 0) == 1);
+}
+
+/*
+ * OverPathGroup() - whose the over file at path is by its header: 1 when the
+ * header names group, 0 when it names another group (copied to other when
+ * other is not NULL), -1 when it names none: the file cannot be opened or
+ * read, or its header is of version 1 (no name) or of an unknown version or
+ * byte order.
+ */
+static int
+OverPathGroup(const char *path, const char *group, char *other, size_t otherSize)
+{
     OverHead oh;
     int fd;
-    int r = 0;
+    int r = -1;
 
-    if ((fd = open(ovpath, O_RDONLY)) >= 0) {
-	r = (read(fd, &oh, sizeof(oh)) == sizeof(oh) &&
+    if ((fd = open(path, O_RDONLY)) >= 0) {
+	if (read(fd, &oh, sizeof(oh)) == sizeof(oh) &&
 	    oh.oh_Version > 1 && oh.oh_Version <= OH_VERSION &&
-	    oh.oh_ByteOrder == OH_BYTEORDER &&
-	    strncmp(oh.oh_Gname, group->gr_GroupName, sizeof(oh.oh_Gname)) == 0);
+	    oh.oh_ByteOrder == OH_BYTEORDER) {
+	    r = (strncmp(oh.oh_Gname, group, sizeof(oh.oh_Gname)) == 0);
+	    if (r == 0 && other != NULL)
+		snprintf(other, otherSize, "%.*s", (int)sizeof(oh.oh_Gname), oh.oh_Gname);
+	}
 	close(fd);
     }
     return(r);

@@ -460,6 +460,7 @@ TestDoverctlCleanOtherLayoutWildPair 0.30
 TestDoverctlCleanRemovesUnknownEntries 0.02
 TestDoverctlCleanSkipsNewNameSymlink 0.30
 TestDoverctlConvertCheckFirst 0.55
+TestDoverctlConvertCleanAfterRefusal 0.20
 TestDoverctlConvertCopyFailure 0.02
 TestDoverctlConvertCopySymlinkDest 0.58
 TestDoverctlConvertDestTaken 0.46
@@ -467,6 +468,7 @@ TestDoverctlConvertGzPair 0.43
 TestDoverctlConvertHierarchyClean 0.15
 TestDoverctlConvertIterCollision 1.44
 TestDoverctlConvertMovesCompressedData 0.02
+TestDoverctlConvertRerunOtherGroup 0.30
 TestDoverctlConvertSamePath 3.99
 TestDoverctlConvertSymlinkReplaced 0.28
 TestDoverctlConvertTopRange 0.07
