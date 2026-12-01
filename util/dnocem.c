@@ -519,6 +519,12 @@ ReadCtl(const char *path)
 	    ++NCtl;
 	}
     }
+    if (ferror(fi)) {
+	/* a part of the list would refuse (and -Q remove) the others' notices */
+	ncmLog(LOG_ERR, "cannot read %s: %s", path, strerror(errno));
+	fclose(fi);
+	return(-1);
+    }
     fclose(fi);
     if (NCtl == 0)
 	ncmLog(LOG_NOTICE, "%s lists no issuer: every notice is refused", path);
@@ -2179,7 +2185,13 @@ OverOpen(NcmOver *ov, const char *group, int iter)
 	    close(fd);
 	    return(-1);
 	}
-	if (fstat(fd, &st) < 0 || st.st_nlink == 0) {
+	if (fstat(fd, &st) < 0) {
+	    ncmLog(LOG_ERR, "cannot stat %s: %s", path, strerror(errno));
+	    hflock(fd, 4, XLOCK_UN);
+	    close(fd);
+	    return(-1);
+	}
+	if (st.st_nlink == 0) {
 	    hflock(fd, 4, XLOCK_UN);
 	    close(fd);
 	    if (++tries > 10) {
@@ -2188,8 +2200,22 @@ OverOpen(NcmOver *ov, const char *group, int iter)
 	    }
 	    continue;
 	}
-	if (pread(fd, &oh, sizeof(oh), 0) != sizeof(oh) ||
-	    oh.oh_ByteOrder != OH_BYTEORDER ||
+	{
+	    ssize_t r;
+
+	    while ((r = pread(fd, &oh, sizeof(oh), 0)) < 0 && errno == EINTR)
+		;
+	    if (r < 0) {
+		/* an error, not an empty index: the notice is kept */
+		ncmLog(LOG_ERR, "cannot read %s: %s", path, strerror(errno));
+		hflock(fd, 4, XLOCK_UN);
+		close(fd);
+		return(-1);
+	    }
+	    if (r != sizeof(oh))
+		oh.oh_ByteOrder = 0;	/* short: new or empty, below */
+	}
+	if (oh.oh_ByteOrder != OH_BYTEORDER ||
 	    oh.oh_HeadSize <= 0 ||
 	    (off_t)st.st_size - (off_t)oh.oh_HeadSize < (off_t)sizeof(OverArt)) {
 	    /* new or empty: no article in it */
@@ -2266,6 +2292,30 @@ OverClose(NcmOver *ov)
     ov->ov_Fd = -1;
 }
 
+#ifdef USE_ZLIB
+/*
+ * gzFailed() - a gzseek() or gzread() of a .gz data file came short: -2
+ *		(its text in ov_DErrMsg) when zlib has an error state (a
+ *		data error, Z_ERRNO, memory), -1 when it only met the end of
+ *		the data (Z_OK or Z_BUF_ERROR: a record cut short).  Asked
+ *		of gzerror(), not of the return value alone: a zlib may give
+ *		0, not -1, for a read that met a data error.  zlib sets errno
+ *		only for Z_ERRNO.
+ */
+static int
+gzFailed(NcmOver *ov)
+{
+    int zerr = Z_OK;
+    const char *m = gzerror(ov->ov_DGz, &zerr);
+
+    if (zerr == Z_OK || zerr == Z_BUF_ERROR)
+	return(-1);
+    snprintf(ov->ov_DErrMsg, sizeof(ov->ov_DErrMsg), "%s",
+	(zerr == Z_ERRNO) ? strerror(errno) : (m ? m : "zlib error"));
+    return(-2);
+}
+#endif
+
 /*
  * read exactly len bytes at off of the open data file: 0 if done, -1 at
  * the end of the file (a short record), -2 on a read error (its text in
@@ -2279,21 +2329,12 @@ overDataRead(NcmOver *ov, char *buf, size_t len, off_t off)
 	size_t got = 0;
 
 	if (gzseek(ov->ov_DGz, off, SEEK_SET) != off)
-	    return(-1);
+	    return(gzFailed(ov));
 	while (got < len) {
 	    int r = gzread(ov->ov_DGz, buf + got, (unsigned)(len - got));
 
-	    if (r < 0) {
-		/* zlib sets errno only for Z_ERRNO: its own text otherwise */
-		int zerr = 0;
-		const char *m = gzerror(ov->ov_DGz, &zerr);
-
-		snprintf(ov->ov_DErrMsg, sizeof(ov->ov_DErrMsg), "%s",
-		    (zerr == Z_ERRNO) ? strerror(errno) : (m ? m : "zlib error"));
-		return(-2);	/* a read or data error */
-	    }
-	    if (r == 0)
-		return(-1);	/* the end: a short record */
+	    if (r <= 0)
+		return(gzFailed(ov));	/* an error, or the end: a short record */
 	    got += r;
 	}
 	return(0);
@@ -2699,14 +2740,18 @@ QueueRun(const char *dir)
     char lockPath[PATH_MAX];
     char **skip = NULL;
     int nskip = 0;
-    int lockFd;
+    int lockFd = -1;
     int status = 0;
 
     if (snprintf(lockPath, sizeof(lockPath), "%s/.lock", dir) >= (int)sizeof(lockPath)) {
 	ncmLog(LOG_ERR, "queue %s: path too long", dir);
 	return(1);
     }
-    if ((lockFd = open(lockPath, O_RDWR|O_CREAT, 0644)) < 0) {
+    /*
+     * -n only looks: no lock (a real runner is not kept waiting), no
+     * file made, each queued notice once, no second look
+     */
+    if (!DryRun && (lockFd = open(lockPath, O_RDWR|O_CREAT, 0644)) < 0) {
 	ncmLog(LOG_ERR, "queue %s: cannot open %s: %s", dir, lockPath, strerror(errno));
 	return(1);
     }
@@ -2717,7 +2762,7 @@ QueueRun(const char *dir)
 	int done = 0;
 	int left = 0;
 
-	if (hflock(lockFd, 0, XLOCK_EX|XLOCK_NB) < 0) {
+	if (!DryRun && hflock(lockFd, 0, XLOCK_EX|XLOCK_NB) < 0) {
 	    if (errno == EAGAIN || errno == EACCES)
 		break;		/* the runner that has it sees our notice */
 	    ncmLog(LOG_ERR, "queue %s: cannot lock %s: %s", dir, lockPath, strerror(errno));
@@ -2787,6 +2832,8 @@ QueueRun(const char *dir)
 	    HistoryClose();
 	    HistoryIsOpen = 0;
 	}
+	if (DryRun)
+	    break;
 	hflock(lockFd, 0, XLOCK_UN);
 	/* after the unlock: a notice queued meanwhile is seen here */
 	names = queueNames(dir, skip, nskip, &n);
@@ -2800,7 +2847,8 @@ QueueRun(const char *dir)
 	if (n == 0)
 	    break;
     }
-    close(lockFd);
+    if (lockFd >= 0)
+	close(lockFd);
     for (; nskip > 0; --nskip)
 	free(skip[nskip - 1]);
     free(skip);

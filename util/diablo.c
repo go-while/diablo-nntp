@@ -956,6 +956,10 @@ DiabloServer(int lfd)
 	}
     }
 
+    /* NoCeM notices left queued (after an error or a stop): to dnocem */
+    if (DOpts.FeederNocem)
+	(void)NocemQueueKick("feeder");
+
     logit(LOG_INFO, "Waiting for connections");
     /*
      * Main Loop
@@ -3232,7 +3236,6 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	int addRejectToHistory = 0;
 	int hdrReferences = 0;	/* a References: header (no NoCeM notice) */
 	char ncmTmp[PATH_MAX];	/* a NoCeM notice saved for dnocem (F-04) */
-	int ncmCommitted = 0;	/* the article was stored: queue ncmTmp */
 	int arttype = ARTTYPE_DEFAULT;
 	long tbSize = -1;	/* a binary in a text article: its encoded bytes, see ArticleTypeTextBinarySize() */
 	int tbAlt = -1;		/* and the type it has without its binary types */
@@ -4433,7 +4436,16 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	    } else if (rhist == RCOK) {
 		char cSize[20];
 
-		ncmCommitted = 1;
+		/*
+		 * Stored and in the history: a NoCeM notice is queued now.
+		 * Nothing after this makes the article not taken, and a lost
+		 * master pipe (FeedAdd() below) ends this process: queued
+		 * later, it would be lost (#538).
+		 */
+		if (ncmTmp[0]) {
+		    (void)NocemQueueCommit("feeder", ncmTmp);
+		    ncmTmp[0] = 0;
+		}
 		SpoolFailRun = 0;	/* the spool takes articles again */
 		if (compressedSize != -1)
 		    sprintf(cSize, "%d", compressedSize);
@@ -4569,13 +4581,9 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	    ArticleFileTrunc(artFd, bpos);
 	}
 
-	/* a NoCeM notice: to dnocem if the article was stored, else dropped */
-	if (ncmTmp[0]) {
-	    if (retcode == RCOK && ncmCommitted)
-		(void)NocemQueueCommit("feeder", ncmTmp);
-	    else
-		NocemQueueAbort(ncmTmp);
-	}
+	/* a NoCeM notice not queued above: the article was not stored */
+	if (ncmTmp[0])
+	    NocemQueueAbort(ncmTmp);
     }
     return(retcode);
 }

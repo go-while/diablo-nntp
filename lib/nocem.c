@@ -34,6 +34,7 @@ Prototype int NocemBodyHasMarker(const char *body, size_t len);
 Prototype int NocemQueueOpen(const char *role, char *tmp, size_t tmpSize);
 Prototype int NocemQueueCommit(const char *role, const char *tmp);
 Prototype void NocemQueueAbort(const char *tmp);
+Prototype int NocemQueueKick(const char *role);
 Prototype int NocemQueueSave(const char *role, const char *art, size_t len, int wire, char *tmp, size_t tmpSize);
 
 /*
@@ -236,6 +237,35 @@ NocemQueueOpen(const char *role, char *tmp, size_t tmpSize)
     return(fd);
 }
 
+/*
+ * NocemQueueKick() - a daemon's master at its start: when the queue of role
+ * holds a notice (one left after an error, or by a daemon that stopped),
+ * start dnocem -Q on it, as for a new notice.  Returns 1 if started.
+ */
+int
+NocemQueueKick(const char *role)
+{
+    char dir[PATH_MAX];
+    DIR *d;
+    struct dirent *de;
+    int waiting = 0;
+
+    if (snprintf(dir, sizeof(dir), "%s/%s", PatExpand(NocemHomePat), role) >= (int)sizeof(dir) ||
+	(d = opendir(dir)) == NULL)
+	return(0);		/* no queue yet: nothing waits */
+    while ((de = readdir(d)) != NULL) {
+	if (de->d_name[0] != '.') {
+	    waiting = 1;
+	    break;
+	}
+    }
+    closedir(d);
+    if (!waiting)
+	return(0);
+    logit(LOG_NOTICE, "nocem: notices wait in %s: starting dnocem", dir);
+    return(nocemRunner(role, dir) == 0);
+}
+
 void
 NocemQueueAbort(const char *tmp)
 {
@@ -257,13 +287,18 @@ NocemQueueAbort(const char *tmp)
 int
 NocemQueueCommit(const char *role, const char *tmp)
 {
-    static int seq;
+    static unsigned seq;
     char dir[PATH_MAX];
     char final[PATH_MAX];
 
     if (queueDir(role, dir, sizeof(dir)) == NULL ||
-	snprintf(final, sizeof(final), "%s/%010lu.%d.%d", dir,
-	    (unsigned long)time(NULL), (int)getpid(), ++seq) >= (int)sizeof(final) ||
+	/*
+	 * all three fields of a fixed width, so that name order is time
+	 * order, and within one second and one process the queue order
+	 * (pid_t and the sequence fit 10 digits)
+	 */
+	snprintf(final, sizeof(final), "%s/%010lu.%010lu.%010u", dir,
+	    (unsigned long)time(NULL), (unsigned long)getpid(), ++seq) >= (int)sizeof(final) ||
 	rename(tmp, final) < 0) {
 	logit(LOG_ERR, "nocem: cannot queue %s: %s", tmp, strerror(errno));
 	unlink(tmp);
@@ -346,6 +381,13 @@ nocemRunner(const char *role, const char *dir)
 		    close(fd);
 	    }
 	    (void)fcntl(rep, F_SETFD, FD_CLOEXEC);
+	    {
+		/* diablo may hold SIGHUP and SIGALRM while it commits */
+		sigset_t none;
+
+		sigemptyset(&none);
+		sigprocmask(SIG_SETMASK, &none, NULL);
+	    }
 	    if ((fd = open("/dev/null", O_RDWR)) >= 0) {
 		if (fd != 0)
 		    dup2(fd, 0);
