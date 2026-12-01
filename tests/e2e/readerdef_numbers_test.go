@@ -35,9 +35,12 @@ func runDetached(tb testing.TB, s *Site, cmd *exec.Cmd) {
 // waiting for a greeting, which a dreaderd without access definitions does not give.
 func startReaderNoWait(tb testing.TB, s *Site) {
 	tb.Helper()
+	runDetached(tb, s, readerNoWaitCommand(s))
+}
+
+func readerNoWaitCommand(s *Site) *exec.Cmd {
 	port := s.Addr[strings.LastIndex(s.Addr, ":")+1:]
-	cmd := exec.Command(filepath.Join(s.Bin, "dreaderd"), "-d", "-p", PathHost, "-h", PathHost, "-P", "[127.0.0.1]:"+port)
-	runDetached(tb, s, cmd)
+	return exec.Command(filepath.Join(s.Bin, "dreaderd"), "-d", "-p", PathHost, "-h", PathHost, "-P", "[127.0.0.1]:"+port)
 }
 
 // readerGreeting dials addr and returns the first line of the answer ("" for none).

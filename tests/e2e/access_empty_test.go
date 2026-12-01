@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"io"
 	testkit "github.com/go-while/nntp-testkit"
 	"os"
 	"path/filepath"
@@ -72,11 +73,40 @@ func TestAccessErrorLoggedOncePerChange(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	startReaderNoWait(t, s)
+	startupPath := filepath.Join(t.TempDir(), "dreaderd-startup.log")
+	startupLog, err := os.Create(startupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer startupLog.Close()
+
+	// Register this before the daemon cleanup so it reads the final
+	// output after the daemon has stopped.
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		log, err := os.Open(startupPath)
+		if err != nil {
+			t.Logf("reading dreaderd startup output: %v", err)
+			return
+		}
+		defer log.Close()
+		output, err := io.ReadAll(io.LimitReader(log, 4096))
+		if err != nil {
+			t.Logf("reading dreaderd startup output: %v", err)
+		}
+		t.Logf("dreaderd startup output (up to 4096 bytes): %q", output)
+	})
+	cmd := readerNoWaitCommand(s)
+	cmd.Stdout, cmd.Stderr = startupLog, startupLog
+	started := time.Now()
+	runDetached(t, s, cmd)
 
 	testkit.WaitFor(t, 5*time.Second, "the bad-value line in the log", func() bool {
 		return strings.Contains(generalLog(s), "bad value")
 	})
+	t.Logf("bad-value log appeared after %s", time.Since(started).Round(time.Millisecond))
 
 	// Let the main loop take more than one idle pass (its timeout is 10s) over the unchanged
 	// refused file. On 157fc1d every pass re-parses and logs the error again.
