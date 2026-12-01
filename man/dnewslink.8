@@ -255,8 +255,10 @@ Set per label with reconnectdelay in dnewsfeeds; dspoolout passes it.
 This option specifies the inactivity timeout.  The default is 10 minutes.
 It also caps the wait for one connect: dnewslink waits at most 10
 seconds, or this timeout if it is shorter, for each address of the
-remote host before it tries the next one.  The wait for the greeting of
-a connected address is this timeout.
+remote host before it tries the next one.  It is also the inactivity
+timeout of each read of the greeting of a connected address, not a limit
+on the whole greeting: a peer that accepts the connection but sends no
+greeting costs up to this many seconds before the next address is tried.
 Set per label with greettimeout in dnewsfeeds; dspoolout passes it.
 
 .PP

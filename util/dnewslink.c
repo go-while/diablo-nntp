@@ -1889,14 +1889,18 @@ typedef struct PeerAddr {
     int		pa_Family;
 } PeerAddr;
 
-static long
+/*
+ * monotonicMs() - milliseconds of CLOCK_MONOTONIC.  64-bit, because a 32-bit
+ * long overflows after 24.8 days of uptime (and at once for time()).
+ */
+static long long
 monotonicMs(void)
 {
     struct timespec ts;
 
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
-	return((long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L);
-    return((long)time(NULL) * 1000L);
+	return((long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000L);
+    return((long long)time(NULL) * 1000LL);
 }
 
 /*
@@ -2049,10 +2053,10 @@ waitConnect(int fd, const struct sockaddr *sa, socklen_t len)
     if (connect(fd, sa, len) == 0) {
 	err = 0;
     } else if (errno == EINPROGRESS || errno == EALREADY || errno == EINTR) {
-	long deadline = monotonicMs() + ConnectWait() * 1000L;
+	long long deadline = monotonicMs() + ConnectWait() * 1000LL;
 
 	for (;;) {
-	    long left = deadline - monotonicMs();
+	    long long left = deadline - monotonicMs();
 	    int pr;
 #if USE_POLL
 	    struct pollfd pfd;
@@ -2119,8 +2123,8 @@ connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba)
 {
     char target[NI_MAXHOST + 16];
     const char *st = NetAddrToSt(0, (struct sockaddr *)&pa->pa_Addr, 1, 1, 1);
-    long t0 = monotonicMs();
-    long ms;
+    long long t0 = monotonicMs();
+    long long ms;
     int fd;
     int err = 0;
     int code;
@@ -2170,11 +2174,11 @@ connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba)
     if (err != 0) {
 	ms = monotonicMs() - t0;
 	if (err < 0) {
-	    dl_logit("%s %s connect: no answer within %d s (%ld.%03ld s)", target,
+	    dl_logit("%s %s connect: no answer within %d s (%lld.%03lld s)", target,
 			CurrentBatchFile + CBFIndex, ConnectWait(),
 			ms / 1000, ms % 1000);
 	} else {
-	    dl_logit("%s %s connect: %s (%ld.%03ld s)", target,
+	    dl_logit("%s %s connect: %s (%lld.%03lld s)", target,
 			CurrentBatchFile + CBFIndex, strerror(err),
 			ms / 1000, ms % 1000);
 	}
@@ -2211,11 +2215,11 @@ connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba)
     KillFd = -1;
     ms = monotonicMs() - t0;
     if (ptr != NULL) {
-	dl_logit("%s %s connect: refused by the greeting: %.80s (%ld.%03ld s)",
+	dl_logit("%s %s connect: refused by the greeting: %.80s (%lld.%03lld s)",
 			target, CurrentBatchFile + CBFIndex, ptr,
 			ms / 1000, ms % 1000);
     } else {
-	dl_logit("%s %s connect: no greeting (closed, or none within %d s) (%ld.%03ld s)",
+	dl_logit("%s %s connect: no greeting (closed, or none within %d s) (%lld.%03lld s)",
 			target, CurrentBatchFile + CBFIndex, Timeout,
 			ms / 1000, ms % 1000);
     }
@@ -2512,7 +2516,12 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
     if (cfd < 0) {
 	if (LastErrBuf[0] == 0)
 	    sprintf(LastErrBuf, "connect-timeout");
-	sleep(WaitTime / 3);
+	/*
+	 * A signal that asked us to terminate (it ended the connect wait)
+	 * must not wait out the delay: with a large -w that takes minutes.
+	 */
+	if (!TermFlag)
+	    sleep(WaitTime / 3);
     } else {
 	int n;
 

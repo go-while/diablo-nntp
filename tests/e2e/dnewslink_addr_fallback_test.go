@@ -749,3 +749,85 @@ func TestDnewslinkGreetingWaitTerminated(t *testing.T) {
 		t.Errorf("after SIGTERM dnewslink went on to 127.0.0.1 (%d connections, offered %q)", srv.Accepted(), got)
 	}
 }
+
+// TestDnewslinkTermDuringConnectNoDelay: a signal that ends the connect of dnewslink also
+// ends the process at once, whatever -w (dnewsfeeds reconnectdelay) is. Input: one queued
+// entry, -w 600, and SIGTERM while dnewslink is in one of three waits: `connect`, the bounded
+// connect() to ::1, where the SYN is dropped (-t 5; Linux only, as in
+// TestDnewslinkAddrFallbackSilentIPv6); `greeting`, the greeting of 127.0.0.1, where a
+// server accepts and sends none (-t 30); `pass`, the -w wait of a realtime dnewslink (-r)
+// between two passes after 127.0.0.1 refused the connection. Expected: dnewslink exits within
+// 5 s of the signal. Fails on 57c11db0: connectTo() returned no connection and dnewslink
+// slept -w/3 (200 s) before it exited.
+func TestDnewslinkTermDuringConnectNoDelay(t *testing.T) {
+	for _, tc := range []string{"connect", "greeting", "pass"} {
+		t.Run(tc, func(t *testing.T) {
+			var (
+				env  []string
+				host string
+				port int
+				args []string
+				in   func(out *outBuffer) bool
+			)
+			switch tc {
+			case "connect":
+				if runtime.GOOS != "linux" {
+					t.Skip("the silent address is a full listen queue: Linux drops the SYN, the BSD and illumos SYN caches answer it")
+				}
+				l, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				port = l.Addr().(*net.TCPAddr).Port
+				l.Close()
+				silentListener6(t, port)
+				var lookups string
+				env, lookups = gaiShimEnv(t, "::1")
+				host = dualName
+				args = []string{"-N", "1", "-t", "5"}
+				in = func(*outBuffer) bool {
+					b, _ := os.ReadFile(lookups)
+					return strings.Contains(string(b), "lookup "+dualName)
+				}
+			case "greeting":
+				silent := fakeserver.New(t, fakeserver.Options{Addr: "127.0.0.1:0", NoGreeting: true})
+				host, port = "127.0.0.1", silent.Port()
+				args = []string{"-N", "1", "-t", "30"}
+				in = func(*outBuffer) bool { return silent.Accepted() == 1 }
+			case "pass":
+				l, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				port = l.Addr().(*net.TCPAddr).Port
+				l.Close() // nothing listens there now: connection refused
+				host = "127.0.0.1"
+				args = []string{"-r1", "-t", "5"}
+				in = func(out *outBuffer) bool {
+					return strings.Contains(out.String(), "all 1 address of 127.0.0.1 failed, trying again")
+				}
+			}
+			s := NewSite(t, SiteOptions{NoStart: true})
+			addrQueue(t, s, "<term-"+tc+"@e2e.test>")
+			args = append([]string{"-d", "-S", "0", "-b", "out.S%05d", "-h", host,
+				"-P", strconv.Itoa(port), "-w", "600"}, args...)
+			cmd, out, done := startDnewslink(t, s, env, args...)
+			testkit.WaitFor(t, 10*time.Second, "dnewslink in the "+tc+" wait", func() bool { return in(out) })
+			// Well inside the wait: the connect wait is 5 s, the others 30 s and 600 s.
+			time.Sleep(time.Second)
+			select {
+			case <-done:
+				t.Fatalf("dnewslink exited before the signal\n%s", out.String())
+			default:
+			}
+			sent := time.Now()
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("dnewslink still running 5 s after SIGTERM in the %s wait (-w 600)\n%s", tc, out.String())
+			}
+			t.Logf("exited %v after SIGTERM\n%s", time.Since(sent).Round(time.Millisecond), out.String())
+		})
+	}
+}
