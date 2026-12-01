@@ -244,7 +244,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-228](#d-228-a-queued-post-leaves-the-client-in-article-mode) | High | A queued POST leaves the client in article mode | fixed (#446; a check in `NNServerRequest()` and an ASan run are open, see below) |
 | [D-229](#d-229-wireformat-misses-the-article-end-when-cr-and-lf-arrive-in-two-buffer-pieces) | Medium | wireformat misses the article end when CR and LF arrive in two buffer pieces | fixed (#419) |
 | [D-230](#d-230-a-readers-age-argument-replaces-maxagepolicy) | Medium | A reader's age argument replaces maxagepolicy | fixed (#426) |
-| [D-231](#d-231-a-spool-request-requeued-mid-article-sends-a-second-status-line-and-article) | Medium | A spool request requeued mid-article sends a second status line and article | open |
+| [D-231](#d-231-a-spool-request-requeued-mid-article-sends-a-second-status-line-and-article) | Medium | A spool request requeued mid-article sends a second status line and article | partly fixed (#484 covers interrupted network spool replies; local spool remains open) |
 | [D-232](#d-232-the-reader-feed-leaks-supersedes-and-repeated-headers) | Medium | The reader feed leaks Supersedes and repeated headers | fixed (#421) |
 | [D-233](#d-233-localspool-serves-the-raw-spool-record) | Medium | localspool serves the raw spool record | fixed (#501) |
 | [D-234](#d-234-two-fetches-of-one-new-article-in-one-reader-process-corrupt-its-cache-file) | Medium | Two fetches of one new article in one reader process corrupt its cache file | fixed (#428) |
@@ -261,7 +261,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-245](#d-245-commands-buffered-before-the-session-byte-limit-still-run) | Low | Commands buffered before the session byte limit still run | fixed (#463) |
 | [D-246](#d-246-nnspoolresponsescrap-continues-as-the-220-path) | Low | NNSpoolResponseScrap continues as the 220 path | open |
 | [D-247](#d-247-a-requeue-skips-a-same-priority-spool-server-that-has-the-article) | Low | A requeue skips a same-priority spool server that has the article | open |
-| [D-248](#d-248-the-newgroups-cache-is-built-from-the-first-connections-listgroups) | Low | The NEWGROUPS cache is built from the first connection's listgroups | open |
+| [D-248](#d-248-the-newgroups-cache-is-built-from-the-first-connections-listgroups) | Low | The NEWGROUPS cache is built from the first connection's listgroups | fixed (#469) |
 | [D-249](#d-249-newnews-runs-the-next-pipelined-command-inside-its-list) | Low | NEWNEWS runs the next pipelined command inside its list | fixed (#461) |
 | [D-250](#d-250-newnews-with-a-wide-wildmat-walks-all-groups-in-one-turn) | Low | NEWNEWS with a wide wildmat walks all groups in one turn | open |
 | [D-251](#d-251-an-overview-data-file-over-2-gb-stops-the-reader-process) | Low | An overview data file over 2 GB stops the reader process | open |
@@ -1633,6 +1633,8 @@ Plan: on a requeue walk the same-priority servers in ring order from `sr_Rolodex
 ### D-248 The NEWGROUPS cache is built from the first connection's listgroups
 `dreaderd/list.c:240-243`, `:291-292` and `:177-181` build the NEWGROUPS cache filtered by the first connection's listgroups and serve it to all, so other readerdefs see too many or too few groups. Who: a reader client. Crash: none. Effect: a wrong group list (group names only). Conditions: several readerdefs with different listgroups. Found in go-while's deep review round 2 of main 1c80d48f; shown from the code, not run. Effort: S.
 Plan: build the cache unfiltered and filter per connection on output.
+
+Fixed in #469. NEWGROUPS caches the unfiltered results and applies listgroups for each reader when sending them. Test `TestNewgroupsCacheListgroups`.
 
 ### D-249 NEWNEWS runs the next pipelined command inside its list
 `dreaderd/xover.c:600-606` calls `NNCommand()` at the end of each group, which reads the next pipelined command (`dreaderd/reader.c:1279`; the `co_FCounter` guard at `:1256-1266` only puts it off to a later pass), so that command runs, now or on the next pass, and answers inside the 230 block. Lines are at main 9dc51c18. Who: a reader client that pipelines after NEWNEWS. Crash: none. Effect: only its own session. Conditions: `allownewnews` (opt-in). Found in go-while's deep review round 2 of main 1c80d48f; shown from the code, not run. Effort: S.
