@@ -426,6 +426,12 @@ with
 .BR feedernocemspool ),
 without waiting for it; see
 .BR dnocem (8).
+When it starts, with
+.B feedernocem
+on, diablo starts
+.B dnocem \-Q
+on its queue if notices wait there, for example ones left after an error
+or a stop.
 
 .SH "CRON JOBS"
 .PP

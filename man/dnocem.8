@@ -224,7 +224,9 @@ history file.
 Report what would be done, change nothing (the history is opened
 read-only; with
 .B \-Q
-the queued notices and the temporary files stay in the queue).
+no lock is taken and no file is made in the queue: each queued notice is
+looked at once, also while a runner works the queue, and the notices and
+the temporary files stay).
 .TP
 .BR \-v [\fIn\fP]
 Print each action (each record cancelled or left alone, each other group
@@ -280,7 +282,11 @@ and takes no file.  It first takes a lock on
 .IR dir /.lock
 without waiting: when another dnocem holds it, it exits 0 at once,
 because that one sees the notice.  The one with the lock handles every
-queued file once, in name order (the order they were queued), and
+queued file once, in name order: the time in seconds, then the process
+id of the daemon process that queued it, then that process's sequence
+number, so the notices one process queued are taken in the order it
+queued them, and in the same second those of different processes by
+process id, and
 removes it when it was handled, whether the notice was accepted or
 refused (with
 .B \-n

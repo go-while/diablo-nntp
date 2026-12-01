@@ -431,6 +431,12 @@ but a copy larger than
 .B feedermaxartsize
 (256 MB when that is 0) is dropped, and that is logged; the article itself
 is still taken.
+When it starts, with
+.B readernocem
+on, dreaderd starts
+.B dnocem \-Q
+on its queue if notices wait there, for example ones left after an error
+or a stop.
 .SH "CRON JOBS"
 
 .PP
