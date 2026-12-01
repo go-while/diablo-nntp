@@ -558,6 +558,9 @@ ScanActive(int convert, int newOnly)
 
 	EnterGroup(group, begNo, endNo, 0, 0, iter, NULL);
 	++entered;
+	/* its top-level directory, for LayoutDirName() (D-330) */
+	if (!newOnly && DOpts.ReaderGroupHashMethod.gh_type == HASHGRP_HIER)
+	    HierTopDirAdd(group);
 
 	if (GroupMatch && WildCmp(GroupMatch, group) != 0)
 	    continue;
@@ -876,9 +879,15 @@ FindGroupByHash(char *Hash, int iter, int hier)
  *			".hidden", the junk files of dexpireover -R and an
  *			admin's "backup 2026" are not entered; "lost+found"
  *			is left alone (a group "lost+found.x.y" is not
- *			expected).  A name starting with '+', '-' or '_' is
- *			not two alphanumerics (OldDirName()), so it must be
- *			a real directory and no symlink is followed below
+ *			expected; clean removes every file it does not
+ *			parse, and skipped lost+found before D-330 too).
+ *			Also entered: the directory of a group of the active
+ *			file (lib HierTopDirKnown()), such as "foo~bar/" of
+ *			"foo~bar.x", which lib ValidGroupName() accepts and
+ *			main cleaned (D-342).  A name starting with '+', '-'
+ *			or '_' (or another character but a letter or digit)
+ *			is not two alphanumerics (OldDirName()), so it must
+ *			be a real directory and no symlink is followed below
  *			it (D-326)
  * The length is the exact length of the layout's first level: a directory
  * that is not ours, such as lost+found, can have the right characters.
@@ -898,7 +907,8 @@ LayoutDirName(const char *name)
 
     switch (m->gh_type) {
 	case HASHGRP_HIER:
-	    return(HierTopDirName(name));
+	    return(HierTopDirName(name) ||
+		(strcmp(name, "lost+found") != 0 && HierTopDirKnown(name)));
 	case HASHGRP_CRC:
 	    want = 2;
 	    alpha = hexdigits;

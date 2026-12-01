@@ -359,8 +359,9 @@ func TestOverToolsSignDirsSymlink(t *testing.T) {
 
 // sdAdminDirs are top-level directories of TestOverToolsSignDirsAdminDirs that neither hierarchy
 // layout makes from a group name of RFC 5536 section 3.1.4 (lib HierTopDirName()): a space, a
-// '.' after the second character, a '~'.
-var sdAdminDirs = []string{"_backup 2026", "backup 2026", "backup.2026", "backup~1"}
+// '.' after the second character, a '~'; and lost+found, which HierTopDirName() refuses, with no
+// group lost+found.* in the active file (lib HierTopDirKnown()).
+var sdAdminDirs = []string{"_backup 2026", "backup 2026", "backup.2026", "backup~1", "lost+found"}
 
 // TestOverToolsSignDirsAdminDirs (D-330, the #533 review): a top-level directory is entered only
 // when its whole name is one that the hierarchy layout makes, not when its first character fits.
@@ -381,8 +382,8 @@ var sdAdminDirs = []string{"_backup 2026", "backup 2026", "backup.2026", "backup
 // directories are there, and no line of the output names one of them. **Fails** on 78b460bc for
 // "_backup 2026" with both tools (its notes.txt, with doverctl, and o.0.e2e.stray removed) and
 // for the other three names as on main; on main 40d63ede for "backup 2026", "backup.2026" and
-// "backup~1" (pre-existing): "_backup 2026" is not entered there, nor is "_e2e" (the control
-// _e2e.gone stays, the D-330 bug itself).
+// "backup~1" (pre-existing), and with dexpireover for "lost+found": "_backup 2026" is not entered
+// there, nor is "_e2e" (the control _e2e.gone stays, the D-330 bug itself).
 func TestOverToolsSignDirsAdminDirs(t *testing.T) {
 	for _, layout := range []string{"hierarchy", "hierarchy-full"} {
 		for _, tool := range cleanDirsTools {
@@ -436,6 +437,125 @@ func TestOverToolsSignDirsAdminDirs(t *testing.T) {
 				}
 				if t.Failed() {
 					t.Logf("%s:\n%s", strings.Join(tool.args, " "), out)
+				}
+			})
+		}
+	}
+}
+
+// atdGroups are the groups of TestOverToolsActiveGroupTopDirs: the control e2e.test and two groups
+// whose top-level directory (the same in both layouts) lib HierTopDirName() refuses: lost+found,
+// and foo~bar ('~' is not in RFC 5536 section 3.1.4, but lib ValidGroupName() accepts it, D-342).
+var atdGroups = []string{"e2e.test", "lost+found.x", "foo~bar.x"}
+
+// TestOverToolsActiveGroupTopDirs (D-330, the #533 review): a top-level directory that an active
+// group lives in is scanned although lib HierTopDirName() refuses its name (lib
+// HierTopDirKnown()); an administrator's directory of the same kind that no active group lives in
+// is still left alone. 3833fd2a skipped every name HierTopDirName() refuses, so dexpireover no
+// longer expired the groups lost+found.x and foo~bar.x (main did: their names start with a
+// letter), and doverctl clean no longer cleaned foo~bar/. doverctl clean skips lost+found also on
+// main (it removes every file it does not parse), and still does.
+//
+// Input: `hierarchy` and `hierarchy-full`, the atdGroups (directories e2e/, lost+found/,
+// foo~bar/), 12 articles crossposted to all, dexpire.ctl "*:x30:e4", dreaderd stopped; the over
+// files of no group o.0.lost+found.gone in lost+found/ and o.0.foo~bar.gone in foo~bar/; the
+// real directory foo~baz/ (no group) with notes.txt and the over file o.0.e2e.stray of no group.
+// Subtests <layout>/dexpireover: the receive time of the articles 1-4 set to 40 days ago in every
+// over file, `dexpireover -a -v`; <layout>/doverctl: `doverctl -v clean`.
+// Expected, dexpireover: for every group exactly one "expired 4 NB += 4 ... left 8 ...
+// grp=<group>" line and its data file of the base 0 removed ("Deleting stale overview data for");
+// both over files of no group removed ("Group for over file not found, removing <path>"); after a
+// restart GROUP "211 8 5 12" and OVER 5-12 as before. doverctl: o.0.foo~bar.gone removed with
+// "Group for over file not found, removing <path>", o.0.lost+found.gone kept; the groups' files
+// kept, unchanged; nothing else reported. Both: every file of foo~baz/ kept, unchanged, and not
+// named in the output. **Fails** on 3833fd2a: dexpireover has no "expired" line for lost+found.x
+// and foo~bar.x and keeps both over files of no group; doverctl keeps o.0.foo~bar.gone.
+func TestOverToolsActiveGroupTopDirs(t *testing.T) {
+	for _, layout := range []string{"hierarchy", "hierarchy-full"} {
+		for _, tool := range []string{"dexpireover", "doverctl"} {
+			t.Run(layout+"/"+tool, func(t *testing.T) {
+				want := map[string]string{}
+				for _, g := range atdGroups {
+					want[g] = strings.SplitN(g, ".", 2)[0] + "/o.0." + g
+				}
+				h := newHfxSiteOf(t, layout, "*:x30:e4\n", atdGroups, want)
+
+				staleLF := filepath.Join(h.home, "lost+found", "o.0.lost+found.gone")
+				staleFB := filepath.Join(h.home, "foo~bar", "o.0.foo~bar.gone")
+				writeOver(t, staleLF, hierOverFile("lost+found.gone", 1, 500))
+				writeOver(t, staleFB, hierOverFile("foo~bar.gone", 1, 500))
+				admin := filepath.Join(h.home, "foo~baz")
+				if err := os.Mkdir(admin, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				adminFiles := []hierFile{
+					{filepath.Join(admin, "notes.txt"), []byte("an administrator's notes\n")},
+					{filepath.Join(admin, "o.0.e2e.stray"), hierOverFile("e2e.stray", 1, 500)},
+				}
+				hierWrite(t, adminFiles)
+
+				var out string
+				if tool == "dexpireover" {
+					old := time.Now().Add(-40 * 24 * time.Hour)
+					var gone, keep []string
+					allowed := map[string]string{}
+					for _, g := range h.groups {
+						hfxAge(t, h.over(g), []int{1, 2, 3, 4}, old)
+						gone = append(gone, h.dataOf(g, 0))
+						allowed[h.dataOf(g, 0)] = "Deleting stale overview data for "
+						keep = append(keep, h.data(g)[1:]...)
+					}
+					for _, f := range []string{staleLF, staleFB} {
+						allowed[f] = "Group for over file not found, removing "
+					}
+					snap := hfxSnapshot(t, keep)
+
+					out = h.run(t, "-a", "-v")
+
+					h.checkGone(t, out, "Deleting stale overview data for ", gone)
+					h.checkGone(t, out, "Group for over file not found, removing ", []string{staleLF, staleFB})
+					h.checkKept(t, "after dexpireover -a", snap)
+					// "lost" is one of hfxBad: the expired lines of lost+found.x are checked below
+					h.checkReports(t, out, allowed, "grp=lost+found.x")
+					for _, g := range h.groups {
+						re := regexp.MustCompile(`(?m)^expired 4 +NB \+= 4 +\( *0 can, +0 stale, +4 exprd\) left 8 .* grp=` + regexp.QuoteMeta(g) + `$`)
+						if n := len(re.FindAllString(out, -1)); n != 1 {
+							t.Errorf("%d \"expired 4 NB += 4 ... left 8\" lines for %s, want 1", n, g)
+						}
+					}
+				} else {
+					var keep []string
+					for _, g := range h.groups {
+						keep = append(keep, append([]string{h.over(g)}, h.data(g)...)...)
+					}
+					keep = append(keep, staleLF)
+					snap := hfxSnapshot(t, keep)
+					var err error
+					out, err = h.s.TryRun("doverctl", "-v", "clean")
+					if err != nil {
+						t.Errorf("doverctl -v clean: %v", err)
+					}
+
+					h.checkGone(t, out, "Group for over file not found, removing ", []string{staleFB})
+					h.checkKept(t, "after doverctl clean", snap)
+					tlCheckClean(t, h, "doverctl -v clean", out,
+						map[string]string{staleFB: "Group for over file not found, removing "}, nil)
+				}
+				hierCheckKept(t, h.home, adminFiles)
+				for _, l := range strings.Split(out, "\n") {
+					if strings.Contains(l, "/foo~baz/") || strings.HasSuffix(l, "/foo~baz") {
+						t.Errorf("%s reports on foo~baz: %q", tool, l)
+					}
+				}
+				if t.Failed() {
+					t.Logf("%s:\n%s", tool, out)
+				}
+
+				if tool == "dexpireover" {
+					restartReader(t, h.s)
+					for _, g := range h.groups {
+						h.checkOver(t, "after dexpireover -a", g, 5)
+					}
 				}
 			})
 		}

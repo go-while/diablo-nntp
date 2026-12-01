@@ -37,7 +37,10 @@ Prototype const char *GFHash(const char *group, GroupHashType *method);
 Prototype const char *GFName(const char *group, int ftype, artno_t artBase, int wantdir, int iter, GroupHashType *method);
 static void FindGroupDir(const char *group, char *path, size_t pathsize, int full);
 Prototype int HierTopDirName(const char *name);
+Prototype void HierTopDirAdd(const char *group);
+Prototype int HierTopDirKnown(const char *name);
 static int hierComponentChar(int c);
+static int hierTopCmp(const void *a, const void *b);
 Prototype int ExtractGroupHashInfo(const char *name, int layout, char *Hash, artno_t *artBase, int *iter);
 Prototype int ExtractGroupHashInfoGz(const char *name, int layout, char *Hash, char *HashZ, artno_t *artBase, int *iter);
 static int extractMD5(const char *name, char *Hash, artno_t *artBase, int *iter);
@@ -791,9 +794,10 @@ FindGroupDir(const char *group, char *path, size_t pathsize, int full)
  * administrator made ("backup 2026", "_old notes", "save.2026",
  * "backup~") is not entered.  A dot name (".hidden", the temporary files
  * of dexpireover -R) is none either, and "lost+found" is left alone though
- * its characters fit (a group "lost+found.x.y" is not expected).  lib
- * ValidGroupName() accepts more (any printable character but space and
- * '/'): the directories of such groups are not entered.
+ * its characters fit.  lib ValidGroupName() accepts more (any printable
+ * character but space and '/'): the tools also enter a directory of the
+ * active file's groups (HierTopDirKnown()), so "lost+found/" of a group
+ * "lost+found.x" or "foo~bar/" of "foo~bar.x".
  */
 int
 HierTopDirName(const char *name)
@@ -812,6 +816,93 @@ HierTopDirName(const char *name)
 	return(0);
     }
     return(1);
+}
+
+/*
+ * The top-level directories that FindGroupDir() makes for the groups of
+ * the active file in either hierarchy layout (HierTopDirAdd()): a sorted
+ * array, sorted again on the first look after an add.
+ */
+static char **HierTops;
+static size_t HierTopCount;
+static size_t HierTopMax;
+static int HierTopSorted = 1;
+
+/*
+ * HierTopDirAdd() - note the top-level directory of group in both
+ * hierarchy layouts (none when its files are at the top of the group
+ * home), for HierTopDirKnown().  doverctl clean and dexpireover call it
+ * for every group of the active file when they load it.
+ */
+void
+HierTopDirAdd(const char *group)
+{
+    char path[PATH_MAX];
+    int full;
+
+    for (full = 0; full < 2; ++full) {
+	char *slash;
+
+	FindGroupDir(group, path, sizeof(path), full);
+	/* never a dot name: "." or ".." would be the home or its parent */
+	if ((slash = strchr(path, '/')) == NULL || path[0] == '.')
+	    continue;
+	*slash = 0;
+	/* hierarchy and hierarchy-full mostly agree ("e2e" for e2e.x.y) */
+	if (full && HierTopCount > 0 && !HierTopSorted &&
+	    strcmp(HierTops[HierTopCount - 1], path) == 0)
+	    continue;
+	if (HierTopCount == HierTopMax) {
+	    size_t max = HierTopMax ? HierTopMax * 2 : 256;
+	    char **p = realloc(HierTops, max * sizeof(*HierTops));
+
+	    if (p == NULL)
+		fatal("HierTopDirAdd: out of memory");
+	    HierTops = p;
+	    HierTopMax = max;
+	}
+	if ((HierTops[HierTopCount] = strdup(path)) == NULL)
+	    fatal("HierTopDirAdd: out of memory");
+	++HierTopCount;
+	HierTopSorted = 0;
+    }
+}
+
+/*
+ * HierTopDirKnown() - name is the top-level directory of a group passed to
+ * HierTopDirAdd() in one of the hierarchy layouts.  HierTopDirName()
+ * refuses "lost+found" and every name with a character RFC 5536 does not
+ * allow in a group name, but lib ValidGroupName() accepts more, and a
+ * group "lost+found.x" or "foo~bar.x" (in "lost+found/", "foo~bar/") must
+ * still be expired: the tools enter such a directory when an active group
+ * lives in it (D-330), and an administrator's directory of that kind only
+ * then.
+ */
+int
+HierTopDirKnown(const char *name)
+{
+    if (!HierTopSorted) {
+	size_t i;
+	size_t n = 0;
+
+	qsort(HierTops, HierTopCount, sizeof(*HierTops), hierTopCmp);
+	for (i = 0; i < HierTopCount; ++i) {
+	    if (n > 0 && strcmp(HierTops[n - 1], HierTops[i]) == 0)
+		free(HierTops[i]);
+	    else
+		HierTops[n++] = HierTops[i];
+	}
+	HierTopCount = n;
+	HierTopSorted = 1;
+    }
+    return(HierTopCount > 0 && bsearch(&name, HierTops, HierTopCount,
+				sizeof(*HierTops), hierTopCmp) != NULL);
+}
+
+static int
+hierTopCmp(const void *a, const void *b)
+{
+    return(strcmp(*(char * const *)a, *(char * const *)b));
 }
 
 /*
