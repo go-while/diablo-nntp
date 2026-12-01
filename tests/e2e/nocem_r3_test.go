@@ -97,7 +97,8 @@ func TestDnocemQueueGzipDataError(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir, path := queueNotice(t, s, nocemArticle(k.clearsign(t, nocemIssuer, nocemText(nocemFields{}, id+" e2e.test"))))
-	out, code := runQueue(t, s, "-G", k.gpgv, "-Q", dir, "-r")
+	// -d1: how the data file is read (zlib, gzseek, gzread, gzerror) shows in a failure's log
+	out, code := runQueue(t, s, "-G", k.gpgv, "-d1", "-Q", dir, "-r")
 	if code != 1 {
 		t.Errorf("dnocem -Q: exit %d, want 1", code)
 	}

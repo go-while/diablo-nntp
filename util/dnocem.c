@@ -135,6 +135,7 @@ typedef struct NcmOver {
 
 static void Usage(void);
 static void ncmLog(int prio, const char *fmt, ...);
+static void ncmDebug(const char *fmt, ...);
 static void safeCopy(char *dst, size_t dsize, const char *src, size_t len);
 static int ReadCtl(const char *path);
 static int ReadInput(FILE *fi, char **pbuf, size_t *plen, char *why, size_t whysz);
@@ -301,6 +302,11 @@ main(int ac, char **av)
 	    }
 	}
     }
+#ifdef USE_ZLIB
+    ncmDebug("built with zlib %s (header %s)", zlibVersion(), ZLIB_VERSION);
+#else
+    ncmDebug("built without zlib");
+#endif
     if (!ReaderOpt && !HistoryOpt && !RefuseOpt && !SpoolOpt) {
 	fprintf(stderr, "dnocem: no action given (-r, -h, -p or -s)\n");
 	Usage();
@@ -407,6 +413,25 @@ ncmLog(int prio, const char *fmt, ...)
     va_end(va);
     logit(prio, "%s", buf);
     printf("%s\n", buf);
+    fflush(stdout);
+}
+
+/*
+ * ncmDebug() - with -d: a line on standard output about how an overview
+ *		data file is read (for an admin, and in the e2e logs).
+ */
+static void
+ncmDebug(const char *fmt, ...)
+{
+    va_list va;
+
+    if (DebugOpt < 1)
+	return;
+    va_start(va, fmt);
+    printf("dnocem debug: ");
+    vprintf(fmt, va);
+    printf("\n");
+    va_end(va);
     fflush(stdout);
 }
 
@@ -2328,11 +2353,31 @@ overDataRead(NcmOver *ov, char *buf, size_t len, off_t off)
     if (ov->ov_DGz != NULL) {
 	size_t got = 0;
 
-	if (gzseek(ov->ov_DGz, off, SEEK_SET) != off)
+	off_t s = gzseek(ov->ov_DGz, off, SEEK_SET);
+
+	if (DebugOpt >= 1) {
+	    int e = errno;	/* for gzFailed() */
+	    int zerr = Z_OK;
+	    const char *m = gzerror(ov->ov_DGz, &zerr);
+
+	    ncmDebug("gzseek(%lld) = %lld, gzerror %d \"%s\"",
+		(long long)off, (long long)s, zerr, m ? m : "");
+	    errno = e;
+	}
+	if (s != off)
 	    return(gzFailed(ov));
 	while (got < len) {
 	    int r = gzread(ov->ov_DGz, buf + got, (unsigned)(len - got));
 
+	    if (DebugOpt >= 1) {
+		int e = errno;	/* for gzFailed() */
+		int zerr = Z_OK;
+		const char *m = gzerror(ov->ov_DGz, &zerr);
+
+		ncmDebug("gzread(%lu) = %d, gzerror %d \"%s\"",
+		    (unsigned long)(len - got), r, zerr, m ? m : "");
+		errno = e;
+	    }
 	    if (r <= 0)
 		return(gzFailed(ov));	/* an error, or the end: a short record */
 	    got += r;
@@ -2423,8 +2468,11 @@ OverMsgIdCheck(NcmOver *ov, artno_t artNo, int seekPos, int bytes, const char *m
 	*xref = NULL;
     if (ngroups != NULL)
 	*ngroups = NULL;
-    if (seekPos < 0 || bytes <= 0 || bytes > OVER_HMAPSIZE / 2)
+    if (seekPos < 0 || bytes <= 0 || bytes > OVER_HMAPSIZE / 2) {
+	ncmDebug("%s:%lld: no header kept (seekPos %d, bytes %d): unknown",
+	    ov->ov_Group, (long long)artNo, seekPos, bytes);
 	return(OMC_UNKNOWN);
+    }
     if (ov->ov_DOpen == 0 || ov->ov_DBase != base) {
 	const char *gfname;
 	char path[PATH_MAX];
@@ -2436,21 +2484,31 @@ OverMsgIdCheck(NcmOver *ov, artno_t artNo, int seekPos, int bytes, const char *m
 			&DOpts.ReaderGroupHashMethod);
 	if (snprintf(path, sizeof(path), "%s/%s", PatExpand(GroupHomePat), gfname) <
 	    (int)sizeof(path) - 3) {
-	    if ((ov->ov_DFd = open(path, O_RDONLY)) >= 0) {
+	    int oerr;
+
+	    ov->ov_DFd = open(path, O_RDONLY);
+	    oerr = errno;
+	    ncmDebug("data file %s: open %s", path,
+		ov->ov_DFd >= 0 ? "ok" : strerror(oerr));
+	    if (ov->ov_DFd >= 0) {
 		ov->ov_DOpen = 1;
-	    } else if (errno != ENOENT) {
+	    } else if (oerr != ENOENT) {
 		ov->ov_DOpen = -2;
-		ov->ov_DErrno = errno;
+		ov->ov_DErrno = oerr;
 	    }
 #ifdef USE_ZLIB
 	    else {
 		strcat(path, ".gz");
 		errno = 0;
-		if ((ov->ov_DGz = gzopen(path, "r")) != NULL) {
+		ov->ov_DGz = gzopen(path, "r");
+		oerr = errno;
+		ncmDebug("data file %s: gzopen %s (errno %d), zlib %s", path,
+		    ov->ov_DGz != NULL ? "ok" : "failed", oerr, zlibVersion());
+		if (ov->ov_DGz != NULL) {
 		    ov->ov_DOpen = 1;
-		} else if (errno != ENOENT) {
+		} else if (oerr != ENOENT) {
 		    ov->ov_DOpen = -2;
-		    ov->ov_DErrno = errno;
+		    ov->ov_DErrno = oerr;
 		}
 	    }
 #endif
@@ -2466,8 +2524,10 @@ OverMsgIdCheck(NcmOver *ov, artno_t artNo, int seekPos, int bytes, const char *m
 	}
 	return(OMC_ERROR);
     }
-    if (ov->ov_DOpen != 1)
+    if (ov->ov_DOpen != 1) {
+	ncmDebug("%s:%lld: no data file open: unknown", ov->ov_Group, (long long)artNo);
 	return(OMC_UNKNOWN);
+    }
 
     /* the record and its guard NULs: one before (unless at 0), one after */
     want = (size_t)bytes + 1 + (seekPos > 0 ? 1 : 0);
@@ -2487,12 +2547,21 @@ OverMsgIdCheck(NcmOver *ov, artno_t artNo, int seekPos, int bytes, const char *m
 	    }
 	    return(OMC_ERROR);
 	}
-	if (r < 0)
+	if (r < 0) {
+	    ncmDebug("%s:%lld: short read (seekPos %d, bytes %d, want %lu): unknown",
+		ov->ov_Group, (long long)artNo, seekPos, bytes, (unsigned long)want);
 	    return(OMC_UNKNOWN);
+	}
     }
     data = hbuf + (seekPos > 0 ? 1 : 0);
-    if ((seekPos > 0 && hbuf[0] != 0) || data[0] == 0 || data[bytes] != 0)
+    if ((seekPos > 0 && hbuf[0] != 0) || data[0] == 0 || data[bytes] != 0) {
+	ncmDebug("%s:%lld: guard NULs wrong (seekPos %d, bytes %d, want %lu; "
+	    "before %d, first %d, after %d): unknown",
+	    ov->ov_Group, (long long)artNo, seekPos, bytes, (unsigned long)want,
+	    seekPos > 0 ? (unsigned char)hbuf[0] : -1,
+	    (unsigned char)data[0], (unsigned char)data[bytes]);
 	return(OMC_UNKNOWN);
+    }
 
     for (off2 = 0; off2 < (size_t)bytes; off2 = nl + 1) {
 	for (nl = off2; nl < (size_t)bytes && data[nl] != '\n'; ++nl)
