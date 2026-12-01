@@ -134,6 +134,63 @@ func TestHierLongNameDgrpctl(t *testing.T) {
 	}
 }
 
+// TestHierLongNameDsyncgroupsFile: dsyncgroups -g with a group of 240 characters, readergrouphash
+// hierarchy or hierarchy-full, and the active file it writes. Only the reader's active file has
+// overview files, so only there is the group refused. Input: a peer listing e2e.test and the
+// 240-character group. Expected: "-F <dir>/sdactive.kp" (another file, such as a server active
+// file) creates the group there ("Creating <g>", a record); "-f <dir>/rlink.kp" (a symlink to
+// the reader's dactive.kp) and no -f/-F (the reader's file) print "Not creating <g>: name of
+// 240 characters, readergrouphash <layout> allows at most 229" and make no record in
+// dactive.kp. The "other file" subtests fail on e1cdea7c (the group was refused whatever file
+// dsyncgroups wrote).
+func TestHierLongNameDsyncgroupsFile(t *testing.T) {
+	for _, layout := range []string{"hierarchy", "hierarchy-full"} {
+		for _, tc := range []struct {
+			name string
+			args []string // -f/-F, relative to s.Dir
+			kp   string   // the file written, relative to s.Dir
+			made bool
+		}{
+			{"other_file", []string{"-F", "sdactive.kp"}, "sdactive.kp", true},
+			{"symlink", []string{"-f", "rlink.kp"}, "dactive.kp", false},
+			{"reader_file", nil, "dactive.kp", false},
+		} {
+			t.Run(layout+"/"+tc.name, func(t *testing.T) {
+				s := NewReaderSite(t, ReaderOptions{SpoolAddr: "127.0.0.1:1", Groups: []string{"e2e.test"}, NoStart: true,
+					Config: map[string]string{"readergrouphash": layout}})
+				if err := os.Symlink("dactive.kp", filepath.Join(s.Dir, "rlink.kp")); err != nil {
+					t.Fatal(err)
+				}
+				g240 := longName(240, 'f')
+				port := dsyncPeer{
+					Active:     []string{"e2e.test 0 1 y", g240 + " 10 1 y"},
+					Newsgroups: []string{g240 + "\tA long group."},
+				}.listen(t)
+				args := []string{"-h", "127.0.0.1", "-p", strconv.Itoa(port)}
+				if tc.args != nil {
+					args = append(args, tc.args[0], filepath.Join(s.Dir, tc.args[1]))
+				}
+				out := s.Run(t, "dsyncgroups", append(args, "-g", "-i")...)
+				r, _ := s.TryRun("dkp", "-r", filepath.Join(s.Dir, tc.kp), g240)
+				has := strings.HasPrefix(strings.TrimSpace(r), "key ")
+				refusal := "Not creating " + g240 + ": " + longRefused(240, layout) + "\n"
+				switch {
+				case tc.made && (!has || strings.Contains(out, "Not creating")):
+					t.Errorf("dsyncgroups -g into %s: the group of 240 characters was not created:\n%s", tc.kp, out)
+				case !tc.made && has:
+					t.Errorf("dsyncgroups -g into %s: the group of 240 characters was created: %s\n%s", tc.kp, r, out)
+				case !tc.made && !strings.Contains(out, refusal):
+					t.Errorf("dsyncgroups -g into %s: no %q:\n%s", tc.kp, refusal, out)
+				}
+				if tc.made && kpFields(t, s, g240) != nil {
+					t.Errorf("dsyncgroups -g into %s: the reader's dactive.kp has the group of 240 characters", tc.kp)
+				}
+				noFilesOf(t, s, g240)
+			})
+		}
+	}
+}
+
 // TestHierLongNameReaderCreate: the creators in dreaderd, with group names of 229 and 230
 // characters: a checkgroups control message (doit), newgroup control messages, and an article
 // with readerautoaddtoactive on. Expected with hierarchy and hierarchy-full: the 229-character

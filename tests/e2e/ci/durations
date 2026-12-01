@@ -567,6 +567,7 @@ TestHierarchyFullReaderGzipPair 0.35
 TestHierLongNameActiveSpelling 0.25
 TestHierLongNameAtLimitOver 0.65
 TestHierLongNameDgrpctl 0.30
+TestHierLongNameDsyncgroupsFile 0.30
 TestHierLongNameExistingGroupFeed 1.04
 TestHierLongNameFeederAutoAdd 0.23
 TestHierLongNameOnlyLongGroup 0.45
