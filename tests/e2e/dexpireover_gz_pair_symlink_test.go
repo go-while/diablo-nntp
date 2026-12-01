@@ -1,6 +1,8 @@
 package e2e
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +15,8 @@ import (
 // the two GFName() paths below the group home as strings only, but a directory symlink below the
 // group home can make two layout directories one: with hierarchy-full x has its files at the top
 // and x.gz in x/, and with x -> . "x/d.<n>.x.gz" is "d.<n>.x.gz". The two paths are now also one
-// when their directories are one by stat() (hierSamePath()).
+// when their directories are one by stat() (hierSamePath()); when a stat() fails other than with
+// ENOENT or ENOTDIR, it cannot be told, and the file counts as shared (r2).
 
 // psGroups are the groups of the loop subtests (hierarchy-full) with their directories below the
 // group home ("" for the top) before the symlinks are made, and the pair partner of each.
@@ -113,8 +116,9 @@ func newPsLoopSite(t *testing.T, ctl string) *hfxSite {
 //     of e2e.test and e2e.y); "Overview <path> not compressed: <path>.gz is also the data file
 //     name of the group <G>.gz (D-325)" for d.0 and d.4 of x and o.1.2, which stay plain and
 //     unchanged, as do the data files of x.gz and o.1.2.gz; nothing else reported; after a restart
-//     OVER 1-12 of every group as before. Fails on main 40d63ede: x's and o.1.2's files are
-//     compressed onto the plain data of x.gz and o.1.2.gz. Skipped without zlib.
+//     OVER 1-12 of every group as before. Fails on main 40d63ede: "Unable to compress" for d.0
+//     and d.4 of x and o.1.2 (their compressed names exist: x.gz's and o.1.2.gz's plain data),
+//     "Compression failed for 4 files", exit 1. Skipped without zlib.
 //
 // Input, switch/rewrite (the m[1] reading of gzPairShared(): the other hierarchy layout): fed with
 // plain `hierarchy` (a.bc at the top, a.bc.gz in a.bc/), dreaderd stopped; a.bc/ renamed to a/
@@ -128,6 +132,23 @@ func newPsLoopSite(t *testing.T, ctl string) *hfxSite {
 // a.bc.gz's files; then a.bc's files moved back to the top, readergrouphash set back to
 // hierarchy, dreaderd started: OVER 1-12 of every group as before. Fails on main 40d63ede: a.bc
 // is rewritten and removes a/d.<n>.a.bc.gz, OVER of a.bc.gz is empty.
+//
+// Input, unsearchable/* (r2: hierSamePath() cannot tell): the loop site, but o/1/2 links to o/1
+// through a directory outside the group home that has no search permission
+// ("<dir>/psUnsearchable/../<home>/o/1"), so stat() of o/1/2 fails with EACCES; dexpireover
+// runs with -w o.1.2 (without -w the scan's hierDirClass() takes o.1.2.gz's over file in o/1 for
+// that of no group, a separate case). Skipped when stat() succeeds anyway (root).
+//   - unsearchable/rewrite (dexpire.ctl "*:x30:e4"): `dexpireover -w o.1.2 -R -v3`. Expected:
+//     "o.1.2: not rewritten: cannot check whether the group o.1.2.gz has its files in the same
+//     directory (<strerror(EACCES)>)", no "End of rewrite: o.1.2", the data of o.1.2 and
+//     o.1.2.gz byte-identical, nothing else reported; after the directory is made searchable
+//     again and a restart, OVER 1-12 of every group as before. Fails on 360e38c0: o.1.2 is
+//     rewritten and removes o/1/d.<n>.o.1.2.gz, OVER of o.1.2.gz is empty.
+//   - unsearchable/compress (dexpire.ctl "*:x30:e4:F1:Z1", o.1.2's data two hours old):
+//     `dexpireover -a -w o.1.2 -z -v`. Expected: "Overview <path> not compressed: cannot check
+//     whether <path>.gz is also the data file name of the group o.1.2.gz (<strerror>)" for d.0 and d.4
+//     of o.1.2, the data unchanged, exit 0, then OVER as before. Fails on 360e38c0: "Unable to
+//     compress" for both, "Compression failed for 2 files", exit 1. Skipped without zlib.
 func TestDexpireoverGzPairSymlink(t *testing.T) {
 	t.Run("loop/rewrite", func(t *testing.T) {
 		h := newPsLoopSite(t, "*:x30:e4\n")
@@ -242,6 +263,71 @@ func TestDexpireoverGzPairSymlink(t *testing.T) {
 		}
 	})
 
+	t.Run("unsearchable/rewrite", func(t *testing.T) {
+		h := newPsLoopSite(t, "*:x30:e4\n")
+		restore := psUnsearchable(t, h)
+		snap := hfxSnapshot(t, append(h.data("o.1.2"), h.data("o.1.2.gz")...))
+
+		out := h.run(t, "-w", "o.1.2", "-R", "-v3")
+
+		line := "o.1.2: not rewritten: cannot check whether the group o.1.2.gz has its files in the same directory ("
+		if !strings.Contains(out, line) || strings.Contains(out, "End of rewrite: o.1.2\n") {
+			t.Errorf("o.1.2 rewritten, or no %q...)", line)
+		}
+		h.checkKept(t, "after -R", snap)
+		h.checkReports(t, out, nil, "cannot check whether")
+		h.checkNoDotFiles(t, "after -R")
+		if t.Failed() {
+			t.Logf("dexpireover -w o.1.2 -R -v3:\n%s", out)
+		}
+		restore()
+		restartReader(t, h.s)
+		for _, g := range h.groups {
+			h.checkOver(t, "after dexpireover -w o.1.2 -R", g, 1)
+		}
+	})
+
+	t.Run("unsearchable/compress", func(t *testing.T) {
+		skipWithoutZlib(t)
+		h := newPsLoopSite(t, "*:x30:e4:F1:Z1\n")
+		restore := psUnsearchable(t, h)
+		old := time.Now().Add(-2 * time.Hour)
+		for _, f := range h.data("o.1.2") {
+			if err := os.Chtimes(f, old, old); err != nil {
+				t.Fatal(err)
+			}
+		}
+		snap := hfxSnapshot(t, append(h.data("o.1.2"), h.data("o.1.2.gz")...))
+
+		out := h.run(t, "-a", "-w", "o.1.2", "-z", "-v")
+
+		for _, b := range []int{0, 4} {
+			f := filepath.Base(h.dataOf("o.1.2", b))
+			want := f + " not compressed: cannot check whether "
+			found := false
+			for _, l := range strings.Split(out, "\n") {
+				if strings.HasPrefix(l, "Overview ") && strings.Contains(l, want) &&
+					strings.Contains(l, f+".gz is also the data file name of the group o.1.2.gz (") {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("no \"not compressed: cannot check ...\" line for %s", f)
+			}
+		}
+		h.checkKept(t, "after -z", snap)
+		h.checkReports(t, out, nil, "cannot check whether")
+		h.checkNoDotFiles(t, "after -z")
+		if t.Failed() {
+			t.Logf("dexpireover -a -w o.1.2 -z -v:\n%s", out)
+		}
+		restore()
+		restartReader(t, h.s)
+		for _, g := range h.groups {
+			h.checkOver(t, "after dexpireover -a -w o.1.2 -z", g, 1)
+		}
+	})
+
 	t.Run("switch/rewrite", func(t *testing.T) {
 		groups := []string{"e2e.test", "a.bc", "a.bc.gz"}
 		h := newHfxSiteOf(t, "hierarchy", "*:x30:e4\n", groups,
@@ -305,4 +391,46 @@ func TestDexpireoverGzPairSymlink(t *testing.T) {
 			h.checkOver(t, "after the switch back", g, 1)
 		}
 	})
+}
+
+// psUnsearchable makes the link o/1/2 of the loop site h (-> .) a link to o/1 through the
+// directory psUnsearchable beside the group home, and takes that directory's search permission
+// away, so that stat() of o/1/2 fails with EACCES while o/1 itself is reached as before. It
+// skips the test when stat() succeeds anyway (root). The returned function gives the permission
+// back; it is also called at cleanup. h.dirs of o.1.2.gz becomes o/1, where its files are.
+func psUnsearchable(t *testing.T, h *hfxSite) func() {
+	t.Helper()
+	home, err := filepath.EvalSymlinks(h.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lk := filepath.Join(filepath.Dir(home), "psUnsearchable")
+	if err := os.Mkdir(lk, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(h.home, "o/1/2")
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	// not filepath.Join: the ".." must stay, so that the lookup goes through lk
+	if err := os.Symlink(lk+"/../"+filepath.Base(home)+"/o/1", link); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(link); err != nil || !st.IsDir() {
+		t.Fatalf("symlink %s: %v", link, err)
+	}
+	restore := func() {
+		if err := os.Chmod(lk, 0o755); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := os.Chmod(lk, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restore)
+	if _, err := os.Stat(link); !errors.Is(err, fs.ErrPermission) {
+		t.Skipf("stat(%s) with %s not searchable: %v, want EACCES (root?)", h.rel(link), lk, err)
+	}
+	h.dirs["o.1.2.gz"] = filepath.Join(h.home, "o/1") // its files, not through the link
+	return restore
 }
