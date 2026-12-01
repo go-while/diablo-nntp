@@ -2500,7 +2500,12 @@ OverMsgIdCheck(NcmOver *ov, artno_t artNo, int seekPos, int bytes, const char *m
 	    else {
 		strcat(path, ".gz");
 		errno = 0;
-		ov->ov_DGz = gzopen(path, "r");
+		/*
+		 * "G": no transparent reading.  In that auto-detect mode
+		 * zlib 1.3.2 reports a data error in the first block as
+		 * the end of an empty file; older zlibs ignore the letter.
+		 */
+		ov->ov_DGz = gzopen(path, "rG");
 		oerr = errno;
 		ncmDebug("data file %s: gzopen %s (errno %d), zlib %s", path,
 		    ov->ov_DGz != NULL ? "ok" : "failed", oerr, zlibVersion());
