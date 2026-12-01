@@ -229,13 +229,19 @@ func testOfflineOverviewSQLite(t *testing.T, tool, layout, hash string) {
 		if err := os.Chmod(database, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		dropIndex := "import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.execute('DROP INDEX article_by_message_id'); db.close()"
-		if out, err := exec.Command("python3", "-c", dropIndex, database).CombinedOutput(); err != nil {
-			t.Fatalf("drop index from archive copy: %v\n%s", err, out)
+	editIndex := "import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.executescript(sys.argv[2]); db.close()"
+	for _, edit := range []struct{ name, sql string }{
+		{"missing", "DROP INDEX article_by_message_id"},
+		{"partial", "CREATE INDEX article_by_message_id ON article (message_id) WHERE message_id IS NOT NULL"},
+		{"nonbinary", "DROP INDEX article_by_message_id; CREATE INDEX article_by_message_id ON article (message_id COLLATE NOCASE)"},
+	} {
+		if out, err := exec.Command("python3", "-c", editIndex, database, edit.sql).CombinedOutput(); err != nil {
+			t.Fatalf("make index %s on archive copy: %v\n%s", edit.name, err, out)
 		}
 		if out, err := command("verify", active, snapshot, expire, "doverstore-export").CombinedOutput(); err == nil ||
 			!bytes.Contains(out, []byte("article_by_message_id")) {
-			t.Fatalf("verification accepted a missing SQLite index: %v\n%s", err, out)
+			t.Fatalf("verification accepted a %s SQLite index: %v\n%s", edit.name, err, out)
+		}
 		}
 		database = original
 	}

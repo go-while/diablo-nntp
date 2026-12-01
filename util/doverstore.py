@@ -238,12 +238,14 @@ def verify(args):
         if database.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("SQLite integrity check failed")
         indexes = {
-            "article_by_message_id": ("message_id",),
-            "membership_by_article": ("article_id", "group_id", "number"),
+            "article_by_message_id": ("article", ("message_id",)),
+            "membership_by_article": ("membership", ("article_id", "group_id", "number")),
         }
-        for name, columns in indexes.items():
-            found = tuple(row[2] for row in database.execute(f"PRAGMA index_info({name})"))
-            if found != columns:
+        for name, (table, columns) in indexes.items():
+            full_index = any(row[1] == name and not row[4]
+                             for row in database.execute(f"PRAGMA index_list({table})"))
+            found = tuple((row[2], row[4]) for row in database.execute(f"PRAGMA index_xinfo({name})") if row[5])
+            if not full_index or found != tuple((column, "BINARY") for column in columns):
                 raise ValueError(f"missing or incompatible SQLite overview index {name}")
         if database.execute("PRAGMA foreign_key_check").fetchone() is not None:
             raise ValueError("SQLite overview contains broken references")
