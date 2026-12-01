@@ -129,6 +129,8 @@ typedef struct NcmOver {
     int		ov_DOpen;	/* 1 open, -1 not there, -2 error	*/
     int		ov_DErrno;	/* the error, for -2			*/
     int		ov_DLogged;	/* an error of this data file was logged */
+    char	ov_DErrMsg[PATH_MAX + 128]; /* the read error, for its log line
+				 * (zlib's names the file: "path: text") */
 } NcmOver;
 
 static void Usage(void);
@@ -2266,7 +2268,8 @@ OverClose(NcmOver *ov)
 
 /*
  * read exactly len bytes at off of the open data file: 0 if done, -1 at
- * the end of the file (a short record), -2 on a read error (errno)
+ * the end of the file (a short record), -2 on a read error (its text in
+ * ov_DErrMsg)
  */
 static int
 overDataRead(NcmOver *ov, char *buf, size_t len, off_t off)
@@ -2280,8 +2283,15 @@ overDataRead(NcmOver *ov, char *buf, size_t len, off_t off)
 	while (got < len) {
 	    int r = gzread(ov->ov_DGz, buf + got, (unsigned)(len - got));
 
-	    if (r < 0)
+	    if (r < 0) {
+		/* zlib sets errno only for Z_ERRNO: its own text otherwise */
+		int zerr = 0;
+		const char *m = gzerror(ov->ov_DGz, &zerr);
+
+		snprintf(ov->ov_DErrMsg, sizeof(ov->ov_DErrMsg), "%s",
+		    (zerr == Z_ERRNO) ? strerror(errno) : (m ? m : "zlib error"));
 		return(-2);	/* a read or data error */
+	    }
 	    if (r == 0)
 		return(-1);	/* the end: a short record */
 	    got += r;
@@ -2294,8 +2304,10 @@ overDataRead(NcmOver *ov, char *buf, size_t len, off_t off)
 
 	if (r < 0 && errno == EINTR)
 	    continue;
-	if (r < 0)
+	if (r < 0) {
+	    snprintf(ov->ov_DErrMsg, sizeof(ov->ov_DErrMsg), "%s", strerror(errno));
 	    return(-2);		/* a read error */
+	}
 	if (r == 0)
 	    return(-1);		/* the end: a short record */
 	buf += r;
@@ -2430,7 +2442,7 @@ OverMsgIdCheck(NcmOver *ov, artno_t artNo, int seekPos, int bytes, const char *m
 	    if (!ov->ov_DLogged) {
 		ov->ov_DLogged = 1;
 		ncmLog(LOG_ERR, "cannot read the overview data of %s for article %lld: %s",
-		    ov->ov_Group, (long long)artNo, strerror(errno));
+		    ov->ov_Group, (long long)artNo, ov->ov_DErrMsg);
 	    }
 	    return(OMC_ERROR);
 	}

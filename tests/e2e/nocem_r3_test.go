@@ -4,6 +4,8 @@ package e2e
 // not a header it may leave alone.
 
 import (
+	"bytes"
+	"compress/gzip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -62,5 +64,54 @@ func TestDnocemQueueDataFileError(t *testing.T) {
 	}
 	if listed() {
 		t.Errorf("the article is still listed")
+	}
+}
+
+// TestDnocemQueueGzipDataError (#538): the overview data file of e2e.test compressed by hand into
+// its .gz (as dexpireover -z leaves it) with its deflate stream broken (the first block header
+// made a reserved block type): gzread() fails with a zlib data error, which sets no errno. dnocem
+// -Q -r exits 1, keeps the notice, and the log line names zlib's own error ("invalid block
+// type"), not an unrelated strerror(errno). Skipped without zlib.
+func TestDnocemQueueGzipDataError(t *testing.T) {
+	skipWithoutZlib(t)
+	k := newNocemKeys(t)
+	id := msgID(t)
+	s, _, c := nocemReader(t, k, nil, newArticle(id, "e2e.test", "spam", "body"))
+	waitCount(t, c, "e2e.test", 1)
+	over := overFile(t, s, "e2e.test")
+	data := filepath.Join(filepath.Dir(over), "data."+strings.TrimPrefix(filepath.Base(over), "over."))
+	plain, err := os.ReadFile(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var z bytes.Buffer
+	w := gzip.NewWriter(&z)
+	w.Write(plain)
+	w.Close()
+	b := z.Bytes()
+	b[10] = 0xff // after the 10-byte gzip header: BFINAL 1, BTYPE 11 (reserved)
+	if err := os.WriteFile(data+".gz", b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(data); err != nil {
+		t.Fatal(err)
+	}
+	dir, path := queueNotice(t, s, nocemArticle(k.clearsign(t, nocemIssuer, nocemText(nocemFields{}, id+" e2e.test"))))
+	out, code := runQueue(t, s, "-G", k.gpgv, "-Q", dir, "-r")
+	if code != 1 {
+		t.Errorf("dnocem -Q: exit %d, want 1", code)
+	}
+	// zlib's text names the file: "<path>.gz: invalid block type"
+	line := ""
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "cannot read the overview data of e2e.test for article 1: ") {
+			line = l
+		}
+	}
+	if !strings.HasSuffix(line, ".gz: invalid block type") || strings.Contains(line, "Success") {
+		t.Errorf("the log line %q does not name zlib's error", line)
+	}
+	if !exists(path) {
+		t.Errorf("the notice was removed from the queue")
 	}
 }
