@@ -111,7 +111,7 @@ void CloseRetain(void);
 int QueueRange(const char *label, int *pqnum, int *pqarts, int *pqrun);
 int countFds(fd_set *rfds);
 int ArticleOpen(History *h, const char *msgid, char **pfi, int32 *rsize, int *pmart, int *pheadOnly, int *compressed);
-int ArticleWhere(History *h, long long *off, long long *len, const char **why);
+int ArticleWhere(History *h, const char *msgid, long long *off, long long *len, const char **why);
 
 void DoArtStats(int statgroup, int which, int bytes);
 void DoSpoolStats(int which);
@@ -2550,7 +2550,7 @@ DoSession(int fd, int count)
 		    ArticleFileName(path, sizeof(path), &h, ARTFILE_FILE_REL);
 		else
 		    ArticleFileName(path, sizeof(path), &h, ARTFILE_FILE);
-		if (ArticleWhere(&h, &woff, &wlen, &why) == 0)
+		if (ArticleWhere(&h, msgid, &woff, &wlen, &why) == 0)
 		    xfprintf(fo, "223 0 whereis %s in %s offset %lld length %lld\r\n", msgid, path, woff, wlen);
 		else
 		    xfprintf(fo, "503 whereis %s: %s, use ARTICLE\r\n", msgid, why);
@@ -5884,6 +5884,60 @@ MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSiz
     return(0);
 }
 
+/*
+ * Match the Message-ID in the article text before serving a history hit.
+ * Like LoadArticle(), take the first bracketed value on the Message-ID
+ * line. This also handles text records written with the feeder's lax
+ * syntax. The header/body separator ends the search.
+ */
+static int
+SpoolTextMsgIdMatches(const char *text, int size, const char *msgid)
+{
+    size_t idlen = strlen(msgid);
+    const char *limit = text + size;
+
+    while (text < limit) {
+	const char *end = memchr(text, '\n', limit - text);
+
+	if (end == NULL)
+	    end = limit;
+	if (end == text || (end - text == 1 && text[0] == '\r'))
+	    break;
+	if (end - text >= 11 && strncasecmp(text, "Message-ID:", 11) == 0) {
+	    const char *id = memchr(text + 11, '<', end - (text + 11));
+
+	    return(id != NULL && (size_t)(end - id) >= idlen &&
+		    memcmp(id, msgid, idlen) == 0);
+	}
+	if (end == limit)
+	    break;
+	text = end + 1;
+    }
+    return(0);
+}
+
+static int
+SpoolRecordMsgIdMatches(const char *data, int size, const char *msgid)
+{
+    if (size >= 2 && (uint8)data[0] == STORE_MAGIC1 &&
+	    (uint8)data[1] == STORE_MAGIC2) {
+	SpoolArtHdr ah;
+
+	if (size < (int)sizeof(ah))
+	    return(0);
+	memcpy(&ah, data, sizeof(ah));
+	if (ah.HeadLen < 8 || ah.HeadLen > sizeof(ah) || ah.HeadLen >= size)
+	    return(0);
+	data += ah.HeadLen;
+	size -= ah.HeadLen;
+	if (ah.ArtHdrLen > (uint32)size)
+	    return(0);
+	if (ah.ArtHdrLen != 0)
+	    size = ah.ArtHdrLen;
+    }
+    return(SpoolTextMsgIdMatches(data, size, msgid));
+}
+
 int
 ArticleOpen(History *h, const char *msgid, char **pfi, int32 *rsize, int *pmart, int *pheadOnly, int *compressed)
 {
@@ -5931,6 +5985,8 @@ ArticleOpen(History *h, const char *msgid, char **pfi, int32 *rsize, int *pmart,
 	if (fd >= 0)
 	    keepfd = 1;
 	if (fd >= 0 || (fd = cdopen(path, O_RDONLY, 0)) >= 0) {
+	    int corrupt;
+
 	    r = MapArticle(fd, path, pfi, h, pmart, rsize, compressed);
 
 	    /*
@@ -5939,13 +5995,11 @@ ArticleOpen(History *h, const char *msgid, char **pfi, int32 *rsize, int *pmart,
 	     * (the last character actually must be an LF or the NNTP
 	     * protocol wouldn't have worked).
 	     */
-	    if (*pfi == NULL ||
-			h->bsize == 0 ||
-			(*pfi)[0] == 0 ||
-			(*pfi)[*rsize-1] == 0 ||
-			(*pfi)[*rsize] != 0
-	    ) {
-		logit(LOG_ERR, "corrupt spool entry for %s@%d,%d %s",
+	    corrupt = r != 0 || *pfi == NULL || *rsize <= 0 ||
+		(*pfi)[0] == 0 || (*pfi)[*rsize-1] == 0 || (*pfi)[*rsize] != 0;
+	    if (corrupt || !SpoolRecordMsgIdMatches(*pfi, *rsize, msgid)) {
+		logit(LOG_ERR, "%s for %s@%d,%d %s",
+		    corrupt ? "corrupt spool entry" : "unverified spool Message-ID",
 		    path,
 		    (int)h->boffset,
 		    (int)h->bsize,
@@ -5955,17 +6009,15 @@ ArticleOpen(History *h, const char *msgid, char **pfi, int32 *rsize, int *pmart,
 		    if (*compressed)
 			free(*pfi);
 		    else
-			xunmap(*pfi, *rsize);
+			xunmap(*pfi, (size_t)*rsize + *pmart);
 		    *pfi = NULL;
 		}
-	    } 
-		
+		r = -1;
+	    }
 	}
 	if (fd != -1 && !keepfd)
 	    close(fd);
     }
-   if (pfi && *pfi)
-	r = 0;
     return(r);
 }
 
@@ -5983,18 +6035,22 @@ ArticleOpen(History *h, const char *msgid, char **pfi, int32 *rsize, int *pmart,
  *		    be read are refused with *why set; the reader then fetches
  *		    the article with ARTICLE.  A record that has no SpoolArtHdr
  *		    (an article of an old spool) is plain text from its first
- *		    byte.
+ *		    byte. Confirm the Message-ID before advertising the range.
  *
  *		    Returns 0 with *off and *len set, or -1.
  */
 int
-ArticleWhere(History *h, long long *off, long long *len, const char **why)
+ArticleWhere(History *h, const char *msgid, long long *off, long long *len, const char **why)
 {
     char path[PATH_MAX];
     SpoolArtHdr tah = { 0 };
+    struct stat st;
+    char *header;
+    int headerSize;
     ssize_t n;
     int fd;
     int keepfd = 0;
+    int r = -1;
 
     if (h->exp & EXPF_HEADONLY) {
 	*why = "only the header is stored";
@@ -6015,39 +6071,57 @@ ArticleWhere(History *h, long long *off, long long *len, const char **why)
 	return(-1);
     }
     n = pread(fd, &tah, sizeof(tah), h->boffset);
-    if (!keepfd)
-	close(fd);
     if (n != (ssize_t)sizeof(tah) || h->bsize <= 0) {
 	*why = "the record cannot be read";
-	return(-1);
+	goto done;
     }
 
     if ((uint8)tah.Magic1 == STORE_MAGIC1 && (uint8)tah.Magic2 == STORE_MAGIC2) {
 	if (tah.StoreType & STORETYPE_GZIP) {
 	    *why = "the record is compressed";
-	    return(-1);
+	    goto done;
 	}
 	if (tah.StoreType & STORETYPE_WIRE) {
 	    *why = "the record is in wire format";
-	    return(-1);
+	    goto done;
 	}
 	if (tah.HeadLen < 8 || tah.HeadLen > sizeof(SpoolArtHdr) ||
 		h->bsize <= (int32)tah.HeadLen ||
 		tah.ArtHdrLen > (uint32)h->bsize - tah.HeadLen) {
 	    *why = "the record header is corrupt";
-	    return(-1);
+	    goto done;
 	}
 	*off = (long long)h->boffset + tah.HeadLen;
 	*len = (long long)h->bsize - tah.HeadLen;
+	headerSize = tah.ArtHdrLen ? (int)tah.ArtHdrLen : (int)*len;
     } else {
 	if (SpoolCompressed(H_SPOOL(h->exp))) {
 	    *why = "the record is compressed";
-	    return(-1);
+	    goto done;
 	}
 	*off = (long long)h->boffset;
 	*len = (long long)h->bsize;
+	headerSize = h->bsize;
     }
-    return(0);
+    if (fstat(fd, &st) < 0 || *off > st.st_size ||
+	    *len > st.st_size - *off) {
+	*why = "the record cannot be read";
+	goto done;
+    }
+    header = xmap(NULL, headerSize, PROT_READ, MAP_SHARED, fd, *off);
+    if (header == NULL) {
+	*why = "the article header cannot be read";
+	goto done;
+    }
+    if (SpoolTextMsgIdMatches(header, headerSize, msgid))
+	r = 0;
+    else
+	*why = "the stored Message-ID could not be verified";
+    xunmap(header, headerSize);
+done:
+    if (!keepfd)
+	close(fd);
+    return(r);
 }
 
 void
