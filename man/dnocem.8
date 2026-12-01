@@ -172,7 +172,11 @@ two headers.
 A record is cancelled only if the article's own Message-ID header, kept in
 the overview data, is the Message-ID: an article with another Message-ID
 of the same hash is left alone, and so is one whose header the overview
-does not keep (readerxover trackonly) or that cannot be read.
+does not keep (readerxover trackonly) or that is missing, cut short or
+damaged.  When the overview data file cannot be opened (an error other
+than a missing file) or read, that is an error: it is logged, and with
+.B \-Q
+the notice stays queued for the next run.
 A record an earlier run cancelled already (one that met an error before
 it was done) counts as found when its hash and Message-ID header are the
 Message-ID's: it is not cancelled again, and the article's other groups
@@ -331,8 +335,9 @@ refused);
 an input file that cannot be opened or read, and for an error while acting:
 gpgv (not runnable, killed by a signal, or exiting with another status than
 0 or 1 without a signature status line) or its temporary file, no history for a feeder action, the history,
-the reader's active file or an overview index that cannot be opened or
-updated, or dcancel exiting with another status than 0.  With
+the reader's active file, an overview index that cannot be opened or
+updated, or an overview data file that cannot be opened or read, or
+dcancel exiting with another status than 0.  With
 .B \-Q
 also 1 when the queue or its lock file cannot be opened, and when a
 notice was left in the queue; 0 when another dnocem holds the lock.  A
