@@ -748,10 +748,6 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     int srcIter;
     int newIter = iter;
 
-    /* converted already: the scan met the copy that its ITER write appended */
-    if (ConvNameHas(ConvRaised, group))
-	return;
-
     if (chdir(PatExpand(GroupHomePat)) != 0) {
 	printf("Unable to chdir %s (%s)\n", PatExpand(GroupHomePat), strerror(errno));
 	++Failures;
