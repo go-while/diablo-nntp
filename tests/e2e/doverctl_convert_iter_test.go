@@ -1231,6 +1231,71 @@ func TestDoverctlConvertLongGroupHierarchy(t *testing.T) {
 	}
 }
 
+// TestDoverctlConvertGzPairSplit (D-317, #537 r1 F6 of the wave-2 review): a convert stopped
+// between the two renames of a block that has both a plain and a .gz file (SIGKILL, a crash, a
+// fourth signal) leaves the plain file at its new name and the .gz file at its old one. Every
+// later run refuses the group with "another file is at <plain new name>", which read as a
+// foreign file; it now also says that the file may be the group's own and where it goes back.
+//
+// Input: e2e.test with the hierarchy files e2e/o.0.e2e.test and e2e/d.0.e2e.test.gz, and its
+// plain file of block 0 at the crc name data.0.<hash>; `doverctl -v convert hierarchy crc`, then
+// the plain file moved back to e2e/d.0.e2e.test and the same run again. Expected: exit 1, the
+// refusal line, and "<dir>/data.0.<hash> may be the group's own plain data file, ... move it back
+// to e2e/d.0.e2e.test and run convert again", every file unchanged; then exit 0, "Converted
+// e2e.test", the three files at their crc names with their bytes. **Fails** on d7777a36: no line
+// that says the file may be the group's own.
+func TestDoverctlConvertGzPairSplit(t *testing.T) {
+	s, home := overSite(t, nil)
+	dir, hash := groupFiles(t, s, "e2e.test")
+	if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	over := overHead("e2e.test")
+	plain, gz := []byte("plain data of block 0"), []byte("compressed data of block 0")
+	split := filepath.Join(home, dir, "data.0."+hash)
+	hierWrite(t, []hierFile{
+		{filepath.Join(home, "e2e", "o.0.e2e.test"), over},
+		{filepath.Join(home, "e2e", "d.0.e2e.test.gz"), gz},
+		{split, plain},
+	})
+	before := filesWithBytes(t, home)
+
+	out, err := s.TryRun("doverctl", "-v", "convert", "hierarchy", "crc")
+	if err == nil {
+		t.Errorf("doverctl -v convert hierarchy crc exits 0 with the block split")
+	}
+	rel := dir + "/data.0." + hash
+	for _, want := range []string{
+		"Cannot convert e2e.test: another file is at " + rel + ", not replaced, nothing moved\n",
+		"  " + rel + " may be the group's own plain data file, left there by a convert stopped between the moves of the plain and the .gz file of the block: then move it back to e2e/d.0.e2e.test and run convert again\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q", want)
+		}
+	}
+	if after := filesWithBytes(t, home); !maps.Equal(after, before) {
+		t.Errorf("the files below the group home were changed:\n%q\nbefore:\n%q", after, before)
+	}
+	if t.Failed() {
+		t.Logf("doverctl -v convert hierarchy crc:\n%s", out)
+		return
+	}
+
+	// as the line says: the plain file back to its old name, and the run again
+	if err := os.Rename(split, filepath.Join(home, "e2e", "d.0.e2e.test")); err != nil {
+		t.Fatal(err)
+	}
+	out, err = s.TryRun("doverctl", "-v", "convert", "hierarchy", "crc")
+	if err != nil || !strings.Contains(out, "Converted e2e.test\n") {
+		t.Errorf("doverctl -v convert hierarchy crc after the move back: %v, want exit 0 and e2e.test converted:\n%s", err, out)
+	}
+	hierCheckKept(t, home, []hierFile{
+		{filepath.Join(home, dir, "over.0."+hash), over},
+		{split, plain},
+		{split + ".gz", gz},
+	})
+}
+
 // iterDataName turns an over file name of a crc or md5 layout (iterName) into the name of the
 // data file of base 0 of the same iteration: crc <dir>/over.0.<hash>[.<iter>] gives
 // <dir>/data.0.<hash>[.<iter>], md5 <dir>/<hash>.<iter>.o.<bits>.0 gives <hash>.<iter>.d.<bits>.0.

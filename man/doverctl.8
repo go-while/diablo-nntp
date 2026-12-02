@@ -68,6 +68,11 @@ group is moved, doverctl names the file and exits 1.
 An empty or zero-filled over file, left by a set-up that dreaderd did not
 finish, holds no overview and is moved as the group's; dreaderd sets it
 up again.
+A data block with both a plain and a .gz file moves whole; if doverctl
+is stopped between the two moves (killed, or a fourth signal), the
+plain file is left at its new name, and a later run refuses the group
+there and says that the file may be the group's own: move it back to the
+old name that doverctl prints and run convert again.
 A group whose name is longer than the hierarchy layouts allow (229
 characters) is not converted to hierarchy or hierarchy-full: nothing of
 it is moved, and doverctl exits 1.
