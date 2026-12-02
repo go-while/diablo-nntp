@@ -38,7 +38,8 @@ Group *FindGroupByHash(char *Hash, int iter, int hier);
 #define HIERDIR_OTHER	2
 #define HIERDIR_UNSURE	3
 static int HierDirOf(const char *name, GroupHashType *method, char *dir, size_t size);
-static int HierDirClass(const char *name, const char *dirPath);
+static int HierDirClass(const char *name, const char *dirPath, char *bad, size_t badSize, int *err);
+static int UnsureFiles;		/* files left alone: HierDirClass() HIERDIR_UNSURE */
 static int HierGroupKnown(const char *name, const char *dirPath);
 static int HierOtherOver(const char *name);
 int OverFileIsGroups(const Group *group, int iter);
@@ -326,6 +327,8 @@ main(int ac, char **av)
 
     if (Action & ACT_CLEAN)
 	CleanSpool(CleanDir);
+    if (UnsureFiles)
+	printf("%d files left alone: the directory of their group cannot be checked\n", UnsureFiles);
 
     if (KDBActive)
 	KPDBClose(KDBActive);
@@ -708,13 +711,15 @@ HierDirOf(const char *name, GroupHashType *method, char *dir, size_t size)
  *			only when it starts)
  *	HIERDIR_OFF	neither layout puts the group's files there
  *	HIERDIR_UNSURE	cannot be told: before a layout matched, a stat() of
- *			the group's directory fails other than with ENOENT or
- *			ENOTDIR (EACCES through a link, ELOOP, EIO): the
- *			caller leaves the file alone and touches nothing
+ *			the group's directory, or of dirPath itself, fails
+ *			other than with ENOENT or ENOTDIR (EACCES through a
+ *			link, ELOOP, EIO; the path in bad, the errno in *err):
+ *			the caller leaves the file alone and touches nothing
+ *			when the group may exist, else takes it as OFF
  * The same as that of dexpireover.
  */
 static int
-HierDirClass(const char *name, const char *dirPath)
+HierDirClass(const char *name, const char *dirPath, char *bad, size_t badSize, int *err)
 {
     GroupHashType other = DOpts.ReaderGroupHashMethod;
     char home[PATH_MAX];
@@ -725,6 +730,7 @@ HierDirClass(const char *name, const char *dirPath)
     struct stat gst;
     size_t homeLen;
     int haveSt;
+    int stErr = 0;
     int pass;
     int n;
 
@@ -742,7 +748,8 @@ HierDirClass(const char *name, const char *dirPath)
 	rel = dirPath + homeLen + 1;
     else
 	return(HIERDIR_IN);
-    haveSt = (stat(dirPath, &st) == 0);
+    if (!(haveSt = (stat(dirPath, &st) == 0)))
+	stErr = errno;
     other.gh_hierfull = !other.gh_hierfull;
     for (pass = 0; pass < 2; ++pass) {
 	if (!HierDirOf(name, pass ? &other : &DOpts.ReaderGroupHashMethod,
@@ -753,13 +760,20 @@ HierDirClass(const char *name, const char *dirPath)
 	    return(HIERDIR_IN);
 	if (strcmp(rel, dir) == 0)
 	    return(pass ? HIERDIR_OTHER : HIERDIR_IN);
-	if (haveSt) {
-	    if (stat(path, &gst) != 0) {
-		if (errno != ENOENT && errno != ENOTDIR)
-		    return(HIERDIR_UNSURE);
-	    } else if (st.st_dev == gst.st_dev && st.st_ino == gst.st_ino)
-		return(pass ? HIERDIR_OTHER : HIERDIR_IN);
-	}
+	if (!haveSt) {
+	    if (stErr != ENOENT && stErr != ENOTDIR) {
+		snprintf(bad, badSize, "%s", dirPath);
+		*err = stErr;
+		return(HIERDIR_UNSURE);	/* no identity to compare */
+	    }
+	} else if (stat(path, &gst) != 0) {
+	    if (errno != ENOENT && errno != ENOTDIR) {
+		*err = errno;
+		snprintf(bad, badSize, "%s", path);
+		return(HIERDIR_UNSURE);
+	    }
+	} else if (st.st_dev == gst.st_dev && st.st_ino == gst.st_ino)
+	    return(pass ? HIERDIR_OTHER : HIERDIR_IN);
     }
     if (VerboseOpt > 1)
 	printf("files named for %s in %s are not that group's: not its directory in either hierarchy layout\n",
@@ -1571,17 +1585,33 @@ ProcessFile(const char *dirPath, const char *name, int top)
      *    A file of no reading is the file of no group.
      */
     if (hier) {
-	int c = HierDirClass(Hash, dirPath);
-	int cZ = HashZ[0] ? HierDirClass(HashZ, dirPath) : HIERDIR_OFF;
+	char bad[PATH_MAX];
+	char badZ[PATH_MAX];
+	int err = 0;
+	int errZ = 0;
+	int c = HierDirClass(Hash, dirPath, bad, sizeof(bad), &err);
+	int cZ = HashZ[0] ? HierDirClass(HashZ, dirPath, badZ, sizeof(badZ), &errZ) : HIERDIR_OFF;
+	int u = (c == HIERDIR_UNSURE && HierGroupKnown(Hash, dirPath));
+	int uZ = (!u && cZ == HIERDIR_UNSURE && HierGroupKnown(HashZ, dirPath));
 	const char *other = NULL;
 
-	/* a directory that cannot be told: nothing is done to the file */
-	if (c == HIERDIR_UNSURE || cZ == HIERDIR_UNSURE) {
-	    if (VerboseOpt)
-		printf("cannot tell whether %s is the directory of %s, left alone: %s\n",
-				dirPath, c == HIERDIR_UNSURE ? Hash : HashZ, path);
+	/*
+	 * A directory that cannot be told (HIERDIR_UNSURE): when that
+	 * reading's group may exist, nothing is done to the file (reported
+	 * also without -v, and counted); a reading of no group cannot own
+	 * the file, so it is OFF.
+	 */
+	if (u || uZ) {
+	    ++UnsureFiles;
+	    printf("cannot tell whether %s is the directory of %s (%s: %s), left alone: %s\n",
+				dirPath, u ? Hash : HashZ, u ? bad : badZ,
+				strerror(u ? err : errZ), path);
 	    return;
 	}
+	if (c == HIERDIR_UNSURE)
+	    c = HIERDIR_OFF;
+	if (cZ == HIERDIR_UNSURE)
+	    cZ = HIERDIR_OFF;
 	if (c == HIERDIR_OTHER && HierGroupKnown(Hash, dirPath))
 	    other = Hash;
 	else if (cZ == HIERDIR_OTHER && HierGroupKnown(HashZ, dirPath))
