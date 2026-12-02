@@ -1135,10 +1135,12 @@ func TestDexpireoverRewriteTempSymlink(t *testing.T) {
 //     <home>/e2e/z/fifo" (the FIFO removed); "Unable to stat(<home>/e2e/z/dangling)" (the link
 //     kept);
 //   - not as root: an empty e2e/y/ and e2e/ made read-only (0555): `doverctl -v clean` exits 1
-//     with "Unable to remove directory <home>/e2e/y: Permission denied" (e2e/y/ stays).
+//     with "Unable to remove directory <home>/e2e/y: Permission denied" (e2e/y/ stays); in the
+//     same run an unsearchable e2e/w/ (0000) gives "Unable to chdir(<home>/e2e/w)" (#530 r1 N1).
 //
 // On 40d63ede: "Removed empty directory: <home>/x", "Removing unknown file: z/fifo", "Unable to
-// stat(z/dangling)", "Unable to remove directory <home>/y: Permission denied".
+// stat(z/dangling)", "Unable to remove directory <home>/y: Permission denied"; on afe1724c
+// "Unable to chdir(w)".
 func TestDoverctlCleanNestedPaths(t *testing.T) {
 	groups := []string{"e2e.test", "e2e.x.gz"}
 	st := fakeserver.NewStore()
@@ -1199,7 +1201,7 @@ func TestDoverctlCleanNestedPaths(t *testing.T) {
 	}
 
 	if os.Geteuid() == 0 {
-		t.Log("root removes a directory in a read-only parent: the \"Unable to remove directory\" and \"Unable to chdir\" steps are skipped")
+		t.Log("root removes a directory in a read-only parent and enters an unsearchable one: the \"Unable to remove directory\" and \"Unable to chdir\" steps are skipped")
 		return
 	}
 	y := filepath.Join(home, "e2e", "y")
