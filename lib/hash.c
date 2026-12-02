@@ -945,7 +945,10 @@ static int HierTopSorted = 1;
  * HierTopDirAdd() - note the top-level directory of group in both
  * hierarchy layouts (none when its files are at the top of the group
  * home), for HierTopDirKnown().  doverctl clean and dexpireover call it
- * for every group of the active file when they load it.
+ * for every group of the active file when they load it.  Until the first
+ * HierTopDirKnown() drops the duplicates it keeps a copy per group (two
+ * when the layouts differ), in each dexpireover -p worker: a few MB for
+ * 100k groups.
  */
 void
 HierTopDirAdd(const char *group)
