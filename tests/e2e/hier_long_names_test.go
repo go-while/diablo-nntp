@@ -269,8 +269,21 @@ func TestHierLongNameReaderCreate(t *testing.T) {
 			if hier {
 				want = "437 Rejected, group name too long for overview"
 			}
-			if line := offerOnce(t, s, st, "e2e.test", newArticle(msgID(t), a230, "auto add alone", "body"), false); !strings.HasPrefix(line, want) {
+			aloneID := msgID(t)
+			if line := offerOnce(t, s, st, "e2e.test", newArticle(aloneID, a230, "auto add alone", "body"), false); !strings.HasPrefix(line, want) {
 				t.Errorf("readerautoaddtoactive, an article to the group of 230 characters alone: %q, want %q", line, want)
+			}
+			// the same with TAKETHIS, and the detail line of the refusal (#535 r4 check N5)
+			streamID := msgID(t)
+			want = "239 " + streamID
+			if hier {
+				want = "439 " + streamID + " group name too long for overview"
+			}
+			if line := offerOnce(t, s, st, "e2e.test", newArticle(streamID, a230, "auto add alone, stream", "body"), true); !strings.HasPrefix(line, want) {
+				t.Errorf("readerautoaddtoactive, TAKETHIS of an article to the group of 230 characters alone: %q, want %q", line, want)
+			}
+			if n := strings.Count(generalLog(s), "- "+aloneID+" "+a230+" not added, name too long"); hier && n != 1 {
+				t.Errorf("general.log has %d \"- <msgid> <group> not added, name too long\" lines, want 1", n)
 			}
 			if f := kpFields(t, s, a230); hier && f != nil {
 				t.Errorf("readerautoaddtoactive: the group of 230 characters was created: %v", f)
@@ -1026,10 +1039,13 @@ func TestHierLongNameNoteWindow(t *testing.T) {
 // data-name skip), and article 1 is still in the group's overview (11 lines); with crc (control)
 // 235 and article 1 cancelled (11 lines without it). Input "moderated_unapproved" (crc): an
 // approved article to the moderated group e2e.mod, then one without Approved: that supersedes it
-// (dropped, 235). Expected: the first article stays. Input "self" (crc): an article to e2e.test
-// whose Supersedes names itself. Expected: 235 and the article is in e2e.test. data_name and
+// (dropped, 235). Expected: the first article stays. Then (data_name) a crosspost to e2e.test and
+// the group superseding article 2: 235, and article 2 is gone from both groups. Input "self"
+// (crc): an article to e2e.test whose Supersedes names itself. Expected: 235, the article is in
+// e2e.test, and the detail log has "- <msgid> supersedes itself, not run". data_name and
 // moderated_unapproved fail on 479a3324 (Supersedes ran before pass 2: the target cancelled);
-// self passes there too (it guards the new order, where the written article would cancel itself).
+// self fails on 281e6104 only by its log line (it guards the new order, where the written article
+// would cancel itself); the crosspost part is coverage (passes on 479a3324 too).
 func TestHierLongNameSupersedesWhenStored(t *testing.T) {
 	skipWithoutCanLockMode(t)
 	files := map[string]string{"dcontrol.ctl": "cancel:*:*:doit,break\n", "dexpire.ctl": "*:x30:e4\n"}
@@ -1069,6 +1085,23 @@ func TestHierLongNameSupersedesWhenStored(t *testing.T) {
 			if len(ov) != 11 || has != hier {
 				t.Errorf("OVER of the group of 251 characters: %d lines, article 1 there: %v; want 11 lines and %v", len(ov), has, hier)
 			}
+			// a crosspost to e2e.test and the group, superseding article 2: written to e2e.test
+			// (in the hierarchy layouts the group is skipped in pass 2), so taken and Supersedes runs
+			// in both groups (#535 r4 check N5)
+			if line := offerOnce(t, s, st, "e2e.test", withHeaders(newArticle(msgID(t), "e2e.test,"+g251, "supersedes 2", "body"), "Supersedes: "+ids[1]), false); !strings.HasPrefix(line, "235") {
+				t.Errorf("the superseding crosspost: %q, want 235", line)
+			}
+			ov = longOverLines(t, s, g251, 1, 100)
+			want251 := 11 // crc: 13 written, 2 cancelled
+			if hier {
+				want251 = 10 // 11 written, article 2 cancelled
+			}
+			if has2 := strings.Contains(strings.Join(ov, "\n"), ids[1]); len(ov) != want251 || has2 {
+				t.Errorf("after the crosspost: OVER of the group of 251 characters: %d lines, article 2 there: %v; want %d lines and false", len(ov), has2, want251)
+			}
+			if ovt := strings.Join(longOverLines(t, s, "e2e.test", 1, 100), "\n"); strings.Contains(ovt, ids[1]) {
+				t.Errorf("after the crosspost: article 2 is still in e2e.test")
+			}
 		})
 	}
 	t.Run("moderated_unapproved", func(t *testing.T) {
@@ -1104,6 +1137,10 @@ func TestHierLongNameSupersedesWhenStored(t *testing.T) {
 		}
 		if ov := longOverLines(t, s, "e2e.test", 1, 100); len(ov) != 1 || !strings.Contains(ov[0], id) {
 			t.Errorf("OVER of e2e.test: %q, want the article", ov)
+		}
+		// the decision is in the detail log (#535 r4 check N2)
+		if n := strings.Count(generalLog(s), "- "+id+" supersedes itself, not run"); n != 1 {
+			t.Errorf("general.log has %d \"- <msgid> supersedes itself, not run\" lines, want 1", n)
 		}
 	})
 }

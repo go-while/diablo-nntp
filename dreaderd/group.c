@@ -101,8 +101,10 @@ static int OverNameTooLong(const char *group, int gftype, artno_t artBase, int i
 static void SkipLongGroup(Connection *conn, const char *group, char *logbuf);
 int WriteOverview(Connection *conn, ArtNumAss *an, const char *group, const char *xref, const char *art, int artLen, const char *msgid);
 /*
- * WriteOverview() returns 0 (the record is written, or the group has no
- * number for the article), 1 (an error, answered 400), or OVER_SKIPPED_LONG
+ * WriteOverview() returns 0 (the record is written; or the group has no
+ * number for the article; or no record is written on purpose: a duplicate
+ * in xref-slave mode, readerxovermode 0), 1 (an error, answered 400), or
+ * OVER_SKIPPED_LONG
  * (D-334: no record, the group's over or data file name would be too long).
  * AssignArticleNo() returns 0, or OVER_SKIPPED_LONG when the group gets no
  * number because its over file name would be too long, or because
@@ -672,16 +674,18 @@ NNFeedOverview(Connection *conn)
 	}
 
 	/*
-	 * Supersedes is allowed on non-control messages.  We execute the
-	 * cancel AND post the article.  Note: we do not allow supersedes
-	 * on Control: messages. (XXX is this still true with the new logic? JG)
-	 * It runs once the article is written, and only when a record of
-	 * it was written in at least one group (numbered > skipped, no
-	 * error): an article refused below (437/439, D-334: also for a data
-	 * file name found too long in pass 2), answered 400, or stored in no
-	 * group (all its groups not carried, unapproved for a moderated
-	 * group) cancels nothing.  An article naming itself is not
-	 * superseded: written first, it would cancel itself.
+	 * Supersedes: we execute the cancel AND post the article.  A control
+	 * message runs its Supersedes too when its control.<type> group got
+	 * a number (carried, or made by readerautoaddtoactive).  It runs once
+	 * the article is written, and only when a group numbered it and was
+	 * not skipped, with no error (numbered > skipped, !err; a duplicate
+	 * in xref-slave mode and readerxovermode 0, which write no record on
+	 * purpose, count as written, as before): an article refused below
+	 * (437/439, D-334: also for a data file name found too long in pass
+	 * 2), answered 400, or stored in no group (all its groups not
+	 * carried, unapproved for a moderated group) cancels nothing.  An
+	 * article naming itself is not superseded: written first, it would
+	 * cancel itself.
 	 */
 
 	if (supers && !err && numbered > skipped) {
@@ -689,8 +693,12 @@ NNFeedOverview(Connection *conn)
 
 	    if (ml > 0 && strncmp(supers, msgid, ml) == 0 &&
 		(supers[ml] == 0 || supers[ml] == ' ' || supers[ml] == '\t')) {
-		if (DebugOpt)
-		    printf("Supersedes itself: %s\n", msgid);
+		char logbuf[1024];
+
+		snprintf(logbuf, sizeof(logbuf), "%s supersedes itself, not run", msgid);
+		LogCmd(conn, '-', logbuf);
+		if (DRIncomingLogPat != NULL)
+		    LogIncoming("%s - %s%s", conn->co_Auth.dr_Host, "", logbuf);
 	    } else {
 		if (DebugOpt)
 		    printf("has Supersedes: %s %s\n", msgid, newsgroups);
