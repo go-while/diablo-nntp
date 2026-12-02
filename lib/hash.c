@@ -695,50 +695,79 @@ HierGroupNameTooLong(const char *group, const GroupHashType *method)
  *		again and again, also several in turn, so a note (the group and
  *		what) is logged once per process (dreaderd: per feed process;
  *		diablo: per incoming connection) while it is one of the last
- *		HIER_NOTE_GROUPS notes logged; and at most HIER_NOTE_GROUPS notes
- *		are logged in HIER_NOTE_WINDOW seconds (with one line saying so
- *		when that is reached), so that more long groups than the ring
- *		holds, named in turn, do not log every article.  A note not
- *		logged is logged when it comes again after the window.
+ *		HIER_NOTE_GROUPS notes logged.  So that more long groups than
+ *		the ring holds, named in turn, do not log every article, each
+ *		kind of note (what) logs at most HIER_NOTE_GROUPS notes in a
+ *		window of HIER_NOTE_WINDOW seconds counted from its first note
+ *		(a fixed window: up to twice that across a window's end), with
+ *		one line saying so when that is reached; the windows run on a
+ *		clock a wall-clock step does not move.  A note held back is not
+ *		remembered: it is logged when its group comes again after the
+ *		window, and never if the group does not come again.  what is
+ *		copied (up to HIER_NOTE_WHAT - 1 characters tell kinds apart);
+ *		more than HIER_NOTE_KINDS kinds share the last window.
  */
 #define HIER_NOTE_GROUPS	32
 #define HIER_NOTE_WINDOW	60
+#define HIER_NOTE_KINDS		4
+#define HIER_NOTE_WHAT		64
+
+static time_t
+hierNoteNow(void)
+{
+#ifdef CLOCK_MONOTONIC
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+	return(ts.tv_sec);
+#endif
+    return(time(NULL));
+}
 
 void
 HierLongGroupNote(const char *group, const char *what, const char *why)
 {
     static struct {
-	const char *what;
+	char what[HIER_NOTE_WHAT];
+	time_t winStart;
+	int winNotes;
+    } kinds[HIER_NOTE_KINDS];
+    static struct {
+	int kind;			/* index into kinds[] + 1, 0: empty */
 	char group[MAXGNAME + 1];
     } seen[HIER_NOTE_GROUPS];
     static int next;
-    static time_t winStart;
-    static int winNotes;
-    time_t now = time(NULL);
+    time_t now = hierNoteNow();
+    int k;
     int i;
 
+    for (k = 0; k < HIER_NOTE_KINDS - 1 && kinds[k].what[0] &&
+	strncmp(kinds[k].what, what, HIER_NOTE_WHAT - 1) != 0; ++k)
+	;
+    if (kinds[k].what[0] == 0) {
+	snprintf(kinds[k].what, sizeof(kinds[k].what), "%s", what);
+	kinds[k].winStart = now;
+    }
     for (i = 0; i < HIER_NOTE_GROUPS; ++i) {
-	if (seen[i].what != NULL && strcmp(seen[i].what, what) == 0 &&
-	    strcmp(seen[i].group, group) == 0)
+	if (seen[i].kind == k + 1 && strcmp(seen[i].group, group) == 0)
 	    return;
     }
-    if (now < winStart || now - winStart >= HIER_NOTE_WINDOW) {
-	winStart = now;
-	winNotes = 0;
+    if (now < kinds[k].winStart || now - kinds[k].winStart >= HIER_NOTE_WINDOW) {
+	kinds[k].winStart = now;
+	kinds[k].winNotes = 0;
     }
-    if (winNotes >= HIER_NOTE_GROUPS) {
-	if (winNotes == HIER_NOTE_GROUPS) {
-	    ++winNotes;
-	    logit(LOG_NOTICE, "more than %d notes of groups not made or not "
-		"written for the length of their names in %d seconds: no more "
-		"for %d seconds",
-		HIER_NOTE_GROUPS, HIER_NOTE_WINDOW,
-		(int)(winStart + HIER_NOTE_WINDOW - now));
+    if (kinds[k].winNotes >= HIER_NOTE_GROUPS) {
+	if (kinds[k].winNotes == HIER_NOTE_GROUPS) {
+	    ++kinds[k].winNotes;
+	    logit(LOG_NOTICE, "more than %d \"%s\" notes of groups with long "
+		"names in %d seconds: no more for %d seconds",
+		HIER_NOTE_GROUPS, what, HIER_NOTE_WINDOW,
+		(int)(kinds[k].winStart + HIER_NOTE_WINDOW - now));
 	}
 	return;
     }
-    ++winNotes;
-    seen[next].what = what;
+    ++kinds[k].winNotes;
+    seen[next].kind = k + 1;
     snprintf(seen[next].group, sizeof(seen[next].group), "%s", group);
     next = (next + 1) % HIER_NOTE_GROUPS;
     logit(LOG_NOTICE, "group %s: %s: %s", group, what, why);

@@ -812,9 +812,11 @@ func TestHierLongNameOnlyLongGroupSupersedes(t *testing.T) {
 // each. Input "dreaderd/kinds": an article to e2e.test and a group G of 252 characters that does
 // not exist, then G made under crc (dgrpctl), then a second article to e2e.test and G. Expected:
 // "group <G>: not added to the active file: ..." and "group <G>: no overview: ..." once each.
-// Input "dreaderd/many": 40 articles, each to e2e.test and its own new group of 230 characters.
-// Expected: all 235, 32 "not added to the active file" notes and one line "more than 32 notes of
-// groups not made or not written for the length of their names in 60 seconds". Input, diablo with
+// Input "dreaderd/many": a group of 255 characters made under crc, then hierarchy; 40 articles,
+// each to e2e.test and its own new group of 230 characters, then one to e2e.test and the 255-
+// character group. Expected: all 235, 32 "not added to the active file" notes, one line "more
+// than 32 "not added to the active file" notes of groups with long names in 60 seconds", and the
+// "no overview" note of the 255-character group (each kind of note has its own cap). Input, diablo with
 // feederautoaddtoactive on, the reader's active file and hierarchy: 3 articles to e2e.test and two
 // groups of 230 characters that do not exist, on one connection (one diablo process, which serves
 // one connection). Expected: Xref "e2e.test:<n>", general.log "group <g>: not added to the active
@@ -822,7 +824,9 @@ func TestHierLongNameOnlyLongGroupSupersedes(t *testing.T) {
 // subtests fail with 3 notes per group; the diablo subtest fails there by the older feeder log
 // format ("group <g> not added ...", 0 lines of the new one), and with the 32-name ring cut to one
 // name (mutant) with 3 lines per group. "kinds" fails on 32807672 (the second note was not logged:
-// the key was the group alone); "many" fails on 32807672 (40 notes).
+// the key was the group alone); "many" fails on 32807672 (40 notes) and on 4631a031 (one cap for
+// both kinds: the "no overview" note held back; and the older cap line). Without 32807672 and
+// 4631a031 (if Jesse drops them) read df54c7ab for 32807672 here.
 func TestHierLongNameNoteOnce(t *testing.T) {
 	for _, layout := range []string{"hierarchy", "hierarchy-full"} {
 		t.Run("dreaderd/"+layout, func(t *testing.T) {
@@ -890,11 +894,16 @@ func TestHierLongNameNoteOnce(t *testing.T) {
 		}
 	})
 	t.Run("dreaderd/many", func(t *testing.T) {
+		g255 := longName(255, 'z')
 		st := fakeserver.NewStore()
 		st.AddGroup("e2e.test", "test")
+		st.AddGroup(g255, "long group test")
 		spool := fakeserver.New(t, fakeserver.Options{Store: st})
-		s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test"},
-			Config: map[string]string{"readergrouphash": "hierarchy", "readerautoaddtoactive": "on", "readerfeedforks": "1"}})
+		// g255 is made under crc, then the layout is switched (it cannot be made under hierarchy)
+		s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", g255}, NoStart: true,
+			Config: map[string]string{"readerautoaddtoactive": "on", "readerfeedforks": "1"}})
+		s.WriteFile(t, "diablo.config", s.ReadFile(t, "diablo.config")+"readergrouphash\thierarchy\n")
+		restartReader(t, s)
 		for i := 1; i <= 40; i++ {
 			p := fmt.Sprintf("e2e.many%02d.", i)
 			g := p + strings.Repeat("m", hierNameMax+1-len(p))
@@ -902,12 +911,19 @@ func TestHierLongNameNoteOnce(t *testing.T) {
 				t.Errorf("article %d: %q, want 235", i, line)
 			}
 		}
+		// the other kind of note has its own cap: not held back by the "not added" notes
+		if line := offerOnce(t, s, st, "e2e.test", newArticle(msgID(t), "e2e.test,"+g255, "many other kind", "body"), false); !strings.HasPrefix(line, "235") {
+			t.Errorf("the article to e2e.test and the group of 255 characters: %q, want 235", line)
+		}
 		gl := generalLog(s)
 		if c := strings.Count(gl, ": not added to the active file: "); c != 32 {
 			t.Errorf("general.log has %d \"not added to the active file\" notes for 40 groups, want 32", c)
 		}
-		if c := strings.Count(gl, "more than 32 notes of groups not made or not written for the length of their names in 60 seconds"); c != 1 {
-			t.Errorf("general.log has %d \"more than 32 notes\" lines, want 1", c)
+		if c := strings.Count(gl, noteCapLine("not added to the active file")); c != 1 {
+			t.Errorf("general.log has %d \"more than 32 ... notes\" lines, want 1", c)
+		}
+		if c := strings.Count(gl, "group "+g255+": no overview: "); c != 1 {
+			t.Errorf("general.log has %d \"no overview\" notes for the group of 255 characters after the \"not added\" cap, want 1", c)
 		}
 	})
 	t.Run("diablo/hierarchy", func(t *testing.T) {
@@ -929,4 +945,62 @@ func TestHierLongNameNoteOnce(t *testing.T) {
 			}
 		}
 	})
+}
+
+// noteCapLine is the line HierLongGroupNote() logs once a kind of note reaches its cap in a window.
+func noteCapLine(what string) string {
+	return fmt.Sprintf("more than 32 %q notes of groups with long names in 60 seconds: no more for ", what)
+}
+
+// TestHierLongNameNoteWindow: the 60-second window of the note cap ends (D-334, #535 r3 review
+// R3-6). dreaderd with readerautoaddtoactive on, hierarchy, readerfeedforks 1. Input: 33
+// articles, each to e2e.test and its own new group of 230 characters, then, 62 seconds after the
+// first, an article to e2e.test and the 33rd group again, and one to e2e.test and a 34th. Expected:
+// 32 "not added to the active file" notes and one cap line in the first window (the 33rd is held
+// back); after the window the 33rd and the 34th are logged, once each, and no second cap line.
+// Waits 62 seconds (runs in parallel with the other parallel tests; skipped with -short).
+// Coverage of the window reset: passes on 4631a031 too.
+func TestHierLongNameNoteWindow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits 62 seconds")
+	}
+	t.Parallel()
+	st := fakeserver.NewStore()
+	st.AddGroup("e2e.test", "test")
+	spool := fakeserver.New(t, fakeserver.Options{Store: st})
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test"},
+		Config: map[string]string{"readergrouphash": "hierarchy", "readerautoaddtoactive": "on", "readerfeedforks": "1"}})
+	name := func(i int) string {
+		p := fmt.Sprintf("e2e.win%02d.", i)
+		return p + strings.Repeat("w", hierNameMax+1-len(p))
+	}
+	offer := func(i int) {
+		t.Helper()
+		if line := offerOnce(t, s, st, "e2e.test", newArticle(msgID(t), "e2e.test,"+name(i), fmt.Sprintf("window %d", i), "body"), false); !strings.HasPrefix(line, "235") {
+			t.Errorf("article to group %d: %q, want 235", i, line)
+		}
+	}
+	start := time.Now()
+	for i := 1; i <= 33; i++ {
+		offer(i)
+	}
+	gl := generalLog(s)
+	if c := strings.Count(gl, ": not added to the active file: "); c != 32 {
+		t.Errorf("first window: %d \"not added\" notes for 33 groups, want 32", c)
+	}
+	if c := strings.Count(gl, "group "+name(33)+": not added"); c != 0 {
+		t.Errorf("first window: the 33rd group was logged %d times, want 0 (held back)", c)
+	}
+	time.Sleep(time.Until(start.Add(62 * time.Second)))
+	offer(33)
+	offer(34)
+	gl = generalLog(s)
+	for _, i := range []int{33, 34} {
+		if c := strings.Count(gl, "group "+name(i)+": not added to the active file: "); c != 1 {
+			t.Errorf("after the window: group %d logged %d times, want 1", i, c)
+		}
+	}
+	if c := strings.Count(gl, noteCapLine("not added to the active file")); c != 1 {
+		t.Errorf("%d cap lines, want 1 (one in the first window, none after it)", c)
+	}
 }
