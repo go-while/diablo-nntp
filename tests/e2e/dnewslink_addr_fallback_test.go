@@ -481,6 +481,81 @@ func TestDnewslinkLookupFailsAfterConnect(t *testing.T) {
 	}
 }
 
+// TestDnewslinkPassesStopAfterGreetingWaits: a realtime dnewslink starts no further pass over
+// the addresses once the greetings it waited for in vain add up to -t, so a peer that accepts
+// connections and never greets costs one pass, not five. Input: -r, -t 2, -w 1, one queued
+// entry. "one": the peer is 127.0.0.1, where a server accepts and sends no greeting; "two":
+// the peer's name resolves to ::1, where such a server listens, and then to 127.0.0.1, where
+// nothing listens (connection refused). Expected: one connection to the silent server, the
+// rest of the pass still tried ("two": 127.0.0.1 refused once), "no more passes: the greeting
+// waits took 2.", and dnewslink exits well within 10 s. Fails on 96f53fe1: five passes, five
+// connections to the silent server (about 14 s).
+func TestDnewslinkPassesStopAfterGreetingWaits(t *testing.T) {
+	for _, tc := range []string{"one", "two"} {
+		t.Run(tc, func(t *testing.T) {
+			var (
+				env    []string
+				host   string
+				silent *fakeserver.Server
+			)
+			if tc == "one" {
+				silent = fakeserver.New(t, fakeserver.Options{Addr: "127.0.0.1:0", NoGreeting: true})
+				host = "127.0.0.1"
+			} else {
+				l, err := net.Listen("tcp6", "[::1]:0")
+				if err != nil {
+					t.Skipf("no IPv6 loopback listener: %v", err)
+				}
+				port := l.Addr().(*net.TCPAddr).Port
+				l.Close()
+				silent = fakeserver.New(t, fakeserver.Options{Addr: net.JoinHostPort("::1", strconv.Itoa(port)), NoGreeting: true})
+				if l4, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err != nil {
+					t.Skipf("127.0.0.1:%d is in use: %v", port, err)
+				} else {
+					l4.Close() // nothing listens there now: connection refused
+				}
+				env, _ = gaiShimEnv(t, "::1", "127.0.0.1")
+				host = dualName
+			}
+			s := NewSite(t, SiteOptions{NoStart: true})
+			addrQueue(t, s, "<passes-"+tc+"@e2e.test>")
+
+			start := time.Now()
+			_, out, done := startDnewslink(t, s, env, "-d", "-r1", "-S", "0", "-b", "out.S%05d",
+				"-h", host, "-P", strconv.Itoa(silent.Port()), "-t", "2", "-w", "1")
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatalf("dnewslink still running after 30 s (%d connections)\n%s", silent.Accepted(), out.String())
+			}
+			took := time.Since(start)
+			log := out.String()
+			t.Logf("dnewslink took %v, %d connection(s) to the silent server\n%s", took.Round(time.Millisecond), silent.Accepted(), log)
+			if n := silent.Accepted(); n != 1 {
+				t.Errorf("%d connections to the server that sends no greeting, want 1 (one pass)", n)
+			}
+			if !strings.Contains(log, "connect: no more passes: the greeting waits took 2.") {
+				t.Errorf("no log line \"no more passes: the greeting waits took 2.\"")
+			}
+			if tc == "two" {
+				n := 0
+				for _, l := range strings.Split(log, "\n") {
+					if strings.Contains(l, fmt.Sprintf("127.0.0.1:%d ", silent.Port())) &&
+						strings.Contains(l, " connect: Connection refused (") {
+						n++
+					}
+				}
+				if n != 1 {
+					t.Errorf("%d log lines \"127.0.0.1:%d ... connect: Connection refused\", want 1: the rest of the pass is still tried", n, silent.Port())
+				}
+			}
+			if took > 10*time.Second {
+				t.Errorf("dnewslink took %v, want well within 10 s", took)
+			}
+		})
+	}
+}
+
 // TestDnewslinkBindAddressPerFamily: with a bindaddress that has only an IPv4 address
 // (-B 127.0.0.1), an IPv6 address of the peer cannot be connected from it. Input: the peer's
 // name resolves to IPv6 addresses (::1) and then 127.0.0.1, where it listens. Expected: each

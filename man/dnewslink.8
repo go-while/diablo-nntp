@@ -247,7 +247,7 @@ next one is tried.
 This option specifies the connection fail / reconnection delay in seconds.
 The default is 10 seconds.
 In realtime mode (-r) dnewslink goes over the addresses up to five
-times, this many seconds apart, before it gives up.
+times, this many seconds apart, before it gives up (see -t for fewer).
 Set per label with reconnectdelay in dnewsfeeds; dspoolout passes it.
 
 .PP
@@ -260,6 +260,8 @@ remote host before it tries the next one.  It is also the inactivity
 timeout of each read of the greeting of a connected address, not a limit
 on the whole greeting: a peer that accepts the connection but sends no
 greeting costs up to this many seconds before the next address is tried.
+In realtime mode no further pass over the addresses starts once the
+greetings waited for in vain add up to this timeout.
 Set per label with greettimeout in dnewsfeeds; dspoolout passes it.
 
 .PP

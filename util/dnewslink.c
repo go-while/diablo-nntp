@@ -1875,7 +1875,10 @@ setSocketOptions(int fd)
  * -t) fails like one that does not answer, and the next one is tried; a
  * failure after a good greeting (MODE STREAM, MODE COMPRESS, MODE HEADFEED)
  * ends the attempt as before.  A realtime feed (-r) goes over the list up
- * to CONNECT_PASSES times, WaitTime (-w) apart; a batch run once.
+ * to CONNECT_PASSES times, WaitTime (-w) apart, but starts no further pass
+ * once the greetings it waited for in vain add up to -t (a peer that
+ * accepts and never greets would cost passes x addresses x -t); a batch
+ * run makes one pass.
  *
  * A later improvement would be RFC 8305 (Happy Eyeballs): alternate the
  * families in the list, and start the next connect() before the previous
@@ -2118,14 +2121,16 @@ waitConnect(int fd, const struct sockaddr *sa, socklen_t len)
  * or 201.  Returns it, or -1 after logging why this address failed and how
  * long it took: a refusing greeting (400, 502, ...) or none (the peer
  * closed, or -t ran out) fails the address like a failed connect(), so
- * that the next one is tried.
+ * that the next one is tried.  The time spent waiting for a greeting that
+ * failed is added to *greetMs.
  */
 static int
-connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba)
+connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba, long long *greetMs)
 {
     char target[NI_MAXHOST + 16];
     const char *st = NetAddrToSt(0, (struct sockaddr *)&pa->pa_Addr, 1, 1, 1);
     long long t0 = monotonicMs();
+    long long t1;
     long long ms;
     int fd;
     int err = 0;
@@ -2198,8 +2203,10 @@ connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba)
     KillFd = fd;
     GreetTimedOut = 0;
     GreetWait = 1;
+    t1 = monotonicMs();
     code = commandResponse(fd, &ptr, NULL);
     GreetWait = 0;
+    *greetMs += monotonicMs() - t1;
     if (GreetTimedOut) {
 	fd = -1;	/* closed by sigTerm() */
 	ptr = NULL;
@@ -2249,6 +2256,7 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
     static int ConnectCount;
     int pass;
     int passes = RealTimeOpt ? CONNECT_PASSES : 1;
+    long long greetMs = 0;	/* waited for greetings that failed */
 
     (void)serviceName;	/* the port is defPort (-P) */
 
@@ -2340,7 +2348,7 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
 	    }
 	}
 	if (first >= 0) {
-	    if ((fd = connectAddr(&pa[first], ba, nba)) >= 0)
+	    if ((fd = connectAddr(&pa[first], ba, nba, &greetMs)) >= 0)
 		used = pa[first];
 	    else
 		++failed;
@@ -2348,16 +2356,30 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
 	for (i = 0; fd < 0 && !TermFlag && i < n; ++i) {
 	    if (i == first)
 		continue;
-	    if ((fd = connectAddr(&pa[i], ba, nba)) >= 0)
+	    if ((fd = connectAddr(&pa[i], ba, nba, &greetMs)) >= 0)
 		used = pa[i];
 	    else
 		++failed;
 	}
 	if (fd < 0 && !TermFlag) {
+	    /*
+	     * No further pass once the greetings waited for in vain add up
+	     * to -t: a peer that accepts connections but does not greet
+	     * would otherwise cost passes x addresses x -t.
+	     */
+	    int more = (pass < passes &&
+			!(Timeout > 0 && greetMs >= Timeout * 1000LL));
+
 	    stprintf("%s %s connect: fail", HostName, CurrentBatchFile + CBFIndex);
 	    dl_logit("%s connect: all %d address%s of %s failed%s",
 			CurrentBatchFile + CBFIndex, n, (n == 1) ? "" : "es",
-			hostName, (pass < passes) ? ", trying again" : "");
+			hostName, more ? ", trying again" : "");
+	    if (!more && pass < passes) {
+		dl_logit("%s connect: no more passes: the greeting waits took %lld.%03lld s (-t %d)",
+			CurrentBatchFile + CBFIndex, greetMs / 1000, greetMs % 1000,
+			Timeout);
+		break;
+	    }
 	} else if (fd >= 0 && failed > 0) {
 	    const char *st = NetAddrToSt(0, (struct sockaddr *)&used.pa_Addr, 1, 1, 1);
 
