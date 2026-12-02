@@ -171,8 +171,9 @@ func newPsLoopSite(t *testing.T, ctl string) *hfxSite {
 // unsearchable/*). `dexpireover -a -R -v3`: "a.bc.de.gz: not rewritten: cannot check whether the
 // group a.bc.de has its files in the same directory (<strerror>)" (gzPairShared(), X.gz block,
 // m[1]: z = a.bc/d.<n>.a.bc.de.gz), the same for a.bc.de (X block, m[1]), the data of both
-// byte-identical, e2e.test rewritten; then OVER of all as before. A mutant that takes the X.gz
-// block's -1 for 0 rewrites a.bc.de.gz. Skipped where the stat() does not fail (root).
+// byte-identical, e2e.test rewritten; then OVER of all as before. By reading (not built), a
+// mutant that takes the X.gz block's -1 for 0 rewrites a.bc.de.gz. Skipped where the stat() does
+// not fail (root).
 //
 // Input, unsearchable/* (r2: hierSamePath() cannot tell): the loop site, but o/1/2 links to o/1
 // through a directory outside the group home that has no search permission

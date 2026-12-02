@@ -1385,8 +1385,8 @@ gzPairShared(const Group *group, char *pair, size_t size, int *err)
  * fails with ENOENT or ENOTDIR): no such file is shared.  -1: it cannot be
  * told (a stat() fails otherwise, such as EACCES or EIO, or a path is too
  * long); the errno goes in *err (ENAMETOOLONG for a path too long).  The
- * directories are opened from the group home (the working directory of the
- * caller is the directory being scanned).
+ * directories are stat()ed by their path below the group home, not from the
+ * working directory of the caller (the directory being scanned).
  */
 static int
 hierSamePath(const char *a, const char *b, int *err)
