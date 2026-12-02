@@ -1180,10 +1180,13 @@ CopyFile(char *from, char *to)
      * contents, and the directory must be writable.  As createTempFile()
      * in dexpireover, which also removes a leftover temporary file (D-333).
      */
+    to_fd = -1;
     if (snprintf(tmp, sizeof(tmp), "%.*s.%s", (int)(slash ? slash - to + 1 : 0), to,
-				slash ? slash + 1 : to) >= (int)sizeof(tmp) ||
-	(unlink(tmp) < 0 && errno != ENOENT) ||
-	(to_fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0644)) < 0) {
+				slash ? slash + 1 : to) >= (int)sizeof(tmp))
+	errno = ENAMETOOLONG;
+    else if (unlink(tmp) == 0 || errno == ENOENT)
+	to_fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0644);
+    if (to_fd < 0) {
 	printf("ERROR: Unable to create output file: %s (%s)\n", tmp, strerror(errno));
 	close(from_fd);
 	return(-1);
