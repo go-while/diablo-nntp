@@ -206,7 +206,8 @@ func newPsLoopSite(t *testing.T, ctl string) *hfxSite {
 //     rewritten; searchable again and a restart, OVER 1-12 of every group as before. Fails on the
 //     PR head 57f48e59 ("Group for over file not found, removing .../o/1/o.0.o.1.2.gz") and on
 //     e43d490e (o.1.2.gz's over file taken as IN: judged for -R, no "cannot tell" lines). The
-//     line names the path that failed, <home>/o/1/2.
+//     line names the path that failed, <home>/o/1/2. Then `dexpireover -a -v0`: no "cannot tell"
+//     line, but the count line, and o.1.2.gz's files still byte-identical (r4 check D1).
 //   - unsearchable/clean: the same for doverctl's HierDirClass(), `doverctl -v clean`. Expected:
 //     o.1.2.gz's files left alone and byte-identical, nothing else reported but "Unable to
 //     stat(1/2)" (the unsearchable link itself), OVER as before. Fails on 57f48e59 as above and on
@@ -482,6 +483,14 @@ func TestDexpireoverGzPairSymlink(t *testing.T) {
 		if t.Failed() {
 			t.Logf("dexpireover -a -R -v3:\n%s", out)
 		}
+		// -v0 turns the "cannot tell" lines off, not the count line or the leaving alone
+		gzSnap := hfxSnapshot(t, gzFiles)
+		out0 := h.run(t, "-a", "-v0")
+		if strings.Contains(out0, psAloneLine) || !strings.Contains(out0, fmt.Sprintf("\n%d%s\n", len(gzFiles), psCountLine)) {
+			t.Errorf("dexpireover -a -v0: a \"cannot tell\" line, or no \"%d%s\" line:\n%s", len(gzFiles), psCountLine, out0)
+		}
+		h.checkKept(t, "after -a -v0", gzSnap)
+		h.checkReports(t, out0, nil, psCountLine)
 		restore()
 		restartReader(t, h.s)
 		for _, g := range h.groups {

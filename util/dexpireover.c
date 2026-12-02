@@ -1811,8 +1811,8 @@ ProcessOverviewFile(const char *dirPath, const char *name, int type, int top)
 	    ++UnsureFiles;
 	    if (VerboseOpt)		/* as the -R refusals: off only with -v0 */
 		printf("cannot tell whether %s is the directory of %s (%s: %s), left alone: %s\n",
-				dirPath, u ? Hash : HashZ, u ? bad : badZ,
-				strerror(u ? err : errZ), path);
+					dirPath, u ? Hash : HashZ, u ? bad : badZ,
+					strerror(u ? err : errZ), path);
 	    return;
 	}
 	if (c == HIERDIR_UNSURE)
