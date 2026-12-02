@@ -907,11 +907,14 @@ AssignArticleNo(Connection *conn, ArtNumAss **pan, const char *group, const char
  * OverNameTooLong() - D-334: the file name GFName() gives group (gftype,
  *		       artBase, iter; no directory) is longer than a file
  *		       name can be (HIER_FILE_NAME_MAX).  Only a hierarchy
- *		       name holds the group name; crc and md5 names are short.
+ *		       name holds the group name; crc and md5 names are short
+ *		       (0, without making the name).
  */
 static int
 OverNameTooLong(const char *group, int gftype, artno_t artBase, int iter)
 {
+    if (DOpts.ReaderGroupHashMethod.gh_type != HASHGRP_HIER)
+	return(0);
     return(strlen(GFName(group, gftype, artBase, 0, iter,
 		&DOpts.ReaderGroupHashMethod)) > HIER_FILE_NAME_MAX);
 }
