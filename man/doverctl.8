@@ -48,12 +48,21 @@ a long time (depending on the size of the overview database and number
 of groups) and
 .B must not be run whilst other programs are accessing the overview database.
 Do not forget to set the new hash method in diablo.config. This change
-can be made before or after doverctl is run.
+can be made before or after doverctl is run, but dreaderd must not run
+with the new method before the conversion: the over files it makes name
+their groups, and doverctl refuses a group whose new over file name holds
+such a file (see below).
 When the destination is crc or md5 and a group's over file name in the
 new layout is already taken (by a group with the same hash, or by another
 file), the group gets the next free iteration, as dreaderd gives it: its
 files are moved to the names of that iteration, its ITER in
 \fIdactive.kp\fR is raised, and doverctl prints the change.
+A file at that name whose header names the group itself (a copy left by
+a
+.B convert \-m
+that was stopped, or an over file that dreaderd made with the new
+method) is not passed: nothing of the group is moved, doverctl exits 1,
+and the file that is not wanted is removed by hand before the next run.
 doverctl never replaces a file at a new name; a symlink at a name it
 moves a file onto is replaced, and its target is left alone. It checks all new names
 of a group (the over file, and the plain and .gz name of each data file)
@@ -100,6 +109,13 @@ interrupted, or
 limited the conversion to some groups, says so and exits 1: the files
 of the other groups are still in the old layout, and clean would remove
 them.
+A run knows only the files it moved itself: after a run that was
+stopped or limited with
+.BR \-w ,
+a later run can skip a group whose files a crashed dreaderd left one
+iteration above its ITER, behind a colliding group the earlier run
+moved, and a clean then removes them.  Convert all groups in one run, and
+clean only after a run that was not stopped and ended without failure.
 The currently supported hash methods are:
 .PP
 .B crc
