@@ -561,3 +561,86 @@ func TestOverToolsActiveGroupTopDirs(t *testing.T) {
 		}
 	}
 }
+
+// TestOverToolsRemovedNonRFCGroupDir (D-330, D-342, the #533 review): after the last group of a
+// top-level directory whose name lib HierTopDirName() refuses is removed, neither tool enters the
+// directory any more (lib HierTopDirKnown() knows only the groups of the active file), so the
+// removed group's over and data files there stay; an administrator removes them by hand. The
+// test pins that behaviour. Main removed them: it entered every directory whose name starts with
+// a letter or digit (doverctl clean all but lost+found).
+//
+// Input: `hierarchy` and `hierarchy-full`, e2e.gone (in e2e/) and the atdGroups (directories e2e/,
+// lost+found/, foo~bar/), 12 articles crossposted to all, dexpire.ctl "*:x30:e4", dreaderd
+// stopped, then `dgrpctl rmgroup` e2e.gone, lost+found.x and foo~bar.x. Subtests
+// <layout>/dexpireover (`-a -v`) and <layout>/doverctl (`-v clean`). Expected: the over file and
+// the four data files of e2e.gone removed with "Group for over file not found, removing <path>";
+// those of lost+found.x and foo~bar.x kept, unchanged, and no output line names lost+found/ or
+// foo~bar/; the data files of e2e.test unchanged; nothing else reported. **Fails** on main
+// 46b6c659 with dexpireover for lost+found.x and foo~bar.x and with doverctl for foo~bar.x (their
+// files removed with "Group for over file not found, removing").
+func TestOverToolsRemovedNonRFCGroupDir(t *testing.T) {
+	groups := append([]string{"e2e.gone"}, atdGroups...)
+	removed := map[string]bool{"e2e.gone": true, "lost+found.x": true, "foo~bar.x": true}
+	for _, layout := range []string{"hierarchy", "hierarchy-full"} {
+		for _, tool := range []string{"dexpireover", "doverctl"} {
+			t.Run(layout+"/"+tool, func(t *testing.T) {
+				want := map[string]string{}
+				for _, g := range groups {
+					want[g] = strings.SplitN(g, ".", 2)[0] + "/o.0." + g
+				}
+				h := newHfxSiteOf(t, layout, "*:x30:e4\n", groups, want)
+				for _, g := range h.groups {
+					if removed[g] {
+						h.s.Run(t, "dgrpctl", "rmgroup", g)
+					}
+				}
+				var gone, keep []string
+				allowed := map[string]string{}
+				for _, g := range h.groups {
+					files := append([]string{h.over(g)}, h.data(g)...)
+					switch {
+					case g == "e2e.gone":
+						gone = files
+						for _, f := range files {
+							allowed[f] = "Group for over file not found, removing "
+						}
+					case removed[g]:
+						keep = append(keep, files...)
+					default:
+						keep = append(keep, h.data(g)...)
+					}
+				}
+				snap := hfxSnapshot(t, keep)
+
+				var out string
+				if tool == "dexpireover" {
+					out = h.run(t, "-a", "-v")
+				} else {
+					var err error
+					out, err = h.s.TryRun("doverctl", "-v", "clean")
+					if err != nil {
+						t.Errorf("doverctl -v clean: %v", err)
+					}
+				}
+
+				h.checkGone(t, out, "Group for over file not found, removing ", gone)
+				h.checkKept(t, "after "+tool, snap)
+				if tool == "doverctl" {
+					tlCheckClean(t, h, "doverctl -v clean", out, allowed, nil)
+				} else {
+					h.checkReports(t, out, allowed)
+				}
+				for _, l := range strings.Split(out, "\n") {
+					for _, d := range []string{"lost+found", "foo~bar"} {
+						if strings.Contains(l, "/"+d+"/") || strings.HasSuffix(l, "/"+d) {
+							t.Errorf("%s reports on %s: %q", tool, d, l)
+						}
+					}
+				}
+				if t.Failed() {
+					t.Logf("%s after rmgroup:\n%s", tool, out)
+				}
+			})
+		}
+	}
+}
