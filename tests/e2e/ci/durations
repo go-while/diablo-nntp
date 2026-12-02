@@ -471,6 +471,7 @@ TestDoverctlConvertCopySymlinkDest 0.58
 TestDoverctlConvertHierarchyClean 0.15
 TestDoverctlConvertMovesCompressedData 0.02
 TestDoverctlConvertSamePath 3.99
+TestDoverctlConvertSignalDryRunLastGroup 0.20
 TestDoverctlConvertSignalDuringActiveScan 0.40
 TestDreadartLongDumpLine 0.04
 TestDreaderdOverDirRemovedBeforeCreate 1.00

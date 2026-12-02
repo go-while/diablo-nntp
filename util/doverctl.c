@@ -597,7 +597,8 @@ ScanInterrupted(int convert, int done)
     if (MustExit == 0)
 	return;
     if (convert && done) {
-	fprintf(stderr, "Interrupted: the conversion had read the whole active file, every group was handled; stopped\n");
+	fprintf(stderr, "Interrupted: the conversion had read the whole active file, every group was handled%s; stopped\n",
+				ForReal ? "" : " (-n: nothing was moved)");
 	printf("Don't forget to set the new hash method in diablo.config\n");
     } else if (convert)
 	fprintf(stderr, "Interrupted: the conversion stopped while reading the active file, the groups before the cut were handled%s\n",
