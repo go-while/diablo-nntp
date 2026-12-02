@@ -1994,8 +1994,9 @@ ProcessFile(const char *dirPath, const char *name, int top)
 /*
  * OtherGone - the groups whose over file in their directory of the other
  * hierarchy layout this clean -o run removed (with -n: would have
- * removed), the evidence by which a data file there that is also a file
- * of the configured layout is judged by both readings (D-337, #527 r2).
+ * removed), by the real name o.0.<group> only.  With -n it is the evidence
+ * that the old over file is gone (OtherOverGone(), OtherOverEntryGone();
+ * D-337, #527 r2); a real run asks the file system instead (#530 r3).
  */
 static char **OtherGoneList;
 static int OtherGoneCount;
