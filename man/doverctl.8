@@ -109,13 +109,12 @@ interrupted, or
 limited the conversion to some groups, says so and exits 1: the files
 of the other groups are still in the old layout, and clean would remove
 them.
-A run knows only the files it moved itself: after a run that was
-stopped or limited with
-.BR \-w ,
-a later run can skip a group whose files a crashed dreaderd left one
-iteration above its ITER, behind a colliding group the earlier run
-moved, and a clean then removes them.  Convert all groups in one run, and
-clean only after a run that was not stopped and ended without failure.
+A group without an over file at its ITER but with one that names it a
+few iterations higher (left by a dreaderd killed before it wrote the
+ITER, behind a colliding group that an earlier, stopped run moved) is
+not converted: doverctl names the file, exits 1 and skips the clean; set
+the group's ITER to that iteration in the active file and run convert
+again.
 The currently supported hash methods are:
 .PP
 .B crc
@@ -175,7 +174,8 @@ across filesystems, you will need to use this option to to force a
 file copy, instead of a rename.
 The copy is written to a temporary name (a "." before the file name) and
 renamed to the new name when it is complete, so a copy cut short leaves
-no partial file at the new name.
+no partial file at the new name; the copy and its directory are synced
+before the source is removed.
 .PP
 .B \-o
 With

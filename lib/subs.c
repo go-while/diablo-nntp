@@ -1218,6 +1218,24 @@ CopyFile(char *from, char *to)
 	unlink(tmp);
 	return(-1);
     }
+    /*
+     * The directory too, before the caller removes the source: after a
+     * power loss it could have that unlink and not the rename (as
+     * lib/dgzip.c does it).  EINVAL (no sync for directories there) is no
+     * failure; on another one the copy goes again and the source stays.
+     */
+    if (slash)
+	snprintf(tmp, sizeof(tmp), "%.*s", (int)(slash - to + 1), to);
+    else
+	snprintf(tmp, sizeof(tmp), ".");
+    if ((to_fd = open(tmp, O_RDONLY)) < 0 || (fsync(to_fd) != 0 && errno != EINVAL)) {
+	printf("ERROR: Unable to sync the directory of %s (%s)\n", to, strerror(errno));
+	if (to_fd >= 0)
+	    close(to_fd);
+	unlink(to);
+	return(-1);
+    }
+    close(to_fd);
     return(0);
 }
 
