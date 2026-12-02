@@ -1293,9 +1293,9 @@ topRegular(const char *path, const char *name, int say)
  * home, such as x -> . with hierarchy-full, makes "x/d.<n>.x.gz" and
  * "d.<n>.x.gz" one file).  1: shared, the other group's name goes in
  * pair.  -1: no reading is shared, but one cannot be checked (a stat() of
- * a directory fails other than with ENOENT or ENOTDIR, a path too long),
- * so the file may be shared and neither group is rewritten either; the
- * other group's name goes in pair and the errno in *err.  0: not shared.
+ * a directory fails other than with ENOENT or ENOTDIR, or its path is too
+ * long), so neither group is rewritten either; the other's name goes in
+ * pair, the errno in *err.  0: not shared (or a name too long for mine, p, z).
  */
 static int
 gzPairShared(const Group *group, char *pair, size_t size, int *err)
@@ -1306,7 +1306,7 @@ gzPairShared(const Group *group, char *pair, size_t size, int *err)
     char mine[PATH_MAX];
     char other[PATH_MAX];
     int unsure = 0;
-    int e;
+    int e = 0;
     int i;
     int n;
     int r;
@@ -1376,14 +1376,14 @@ gzPairShared(const Group *group, char *pair, size_t size, int *err)
  * directory, D-339).  A directory symlink below the group home can make two
  * layout directories one: with hierarchy-full and x -> . (x the group home
  * itself), "x/d.<n>.x.gz" and "d.<n>.x.gz" are one file, and so are
- * "o/1/2/..." and "o/1/..." with o/1/2 -> .; a file system that ignores case
- * does the same.  0: another last component, two directories that are not
- * one, or a directory that is not there (stat() fails with ENOENT or
- * ENOTDIR): no such file is shared.  -1: it cannot be told (a stat() fails
- * otherwise, such as EACCES or EIO, or a path is too long); the errno goes
- * in *err (ENAMETOOLONG for a path too long).  The directories are opened
- * from the group home (the working directory of the caller is the
- * directory being scanned).
+ * "o/1/2/..." and "o/1/..." with o/1/2 -> .; a file system that ignores
+ * case in a directory name does the same.  0: another last component, two
+ * directories that are not one, or a directory that is not there (stat()
+ * fails with ENOENT or ENOTDIR): no such file is shared.  -1: it cannot be
+ * told (a stat() fails otherwise, such as EACCES or EIO, or a path is too
+ * long); the errno goes in *err (ENAMETOOLONG for a path too long).  The
+ * directories are opened from the group home (the working directory of the
+ * caller is the directory being scanned).
  */
 static int
 hierSamePath(const char *a, const char *b, int *err)
