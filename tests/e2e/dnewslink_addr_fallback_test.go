@@ -596,8 +596,8 @@ func TestDnewslinkPassesStopLaterPass(t *testing.T) {
 	if n := strings.Count(log, "failed, trying again"); n != 2 {
 		t.Errorf("%d \"trying again\" lines, want 2", n)
 	}
-	if !strings.Contains(log, "connect: no more passes: the greeting waits took ") {
-		t.Errorf("no log line \"no more passes: the greeting waits took ...\"")
+	if l := lineWith(log, "connect: no more passes: the greeting waits took "); !strings.Contains(l, " s (-t 6)") {
+		t.Errorf("log line %q, want \"no more passes: the greeting waits took N s (-t 6)\"", l)
 	}
 }
 
@@ -1176,7 +1176,8 @@ func TestDnewslinkGreetingWaitTerminated(t *testing.T) {
 // server accepts and sends none (-t 30); `pass`, the -w wait of a realtime dnewslink (-r)
 // between two passes after 127.0.0.1 refused the connection. Expected: dnewslink exits within
 // 5 s of the signal. Fails on 57c11db0: connectTo() returned no connection and dnewslink
-// slept -w/3 (200 s) before it exited.
+// slept -w/3 (200 s) before it exited. `greeting` holds for poll() builds (every listed
+// platform) only: with USE_POLL 0 the read goes on after the signal until the -t alarm.
 func TestDnewslinkTermDuringConnectNoDelay(t *testing.T) {
 	for _, tc := range []string{"connect", "greeting", "pass"} {
 		t.Run(tc, func(t *testing.T) {

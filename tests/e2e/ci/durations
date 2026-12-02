@@ -433,7 +433,7 @@ TestDnewslinkOverlongQueueLine 5.01
 TestDnewslinkPassesNoTimeout 5.70
 TestDnewslinkPassesStopAfterGreetingWaits 4.09
 TestDnewslinkPassesStopEarlyTimer 2.30
-TestDnewslinkPassesStopLaterPass 6.60
+TestDnewslinkPassesStopLaterPass 8.32
 TestDnewslinkPeerHas 0.04
 TestDnewslinkPipePreservesPreviousQueue 0.01
 TestDnewslinkPipeQueueReplacedWhileWaiting 0.03
