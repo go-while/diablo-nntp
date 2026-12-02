@@ -565,7 +565,8 @@ func TestDnewslinkPassesStopAfterGreetingWaits(t *testing.T) {
 // that address with "local bind address failed" and an errno of some earlier call, and it
 // used up one of the five attempts of connectTo(): "one" passes there except for the log
 // line; with five IPv6 addresses first ("five") the IPv4 one is never tried and nothing is
-// offered.
+// offered. A skipped address is not a failed one: no "connected after N failed addresses"
+// (fails on 96f53fe1, which counted the skipped addresses there).
 func TestDnewslinkBindAddressPerFamily(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -600,6 +601,9 @@ func TestDnewslinkBindAddressPerFamily(t *testing.T) {
 			}
 			if strings.Contains(log, "local bind address failed") {
 				t.Errorf("a skipped address is logged as a failed bind")
+			}
+			if l := lineWith(log, "connected after"); l != "" {
+				t.Errorf("a skipped address is counted as failed: %q", l)
 			}
 		})
 	}
@@ -864,9 +868,12 @@ func TestDnewslinkManyAddresses(t *testing.T) {
 // ends it; only the -t alarm of a build without poll() fails just that address. Input: the
 // peer's name resolves to ::1, where a server sends no greeting, and then 127.0.0.1, where
 // the peer listens; -t 4; SIGTERM once ::1 has accepted the connection. Expected: dnewslink
-// exits within 10 s without connecting to 127.0.0.1 (nothing offered). Passes on 1266964b
-// (TermFlag was set on every signal); it checks that the greeting-timeout change keeps
-// termination working, on both poll() builds and builds with USE_POLL 0.
+// exits within 10 s without connecting to 127.0.0.1 (nothing offered), and logs "[::1]:<port>
+// out.S00000 connect: greeting wait ended by a termination signal". Passes on 1266964b apart
+// from that log line (TermFlag was set on every signal); it checks that the greeting-timeout
+// change keeps termination working, on both poll() builds and builds with USE_POLL 0. The
+// log line fails on 96f53fe1: the signal was logged as the peer's failure, "no greeting
+// (closed, or none within 4 s)".
 func TestDnewslinkGreetingWaitTerminated(t *testing.T) {
 	srv, offered := refusingPeer(t, "127.0.0.1:0")
 	v6 := net.JoinHostPort("::1", strconv.Itoa(srv.Port()))
@@ -895,6 +902,9 @@ func TestDnewslinkGreetingWaitTerminated(t *testing.T) {
 	t.Logf("%s", log)
 	if got := offered(); len(got) != 0 || srv.Accepted() != 0 {
 		t.Errorf("after SIGTERM dnewslink went on to 127.0.0.1 (%d connections, offered %q)", srv.Accepted(), got)
+	}
+	if want := v6 + " out.S00000 connect: greeting wait ended by a termination signal ("; !strings.Contains(log, want) {
+		t.Errorf("no log line %q (the signal is not the peer's failure)", want)
 	}
 }
 

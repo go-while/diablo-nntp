@@ -1791,15 +1791,25 @@ FeedLabelGone(void)
     return(gone);
 }
 
-/* Connection age is deliberately independent of queue rotation count. */
-static time_t
-monotonicSeconds(void)
+/*
+ * monotonicMs() - milliseconds of CLOCK_MONOTONIC.  64-bit, because a 32-bit
+ * long overflows after 24.8 days of uptime (and at once for time()).
+ */
+static long long
+monotonicMs(void)
 {
     struct timespec ts;
 
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
-	return(ts.tv_sec);
-    return(time(NULL));
+	return((long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000L);
+    return((long long)time(NULL) * 1000LL);
+}
+
+/* Connection age is deliberately independent of queue rotation count. */
+static time_t
+monotonicSeconds(void)
+{
+    return((time_t)(monotonicMs() / 1000));
 }
 
 static void
@@ -1893,20 +1903,6 @@ typedef struct PeerAddr {
     socklen_t	pa_Len;
     int		pa_Family;
 } PeerAddr;
-
-/*
- * monotonicMs() - milliseconds of CLOCK_MONOTONIC.  64-bit, because a 32-bit
- * long overflows after 24.8 days of uptime (and at once for time()).
- */
-static long long
-monotonicMs(void)
-{
-    struct timespec ts;
-
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
-	return((long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000L);
-    return((long long)time(NULL) * 1000LL);
-}
 
 /*
  * ConnectWait() - how long one connect() may take, in seconds: CONNECT_WAIT,
@@ -2121,7 +2117,8 @@ waitConnect(int fd, const struct sockaddr *sa, socklen_t len)
  * or 201.  Returns it, or -1 after logging why this address failed and how
  * long it took: a refusing greeting (400, 502, ...) or none (the peer
  * closed, or -t ran out) fails the address like a failed connect(), so
- * that the next one is tried.  The time spent waiting for a greeting that
+ * that the next one is tried.  Returns -2 for an address skipped (no local
+ * address of its family).  The time spent waiting for a greeting that
  * failed is added to *greetMs.
  */
 static int
@@ -2150,7 +2147,7 @@ connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba, long long *greetMs)
 	    dl_logit("%s %s connect: no local bind address of family %s (bindaddress %s), skipped",
 			target, CurrentBatchFile + CBFIndex,
 			familyName(pa->pa_Family), OutboundIpName);
-	    return(-1);
+	    return(-2);
 	}
     }
 
@@ -2227,6 +2224,14 @@ connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba, long long *greetMs)
 	dl_logit("%s %s connect: refused by the greeting: %.80s (%lld.%03lld s)",
 			target, CurrentBatchFile + CBFIndex, ptr,
 			ms / 1000, ms % 1000);
+    } else if (TermFlag) {
+	dl_logit("%s %s connect: greeting wait ended by a termination signal (%lld.%03lld s)",
+			target, CurrentBatchFile + CBFIndex,
+			ms / 1000, ms % 1000);
+    } else if (Timeout <= 0) {
+	dl_logit("%s %s connect: no greeting (closed) (%lld.%03lld s)",
+			target, CurrentBatchFile + CBFIndex,
+			ms / 1000, ms % 1000);
     } else {
 	dl_logit("%s %s connect: no greeting (closed, or none within %d s) (%lld.%03lld s)",
 			target, CurrentBatchFile + CBFIndex, Timeout,
@@ -2300,7 +2305,9 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
 	int nba = 0;
 	int first = -1;
 	int failed = 0;
+	int skipped = 0;
 	int i;
+	int r;
 
 	free(pa);
 	free(ba);
@@ -2348,18 +2355,26 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
 	    }
 	}
 	if (first >= 0) {
-	    if ((fd = connectAddr(&pa[first], ba, nba, &greetMs)) >= 0)
+	    if ((r = connectAddr(&pa[first], ba, nba, &greetMs)) >= 0) {
+		fd = r;
 		used = pa[first];
-	    else
+	    } else if (r == -2) {
+		++skipped;
+	    } else {
 		++failed;
+	    }
 	}
 	for (i = 0; fd < 0 && !TermFlag && i < n; ++i) {
 	    if (i == first)
 		continue;
-	    if ((fd = connectAddr(&pa[i], ba, nba, &greetMs)) >= 0)
+	    if ((r = connectAddr(&pa[i], ba, nba, &greetMs)) >= 0) {
+		fd = r;
 		used = pa[i];
-	    else
+	    } else if (r == -2) {
+		++skipped;	/* no local address of its family */
+	    } else {
 		++failed;
+	    }
 	}
 	if (fd < 0 && !TermFlag) {
 	    /*
@@ -2369,11 +2384,15 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
 	     */
 	    int more = (pass < passes &&
 			!(Timeout > 0 && greetMs >= Timeout * 1000LL));
+	    char skip[32];
 
+	    skip[0] = 0;
+	    if (skipped > 0)
+		snprintf(skip, sizeof(skip), " (%d skipped)", skipped);
 	    stprintf("%s %s connect: fail", HostName, CurrentBatchFile + CBFIndex);
-	    dl_logit("%s connect: all %d address%s of %s failed%s",
+	    dl_logit("%s connect: all %d address%s of %s failed%s%s",
 			CurrentBatchFile + CBFIndex, n, (n == 1) ? "" : "es",
-			hostName, more ? ", trying again" : "");
+			hostName, skip, more ? ", trying again" : "");
 	    if (!more && pass < passes) {
 		dl_logit("%s connect: no more passes: the greeting waits took %lld.%03lld s (-t %d)",
 			CurrentBatchFile + CBFIndex, greetMs / 1000, greetMs % 1000,
