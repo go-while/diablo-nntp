@@ -245,3 +245,120 @@ func TestDoverctlCleanSignalDuringActiveScan(t *testing.T) {
 		})
 	}
 }
+
+// TestDoverctlConvertSignalDuringActiveScan (D-311, #536 review F6): the message of a convert
+// that a signal stopped in the active scan said "the groups before are converted" also with -n,
+// which moves nothing, and a signal while the last group was handled exited with that message
+// and without main()'s reminder to set the new hash method, although every group was handled.
+//
+// readergrouphash hierarchy, e2e.test (range 1..300) with its over file; the preloaded
+// strtoll() holds doverctl at the record of the group with NB 4242 (scanHoldPart), the test
+// sends SIGTERM and lets it go on:
+//   - dry_run_cut: e2e.a (NB 4242), then e2e.b; `doverctl -n convert hierarchy crc`. Expected:
+//     exit status 1, `the groups before the cut were handled (-n: nothing was moved)` on
+//     stderr, the files below the group home unchanged.
+//   - last_group: e2e.zz (NB 4242) is the last record; `doverctl convert hierarchy crc`.
+//     Expected: exit status 1, `every group was handled` on stderr, `Don't forget to set the
+//     new hash method in diablo.config` on stdout, the over file of e2e.test moved away.
+//
+// **Fails** on c5de1d87: `the groups before are converted` in both, no reminder.
+func TestDoverctlConvertSignalDuringActiveScan(t *testing.T) {
+	so := preloadShim(t, "scanhold", holdOpendirSource+scanHoldPart)
+	for _, tc := range []struct {
+		name   string
+		held   string   // the group with NB 4242
+		after  []string // groups created after it
+		args   []string
+		stderr string
+		stdout string
+	}{
+		{"dry_run_cut", "e2e.a", []string{"e2e.b"}, []string{"-n", "convert", "hierarchy", "crc"},
+			"the groups before the cut were handled (-n: nothing was moved)", ""},
+		{"last_group", "e2e.zz", nil, []string{"convert", "hierarchy", "crc"},
+			"every group was handled", "Don't forget to set the new hash method in diablo.config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, home := overSite(t, map[string]string{"readergrouphash": "hierarchy"})
+			over := filepath.Join(home, "e2e", "o.0.e2e.test")
+			writeOver(t, over, append(overHead("e2e.test"), make([]byte, 32*10)...))
+			for _, g := range append([]string{tc.held}, tc.after...) {
+				nb, ne := "=1", "=300"
+				if g == tc.held {
+					nb, ne = "="+scanHoldNB, "=4300"
+				}
+				s.Run(t, "dgrpctl", "newgroup", g, "y")
+				s.Run(t, "dgrpctl", "adjust", g, "NB", nb)
+				s.Run(t, "dgrpctl", "adjust", g, "NE", ne)
+			}
+			before := filesBelow(t, home)
+
+			work := t.TempDir()
+			mark := func(n string) string { return filepath.Join(work, n) }
+			defer os.WriteFile(mark("scango"), nil, 0o644)
+			ctx, cancel := context.WithTimeout(context.Background(), testkit.Deadline())
+			defer cancel()
+			cmd := exec.CommandContext(ctx, filepath.Join(s.Bin, "doverctl"), tc.args...)
+			cmd.Dir = s.Dir
+			cmd.Env = append(append(os.Environ(), s.Env...), lockFaultEnv(so), "SCANHOLD_NB="+scanHoldNB,
+				"SCANHOLD_SKIP=0", "SCANHOLD_MARK="+mark("scanheld"), "SCANHOLD_GO="+mark("scango"))
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+				if _, err := os.Stat(mark("scanheld")); err == nil {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("test setup: doverctl ended before the record of %s (%v, or the shim does not load):\n%s%s",
+						tc.held, err, stdout.String(), stderr.String())
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("test setup: doverctl did not reach the record of %s", tc.held)
+				}
+			}
+			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond) // the handler has run before the scan goes on
+			os.WriteFile(mark("scango"), nil, 0o644)
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatalf("doverctl did not finish:\n%s%s", stdout.String(), stderr.String())
+			}
+
+			cmdline := "doverctl " + strings.Join(tc.args, " ")
+			var ee *exec.ExitError
+			if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+				t.Errorf("%s after SIGTERM during the active scan: %v, want exit status 1", cmdline, err)
+			}
+			if !strings.Contains(stderr.String(), tc.stderr) {
+				t.Errorf("%s: stderr %q, want %q", cmdline, stderr.String(), tc.stderr)
+			}
+			if strings.Contains(stderr.String(), "are converted") {
+				t.Errorf("%s: stderr says groups were converted: %q", cmdline, stderr.String())
+			}
+			if tc.stdout != "" && !strings.Contains(stdout.String(), tc.stdout) {
+				t.Errorf("%s: no %q on stdout", cmdline, tc.stdout)
+			}
+			_, serr := os.Stat(over)
+			if tc.stdout == "" {
+				if after := filesBelow(t, home); !slices.Equal(before, after) {
+					t.Errorf("%s: files below the group home changed: before %q, after %q", cmdline, before, after)
+				}
+			} else if serr == nil {
+				t.Errorf("%s: the over file of e2e.test was not converted", cmdline)
+			}
+			if t.Failed() {
+				t.Logf("%s stdout:\n%s\nstderr:\n%s", cmdline, stdout.String(), stderr.String())
+			}
+		})
+	}
+}

@@ -46,7 +46,7 @@ Group *FindGroupByName(const char *groupName);
 int IterInProgress(char *Hash, int iter);
 int ScanActive(int convert, int newOnly);
 int RescanActive(void);
-static void ScanInterrupted(int convert);
+static void ScanInterrupted(int convert, int done);
 void CleanSpool(char *cleanDir);
 /*
  * DirFrame - one directory of the path from the group home down to the
@@ -100,7 +100,7 @@ GroupHashType SrcHash;
 GroupHashType DstHash;
 int VerboseOpt = 0;
 int ForReal = 1;
-int MustExit = 0;
+volatile sig_atomic_t MustExit = 0;
 char *GroupMatch = NULL;
 char *CleanDir = NULL;
 KPDB  *KDBActive;
@@ -548,7 +548,7 @@ ScanActive(int convert, int newOnly)
 	artno_t endNo;
 	int iter;
 
-	ScanInterrupted(convert);
+	ScanInterrupted(convert, 0);
 	rec = KPDBReadRecordAt(KDBActive, recOff, 0, NULL);
 	group = KPDBGetField(rec, recLen, NULL, &groupLen, NULL);
 	begNo = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "-1"), NULL, 10);
@@ -576,7 +576,7 @@ ScanActive(int convert, int newOnly)
 		printf("Scanned %d groups\n", count);
 	}
     }
-    ScanInterrupted(convert);
+    ScanInterrupted(convert, 1);
     ActiveSeq = seq;
     return(entered);
 }
@@ -588,15 +588,20 @@ ScanActive(int convert, int newOnly)
  * groups after the cut, at the start scan (CleanSpool() would remove
  * their files) or at a rescan (RescanActive(): the file in hand would be
  * removed as of no group) (D-311).  With convert the groups before the
- * cut are converted.
+ * cut were handled (-n: nothing was moved); after the loop (done) every
+ * group was, and the reminder of main() still applies.
  */
 static void
-ScanInterrupted(int convert)
+ScanInterrupted(int convert, int done)
 {
     if (MustExit == 0)
 	return;
-    if (convert)
-	fprintf(stderr, "Interrupted: the conversion stopped while reading the active file, the groups before are converted\n");
+    if (convert && done) {
+	fprintf(stderr, "Interrupted: the conversion had read the whole active file, every group was handled; stopped\n");
+	printf("Don't forget to set the new hash method in diablo.config\n");
+    } else if (convert)
+	fprintf(stderr, "Interrupted: the conversion stopped while reading the active file, the groups before the cut were handled%s\n",
+				ForReal ? "" : " (-n: nothing was moved)");
     else
 	fprintf(stderr, "Interrupted while reading the active file: stopped, no further file removed\n");
     exit(1);
