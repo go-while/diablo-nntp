@@ -800,7 +800,8 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	if (newIter < 0) {
 	    printf("Cannot convert %s: the over file names of the iterations %d to %d are taken (%s and others), nothing moved\n",
 		group, iter, (iter + CONV_ITER_TRIES - 1 < CONV_ITER_MAX) ?
-				iter + CONV_ITER_TRIES - 1 : CONV_ITER_MAX, taken);
+				iter + CONV_ITER_TRIES - 1 :
+				(iter > CONV_ITER_MAX) ? iter : CONV_ITER_MAX, taken);
 	    ++Failures;
 	    return;
 	}
