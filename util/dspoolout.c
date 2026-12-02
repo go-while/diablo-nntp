@@ -478,9 +478,10 @@ processDspoolout(const char *fname, char *qFile)
 			NewslinkInfo li;
 
 			memset((char *)&li, 0, sizeof(li));
-			/* not in this format: dnewslink's own -t and -w */
+			/* not in this format: dnewslink's own -t, -w and -l */
 			li.li_GreetTimeout = -1;
 			li.li_ReconnectDelay = -1;
+			li.li_LogAfter = -1;
 			li.li_HostName = hostName;
 			li.li_MaxQueueFile = maxq;
 			li.li_MaxParallel = maxr;
