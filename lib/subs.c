@@ -51,6 +51,7 @@ Prototype int enabled(char *st);
 Prototype HashFeed_MatchList *DiabHashFeedParse(MemPool **mp, char *hashconfig);
 Prototype int DiabHashFeedBad(const HashFeed_MatchList *hf);
 Prototype int MoveFile(char *from, char *to);
+Prototype int SameFile(const char *a, const char *b);
 Prototype int TimeSpec(char *t, char *def);
 Prototype int ParseIntRange(const char *str, int base, long min, long max, int *out);
 Prototype int NntpCode(const char *line);
@@ -1085,6 +1086,23 @@ DiabHashFeedParse(MemPool **pool, char *hashconfig)
         hashconfig = ptr;
     }
     return ret;
+}
+
+/*
+ * SameFile() - the paths a and b name one file: the same st_dev and st_ino
+ *		(stat(): also through a symlink, a "./" or "//" in a path, or a
+ *		hard link).  When either cannot be stat()ed (not made yet), the
+ *		same string.
+ */
+int
+SameFile(const char *a, const char *b)
+{
+    struct stat sa;
+    struct stat sb;
+
+    if (stat(a, &sa) == 0 && stat(b, &sb) == 0)
+	return(sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino);
+    return(strcmp(a, b) == 0);
 }
 
 int
