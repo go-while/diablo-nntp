@@ -105,7 +105,8 @@ int WriteOverview(Connection *conn, ArtNumAss *an, const char *group, const char
  * number for the article), 1 (an error, answered 400), or OVER_SKIPPED_LONG
  * (D-334: no record, the group's over or data file name would be too long).
  * AssignArticleNo() returns 0, or OVER_SKIPPED_LONG when the group gets no
- * number because its over file name would be too long.
+ * number because its over file name would be too long, or because
+ * readerautoaddtoactive does not make it for its long name.
  */
 #define OVER_SKIPPED_LONG	2
 OverData *MakeOverHFile(OverInfo *ov, artno_t artNo, int create);
@@ -615,20 +616,6 @@ NNFeedOverview(Connection *conn)
 		++ngroup;
 	}
 
-	/*
-	 * Supersedes is allowed on non-control messages.  We execute the
-	 * cancel AND post the article.  Note: we do not allow supersedes
-	 * on Control: messages. (XXX is this still true with the new logic? JG)
-	 * Not for an article that is refused below because every group
-	 * that would number it has an over file name too long (D-334).
-	 */
-
-	if (supers && !(ANABase == NULL && skipped > 0)) {
-	    if (DebugOpt)
-		printf("has Supersedes: %s %s\n", msgid, newsgroups);
-	    ExecuteSupersedes(conn, supers, msgid, art, artLen);
-	}
-
 	err = 0;
 	for (group = newsgroups; *group; group = ngroup) {
 	    char c;
@@ -683,6 +670,33 @@ NNFeedOverview(Connection *conn)
 	    LongBase = an->an_Next;
 	    zfree(&conn->co_MemPool, an, sizeof(ArtNumAss));
 	}
+
+	/*
+	 * Supersedes is allowed on non-control messages.  We execute the
+	 * cancel AND post the article.  Note: we do not allow supersedes
+	 * on Control: messages. (XXX is this still true with the new logic? JG)
+	 * It runs once the article is written, and only when a record of
+	 * it was written in at least one group (numbered > skipped, no
+	 * error): an article refused below (437/439, D-334: also for a data
+	 * file name found too long in pass 2), answered 400, or stored in no
+	 * group (all its groups not carried, unapproved for a moderated
+	 * group) cancels nothing.  An article naming itself is not
+	 * superseded: written first, it would cancel itself.
+	 */
+
+	if (supers && !err && numbered > skipped) {
+	    size_t ml = msgid ? strlen(msgid) : 0;
+
+	    if (ml > 0 && strncmp(supers, msgid, ml) == 0 &&
+		(supers[ml] == 0 || supers[ml] == ' ' || supers[ml] == '\t')) {
+		if (DebugOpt)
+		    printf("Supersedes itself: %s\n", msgid);
+	    } else {
+		if (DebugOpt)
+		    printf("has Supersedes: %s %s\n", msgid, newsgroups);
+		ExecuteSupersedes(conn, supers, msgid, art, artLen);
+	    }
+	}
 	if (conn->co_Flags & COF_WASCONTROL) {
 	    if (DebugOpt)
 		printf("Control message: %s %s\n", msgid, newsgroups);
@@ -703,10 +717,16 @@ NNFeedOverview(Connection *conn)
 	     * got no number in pass 1; the numbers given to groups whose data
 	     * file name was too long in pass 2 stay used.
 	     */
+	    char logbuf[1024];
+
 	    conn->co_Auth.dr_PostFailCount++;
-	    logit(LOG_NOTICE, "%s rejected: no overview record written, "
-		"every group's file name would be longer than %d characters",
-		msgid, HIER_FILE_NAME_MAX);
+	    /* as the other 437/439 refusals: in the detail log (readerdetaillog) */
+	    snprintf(logbuf, sizeof(logbuf), "%s rejected: no overview record "
+		"written, every group's file name would be longer than %d "
+		"characters", msgid, HIER_FILE_NAME_MAX);
+	    LogCmd(conn, '-', logbuf);
+	    if (DRIncomingLogPat != NULL)
+		LogIncoming("%s - %s%s", conn->co_Auth.dr_Host, "", logbuf);
 	    if (conn->co_Flags & COF_IHAVE) {
 		MBLogPrintf(conn, &conn->co_TMBuf, "437 Rejected, group name too long for overview\r\n");
 	    } else {
@@ -777,8 +797,18 @@ AssignArticleNo(Connection *conn, ArtNumAss **pan, const char *group, const char
 		/* logit(LOG_ERR, "group %s illegal", group); */
 	    } else if ((why = HierGroupNameTooLong(group,
 				&DOpts.ReaderGroupHashMethod)) != NULL) {
-		/* not made: the reader layout cannot name its files (D-334) */
+		/*
+		 * not made: the reader layout cannot name its files (D-334);
+		 * counted as skipped, as a group with a long over file name,
+		 * so an article to such groups alone gets 437/439
+		 */
 		HierLongGroupNote(group, "not added to the active file", why);
+		snprintf(logbuf, sizeof(logbuf), "%s %s not added, name too long",
+								msgid, group);
+		LogCmd(conn, '-', logbuf);
+		if (DRIncomingLogPat != NULL)
+		    LogIncoming("%s - %s%s", conn->co_Auth.dr_Host, "", logbuf);
+		return(OVER_SKIPPED_LONG);
 	    } else {
 		char tsBuf[64];
 
@@ -1051,7 +1081,9 @@ WriteOverview(Connection *conn, ArtNumAss *an, const char *group, const char *xr
 	 * before the limit or under another layout) gets no overview record,
 	 * and the article is taken as for the other groups of the crosspost:
 	 * a 400 made the peer offer it again, and every offer wrote it again
-	 * to the groups before this one.
+	 * to the groups before this one.  (The over file name check cannot
+	 * fire while pass 1, AssignArticleNo(), gives such a group no
+	 * number; it is kept as a guard.)
 	 */
 	if (OverNameTooLong(group, GRPFTYPE_OVER, 0, 0)) {
 	    SkipLongGroup(conn, group, logbuf);

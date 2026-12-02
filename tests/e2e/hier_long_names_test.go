@@ -263,6 +263,15 @@ func TestHierLongNameReaderCreate(t *testing.T) {
 			id := msgID(t)
 			feedReader(t, s, st, "e2e.test", newArticle(id, "e2e.test,"+a230, "auto add", "body"))
 			feedReader(t, s, st, a229, newArticle(msgID(t), a229, "auto add at the limit", "body"))
+			// an article to the 230-character group alone: stored in no group, so not wanted in the
+			// hierarchy layouts (#535 r4 review, Haiku F2); taken with crc, where the group exists now
+			want := "235"
+			if hier {
+				want = "437 Rejected, group name too long for overview"
+			}
+			if line := offerOnce(t, s, st, "e2e.test", newArticle(msgID(t), a230, "auto add alone", "body"), false); !strings.HasPrefix(line, want) {
+				t.Errorf("readerautoaddtoactive, an article to the group of 230 characters alone: %q, want %q", line, want)
+			}
 			if f := kpFields(t, s, a230); hier && f != nil {
 				t.Errorf("readerautoaddtoactive: the group of 230 characters was created: %v", f)
 			} else if !hier && f == nil {
@@ -733,7 +742,8 @@ func TestHierLongNameOnlyLongGroup(t *testing.T) {
 			}
 			gl := generalLog(s)
 			for _, id := range rejectedIDs {
-				if n := strings.Count(gl, id+" rejected: no overview record written"); n != 1 {
+				// in the detail log, as the other 437/439 refusals (#535 r4 review, Opus F1)
+				if n := strings.Count(gl, "- "+id+" rejected: no overview record written"); n != 1 {
 					t.Errorf("general.log has %d \"rejected\" lines for %s, want 1", n, id)
 				}
 			}
@@ -954,16 +964,16 @@ func noteCapLine(what string) string {
 
 // TestHierLongNameNoteWindow: the 60-second window of the note cap ends (D-334, #535 r3 review
 // R3-6). dreaderd with readerautoaddtoactive on, hierarchy, readerfeedforks 1. Input: 33
-// articles, each to e2e.test and its own new group of 230 characters, then, 62 seconds after the
+// articles, each to e2e.test and its own new group of 230 characters, then, 64 seconds after the
 // first, an article to e2e.test and the 33rd group again, and one to e2e.test and a 34th. Expected:
 // 32 "not added to the active file" notes and one cap line in the first window (the 33rd is held
 // back); after the window the 33rd and the 34th are logged, once each, and no second cap line.
-// Waits 62 seconds (runs in parallel with the other parallel tests; skipped with -short).
+// Waits 64 seconds (runs in parallel with the other parallel tests; skipped with -short).
 // Coverage of the window reset, which 4631a031 already had: there only the cap-line check fails
 // (the line's older text); the 33rd and 34th groups are logged after the window as here.
 func TestHierLongNameNoteWindow(t *testing.T) {
 	if testing.Short() {
-		t.Skip("waits 62 seconds")
+		t.Skip("waits 64 seconds")
 	}
 	t.Parallel()
 	st := fakeserver.NewStore()
@@ -992,7 +1002,7 @@ func TestHierLongNameNoteWindow(t *testing.T) {
 	if c := strings.Count(gl, "group "+name(33)+": not added"); c != 0 {
 		t.Errorf("first window: the 33rd group was logged %d times, want 0 (held back)", c)
 	}
-	time.Sleep(time.Until(start.Add(62 * time.Second)))
+	time.Sleep(time.Until(start.Add(64 * time.Second)))
 	offer(33)
 	offer(34)
 	gl = generalLog(s)
@@ -1004,4 +1014,96 @@ func TestHierLongNameNoteWindow(t *testing.T) {
 	if c := strings.Count(gl, noteCapLine("not added to the active file")); c != 1 {
 		t.Errorf("%d cap lines, want 1 (one in the first window, none after it)", c)
 	}
+}
+
+// TestHierLongNameSupersedesWhenStored: dreaderd runs an article's Supersedes only once the article
+// is written and only when a record of it was written in at least one group (#535 r4 review,
+// Haiku F1 and Opus N1/N2). readercanlock all and a dcontrol.ctl that executes cancels. Input
+// "data_name/<layout>": a group of 251 characters made under crc (dexpire.ctl e4), then the
+// layout; 11 articles to e2e.test and the group (its articles 1-11; "d.12." + 251 is too long),
+// then IHAVE of an article to that group alone with "Supersedes: <article 1>". Expected with
+// hierarchy and hierarchy-full: "437 Rejected, group name too long for overview" (the pass-2
+// data-name skip), and article 1 is still in the group's overview (11 lines); with crc (control)
+// 235 and article 1 cancelled (11 lines without it). Input "moderated_unapproved" (crc): an
+// approved article to the moderated group e2e.mod, then one without Approved: that supersedes it
+// (dropped, 235). Expected: the first article stays. Input "self" (crc): an article to e2e.test
+// whose Supersedes names itself. Expected: 235 and the article is in e2e.test. data_name and
+// moderated_unapproved fail on 479a3324 (Supersedes ran before pass 2: the target cancelled);
+// self passes there too (it guards the new order, where the written article would cancel itself).
+func TestHierLongNameSupersedesWhenStored(t *testing.T) {
+	skipWithoutCanLockMode(t)
+	files := map[string]string{"dcontrol.ctl": "cancel:*:*:doit,break\n", "dexpire.ctl": "*:x30:e4\n"}
+	for _, layout := range hierLayouts {
+		t.Run("data_name/"+layout, func(t *testing.T) {
+			hier := isHier(layout)
+			g251 := longName(251, 'y')
+			st := fakeserver.NewStore()
+			for _, g := range []string{"e2e.test", g251} {
+				st.AddGroup(g, "long group test")
+			}
+			spool := fakeserver.New(t, fakeserver.Options{Store: st})
+			s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", g251}, NoStart: true,
+				Config: map[string]string{"readercanlock": "all"}, Files: files})
+			if hier {
+				s.WriteFile(t, "diablo.config", s.ReadFile(t, "diablo.config")+"readergrouphash\t"+layout+"\n")
+			}
+			restartReader(t, s)
+			var ids []string
+			for i := 1; i <= 11; i++ {
+				id := msgID(t)
+				ids = append(ids, id)
+				if line := offerOnce(t, s, st, "e2e.test", newArticle(id, "e2e.test,"+g251, fmt.Sprintf("data name %02d", i), "body"), false); !strings.HasPrefix(line, "235") {
+					t.Fatalf("article %d: %q, want 235", i, line)
+				}
+			}
+			want := "235"
+			if hier {
+				want = "437 Rejected, group name too long for overview"
+			}
+			line := offerOnce(t, s, st, "e2e.test", withHeaders(newArticle(msgID(t), g251, "supersedes 1", "body"), "Supersedes: "+ids[0]), false)
+			if !strings.HasPrefix(line, want) {
+				t.Errorf("the superseding article to the group of 251 characters alone: %q, want %q", line, want)
+			}
+			ov := longOverLines(t, s, g251, 1, 100)
+			has := strings.Contains(strings.Join(ov, "\n"), ids[0])
+			if len(ov) != 11 || has != hier {
+				t.Errorf("OVER of the group of 251 characters: %d lines, article 1 there: %v; want 11 lines and %v", len(ov), has, hier)
+			}
+		})
+	}
+	t.Run("moderated_unapproved", func(t *testing.T) {
+		st := fakeserver.NewStore()
+		for _, g := range []string{"e2e.test", "e2e.mod"} {
+			st.AddGroup(g, "test")
+		}
+		spool := fakeserver.New(t, fakeserver.Options{Store: st})
+		s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", "e2e.mod"}, NoStart: true,
+			Config: map[string]string{"readercanlock": "all"}, Files: files})
+		s.Run(t, "dgrpctl", "modgroup", "e2e.mod", "m")
+		restartReader(t, s)
+		old := msgID(t)
+		if line := offerOnce(t, s, st, "e2e.mod", withHeaders(newArticle(old, "e2e.mod", "approved", "body"), "Approved: mod@example.invalid"), false); !strings.HasPrefix(line, "235") {
+			t.Fatalf("the approved article: %q, want 235", line)
+		}
+		if line := offerOnce(t, s, st, "e2e.mod", withHeaders(newArticle(msgID(t), "e2e.mod", "unapproved", "body"), "Supersedes: "+old), false); !strings.HasPrefix(line, "235") {
+			t.Errorf("the unapproved superseding article: %q, want 235 (dropped)", line)
+		}
+		if ov := longOverLines(t, s, "e2e.mod", 1, 100); len(ov) != 1 || !strings.Contains(ov[0], old) {
+			t.Errorf("OVER of e2e.mod: %q, want the approved article only", ov)
+		}
+	})
+	t.Run("self", func(t *testing.T) {
+		st := fakeserver.NewStore()
+		st.AddGroup("e2e.test", "test")
+		spool := fakeserver.New(t, fakeserver.Options{Store: st})
+		s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test"},
+			Config: map[string]string{"readercanlock": "all"}, Files: files})
+		id := msgID(t)
+		if line := offerOnce(t, s, st, "e2e.test", withHeaders(newArticle(id, "e2e.test", "self", "body"), "Supersedes: "+id), false); !strings.HasPrefix(line, "235") {
+			t.Errorf("the article superseding itself: %q, want 235", line)
+		}
+		if ov := longOverLines(t, s, "e2e.test", 1, 100); len(ov) != 1 || !strings.Contains(ov[0], id) {
+			t.Errorf("OVER of e2e.test: %q, want the article", ov)
+		}
+	})
 }

@@ -571,10 +571,11 @@ TestHierLongNameDsyncgroupsFile 0.30
 TestHierLongNameExistingGroupFeed 1.04
 TestHierLongNameFeederAutoAdd 0.23
 TestHierLongNameNoteOnce 1.30
-TestHierLongNameNoteWindow 62.50
+TestHierLongNameNoteWindow 64.50
 TestHierLongNameOnlyLongGroup 0.45
 TestHierLongNameOnlyLongGroupSupersedes 0.40
 TestHierLongNameReaderCreate 1.59
+TestHierLongNameSupersedesWhenStored 1.20
 TestHiscachesizePowerOfTwo 0.10
 TestHistoryAddAfterPartialRecord 0.29
 TestHistoryAddDuringDhisexpire 1.11
