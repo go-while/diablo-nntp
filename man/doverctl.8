@@ -77,9 +77,12 @@ converts the rest.
 .B convert
 with
 .B clean
-skips the clean when a group was not converted or the run was
-interrupted, says so and exits 1: the files of that group are still in
-the old layout, and clean would remove them.
+skips the clean when a group was not converted, the run was
+interrupted, or
+.B \-w
+limited the conversion to some groups, says so and exits 1: the files
+of the other groups are still in the old layout, and clean would remove
+them.
 The currently supported hash methods are:
 .PP
 .B crc

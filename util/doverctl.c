@@ -335,11 +335,18 @@ main(int ac, char **av)
      * A group that convert refused or did not reach keeps its files in the
      * old layout, and clean, which looks them up in the new one (DstHash),
      * would remove them as files of no group (#537 r4): clean runs only
-     * after a conversion without failures.
+     * after a conversion without failures, and of every group (not with
+     * -w, which leaves the other groups in the old layout, #537 r1 F2).  A
+     * signal during the scan ends the run in ScanInterrupted(), which
+     * prints its own "Clean skipped" line; the "was interrupted" case here
+     * is a signal after the scan's last check.
      */
     if ((Action & ACT_CLEAN) && (Action & ACT_CONVERT) && (Failures || MustExit)) {
 	printf("Clean skipped: the conversion %s, the files of a group it did not move are still in the old layout; run clean after a conversion without failures\n",
 				MustExit ? "was interrupted" : "failed");
+	cleanSkipped = 1;
+    } else if ((Action & ACT_CLEAN) && (Action & ACT_CONVERT) && GroupMatch) {
+	printf("Clean skipped: -w limited the conversion, the files of the groups it does not name are still in the old layout; run clean after a conversion of every group\n");
 	cleanSkipped = 1;
     } else if (Action & ACT_CLEAN)
 	CleanSpool(CleanDir);

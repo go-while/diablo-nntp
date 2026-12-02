@@ -1002,6 +1002,51 @@ func TestDoverctlConvertCleanAfterRefusal(t *testing.T) {
 	}
 }
 
+// TestDoverctlConvertCleanWildcard (D-317, #537 r1 F2 of the wave-2 review): `-w <wild> convert
+// <src> <dst> clean` converts only the groups -w names, and the clean in the same command looks
+// up every file in the new layout: the files of the other groups, still in the old layout,
+// belong to no group there and were removed. The clean is now skipped with -w.
+//
+// Input: e2e.test and e2e.other (range 1..300 each), each with its crc over file (its header)
+// and data file of base 0; `doverctl -v -w e2e.test convert crc hierarchy clean`. Expected:
+// exit 1, "Converted e2e.test", "Clean skipped: -w limited the conversion", e2e.test's files at
+// its hierarchy names, e2e.other's crc files unchanged. **Fails** on d7777a36: exit 0, the clean
+// removes e2e.other's crc files.
+func TestDoverctlConvertCleanWildcard(t *testing.T) {
+	s := NewReaderSite(t, ReaderOptions{SpoolAddr: "127.0.0.1:1", Groups: []string{"e2e.test", "e2e.other"}, NoStart: true})
+	home := strings.TrimSpace(s.Run(t, "dpath", "group"))
+	files := map[string][]hierFile{}
+	for _, g := range []string{"e2e.test", "e2e.other"} {
+		s.Run(t, "dgrpctl", "adjust", g, "NB", "=1")
+		s.Run(t, "dgrpctl", "adjust", g, "NE", "=300")
+		dir, hash := groupFiles(t, s, g)
+		if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		files[g] = []hierFile{
+			{filepath.Join(home, dir, "over.0."+hash), overHead(g)},
+			{filepath.Join(home, dir, "data.0."+hash), []byte("data of base 0 of " + g)},
+		}
+		hierWrite(t, files[g])
+	}
+
+	out, err := s.TryRun("doverctl", "-v", "-w", "e2e.test", "convert", "crc", "hierarchy", "clean")
+	if err == nil {
+		t.Errorf("doverctl -w e2e.test convert crc hierarchy clean exits 0, want 1 (clean skipped)")
+	}
+	for _, want := range []string{"Converted e2e.test\n", "Clean skipped: -w limited the conversion, "} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q", want)
+		}
+	}
+	hierCheckKept(t, home, append(slices.Clone(files["e2e.other"]),
+		hierFile{filepath.Join(home, "e2e", "o.0.e2e.test"), files["e2e.test"][0].want},
+		hierFile{filepath.Join(home, "e2e", "d.0.e2e.test"), files["e2e.test"][1].want}))
+	if t.Failed() {
+		t.Logf("doverctl -v -w e2e.test convert crc hierarchy clean:\n%s", out)
+	}
+}
+
 // iterDataName turns an over file name of a crc or md5 layout (iterName) into the name of the
 // data file of base 0 of the same iteration: crc <dir>/over.0.<hash>[.<iter>] gives
 // <dir>/data.0.<hash>[.<iter>], md5 <dir>/<hash>.<iter>.o.<bits>.0 gives <hash>.<iter>.d.<bits>.0.
