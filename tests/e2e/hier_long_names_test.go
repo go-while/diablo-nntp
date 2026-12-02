@@ -728,6 +728,61 @@ func TestHierLongNameOnlyLongGroup(t *testing.T) {
 					t.Errorf("general.log has %d \"rejected\" lines for %s, want 1", n, id)
 				}
 			}
+			// pre-existing (#535 review F3): no article number is used up in the long group
+			if f := kpFields(t, s, g255); f == nil {
+				t.Errorf("the group of 255 characters has no record")
+			} else if ne, _ := strconv.ParseInt(f["NE"], 10, 64); ne != int64(want255) {
+				t.Errorf("NE of the group of 255 characters: %s, want %d", f["NE"], want255)
+			}
+		})
+	}
+}
+
+// TestHierLongNameOnlyLongGroupSupersedes: pre-existing (#535 review F4). A group of 255
+// characters made under crc, then readergrouphash hierarchy or hierarchy-full; readercanlock all
+// and a dcontrol.ctl that executes cancels. Input: IHAVE of an article to that group only with
+// "Supersedes: <old>", <old> not here; then IHAVE of <old> to e2e.test. Expected: the first is
+// refused with 437 (no overview record anywhere) and its Supersedes is not executed, so <old>
+// is not put in the pre-cancel cache and is taken with 235. With crc (control) the first is
+// taken, its Supersedes runs (target not here yet, pre-cancel cached) and <old> gets "437 Article
+// Already Cancelled". Fails on ca229694 in the hierarchy subtests (<old> refused with 437: the
+// Supersedes of the refused article ran).
+func TestHierLongNameOnlyLongGroupSupersedes(t *testing.T) {
+	skipWithoutCanLockMode(t)
+	for _, layout := range hierLayouts {
+		t.Run(layout, func(t *testing.T) {
+			hier := isHier(layout)
+			g255 := longName(255, 'z')
+			st := fakeserver.NewStore()
+			for _, g := range []string{"e2e.test", g255} {
+				st.AddGroup(g, "long group test")
+			}
+			spool := fakeserver.New(t, fakeserver.Options{Store: st})
+			s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", g255}, NoStart: true,
+				Config: map[string]string{"readercanlock": "all"},
+				Files:  map[string]string{"dcontrol.ctl": "cancel:*:*:doit,break\n"}})
+			if hier {
+				s.WriteFile(t, "diablo.config", s.ReadFile(t, "diablo.config")+"readergrouphash\t"+layout+"\n")
+			}
+			restartReader(t, s)
+
+			old, newer := msgID(t), msgID(t)
+			line := offerOnce(t, s, st, "e2e.test", withHeaders(newArticle(newer, g255, "supersedes", "body"), "Supersedes: "+old), false)
+			want := "235"
+			if hier {
+				want = "437 Rejected, group name too long for overview"
+			}
+			if !strings.HasPrefix(line, want) {
+				t.Errorf("the superseding article to the long group only: %q, want %q", line, want)
+			}
+			line = offerOnce(t, s, st, "e2e.test", newArticle(old, "e2e.test", "old", "body"), false)
+			want = "437 Article Already Cancelled"
+			if hier {
+				want = "235"
+			}
+			if !strings.HasPrefix(line, want) {
+				t.Errorf("the superseded article: %q, want %q", line, want)
+			}
 		})
 	}
 }

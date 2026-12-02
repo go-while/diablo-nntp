@@ -572,6 +572,7 @@ TestHierLongNameExistingGroupFeed 1.04
 TestHierLongNameFeederAutoAdd 0.23
 TestHierLongNameNoteOnce 0.60
 TestHierLongNameOnlyLongGroup 0.45
+TestHierLongNameOnlyLongGroupSupersedes 0.40
 TestHierLongNameReaderCreate 1.59
 TestHiscachesizePowerOfTwo 0.10
 TestHistoryAddAfterPartialRecord 0.29

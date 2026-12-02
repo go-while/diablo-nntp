@@ -95,7 +95,7 @@ Prototype int NNTestOverview(Connection *conn);
 Prototype const char *NNRetrieveHead(Connection *conn, int *povlen, const char **pmsgid, int *TimeRcvd, int *grpIter, artno_t *endNo);
 
 const OverArt *GetOverArt(OverInfo *ov, artno_t artNo, off_t *ppos);
-void AssignArticleNo(Connection *conn, ArtNumAss **pan, const char *group, const char *xref, int approved, const char *art, int artLen, const char *msgid);
+int AssignArticleNo(Connection *conn, ArtNumAss **pan, const char *group, const char *xref, int approved, const char *art, int artLen, const char *msgid);
 static int ArtNumAssigned(const ArtNumAss *an, const char *group);
 static int OverNameTooLong(const char *group, int gftype, artno_t artBase, int iter);
 static void SkipLongGroup(Connection *conn, const char *group, char *logbuf);
@@ -104,6 +104,8 @@ int WriteOverview(Connection *conn, ArtNumAss *an, const char *group, const char
  * WriteOverview() returns 0 (the record is written, or the group has no
  * number for the article), 1 (an error, answered 400), or OVER_SKIPPED_LONG
  * (D-334: no record, the group's over or data file name would be too long).
+ * AssignArticleNo() returns 0, or OVER_SKIPPED_LONG when the group gets no
+ * number because its over file name would be too long.
  */
 #define OVER_SKIPPED_LONG	2
 OverData *MakeOverHFile(OverInfo *ov, artno_t artNo, int create);
@@ -515,8 +517,9 @@ NNFeedOverview(Connection *conn)
 	char *ngroup = NULL;
 	ArtNumAss	*ANABase = NULL;
 	int r;
-	int skipped;		/* groups skipped for a long name (D-334) */
-	int numbered = 0;	/* groups that gave the article a number */
+	int skipped = 0;	/* groups skipped for a long name (D-334) */
+	int numbered = 0;	/* groups that gave the article a number,
+				   or would but for a long name */
 
 
 	/*
@@ -586,8 +589,11 @@ NNFeedOverview(Connection *conn)
 	     * overview record: the repeats are skipped here, and pass 2
 	     * finds no number for them (it matches by pointer).
 	     */
-	    if (!ArtNumAssigned(ANABase, group))
-		AssignArticleNo(conn, &ANABase, group, xref, appr, art, artLen, msgid);
+	    if (!ArtNumAssigned(ANABase, group) &&
+		AssignArticleNo(conn, &ANABase, group, xref, appr, art, artLen, msgid) == OVER_SKIPPED_LONG) {
+		++skipped;
+		++numbered;
+	    }
 
 	    /* Repair string back to its former state */
 	    if (whspptr) {
@@ -604,16 +610,17 @@ NNFeedOverview(Connection *conn)
 	 * Supersedes is allowed on non-control messages.  We execute the
 	 * cancel AND post the article.  Note: we do not allow supersedes
 	 * on Control: messages. (XXX is this still true with the new logic? JG)
+	 * Not for an article that is refused below because every group
+	 * that would number it has an over file name too long (D-334).
 	 */
 
-	if (supers) {
+	if (supers && !(ANABase == NULL && skipped > 0)) {
 	    if (DebugOpt)
 		printf("has Supersedes: %s %s\n", msgid, newsgroups);
 	    ExecuteSupersedes(conn, supers, msgid, art, artLen);
 	}
 
 	err = 0;
-	skipped = 0;
 	for (group = newsgroups; *group; group = ngroup) {
 	    char c;
 	    char whspc = 0;
@@ -678,7 +685,9 @@ NNFeedOverview(Connection *conn)
 	     * long for its overview files, so no record of it was written:
 	     * not wanted, do not offer it again (RFC 3977 section 6.3.2, 437;
 	     * RFC 4644 section 2.5, 439).  A crosspost with a group written
-	     * is taken (235/239).  The numbers given in pass 1 stay used.
+	     * is taken (235/239).  A group whose over file name is too long
+	     * got no number in pass 1; the numbers given to groups whose data
+	     * file name was too long in pass 2 stay used.
 	     */
 	    conn->co_Auth.dr_PostFailCount++;
 	    logit(LOG_NOTICE, "%s rejected: no overview record written, "
@@ -725,7 +734,7 @@ ArtNumAssigned(const ArtNumAss *an, const char *group)
     return(0);
 }
 
-void
+int
 AssignArticleNo(Connection *conn, ArtNumAss **pan, const char *group, const char *xref, int approved, const char *art, int artLen, const char *msgid)
 {
     const char *rec;
@@ -779,7 +788,7 @@ AssignArticleNo(Connection *conn, ArtNumAss **pan, const char *group, const char
 		if (DRIncomingLogPat != NULL)
 		    LogIncoming("%s - %s%s", conn->co_Auth.dr_Host,
 							"", logbuf);
-		return;
+		return(0);
 	    }
 	}
     } else {
@@ -791,7 +800,7 @@ AssignArticleNo(Connection *conn, ArtNumAss **pan, const char *group, const char
 	    LogCmd(conn, '-', logbuf);
 	    if (DRIncomingLogPat != NULL)
 		LogIncoming("%s - %s%s", conn->co_Auth.dr_Host, "", logbuf);
-	    return;
+	    return(0);
 	}
     }
 
@@ -815,7 +824,7 @@ AssignArticleNo(Connection *conn, ArtNumAss **pan, const char *group, const char
 		if (DRIncomingLogPat != NULL)
 		    LogIncoming("%s - %s%s", conn->co_Auth.dr_Host,
 							"", logbuf);
-		return;
+		return(0);
 	    }
 	    --flagsLen;
 	    ++flags;
@@ -855,7 +864,19 @@ AssignArticleNo(Connection *conn, ArtNumAss **pan, const char *group, const char
 	LogCmd(conn, '-', logbuf);
 	if (DRIncomingLogPat != NULL)
 	    LogIncoming("%s - %s%s", conn->co_Auth.dr_Host, "", logbuf);
-	return;
+	return(0);
+    }
+
+    /*
+     * D-334: a group whose over file name is too long for the reader
+     * layout (made before the limit, or under another layout) gets no
+     * number: pass 2 could write no record of it in that group.
+     */
+    if (OverNameTooLong(group, GRPFTYPE_OVER, 0, 0)) {
+	KPDBUnlock(KDBActive, rec);
+	snprintf(logbuf, sizeof(logbuf), "%s %s", msgid, group);
+	SkipLongGroup(conn, group, logbuf);
+	return(OVER_SKIPPED_LONG);
     }
 
     if (artNo < 1)
@@ -901,6 +922,7 @@ AssignArticleNo(Connection *conn, ArtNumAss **pan, const char *group, const char
 	an->an_GroupLen = strlen(group);
 	an->an_ArtNo = artNo;
     }
+    return(0);
 }
 
 /*
@@ -921,7 +943,8 @@ OverNameTooLong(const char *group, int gftype, artno_t artBase, int iter)
 
 /*
  * SkipLongGroup() - the feed writes no overview record of group for this
- *		     article (logbuf: "<msgid> <group>:<artno>"), and goes on.
+ *		     article (logbuf: "<msgid> <group>:<artno>", in pass 1
+ *		     "<msgid> <group>"), and goes on.
  */
 static void
 SkipLongGroup(Connection *conn, const char *group, char *logbuf)
