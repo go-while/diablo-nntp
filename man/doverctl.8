@@ -35,7 +35,7 @@ An over file with a bad header that another process has open (dreaderd
 creating it) is left alone.
 So is one that has another name (a hard link, or a symbolic link as
 its name).
-A lock or stat error on such a file keeps it too; it is reported also
+A lock or stat error on an over file with a bad header keeps it too; it is reported also
 without \-v and makes the exit status 1.
 A signal while the active file is being read stops doverctl with status 1
 before it removes any further files.

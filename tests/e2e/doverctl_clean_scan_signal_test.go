@@ -382,7 +382,7 @@ func TestDoverctlConvertSignalDryRunLastGroup(t *testing.T) {
 //     cannot be read (mode 0, as TestDoverctlConvertCopyFailure), e2e.zz last. Expected: `not every
 //     group was converted`, `Cannot move`, `1 file operations failed` on stdout.
 //   - none_handled: `doverctl -n -w e2e.b convert hierarchy crc`, held at e2e.a, cut before e2e.b.
-//     Expected: `before any group was handled`, the files unchanged.
+//     Expected: `before any group was handled (-n: nothing was moved)`, the files unchanged.
 //
 // Exit status 1 in every case. **Fails** on 98502688: `every group was handled` in the first two,
 // no failure summary, `the groups before the cut were handled` in the third.
@@ -394,7 +394,7 @@ func TestDoverctlConvertSignalMessages(t *testing.T) {
 			stdout: "Don't forget to set the new hash method in diablo.config", moved: true},
 		{name: "failed_move_last_group", held: "e2e.zz", args: []string{"-m", "convert", "hierarchy", "crc"},
 			stderr: "not every group was converted", notStderr: "every group was handled",
-			stdout: "1 file operations failed", anyFiles: true,
+			stdout: "1 file operations failed", moreStdout: []string{"Cannot move"}, anyFiles: true,
 			setup: func(t *testing.T, home string) {
 				if os.Geteuid() == 0 {
 					t.Skip("root can read any file")
@@ -406,7 +406,7 @@ func TestDoverctlConvertSignalMessages(t *testing.T) {
 				}
 			}},
 		{name: "none_handled", held: "e2e.a", after: []string{"e2e.b"}, args: []string{"-n", "-w", "e2e.b", "convert", "hierarchy", "crc"},
-			stderr: "before any group was handled", notStderr: "the groups before the cut were handled"},
+			stderr: "before any group was handled (-n: nothing was moved)", notStderr: "the groups before the cut were handled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) { convertSignal(t, so, tc) })
 	}
@@ -422,9 +422,10 @@ type convertSignalCase struct {
 	stdout string
 	moved  bool // the over file of e2e.test is converted (else the files stay as they were)
 
-	notStderr string                          // must not be on stderr
-	anyFiles  bool                            // the files below the group home are not checked
-	setup     func(t *testing.T, home string) // more files, before the run
+	notStderr  string                          // must not be on stderr
+	moreStdout []string                        // also on stdout
+	anyFiles   bool                            // the files below the group home are not checked
+	setup      func(t *testing.T, home string) // more files, before the run
 }
 
 // convertSignal runs tc: doverctl held at the record of tc.held in its active scan, SIGTERM, then
@@ -506,6 +507,14 @@ func convertSignal(t *testing.T, so string, tc convertSignalCase) {
 	}
 	if tc.stdout != "" && !strings.Contains(stdout.String(), tc.stdout) {
 		t.Errorf("%s: no %q on stdout", cmdline, tc.stdout)
+	}
+	for _, m := range tc.moreStdout {
+		if !strings.Contains(stdout.String(), m) {
+			t.Errorf("%s: no %q on stdout", cmdline, m)
+		}
+	}
+	if n := strings.Count(stdout.String(), "file operations failed"); n > 1 {
+		t.Errorf("%s: the failure summary printed %d times", cmdline, n)
 	}
 	after := filesBelow(t, home)
 	if tc.anyFiles {

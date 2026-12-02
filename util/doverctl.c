@@ -610,7 +610,8 @@ ScanInterrupted(int convert, int done, int handled, int early)
 	    "every group was handled", dry);
 	printf("Don't forget to set the new hash method in diablo.config\n");
     } else if (convert && handled == 0) {
-	fprintf(stderr, "Interrupted: the conversion stopped while reading the active file, before any group was handled\n");
+	fprintf(stderr, "Interrupted: the conversion stopped while reading the active file, before any group was handled%s\n",
+	    dry);
     } else if (convert) {
 	fprintf(stderr, "Interrupted: the conversion stopped while reading the active file, the groups before the cut were handled%s%s\n",
 	    Failures ? ", not all converted (see the failures above)" : "", dry);
