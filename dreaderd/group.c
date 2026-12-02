@@ -516,6 +516,7 @@ NNFeedOverview(Connection *conn)
 	char *group;
 	char *ngroup = NULL;
 	ArtNumAss	*ANABase = NULL;
+	ArtNumAss	*LongBase = NULL;	/* groups skipped in pass 1 */
 	int r;
 	int skipped = 0;	/* groups skipped for a long name (D-334) */
 	int numbered = 0;	/* groups that gave the article a number,
@@ -587,10 +588,18 @@ NNFeedOverview(Connection *conn)
 	    /*
 	     * A group listed more than once gets one number and one
 	     * overview record: the repeats are skipped here, and pass 2
-	     * finds no number for them (it matches by pointer).
+	     * finds no number for them (it matches by pointer).  So does
+	     * a repeat of a group skipped for its long name (LongBase).
 	     */
-	    if (!ArtNumAssigned(ANABase, group) &&
+	    if (!ArtNumAssigned(ANABase, group) && !ArtNumAssigned(LongBase, group) &&
 		AssignArticleNo(conn, &ANABase, group, xref, appr, art, artLen, msgid) == OVER_SKIPPED_LONG) {
+		ArtNumAss *an = zalloc(&conn->co_MemPool, sizeof(ArtNumAss));
+
+		an->an_Next = LongBase;
+		an->an_GroupName = group;
+		an->an_GroupLen = strlen(group);
+		an->an_ArtNo = 0;
+		LongBase = an;
 		++skipped;
 		++numbered;
 	    }
@@ -668,6 +677,11 @@ NNFeedOverview(Connection *conn)
 	    ANABase = an->an_Next;
 	    zfree(&conn->co_MemPool, an, sizeof(ArtNumAss));
 	    ++numbered;
+	}
+	while (LongBase) {
+	    ArtNumAss *an = LongBase;
+	    LongBase = an->an_Next;
+	    zfree(&conn->co_MemPool, an, sizeof(ArtNumAss));
 	}
 	if (conn->co_Flags & COF_WASCONTROL) {
 	    if (DebugOpt)

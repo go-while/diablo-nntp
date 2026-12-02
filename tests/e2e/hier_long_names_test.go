@@ -646,16 +646,20 @@ func offerOnce(t *testing.T, s *Site, st *fakeserver.Store, group string, art []
 // TestHierLongNameOnlyLongGroup: a group of 255 characters made under crc (no hierarchy over
 // file name fits: "o.0." + 255), then readergrouphash set to the layout. Input, each on its own
 // connection: IHAVE and TAKETHIS of an article whose Newsgroups is only that group, IHAVE of one
-// to a group that is not carried and that group, and IHAVE and TAKETHIS of crossposts to
+// to a group that is not carried and that group, IHAVE of one to that group listed twice
+// ("<g>,<g>"), and IHAVE and TAKETHIS of crossposts to
 // e2e.test and that group; IHAVE of an article to a group that is not carried only. Expected
 // with hierarchy and hierarchy-full: no overview record is written anywhere for the first
-// three, so they are not wanted and must not be offered again (RFC 3977 section 6.3.2, RFC 4644
+// four, so they are not wanted and must not be offered again (RFC 3977 section 6.3.2, RFC 4644
 // section 2.5): "437 Rejected, group name too long for overview" and "439 <msgid> group name
 // too long for overview", general.log "<msgid> rejected: no overview record written" once each;
 // the crossposts are taken, 235 and "239 <msgid>", and e2e.test has each once; the group has no
 // overview. The article to a group not carried only (no number anywhere) keeps 235. With crc
-// every article is taken (235/239) and the group has 5 articles. Fails on 4c48c66e: the
-// articles to the long group only are answered 235 and 239.
+// every article is taken (235/239) and the group has 6 articles. Pre-existing checks: the
+// group's NE stays 0 in the hierarchy layouts (#535 review F3; fails on ca229694, NE 5), and
+// the group listed twice is looked up once, one "- <msgid> <g>" line in general.log (#535 r2
+// review R2-6; fails on cc66a797, 2 lines). Fails on 4c48c66e: the articles to the long group
+// only are answered 235 and 239.
 func TestHierLongNameOnlyLongGroup(t *testing.T) {
 	for _, layout := range hierLayouts {
 		t.Run(layout, func(t *testing.T) {
@@ -680,13 +684,18 @@ func TestHierLongNameOnlyLongGroup(t *testing.T) {
 				{"IHAVE to the long group only", g255, false, !hier},
 				{"TAKETHIS to the long group only", g255, true, !hier},
 				{"IHAVE to a group not carried and the long group", "e2e.notcarried," + g255, false, !hier},
+				{"IHAVE to the long group twice", g255 + "," + g255, false, !hier},
 				{"IHAVE crosspost", "e2e.test," + g255, false, true},
 				{"TAKETHIS crosspost", "e2e.test," + g255, true, true},
 				{"IHAVE to a group not carried only", "e2e.notcarried", false, true},
 			}
 			var crossIDs, rejectedIDs []string
+			twiceID := ""
 			for _, o := range offers {
 				id := msgID(t)
+				if o.groups == g255+","+g255 {
+					twiceID = id
+				}
 				line := offerOnce(t, s, st, "e2e.test", newArticle(id, o.groups, o.what, "body"), o.stream)
 				var want string
 				switch {
@@ -717,7 +726,7 @@ func TestHierLongNameOnlyLongGroup(t *testing.T) {
 			}
 			want255 := 0
 			if !hier {
-				want255 = 5
+				want255 = 6
 			}
 			if n := len(longOverLines(t, s, g255, 1, 100)); n != want255 {
 				t.Errorf("OVER of the group of 255 characters: %d lines, want %d", n, want255)
@@ -727,6 +736,10 @@ func TestHierLongNameOnlyLongGroup(t *testing.T) {
 				if n := strings.Count(gl, id+" rejected: no overview record written"); n != 1 {
 					t.Errorf("general.log has %d \"rejected\" lines for %s, want 1", n, id)
 				}
+			}
+			// pre-existing (#535 r2 review R2-6): a long group listed twice is looked up once
+			if n := strings.Count(gl, "- "+twiceID+" "+g255+"\n"); hier && n != 1 {
+				t.Errorf("general.log has %d \"- <msgid> <group>\" lines for the long group listed twice, want 1", n)
 			}
 			// pre-existing (#535 review F3): no article number is used up in the long group
 			if f := kpFields(t, s, g255); f == nil {
