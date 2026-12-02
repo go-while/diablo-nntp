@@ -226,9 +226,10 @@ func TestHierLongNameReaderCreate(t *testing.T) {
 			feedReader(t, s, st, "e2e.test", controlArticle(t, "checkgroups", "e2e.test\tThe test group.",
 				c229+"\tAt the limit.", c230+"\tOne over."))
 			cgLog := filepath.Join(s.Dir, "log", "checkgroups.log")
+			// c230's line comes after c229's (sorted), so wait for it: both may not be flushed at once
 			testkit.WaitFor(t, 10*time.Second, "the checkgroups log", func() bool {
 				b, _ := os.ReadFile(cgLog)
-				return strings.Contains(string(b), "Added group "+c229)
+				return strings.Contains(string(b), "Group "+c230+" not added: ") || strings.Contains(string(b), "Added group "+c230)
 			})
 			b, _ := os.ReadFile(cgLog)
 			if f := kpFields(t, s, c230); hier && f != nil {
