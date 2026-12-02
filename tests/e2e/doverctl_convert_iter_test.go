@@ -1457,6 +1457,77 @@ func TestDoverctlConvertIterWindowMoved(t *testing.T) {
 	}
 }
 
+// TestDoverctlConvertIterWindowEarlierRun (D-317 with D-319, #537 L5): as
+// TestDoverctlConvertIterWindowMoved, but A is moved by an earlier run that then stopped (here
+// `-w A`), so the later run does not know that the gap at B's ITER was A's file: B was skipped
+// quietly and the clean of `convert ... clean` removed B's crc files, exit 0. The walk now looks
+// a few iterations above a gap and refuses a group with an over file of its own there.
+//
+// Input: as TestDoverctlConvertIterWindowMoved; `doverctl -v -w A convert crc hierarchy`, then
+// `doverctl -v convert crc hierarchy clean`, then B's ITER set to 000001 with dkp and the second
+// command again. Expected: the second command exits 1 with "Cannot convert B: no over file at
+// iteration 0, but <name of iteration 1> above it names the group" and "Clean skipped", B's crc
+// files unchanged; the third exits 0, B converted, B's files at its hierarchy names. **Fails** on
+// 10f66c96: the second command exits 0 and the clean removes B's crc files.
+func TestDoverctlConvertIterWindowEarlierRun(t *testing.T) {
+	const a, b = crcCollideA, crcCollideB
+	s := NewReaderSite(t, ReaderOptions{SpoolAddr: "127.0.0.1:1", Groups: []string{}, NoStart: true})
+	db := filepath.Join(s.Dir, "dactive.kp")
+	home := strings.TrimSpace(s.Run(t, "dpath", "group"))
+	for _, g := range []string{a, b} {
+		s.Run(t, "dgrpctl", "newgroup", g, "y")
+		s.Run(t, "dgrpctl", "adjust", g, "NB", "=1")
+		s.Run(t, "dgrpctl", "adjust", g, "NE", "=300")
+	}
+	over := cleanDirsOver(t, s, a)
+	if o := cleanDirsOver(t, s, b); o != over {
+		t.Fatalf("test setup: %s and %s have different over file names: %s and %s", a, b, over, o)
+	}
+	if err := os.MkdirAll(filepath.Join(home, filepath.Dir(over)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]hierFile{}
+	for i, g := range []string{a, b} {
+		o := iterName(t, over, i)
+		files[g] = []hierFile{
+			{filepath.Join(home, o), overHead(g)},
+			{filepath.Join(home, iterDataName(o)), []byte("data of base 0 of " + g)},
+		}
+		hierWrite(t, files[g])
+	}
+
+	if out, err := s.TryRun("doverctl", "-v", "-w", a, "convert", "crc", "hierarchy"); err != nil || !strings.Contains(out, "Converted "+a+"\n") {
+		t.Fatalf("test setup: doverctl -v -w %s convert crc hierarchy: %v:\n%s", a, err, out)
+	}
+	out, err := s.TryRun("doverctl", "-v", "convert", "crc", "hierarchy", "clean")
+	want := "Cannot convert " + b + ": no over file at iteration 0, but " + iterName(t, over, 1) + " above it names the group"
+	if err == nil || !strings.Contains(out, want) || !strings.Contains(out, "Clean skipped: the conversion failed") {
+		t.Errorf("doverctl -v convert crc hierarchy clean: %v, want exit 1, %q and the clean skipped", err, want)
+	}
+	hierCheckKept(t, home, files[b])
+	if t.Failed() {
+		t.Logf("doverctl -v convert crc hierarchy clean:\n%s", out)
+		return
+	}
+
+	// as the line says: B's ITER set, and the command again
+	if o := dkpRun(t, "", "-w", db, b, "ITER=000001"); strings.Contains(o, "rror") {
+		t.Fatalf("dkp -w ITER: %s", o)
+	}
+	out, err = s.TryRun("doverctl", "-v", "convert", "crc", "hierarchy", "clean")
+	if err != nil || !strings.Contains(out, "Converted "+b+"\n") {
+		t.Errorf("doverctl -v convert crc hierarchy clean after the ITER fix: %v, want exit 0 and %s converted:\n%s", err, b, out)
+	}
+	setReaderHash(t, s, "hierarchy")
+	for _, g := range []string{a, b} {
+		hierOver := cleanDirsOver(t, s, g)
+		hierCheckKept(t, home, []hierFile{
+			{filepath.Join(home, hierOver), files[g][0].want},
+			{filepath.Join(home, filepath.Dir(hierOver), "d.0."+g), files[g][1].want},
+		})
+	}
+}
+
 // TestDoverctlConvertGzPairCopies (D-317, #537 check L4): `convert -m` copies both files of a
 // block that has a plain and a .gz file, then removes the plain source, then the .gz one. Killed
 // while it copied the .gz file, it leaves the complete plain copy at its new name with both

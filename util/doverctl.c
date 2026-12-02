@@ -421,12 +421,13 @@ ConvertAltFree(const char *path1, const char *path2)
  * ConvMoved holds the crc or md5 source over file names this run moved
  * away: ConvertHash()'s walk goes on past them as past another group's file
  * (#537 check L1), as dreaderd still would on the old layout.  Only this
- * run's moves: what an earlier, stopped run moved is not known (#537 check
- * 2 L5, a documented limit: convert until no failure, then clean).
+ * run's moves: what an earlier, stopped run moved is not known, so the walk
+ * also looks a few iterations above a gap (CONV_GAP_LOOK, #537 L5).
  */
 #define CONV_HSIZE	16384
 #define CONV_ITER_TRIES	1000	/* iterations tried above a group's ITER */
 #define CONV_ITER_MAX	999999	/* ITER is written as %06d */
+#define CONV_GAP_LOOK	16	/* iterations looked at above a gap in the walk */
 
 typedef struct ConvName {
     struct ConvName *cn_Next;
@@ -748,6 +749,7 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     artno_t artBase;
     int dataEntriesMask;
     int srcIter;
+    int n;
     int newIter = iter;
 
     if (chdir(PatExpand(GroupHomePat)) != 0) {
@@ -776,6 +778,22 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	if (stat(path1, &st) != 0) {
 	    if (ConvNameHas(ConvMoved, path1))
 		continue;
+	    /*
+	     * An over file of the group a few iterations above the gap: the
+	     * D-319 window behind a colliding group that an earlier, stopped
+	     * run moved (ConvMoved knows this run's moves only).  Refused, a
+	     * failure, so that a clean in the same command does not remove it
+	     * (#537 L5); the admin sets the ITER and runs convert again.
+	     */
+	    for (n = srcIter + 1; srcHash->gh_type != HASHGRP_HIER && n <= srcIter + CONV_GAP_LOOK; ++n) {
+		snprintf(ovDst, sizeof(ovDst), "%s", GFName(group, GRPFTYPE_OVER, 0, 1, n, srcHash));
+		if (OverPathGroup(ovDst, group, NULL, 0, NULL, 0) == 1) {
+		    printf("Cannot convert %s: no over file at iteration %d, but %s above it names the group (left there by a dreaderd killed before its ITER write), nothing moved: set its ITER to %06d in the active file (dkp) and run convert again\n",
+							group, srcIter, ovDst, n);
+		    ++Failures;
+		    return;
+		}
+	    }
 	    if (VerboseOpt && srcIter > iter)
 		printf("no over file of %s past %d over file name(s) of other groups - skipping conversion\n",
 							group, srcIter - iter);
