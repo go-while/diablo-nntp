@@ -379,8 +379,13 @@ TestDKPTrimReadFailure 0.13
 TestDKPTrimRenameFailure 0.11
 TestDlockhistoryAllGrows 4.02
 TestDlockhistorySleepOption 1.51
+TestDnewsfeedsConnTimers 0.02
+TestDnewsfeedsConnTimersBadValues 0.05
+TestDnewsfeedsConnTimersEdited 0.02
+TestDnewsfeedsConnTimersExec 0.02
 TestDnewsfeedsDirectiveWithoutArgument 0.07
 TestDnewsfeedsGlobalNotReappliedInGroupref 0.04
+TestDnewsfeedsGreetTimeoutFallback 2.16
 TestDnewsfeedsGrouprefIncomingFilter 0.12
 TestDnewsfeedsGrouprefSelf 0.02
 TestDnewsfeedsGrouprefSpamLabels 2.74
@@ -412,6 +417,7 @@ TestDnewslinkGoneNoCheck 0.04
 TestDnewslinkGoneStat 0.04
 TestDnewslinkGoneStreaming 0.04
 TestDnewslinkGreetingRefusedFallback 3.64
+TestDnewslinkGreetingWaitTerminated 0.16
 TestDnewslinkIhave437Rejects 0.01
 TestDnewslinkIHAVEFallback 0.04
 TestDnewslinkIHAVERefusedNotRead 0.04
@@ -420,8 +426,11 @@ TestDnewslinkLiteralPercentLabel 0.04
 TestDnewslinkLogAfterMarks 0.08
 TestDnewslinkLogAfterMarksTwoPasses 0.05
 TestDnewslinkLongLineKeptInQueueRest 0.01
+TestDnewslinkLookupFailsAfterConnect 0.24
+TestDnewslinkManyAddresses 0.19
 TestDnewslinkModeReplyOutOfStep 0.03
 TestDnewslinkOverlongQueueLine 5.01
+TestDnewslinkPassesStopAfterGreetingWaits 4.09
 TestDnewslinkPeerHas 0.04
 TestDnewslinkPipePreservesPreviousQueue 0.01
 TestDnewslinkPipeQueueReplacedWhileWaiting 0.03
@@ -431,6 +440,7 @@ TestDnewslinkRefileKeepsFlags 0.01
 TestDnewslinkRejectsExcessiveBatchTemplateWidth 0.00
 TestDnewslinkRejectsInvalidBatchTemplate 0.00
 TestDnewslinkSmallMaxstream 5.02
+TestDnewslinkSocketModeFailure 1.71
 TestDnewslinkSpoolErrorKept 0.08
 TestDnewslinkStreaming 0.04
 TestDnewslinkStreamReplyOutOfStep 0.06
@@ -480,6 +490,7 @@ TestDserverHostsLongLineSkipped 0.21
 TestDserverHostsNumbers 0.05
 TestDspaminfoClearNeedsCache 0.00
 TestDspoolHashfeedSelectsSpoolByMessageID 0.31
+TestDspooloutLegacyConnTimers 0.01
 TestDspooloutLongLabel 0.00
 TestDspooloutSeqLockFailure 0.14
 TestDspoolrefeed 0.53
