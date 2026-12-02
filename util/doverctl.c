@@ -420,7 +420,9 @@ ConvertAltFree(const char *path1, const char *path2)
  * iteration in the old layout can be the files of another group).
  * ConvMoved holds the crc or md5 source over file names this run moved
  * away: ConvertHash()'s walk goes on past them as past another group's file
- * (#537 check L1), as dreaderd still would on the old layout.
+ * (#537 check L1), as dreaderd still would on the old layout.  Only this
+ * run's moves: what an earlier, stopped run moved is not known (#537 check
+ * 2 L5, a documented limit: convert until no failure, then clean).
  */
 #define CONV_HSIZE	16384
 #define CONV_ITER_TRIES	1000	/* iterations tried above a group's ITER */
@@ -450,9 +452,9 @@ ConvNameHas(ConvName **tab, const char *name)
 
 /*
  * ConvNameAdd() - 0, or -1 when there is no memory: then the conversion
- * stops (ConvStopped: ScanActive() ends the scan, with its own message
- * here, not the one of a signal) and the caller moves nothing more of the
- * group; the failure counted skips the clean.
+ * stops (ConvStopped: ScanActive() ends the scan after this group, with
+ * its own message here, not the one of a signal), and the failure counted
+ * skips the clean.  The callers before the moves move nothing of the group.
  */
 static int
 ConvNameAdd(ConvName **tab, const char *name)
@@ -462,7 +464,7 @@ ConvNameAdd(ConvName **tab, const char *name)
     ConvName *cn = malloc(sizeof(ConvName) + len);
 
     if (cn == NULL) {
-	printf("Out of memory: conversion stopped before %s\n", name);
+	printf("Out of memory: the conversion stops at %s\n", name);
 	++Failures;
 	ConvStopped = 1;
 	return(-1);
@@ -921,6 +923,13 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     if (ForReal && MoveGroupFile(ovSrc, ovDst) != 0)
 	return;
     /*
+     * The name is recorded at once, before the ITER write, which may fail
+     * (#537 check 2 N6); out of memory here only ends the scan after the
+     * group (ConvStopped), which goes on to its ITER.
+     */
+    if (ForReal && srcHash->gh_type != HASHGRP_HIER)
+	(void)ConvNameAdd(ConvMoved, ovSrc);
+    /*
      * The new ITER is written after the files have moved, as dreaderd writes
      * it after it made the files of a new iteration.  If doverctl dies in
      * between, the group has its files under the new iteration and the old
@@ -960,8 +969,6 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 						group, iter, newIter, taken);
 	}
     }
-    if (ForReal && srcHash->gh_type != HASHGRP_HIER && ConvNameAdd(ConvMoved, ovSrc) != 0)
-	return;
     if (VerboseOpt)
 	printf("Converted %s\n", group);
 }
