@@ -65,6 +65,9 @@ doverctl reads the header of each group's over file before it moves
 anything; if it cannot be read (the file cannot be opened, is shorter
 than a header, or has an unknown version or byte order), nothing of the
 group is moved, doverctl names the file and exits 1.
+An empty or zero-filled over file, left by a set-up that dreaderd did not
+finish, holds no overview and is moved as the group's; dreaderd sets it
+up again.
 A group whose name is longer than the hierarchy layouts allow (229
 characters) is not converted to hierarchy or hierarchy-full: nothing of
 it is moved, and doverctl exits 1.

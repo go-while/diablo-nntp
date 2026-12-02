@@ -704,6 +704,7 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     char other[PATH_MAX];
     char why[256];
     const char *tooLong;
+    int rh;
     OverHead oh;
     struct stat st;
     artno_t artBase;
@@ -750,9 +751,15 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	 * file of it holds, so the data files to move are not known either
 	 * (#537 r6: getDataEntries() opened the file O_RDWR and took 256 for a
 	 * read-only file of 64 per block, and the blocks between were left
-	 * behind).
+	 * behind).  An empty or zero-filled file (-4) is a set-up that
+	 * dreaderd did not finish: no overview is in it, and dreaderd takes it
+	 * as the file of the group that opens it and sets it up again, so it
+	 * is the group's and moves as before (256 articles per data file, as
+	 * getDataEntries() took for it; #537 r1 F5).
 	 */
-	if (ReadOverHead(path1, &oh, why, sizeof(why)) != 0) {
+	if ((rh = ReadOverHead(path1, &oh, why, sizeof(why))) == -4)
+	    break;
+	if (rh != 0) {
 	    printf("Cannot convert %s: cannot read the over file %s (%s), nothing moved\n",
 							group, path1, why);
 	    ++Failures;
@@ -1178,13 +1185,19 @@ OverFileIsGroups(const Group *group, int iter)
 /*
  * ReadOverHead() - read the header of the over file at path into oh: 0, -2
  * when the file cannot be opened or read or is shorter than a header, -3
- * when the header is of an unknown version or byte order.  why (when not
- * NULL) says what went wrong.  The file is only read (O_RDONLY): a
- * read-only over file is read as any other (#537 r6).
+ * when the header is of an unknown version or byte order, -4 when the file
+ * is empty or what it has of a header is all zero bytes (oh is then all
+ * zero): the state an interrupted set-up of dreaderd's OpenOverInfo()
+ * leaves (create, truncate, allocate, then write the header), which
+ * dreaderd sets up again for the group that opens it.  why (when not NULL)
+ * says what went wrong.  The file is only read (O_RDONLY): a read-only over
+ * file is read as any other (#537 r6).
  */
 static int
 ReadOverHead(const char *path, OverHead *oh, char *why, size_t whySize)
 {
+    const unsigned char *b = (const unsigned char *)oh;
+    size_t i;
     ssize_t n;
     int fd;
 
@@ -1193,10 +1206,18 @@ ReadOverHead(const char *path, OverHead *oh, char *why, size_t whySize)
 	    snprintf(why, whySize, "%s", strerror(errno));
 	return(-2);
     }
+    bzero(oh, sizeof(*oh));
     n = read(fd, oh, sizeof(*oh));
     if (n < 0 && why != NULL)
 	snprintf(why, whySize, "%s", strerror(errno));
     close(fd);
+    for (i = 0; n >= 0 && i < sizeof(*oh) && b[i] == 0; ++i)
+	;
+    if (n >= 0 && i == sizeof(*oh)) {
+	if (why != NULL)
+	    snprintf(why, whySize, "%s", n == 0 ? "empty" : "zero-filled header");
+	return(-4);
+    }
     if (n != (ssize_t)sizeof(*oh)) {
 	if (n >= 0 && why != NULL)
 	    snprintf(why, whySize, "%ld bytes, shorter than a header of %ld",
@@ -1250,9 +1271,9 @@ OverHeadDataEntries(const OverHead *oh)
 
 /*
  * OverPathGroup() - whose the over file at path is by its header: as
- * OverHeadGroup(), or -2 and -3 as ReadOverHead() when the header cannot be
- * read: then nothing tells whose the file is, and why (when not NULL) says
- * what went wrong (#537 r5).
+ * OverHeadGroup(), or -2, -3 and -4 as ReadOverHead() when the header cannot
+ * be read: then nothing tells whose the file is, and why (when not NULL)
+ * says what went wrong (#537 r5).
  */
 static int
 OverPathGroup(const char *path, const char *group, char *other, size_t otherSize,

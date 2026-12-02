@@ -1480,8 +1480,11 @@ func treeState(t *testing.T, dir string) map[string]string {
 // with version 5). Expected, both runs: exit 1, "Cannot convert X: cannot read the over file
 // <name> (...), nothing moved", no "Converted X", every file below the group home as it was
 // (mode, size, bytes), X's ITER 000001. Control version1: a header of version 1 (no group name)
-// is moved as before: exit 0, "Converted X", both files at X's hierarchy names.
-// **Fails** on 08e6dbb5: the three cases exit 0 and the files move to X's hierarchy names.
+// is moved as before: exit 0, "Converted X", both files at X's hierarchy names. The same for an
+// empty over file and one of zero bytes (#537 r1 F5 of the wave-2 review: the state an
+// interrupted dreaderd set-up leaves, which dreaderd sets up again; no overview in it).
+// **Fails** on 08e6dbb5: the three cases exit 0 and the files move to X's hierarchy names;
+// **fails** on d7777a36: empty and zero_filled exit 1 ("cannot read the over file").
 func TestDoverctlConvertUnreadableSource(t *testing.T) {
 	const x, y = crcCollideA, crcCollideB
 	header := func(version uint32) []byte {
@@ -1499,6 +1502,8 @@ func TestDoverctlConvertUnreadableSource(t *testing.T) {
 		{"short", []byte("short over"), 0o644, false},
 		{"unknown_version", header(5), 0o644, false},
 		{"version1", header(1), 0o644, true},
+		{"empty", []byte{}, 0o644, true},
+		{"zero_filled", make([]byte, 16+256+4+32*10), 0o644, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.mode == 0 && os.Geteuid() == 0 {
