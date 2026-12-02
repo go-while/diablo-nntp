@@ -418,6 +418,9 @@ ConvertAltFree(const char *path1, const char *path2)
  * record, which the scan of ScanActive() reaches again: such a group is
  * not converted twice (with a crc or md5 source the file names of its new
  * iteration in the old layout can be the files of another group).
+ * ConvMoved holds the crc or md5 source over file names this run moved
+ * away: ConvertHash()'s walk goes on past them as past another group's file
+ * (#537 check L1), as dreaderd still would on the old layout.
  */
 #define CONV_HSIZE	16384
 #define CONV_ITER_TRIES	1000	/* iterations tried above a group's ITER */
@@ -430,6 +433,7 @@ typedef struct ConvName {
 
 static ConvName *ConvAssigned[CONV_HSIZE];
 static ConvName *ConvRaised[CONV_HSIZE];
+static ConvName *ConvMoved[CONV_HSIZE];
 static int ConvStopped;		/* out of memory in ConvNameAdd() */
 
 static int
@@ -748,17 +752,24 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
      * of its own (never fed: dreaderd writes ITER only once the group has an
      * over file), or an ITER that an earlier run raised for the new layout
      * (#537 r4).  As dreaderd's OpenOverInfo() does, the iteration goes up
-     * from ITER past each over file whose header names another group: the
-     * group's files are those of the first iteration that has no such file
-     * (also when a dreaderd killed before its ITER write left them above the
-     * ITER, D-319).  No file there: the group has none to convert, it is
+     * from ITER past each over file whose header names another group, and
+     * past the names whose file this run moved away (ConvMoved, #537 check
+     * L1: another group's, as dreaderd would still see it): the group's
+     * files are those of the first iteration that has no such file (also
+     * when a dreaderd killed before its ITER write left them above the ITER,
+     * D-319).  No file there: the group has none to convert, it is
      * skipped (#537 r1 F1).  A header of version 1 has no group name and
      * tells nothing: the file is taken as the group's, as dreaderd takes it.
      */
     for (srcIter = iter; ; ++srcIter) {
 	snprintf(path1, sizeof(path1), "%s", GFName(group, GRPFTYPE_OVER, 0, 1, srcIter, srcHash));
 	if (stat(path1, &st) != 0) {
-	    if (VerboseOpt > 2)
+	    if (ConvNameHas(ConvMoved, path1))
+		continue;
+	    if (VerboseOpt && srcIter > iter)
+		printf("no over file of %s past %d over file name(s) of other groups - skipping conversion\n",
+							group, srcIter - iter);
+	    else if (VerboseOpt > 2)
 		printf("over file for %s not found - skipping conversion\n", group);
 	    return;
 	}
@@ -939,6 +950,8 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 						group, iter, newIter, taken);
 	}
     }
+    if (ForReal && srcHash->gh_type != HASHGRP_HIER && ConvNameAdd(ConvMoved, ovSrc) != 0)
+	return;
     if (VerboseOpt)
 	printf("Converted %s\n", group);
 }

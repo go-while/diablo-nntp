@@ -1398,6 +1398,65 @@ func TestDoverctlConvertCopyKilledBeforeUnlink(t *testing.T) {
 	}
 }
 
+// TestDoverctlConvertIterWindowMoved (D-317 with D-319, #537 check L1): a group B whose files are
+// at iteration 1 above a colliding group A's file at iteration 0, while B's ITER is still 0 (a
+// dreaderd killed before its ITER write). convert's walk goes up from B's ITER past A's file, as
+// dreaderd does; but when A came first in dactive.kp, A's file had already been moved away by
+// the same run, the walk found no file at iteration 0 and skipped B, and the clean of `convert ...
+// clean` then removed B's old-layout files. The walk now goes on past the names this run moved.
+//
+// Input: crcCollideA (range 1..300, ITER 0, over file and data file of base 0 at the crc names of
+// iteration 0) and crcCollideB (range 1..300, no ITER, its over file and data file of base 0 at
+// the crc names of iteration 1), A first in dactive.kp; `doverctl -v convert crc hierarchy
+// clean`. Expected: exit 0, "Converted" for both, each group's two files at its hierarchy names
+// with their bytes. **Fails** on abacbd2e: B is skipped and the clean removes B's crc files.
+func TestDoverctlConvertIterWindowMoved(t *testing.T) {
+	const a, b = crcCollideA, crcCollideB
+	s := NewReaderSite(t, ReaderOptions{SpoolAddr: "127.0.0.1:1", Groups: []string{}, NoStart: true})
+	db := filepath.Join(s.Dir, "dactive.kp")
+	home := strings.TrimSpace(s.Run(t, "dpath", "group"))
+	for _, g := range []string{a, b} {
+		s.Run(t, "dgrpctl", "newgroup", g, "y")
+		s.Run(t, "dgrpctl", "adjust", g, "NB", "=1")
+		s.Run(t, "dgrpctl", "adjust", g, "NE", "=300")
+	}
+	if order := activeOrder(t, db); len(order) != 2 || order[0] != a {
+		t.Fatalf("test setup: records in dactive.kp: %q, want %s first", order, a)
+	}
+	over := cleanDirsOver(t, s, a)
+	if o := cleanDirsOver(t, s, b); o != over {
+		t.Fatalf("test setup: %s and %s have different over file names: %s and %s", a, b, over, o)
+	}
+	if err := os.MkdirAll(filepath.Join(home, filepath.Dir(over)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]hierFile{}
+	for i, g := range []string{a, b} {
+		o := iterName(t, over, i)
+		files[g] = []hierFile{
+			{filepath.Join(home, o), overHead(g)},
+			{filepath.Join(home, iterDataName(o)), []byte("data of base 0 of " + g)},
+		}
+		hierWrite(t, files[g])
+	}
+
+	out, err := s.TryRun("doverctl", "-v", "convert", "crc", "hierarchy", "clean")
+	if err != nil || !strings.Contains(out, "Converted "+a+"\n") || !strings.Contains(out, "Converted "+b+"\n") {
+		t.Errorf("doverctl -v convert crc hierarchy clean: %v, want exit 0 and both groups converted", err)
+	}
+	setReaderHash(t, s, "hierarchy")
+	for _, g := range []string{a, b} {
+		hierOver := cleanDirsOver(t, s, g)
+		hierCheckKept(t, home, []hierFile{
+			{filepath.Join(home, hierOver), files[g][0].want},
+			{filepath.Join(home, filepath.Dir(hierOver), "d.0."+g), files[g][1].want},
+		})
+	}
+	if t.Failed() {
+		t.Logf("doverctl -v convert crc hierarchy clean:\n%s", out)
+	}
+}
+
 // iterDataName turns an over file name of a crc or md5 layout (iterName) into the name of the
 // data file of base 0 of the same iteration: crc <dir>/over.0.<hash>[.<iter>] gives
 // <dir>/data.0.<hash>[.<iter>], md5 <dir>/<hash>.<iter>.o.<bits>.0 gives <hash>.<iter>.d.<bits>.0.

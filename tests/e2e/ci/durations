@@ -500,6 +500,7 @@ TestDoverctlConvertGzPair 0.43
 TestDoverctlConvertGzPairSplit 0.10
 TestDoverctlConvertHierarchyClean 0.15
 TestDoverctlConvertIterCollision 1.44
+TestDoverctlConvertIterWindowMoved 0.10
 TestDoverctlConvertLongGroupHierarchy 0.10
 TestDoverctlConvertMovesCompressedData 0.02
 TestDoverctlConvertNeverFedCollision 0.60
