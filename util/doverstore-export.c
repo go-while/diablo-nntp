@@ -145,7 +145,7 @@ inflateData(DataFile *data, int fd, off_t length, const char *path)
      * zlib 1.3.2 also returns Z_BUF_ERROR from gzclose() for a complete file
      * whose compressed size is a multiple of its 8 KiB input buffer, the same
      * code as for a truncated one.  The checks above already show the whole
-     * member: all of its data, nothing after it, and a CRC-32 and size at the
+     * member: all of its data, no further data, and a CRC-32 and size at the
      * end of the file that match the data.
      */
     status = gzclose(gz);

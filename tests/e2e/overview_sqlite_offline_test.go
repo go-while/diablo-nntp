@@ -485,7 +485,9 @@ func TestOfflineOverviewSQLiteGzipBufferBoundary(t *testing.T) {
 	}
 
 	// The same boundary-sized file with a wrong CRC-32 or uncompressed size in
-	// the gzip trailer (its last 8 bytes).
+	// the gzip trailer (its last 8 bytes). zlib and the size check reject these
+	// too, so they show that corrupt files still fail, not that the exporter's
+	// own CRC-32 compare is needed.
 	for _, field := range []struct {
 		name   string
 		offset int
