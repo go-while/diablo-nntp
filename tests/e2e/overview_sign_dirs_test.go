@@ -381,9 +381,10 @@ var sdAdminDirs = []string{"_backup 2026", "backup 2026", "backup.2026", "backup
 // e2e.test's over file is unchanged; every file of the sdAdminDirs is there, unchanged, the
 // directories are there, and no line of the output names one of them. **Fails** on 78b460bc for
 // "_backup 2026" with both tools (its notes.txt, with doverctl, and o.0.e2e.stray removed) and
-// for the other three names as on main; on main 40d63ede for "backup 2026", "backup.2026" and
-// "backup~1" (pre-existing), and with dexpireover for "lost+found": "_backup 2026" is not entered
-// there, nor is "_e2e" (the control _e2e.gone stays, the D-330 bug itself).
+// for the other four names as on main (lost+found with dexpireover only); on main 40d63ede for
+// "backup 2026", "backup.2026" and "backup~1" (pre-existing), and with dexpireover for
+// "lost+found": "_backup 2026" is not entered there, nor is "_e2e" (the control _e2e.gone stays,
+// the D-330 bug itself).
 func TestOverToolsSignDirsAdminDirs(t *testing.T) {
 	for _, layout := range []string{"hierarchy", "hierarchy-full"} {
 		for _, tool := range cleanDirsTools {
