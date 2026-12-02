@@ -29,6 +29,11 @@ var psGroups = []struct{ name, dir, pair string }{
 	{"o.1.2.gz", "o/1/2", "o.1.2"}, // o/1/2 becomes a symlink to o/1
 }
 
+// psWLine is the line of a data file "d.<n>.X.gz" that dexpireover -w leaves alone because
+// only one of its two groups X and X.gz is loaded; with o/1/2 (a.bc) unsearchable it is both
+// groups' since hierDirClass() takes a directory it cannot stat() as "cannot tell" (#531 F2).
+const psWLine = "file of a group that -w did not select, left alone: "
+
 // psPair is the pair partner of group g in psGroups ("" for none).
 func psPair(g string) string {
 	for _, x := range psGroups {
@@ -136,8 +141,7 @@ func newPsLoopSite(t *testing.T, ctl string) *hfxSite {
 // Input, unsearchable/* (r2: hierSamePath() cannot tell): the loop site, but o/1/2 links to o/1
 // through a directory outside the group home that has no search permission
 // ("<dir>/psUnsearchable/../<home>/o/1"), so stat() of o/1/2 fails with EACCES; dexpireover
-// runs with -w o.1.2 (without -w the scan's hierDirClass() takes o.1.2.gz's over file in o/1 for
-// that of no group, a separate case). Skipped when stat() succeeds anyway (root).
+// runs with -w o.1.2 (without -w: unsearchable/all). Skipped when stat() succeeds anyway (root).
 //   - unsearchable/rewrite (dexpire.ctl "*:x30:e4"): `dexpireover -w o.1.2 -R -v3`. Expected:
 //     "o.1.2: not rewritten: cannot check whether the group o.1.2.gz has its files in the same
 //     directory (<strerror(EACCES)>)", no "End of rewrite: o.1.2", the data of o.1.2 and
@@ -149,6 +153,18 @@ func newPsLoopSite(t *testing.T, ctl string) *hfxSite {
 //     whether <path>.gz is also the data file name of the group o.1.2.gz (<strerror>)" for d.0 and d.4
 //     of o.1.2, the data unchanged, exit 0, then OVER as before. Fails on 360e38c0: "Unable to
 //     compress" for both, "Compression failed for 2 files", exit 1. Skipped without zlib.
+//   - unsearchable/all (pre-existing, D-336's hierDirClass(); #531 review F2): `dexpireover -a
+//     -R -v3`, no -w. hierDirClass() took the failed stat() of o.1.2.gz's directory o/1/2 for "not
+//     its directory", so the scan of o/1 removed o.1.2.gz's live over file as that of no group;
+//     a stat() that fails other than with ENOENT or ENOTDIR is now "cannot tell" (HIERDIR_IN, as
+//     before D-336). Expected: o.1.2's over file in o/1 still there, no "Group for over file not
+//     found", the "cannot check whether" line for o.1.2 and for o.1.2.gz (the X.gz reading), the
+//     D-325 line for x and x.gz, e2e.test and e2e.y rewritten, the data of the pair groups
+//     byte-identical; searchable again and a restart, OVER 1-12 of every group as before. Fails on
+//     the PR head 57f48e59: "Group for over file not found, removing .../o/1/o.0.o.1.2.gz".
+//   - unsearchable/clean: the same for doverctl's HierDirClass(), `doverctl -v clean`. Expected:
+//     o.1.2.gz's over file still there, nothing reported but "Unable to stat(1/2)" (the
+//     unsearchable link itself), OVER as before. Fails on 57f48e59 as above.
 //
 // Input, switch/unsearchable (r2, the m[1] reading cannot be told; #531 review F4): the
 // switch/rewrite site, but a.bc links to a through the directory psUnsearchable without search
@@ -285,7 +301,7 @@ func TestDexpireoverGzPairSymlink(t *testing.T) {
 			t.Errorf("o.1.2 rewritten, or no %q...)", line)
 		}
 		h.checkKept(t, "after -R", snap)
-		h.checkReports(t, out, nil, "cannot check whether")
+		h.checkReports(t, out, nil, "cannot check whether", psWLine)
 		h.checkNoDotFiles(t, "after -R")
 		if t.Failed() {
 			t.Logf("dexpireover -w o.1.2 -R -v3:\n%s", out)
@@ -326,7 +342,7 @@ func TestDexpireoverGzPairSymlink(t *testing.T) {
 			}
 		}
 		h.checkKept(t, "after -z", snap)
-		h.checkReports(t, out, nil, "cannot check whether")
+		h.checkReports(t, out, nil, "cannot check whether", psWLine)
 		h.checkNoDotFiles(t, "after -z")
 		if t.Failed() {
 			t.Logf("dexpireover -a -w o.1.2 -z -v:\n%s", out)
@@ -335,6 +351,81 @@ func TestDexpireoverGzPairSymlink(t *testing.T) {
 		restartReader(t, h.s)
 		for _, g := range h.groups {
 			h.checkOver(t, "after dexpireover -a -w o.1.2 -z", g, 1)
+		}
+	})
+
+	t.Run("unsearchable/all", func(t *testing.T) {
+		h := newPsLoopSite(t, "*:x30:e4\n")
+		restore := psUnsearchable(t, h)
+		var pairData []string
+		for _, g := range h.groups {
+			if psPair(g) != "" {
+				pairData = append(pairData, h.data(g)...)
+			}
+		}
+		snap := hfxSnapshot(t, pairData)
+
+		out := h.run(t, "-a", "-R", "-v3")
+
+		for _, g := range h.groups {
+			pair := psPair(g)
+			rewritten := strings.Contains(out, "End of rewrite: "+g+"\n")
+			line := psLine(g, pair, true)
+			switch {
+			case pair == "":
+				if !rewritten || !strings.Contains(out, "Rebuilt 4 data file(s) for "+g+"\n") {
+					t.Errorf("%s: rewritten %v, want rewritten with \"Rebuilt 4 data file(s)\"", g, rewritten)
+				}
+				continue
+			case strings.HasPrefix(g, "o."):
+				line = g + ": not rewritten: cannot check whether the group " + pair + " has its files in the same directory ("
+			}
+			if rewritten || !strings.Contains(out, line) {
+				t.Errorf("%s rewritten %v, want not, with %q", g, rewritten, strings.TrimSpace(line))
+			}
+		}
+		if !hfxExists(h.over("o.1.2.gz")) {
+			t.Errorf("%s is gone", h.rel(h.over("o.1.2.gz")))
+		}
+		h.checkKept(t, "after -R", snap)
+		h.checkReports(t, out, nil, "cannot check whether")
+		h.checkNoDotFiles(t, "after -R")
+		if t.Failed() {
+			t.Logf("dexpireover -a -R -v3:\n%s", out)
+		}
+		restore()
+		restartReader(t, h.s)
+		for _, g := range h.groups {
+			h.checkOver(t, "after dexpireover -a -R", g, 1)
+		}
+	})
+
+	t.Run("unsearchable/clean", func(t *testing.T) {
+		h := newPsLoopSite(t, "*:x30:e4\n")
+		restore := psUnsearchable(t, h)
+		var all []string
+		for _, g := range h.groups {
+			all = append(all, h.data(g)...)
+		}
+		snap := hfxSnapshot(t, all)
+
+		out, err := h.s.TryRun("doverctl", "-v", "clean")
+		if err != nil {
+			t.Errorf("doverctl -v clean: %v", err)
+		}
+
+		if !hfxExists(h.over("o.1.2.gz")) {
+			t.Errorf("%s is gone", h.rel(h.over("o.1.2.gz")))
+		}
+		h.checkKept(t, "after doverctl clean", snap)
+		h.checkReports(t, out, nil, "Unable to stat(1/2)")
+		if t.Failed() {
+			t.Logf("doverctl -v clean:\n%s", out)
+		}
+		restore()
+		restartReader(t, h.s)
+		for _, g := range h.groups {
+			h.checkOver(t, "after doverctl clean", g, 1)
 		}
 	})
 
@@ -394,7 +485,7 @@ func TestDexpireoverGzPairSymlink(t *testing.T) {
 			t.Errorf("after the switch: a.bc rewritten, or no %q...)", line)
 		}
 		h.checkKept(t, "after -R with hierarchy-full", snap)
-		h.checkReports(t, out, nil, "cannot check whether")
+		h.checkReports(t, out, nil, "cannot check whether", psWLine)
 		if t.Failed() {
 			t.Logf("dexpireover -w a.bc -R -v3 with hierarchy-full:\n%s", out)
 		}

@@ -2645,7 +2645,10 @@ hierDirOf(const char *name, GroupHashType *method, char *dir, size_t size)
  * that ignores case).
  *	HIERDIR_IN	the group's directory in the configured layout, or
  *			not known (dirPath not below the group home, a path
- *			too long): the file can be the group's, as before
+ *			too long, a stat() of the group's directory that
+ *			fails other than with ENOENT or ENOTDIR, such as
+ *			EACCES through a link): the file can be the group's,
+ *			as before
  *	HIERDIR_OTHER	the group's directory in the other hierarchy layout
  *			only: a copy left by a switch made by editing
  *			readergrouphash, or the live file of a dreaderd
@@ -2692,10 +2695,15 @@ hierDirClass(const char *name, const char *dirPath)
 	n = snprintf(path, sizeof(path), "%s/%s", home, dir);
 	if (n < 0 || (size_t)n >= sizeof(path))
 	    return(HIERDIR_IN);
-	if (strcmp(rel, dir) == 0 ||
-	    (haveSt && stat(path, &gst) == 0 &&
-	     st.st_dev == gst.st_dev && st.st_ino == gst.st_ino))
+	if (strcmp(rel, dir) == 0)
 	    return(pass ? HIERDIR_OTHER : HIERDIR_IN);
+	if (haveSt) {
+	    if (stat(path, &gst) != 0) {
+		if (errno != ENOENT && errno != ENOTDIR)
+		    return(HIERDIR_IN);	/* cannot be told: as before */
+	    } else if (st.st_dev == gst.st_dev && st.st_ino == gst.st_ino)
+		return(pass ? HIERDIR_OTHER : HIERDIR_IN);
+	}
     }
     if (VerboseOpt > 1)
 	printf("files named for %s in %s are not that group's: not its directory in either hierarchy layout\n",
