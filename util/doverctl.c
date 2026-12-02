@@ -695,12 +695,12 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     char dir[PATH_MAX];
     char taken[PATH_MAX];
     char other[PATH_MAX];
-    char owner[sizeof(((OverHead *)0)->oh_Gname) + 1];
     char why[256];
     OverHead oh;
     struct stat st;
     artno_t artBase;
     int dataEntriesMask;
+    int srcIter;
     int newIter = iter;
 
     /* converted already: the scan met the copy that its ITER write appended */
@@ -713,48 +713,49 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	return;
     }
 
-    snprintf(path1, sizeof(path1), "%s", GFName(group, GRPFTYPE_OVER, 0, 1, iter, srcHash));
-    snprintf(path2, sizeof(path2), "%s", GFName(group, GRPFTYPE_OVER, 0, 1, iter, dstHash));
-
-    if (DebugOpt > 1)
-	printf("Converting %s -> %s\n", path1, path2);
-    if (stat(path1, &st) != 0) {
-	if (VerboseOpt > 2)
-	    printf("over file for %s not found - skipping conversion\n", group);
-	return;
-    }
-    /*
-     * The header of the over file is read once, before anything moves: it
-     * gives the data block size and, with a crc or md5 source, the group the
-     * file is of.  A file whose header cannot be read (not readable by us,
-     * short, an unknown version or byte order) is not moved: nothing tells
-     * that it is the group's (#537 r5), nor how many articles a data file of
-     * it holds, so the data files to move are not known either (#537 r6:
-     * getDataEntries() opened the file O_RDWR and took 256 for a read-only
-     * file of 64 per block, and the blocks between were left behind).
-     */
-    if (ReadOverHead(path1, &oh, why, sizeof(why)) != 0) {
-	printf("Cannot convert %s: cannot read the over file %s (%s), nothing moved\n",
-							group, path1, why);
-	++Failures;
-	return;
-    }
     /*
      * With a crc or md5 source the old name of the group's iteration can be
-     * another group's file: the ITER read from dactive.kp may be one that an
-     * earlier run raised for the new layout, and the old layout's over file
-     * of that iteration then belongs to a group with the same old hash (#537
-     * r4).  Its header tells: a file that names another group is not moved,
-     * nor are the data files of that name.  A header of version 1 has no
-     * group name and tells nothing, and the file is moved as before.
+     * another group's file: a group with the same old hash that has no files
+     * of its own (never fed: dreaderd writes ITER only once the group has an
+     * over file), or an ITER that an earlier run raised for the new layout
+     * (#537 r4).  As dreaderd's OpenOverInfo() does, the iteration goes up
+     * from ITER past each over file whose header names another group: the
+     * group's files are those of the first iteration that has no such file
+     * (also when a dreaderd killed before its ITER write left them above the
+     * ITER, D-319).  No file there: the group has none to convert, it is
+     * skipped (#537 r1 F1).  A header of version 1 has no group name and
+     * tells nothing: the file is taken as the group's, as dreaderd takes it.
      */
-    if (srcHash->gh_type != HASHGRP_HIER &&
-	OverHeadGroup(&oh, group, owner, sizeof(owner)) == 0) {
-	printf("Cannot convert %s: the over file %s names the group %s, nothing moved\n",
-							group, path1, owner);
-	++Failures;
-	return;
+    for (srcIter = iter; ; ++srcIter) {
+	snprintf(path1, sizeof(path1), "%s", GFName(group, GRPFTYPE_OVER, 0, 1, srcIter, srcHash));
+	if (stat(path1, &st) != 0) {
+	    if (VerboseOpt > 2)
+		printf("over file for %s not found - skipping conversion\n", group);
+	    return;
+	}
+	/*
+	 * The header of the over file is read once, before anything moves: it
+	 * gives the data block size and, with a crc or md5 source, the group
+	 * the file is of.  A file whose header cannot be read (not readable by
+	 * us, short, an unknown version or byte order) is not moved: nothing
+	 * tells that it is the group's (#537 r5), nor how many articles a data
+	 * file of it holds, so the data files to move are not known either
+	 * (#537 r6: getDataEntries() opened the file O_RDWR and took 256 for a
+	 * read-only file of 64 per block, and the blocks between were left
+	 * behind).
+	 */
+	if (ReadOverHead(path1, &oh, why, sizeof(why)) != 0) {
+	    printf("Cannot convert %s: cannot read the over file %s (%s), nothing moved\n",
+							group, path1, why);
+	    ++Failures;
+	    return;
+	}
+	if (srcHash->gh_type == HASHGRP_HIER || OverHeadGroup(&oh, group, NULL, 0) != 0)
+	    break;
     }
+    snprintf(path2, sizeof(path2), "%s", GFName(group, GRPFTYPE_OVER, 0, 1, iter, dstHash));
+    if (DebugOpt > 1)
+	printf("Converting %s -> %s\n", path1, path2);
     /* the entry count is the old file's, read before it moves */
     dataEntriesMask = OverHeadDataEntries(&oh) - 1;
     taken[0] = 0;
@@ -782,7 +783,7 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     if (!ConvertDestFree(path1, path2))
 	snprintf(other, sizeof(other), "%s", path2);
     else {
-	int r = ConvertDataTaken(group, srcHash, dstHash, iter, newIter, begNo, endNo,
+	int r = ConvertDataTaken(group, srcHash, dstHash, srcIter, newIter, begNo, endNo,
 					dataEntriesMask, other, sizeof(other));
 
 	if (r < 0) {
@@ -810,7 +811,7 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	int hasPlain;
 	int hasGz;
 
-	snprintf(path1, sizeof(path1), "%s", GFName(group, GRPFTYPE_DATA, artBase, 1, iter, srcHash));
+	snprintf(path1, sizeof(path1), "%s", GFName(group, GRPFTYPE_DATA, artBase, 1, srcIter, srcHash));
 	snprintf(path2, sizeof(path2), "%s", GFName(group, GRPFTYPE_DATA, artBase, 1, newIter, dstHash));
 	/* a data file is plain or compressed (.gz), or both: they move together */
 	if (snprintf(srcGz, sizeof(srcGz), "%s.gz", path1) >= (int)sizeof(srcGz) ||
