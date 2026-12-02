@@ -574,6 +574,51 @@ func realtimeSilentPasses(t *testing.T, server *fakeserver.Server, env []string,
 	return out.String()
 }
 
+// closingLater is a peer on 127.0.0.1 that accepts, sends no greeting and closes each
+// connection after d.
+func closingLater(t *testing.T, d time.Duration) *fakeserver.Server {
+	t.Helper()
+	return fakeserver.New(t, fakeserver.Options{Addr: "127.0.0.1:0", NoGreeting: true,
+		Handler: func(*fakeserver.Conn) { time.Sleep(d) }})
+}
+
+// TestDnewslinkPassesStopLaterPass: the failed greeting waits add up over the passes. Input:
+// -r, -t 4, -w 1; the peer accepts, sends no greeting and closes each connection after 1.5 s.
+// Expected: passes 1 and 2 (3 s) go on ("trying again"), pass 3 reaches 4 s: three
+// connections, "no more passes: the greeting waits took 4.". Passes on 18705cd1 as well (it
+// guards the sum over passes); fails on 96f53fe1 (five connections).
+func TestDnewslinkPassesStopLaterPass(t *testing.T) {
+	srv := closingLater(t, 1500*time.Millisecond)
+	log := realtimeSilentPasses(t, srv, nil, "4")
+	if n := srv.Accepted(); n != 3 {
+		t.Errorf("%d connections, want 3 (the waits reach -t in pass 3)", n)
+	}
+	if n := strings.Count(log, "failed, trying again"); n != 2 {
+		t.Errorf("%d \"trying again\" lines, want 2", n)
+	}
+	if !strings.Contains(log, "connect: no more passes: the greeting waits took 4.") {
+		t.Errorf("no log line \"no more passes: the greeting waits took 4.\"")
+	}
+}
+
+// TestDnewslinkPassesNoTimeout: with -t 0 (no timeout) the greeting waits set no limit. Input:
+// -r, -t 0, -w 1; the peer accepts, sends no greeting and closes after 0.3 s. Expected: all five
+// passes (five connections), each logged "no greeting (closed) (", no "no more passes". Passes
+// on 18705cd1 as well (a guard); the log text fails on 96f53fe1 ("none within 0 s").
+func TestDnewslinkPassesNoTimeout(t *testing.T) {
+	srv := closingLater(t, 300*time.Millisecond)
+	log := realtimeSilentPasses(t, srv, nil, "0")
+	if n := srv.Accepted(); n != 5 {
+		t.Errorf("%d connections, want 5 (no limit without -t)", n)
+	}
+	if n := strings.Count(log, fmt.Sprintf("127.0.0.1:%d out.S00000 connect: no greeting (closed) (", srv.Port())); n != 5 {
+		t.Errorf("%d \"no greeting (closed)\" lines, want 5", n)
+	}
+	if strings.Contains(log, "no more passes") {
+		t.Errorf("a pass limit with -t 0")
+	}
+}
+
 // earlyPollShimSource is an LD_PRELOAD poll() that ends every wait of 1 s or more 50 ms early,
 // as a kernel timer that fires a little early would.
 const earlyPollShimSource = `#define _GNU_SOURCE
@@ -622,6 +667,119 @@ func TestDnewslinkPassesStopEarlyTimer(t *testing.T) {
 	}
 	if !strings.Contains(log, "connect: no more passes: the greeting waits took 1.9") {
 		t.Errorf("no log line \"no more passes: the greeting waits took 1.9...\" (shim not in effect?)")
+	}
+}
+
+// TestDnewslinkSkippedInFailedPass: a pass in which every address failed counts the skipped
+// ones apart. Input: -B 127.0.0.1, the peer's name resolves to ::1 (no local address of its
+// family: skipped) and 127.0.0.1, where nothing listens (refused); batch run. Expected: "all 2
+// addresses of <name> failed (1 skipped)". Passes on 18705cd1 as well (a guard); fails on
+// 96f53fe1 (no "(1 skipped)").
+func TestDnewslinkSkippedInFailedPass(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close() // nothing listens there now: connection refused
+	env, _ := gaiShimEnv(t, "::1", "127.0.0.1")
+	s := NewSite(t, SiteOptions{NoStart: true})
+	addrQueue(t, s, "<skipped-pass@e2e.test>")
+	_, out, done := startDnewslink(t, s, env, "-d", "-N", "1", "-S", "0", "-b", "out.S%05d",
+		"-h", dualName, "-P", strconv.Itoa(port), "-t", "5", "-w", "0", "-B", "127.0.0.1")
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("dnewslink still running after 30 s\n%s", out.String())
+	}
+	log := out.String()
+	t.Logf("%s", log)
+	if want := "connect: all 2 addresses of " + dualName + " failed (1 skipped)"; !strings.Contains(log, want) {
+		t.Errorf("no log line %q", want)
+	}
+}
+
+// TestDnewslinkRealtimeReconnectLookupFails: a realtime dnewslink whose connection is lost
+// (Remote EOF) reconnects through a failed lookup. Input: -r, the peer's name resolved by the
+// shim once (later lookups fail, SHIM_GAI_FAIL_AFTER=1), two queued entries; the peer refuses
+// the first (438) and closes the connection at the CHECK of the second. Expected: "Remote EOF,
+// attempting to reconnect", the failed lookup logged with ", trying the address of the last
+// connection", and the second entry offered on a second connection. Passes on 18705cd1 as
+// well (a guard of the realtime path); fails on 96f53fe1 (the reconnect gave up).
+func TestDnewslinkRealtimeReconnectLookupFails(t *testing.T) {
+	const (
+		first  = "<rt-lookup-1@e2e.test>"
+		second = "<rt-lookup-2@e2e.test>"
+	)
+	var (
+		mu      sync.Mutex
+		offered []string // CHECKs of second on later connections
+	)
+	srv := fakeserver.New(t, fakeserver.Options{Addr: "127.0.0.1:0", Greeting: "200 fake",
+		Handler: fakeserver.LineHandler(func(c *fakeserver.Conn, line string) ([]string, bool) {
+			f := strings.Fields(line)
+			if len(f) == 0 {
+				return nil, false
+			}
+			switch strings.ToLower(f[0]) {
+			case "mode":
+				return []string{"203 stream ok"}, false
+			case "quit":
+				return []string{"205 bye"}, true
+			case "check":
+				if len(f) < 2 {
+					return nil, false
+				}
+				if f[1] == second && c.ID() == 1 {
+					return nil, true // go away with the entry pending
+				}
+				if f[1] == second {
+					mu.Lock()
+					offered = append(offered, f[1])
+					mu.Unlock()
+				}
+				return []string{"438 " + f[1]}, false
+			}
+			return nil, false
+		})})
+	env, lookups := gaiShimEnv(t, "127.0.0.1")
+	env = append(env, "SHIM_GAI_FAIL_AFTER=1")
+	s := NewSite(t, SiteOptions{NoStart: true})
+	dnlSpool(t, s)
+	s.WriteFile(t, "dqueue/out.S00000", "D.00000001/B.0001 "+first+" 0,100\nD.00000001/B.0001 "+second+" 100,100\n")
+
+	cmd, out, done := startDnewslink(t, s, env, "-d", "-r1", "-S", "0", "-b", "out.S%05d",
+		"-h", dualName, "-P", strconv.Itoa(srv.Port()), "-t", "5", "-w", "1")
+	testkit.WaitFor(t, 20*time.Second, "the second entry offered on a new connection (or dnewslink gone)", func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return len(offered) > 0
+	})
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("dnewslink still running 10 s after SIGTERM\n%s", out.String())
+	}
+	log := out.String()
+	b, _ := os.ReadFile(lookups)
+	t.Logf("%d connections; lookups:\n%s%s", srv.Accepted(), b, log)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(offered) == 0 || srv.Accepted() < 2 {
+		t.Errorf("second entry offered %q over %d connections, want it on a second connection", offered, srv.Accepted())
+	}
+	if !strings.Contains(log, "Remote EOF, attempting to reconnect") {
+		t.Errorf("no \"Remote EOF, attempting to reconnect\" (scenario?)")
+	}
+	want := fmt.Sprintf("hostname lookup failure: %s:%d: ", dualName, srv.Port())
+	if l := lineWith(log, want); l == "" || !strings.HasSuffix(strings.TrimRight(l, "\r"), ", trying the address of the last connection") {
+		t.Errorf("log line %q, want one with %q ... \", trying the address of the last connection\"", l, want)
 	}
 }
 
