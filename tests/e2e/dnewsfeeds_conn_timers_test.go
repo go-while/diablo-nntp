@@ -150,6 +150,14 @@ func TestDspooloutLegacyConnTimers(t *testing.T) {
 	s.WriteFile(t, "dqueue/leg", timerQueue)
 	batch, realtime := dspooloutKinds(t, s)
 	checkTimers(t, "legacy", batch, realtime, map[string][2]string{"leg": {"", ""}})
+	// Nor logafter (pre-existing): fails on 96f53fe1, which passed -l0 (no mark lines at all).
+	for kind, links := range map[string]map[string][]string{"batch": batch, "realtime": realtime} {
+		for _, a := range links["leg"] {
+			if strings.HasPrefix(a, "-l") {
+				t.Errorf("legacy %s dnewslink gets %s, want dnewslink's default (no -l)", kind, a)
+			}
+		}
+	}
 }
 
 // TestDnewsfeedsConnTimersEdited: one site, dnewsfeeds edited between dspoolout -n -v runs.
