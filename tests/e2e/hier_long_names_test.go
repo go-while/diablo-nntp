@@ -199,9 +199,12 @@ func TestHierLongNameDsyncgroupsFile(t *testing.T) {
 // readergrouphash <layout> allows at most 229" and counts 1 to add (the 229-character group),
 // the newgroup log ">> Newgroup: group <g> not created: ..." and general.log "newgroup <g> not
 // made: ..."; the article to e2e.test and the 230-character group is taken (235) and written
-// to e2e.test, general.log has "group <g>: not added to the active file: ..."; none of these
-// groups has a record or a file below the group home. With crc all are created. Fails on
-// 40d63ede: the 230-character groups are created.
+// to e2e.test, general.log has "group <g>: not added to the active file: ..."; an article to the
+// 230-character group alone gets 437 with IHAVE and "439 <msgid> group name too long for
+// overview" with TAKETHIS, and the detail log "- <msgid> <g> not added, name too long" (#535 r4
+// review Haiku F2, r4 check N5); none of these groups has a record or a file below the group
+// home. With crc all are created (the article alone 235/239). Fails on 40d63ede: the
+// 230-character groups are created; the article-alone checks fail on 479a3324 (235).
 func TestHierLongNameReaderCreate(t *testing.T) {
 	for _, layout := range hierLayouts {
 		t.Run(layout, func(t *testing.T) {
@@ -1030,22 +1033,23 @@ func TestHierLongNameNoteWindow(t *testing.T) {
 }
 
 // TestHierLongNameSupersedesWhenStored: dreaderd runs an article's Supersedes only once the article
-// is written and only when a record of it was written in at least one group (#535 r4 review,
+// is written and only when a group numbered it and was not skipped, with no error (#535 r4 review,
 // Haiku F1 and Opus N1/N2). readercanlock all and a dcontrol.ctl that executes cancels. Input
 // "data_name/<layout>": a group of 251 characters made under crc (dexpire.ctl e4), then the
 // layout; 11 articles to e2e.test and the group (its articles 1-11; "d.12." + 251 is too long),
 // then IHAVE of an article to that group alone with "Supersedes: <article 1>". Expected with
 // hierarchy and hierarchy-full: "437 Rejected, group name too long for overview" (the pass-2
 // data-name skip), and article 1 is still in the group's overview (11 lines); with crc (control)
-// 235 and article 1 cancelled (11 lines without it). Input "moderated_unapproved" (crc): an
-// approved article to the moderated group e2e.mod, then one without Approved: that supersedes it
-// (dropped, 235). Expected: the first article stays. Then (data_name) a crosspost to e2e.test and
-// the group superseding article 2: 235, and article 2 is gone from both groups. Input "self"
+// 235 and article 1 cancelled (11 lines without it). Then, in data_name, a crosspost to e2e.test
+// and the group superseding article 2: 235, the crosspost is in e2e.test, and article 2 is gone
+// from both groups. Input "moderated_unapproved" (crc): an approved article to the moderated
+// group e2e.mod, then one without Approved: that supersedes it (dropped, 235). Expected: the
+// first article stays. Input "self"
 // (crc): an article to e2e.test whose Supersedes names itself. Expected: 235, the article is in
 // e2e.test, and the detail log has "- <msgid> supersedes itself, not run". data_name and
 // moderated_unapproved fail on 479a3324 (Supersedes ran before pass 2: the target cancelled);
 // self fails on 281e6104 only by its log line (it guards the new order, where the written article
-// would cancel itself); the crosspost part is coverage (passes on 479a3324 too).
+// would cancel itself); the crosspost part is coverage (passes on 281e6104 too, r5-old log).
 func TestHierLongNameSupersedesWhenStored(t *testing.T) {
 	skipWithoutCanLockMode(t)
 	files := map[string]string{"dcontrol.ctl": "cancel:*:*:doit,break\n", "dexpire.ctl": "*:x30:e4\n"}
@@ -1088,7 +1092,8 @@ func TestHierLongNameSupersedesWhenStored(t *testing.T) {
 			// a crosspost to e2e.test and the group, superseding article 2: written to e2e.test
 			// (in the hierarchy layouts the group is skipped in pass 2), so taken and Supersedes runs
 			// in both groups (#535 r4 check N5)
-			if line := offerOnce(t, s, st, "e2e.test", withHeaders(newArticle(msgID(t), "e2e.test,"+g251, "supersedes 2", "body"), "Supersedes: "+ids[1]), false); !strings.HasPrefix(line, "235") {
+			crossID := msgID(t)
+			if line := offerOnce(t, s, st, "e2e.test", withHeaders(newArticle(crossID, "e2e.test,"+g251, "supersedes 2", "body"), "Supersedes: "+ids[1]), false); !strings.HasPrefix(line, "235") {
 				t.Errorf("the superseding crosspost: %q, want 235", line)
 			}
 			ov = longOverLines(t, s, g251, 1, 100)
@@ -1099,7 +1104,11 @@ func TestHierLongNameSupersedesWhenStored(t *testing.T) {
 			if has2 := strings.Contains(strings.Join(ov, "\n"), ids[1]); len(ov) != want251 || has2 {
 				t.Errorf("after the crosspost: OVER of the group of 251 characters: %d lines, article 2 there: %v; want %d lines and false", len(ov), has2, want251)
 			}
-			if ovt := strings.Join(longOverLines(t, s, "e2e.test", 1, 100), "\n"); strings.Contains(ovt, ids[1]) {
+			ovt := strings.Join(longOverLines(t, s, "e2e.test", 1, 100), "\n")
+			if !strings.Contains(ovt, crossID) {
+				t.Errorf("after the crosspost: the crosspost is not in e2e.test")
+			}
+			if strings.Contains(ovt, ids[1]) {
 				t.Errorf("after the crosspost: article 2 is still in e2e.test")
 			}
 		})
