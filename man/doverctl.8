@@ -133,8 +133,9 @@ only the files of the matching groups are removed, and
 lists them.  dreaderd must be stopped, and must stay stopped until doverctl
 has finished: doverctl refuses (exit 1, nothing done) while dreaderd's pid
 file (dreaderd.pid in path_log) names a live process or its control socket
-(dreader_socket) accepts a connection or takes none (its backlog full, or
-no answer within 3 seconds), and when readergrouphash is not
+(dreader_socket) accepts a connection, or (on Linux) takes none because
+its backlog is full, or gives no answer within 3 seconds, and when
+readergrouphash is not
 hierarchy or hierarchy-full.  This check is no lock: it is made again
 before each removal, and a dreaderd started during the run stops doverctl
 (exit 1) with the files not yet removed left in place.  It cannot see a
