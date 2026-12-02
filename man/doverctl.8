@@ -31,6 +31,14 @@ used by dreaderd. The functions it performs are:
 cleans up the directory structure by removing empty directories and
 invalid or old files that are not used by the current overview hash
 method. This option can be used at any time.
+An over file with a bad header that another process has open (dreaderd
+creating it) is left alone.
+So is one that has another name (a hard link, or a symbolic link as
+its name).
+A lock or stat error on an over file with a bad header keeps it too;
+it is reported also without \-v and makes the exit status 1.
+A signal while the active file is being read stops doverctl with status 1
+before it removes any further files.
 .PP
 .B convert
 srchash dsthash
@@ -61,6 +69,9 @@ With a crc or md5 source the header must also name the group (an over
 file without a name, of version 1, is moved as before); if it names
 another group, as can happen when a second run looks for a group under
 an ITER that the first run raised, nothing of the group is moved either.
+A signal while the active file is being read stops the conversion with
+status 1; the groups before the cut were handled, and a second run
+converts the rest.
 .B convert
 with
 .B clean

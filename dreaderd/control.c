@@ -968,6 +968,19 @@ CtlNewGroup(Connection *conn, Control *ctl, const char **cmd, const char *body, 
 
     rec = KPDBReadRecord(KDBActive, cmd[1], KP_LOCK, &recLen);
     if (rec == NULL) {
+	const char *why;
+
+	/*
+	 * A group whose files the reader layout cannot name is not made
+	 * (D-334; RFC 5537 section 5.1: an agent may decline any control
+	 * message).  An existing one is still changed below.
+	 */
+	if ((why = HierGroupNameTooLong(cmd[1], &DOpts.ReaderGroupHashMethod)) != NULL) {
+	    logit(LOG_NOTICE, "newgroup %s not made: %s", cmd[1], why);
+	    if (ctl->ct_LogFo)
+		fprintf(ctl->ct_LogFo, ">> Newgroup: group %s not created: %s\n", cmd[1], why);
+	    return(NULL);
+	}
 	/*
 	 * Create if absent (D-254): the group may have been made, and
 	 * numbered, since the read above.  Then it is the existing group
@@ -1900,6 +1913,9 @@ CgCheck(Control *ctl, const char *body, int bodyLen, const char *include, const 
 
 	ents[i].ce_Ok = CgGrpAllowed(grules, nGrules, CGG_NEWGROUP, ents[i].ce_Group, rule);
 	if (rec == NULL) {
+	    /* never added (D-334): logged below, not counted */
+	    if (HierGroupNameTooLong(ents[i].ce_Group, &DOpts.ReaderGroupHashMethod) != NULL)
+		continue;
 	    if (!ents[i].ce_Ok) {
 		++noAdd;
 		continue;
@@ -2018,8 +2034,15 @@ CgCheck(Control *ctl, const char *body, int bodyLen, const char *include, const 
     for (i = 0; i < nEnts; ++i) {
 	const char *g = ents[i].ce_Group;
 	const char *rec = KPDBReadRecord(KDBActive, g, KP_LOCK, &recLen);
+	const char *why;
 
-	if (rec == NULL && !ents[i].ce_Ok) {
+	if (rec == NULL &&
+	    (why = HierGroupNameTooLong(g, &DOpts.ReaderGroupHashMethod)) != NULL) {
+	    /* the reader layout cannot name its files (D-334) */
+	    if (ctl->ct_LogFo)
+		fprintf(ctl->ct_LogFo, ">> Checkgroups: Group %s not added: %s\n", g, why);
+	    continue;
+	} else if (rec == NULL && !ents[i].ce_Ok) {
 	    continue;			/* logged below */
 	} else if (rec == NULL) {
 	    if (doit) {
@@ -2107,6 +2130,8 @@ CgCheck(Control *ctl, const char *body, int bodyLen, const char *include, const 
 	    if (ents[i].ce_Ok)
 		continue;
 	    if ((rec = KPDBReadRecord(KDBActive, g, 0, &recLen)) == NULL) {
+		if (HierGroupNameTooLong(g, &DOpts.ReaderGroupHashMethod) != NULL)
+		    continue;		/* "not added" above (D-334) */
 		fprintf(ctl->ct_LogFo, "dgrpctl newgroup %s %c \"\" \"%s\"\n", g, ents[i].ce_Flags, ents[i].ce_Desc);
 		continue;
 	    }
