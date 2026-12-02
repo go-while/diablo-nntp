@@ -264,8 +264,7 @@ timeout of each read of the greeting of a connected address, not a limit
 on the whole greeting: a peer that accepts the connection but sends no
 greeting costs up to this many seconds before the next address is tried.
 In realtime mode no further pass over the addresses starts once the
-greetings waited for in vain add up to this timeout (less 100 ms, for a
-timer that ends a wait a little early).  Connect waits are
+greetings waited for in vain add up to this timeout.  Connect waits are
 not counted: a pass over n addresses that do not answer costs n times
 10 seconds (or this timeout if shorter), up to five times.
 Set per label with greettimeout in dnewsfeeds; dspoolout passes it.
