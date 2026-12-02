@@ -154,7 +154,17 @@ func newPsLoopSite(t *testing.T, ctl string) *hfxSite {
 // data of a.bc and a.bc.gz in a/ byte-identical, nothing reported but the "left alone" lines of
 // a.bc.gz's files; then a.bc's files moved back to the top, readergrouphash set back to
 // hierarchy, dreaderd started: OVER 1-12 of every group as before. Fails on main 40d63ede: a.bc
-// is rewritten and removes a/d.<n>.a.bc.gz, OVER of a.bc.gz is empty.
+// is rewritten and removes a/d.<n>.a.bc.gz, OVER of a.bc.gz is empty. The "left alone" lines must
+// name exactly a.bc.gz's over and data files, in a/ and through a.bc (#531 r3 F9).
+//
+// Input, gz/unsearchable (r2, the X.gz block's m[1] reading cannot be told; #531 r3 F3):
+// hierarchy-full, groups e2e.test, a.bc.de (a/bc/) and a.bc.de.gz (a/bc/de/), and a.bc, the
+// plain-hierarchy directory of a.bc.de, a link through the unsearchable directory (as in
+// unsearchable/*). `dexpireover -a -R -v3`: "a.bc.de.gz: not rewritten: cannot check whether the
+// group a.bc.de has its files in the same directory (<strerror>)" (gzPairShared(), X.gz block,
+// m[1]: z = a.bc/d.<n>.a.bc.de.gz), the same for a.bc.de (X block, m[1]), the data of both
+// byte-identical, e2e.test rewritten; then OVER of all as before. A mutant that takes the X.gz
+// block's -1 for 0 rewrites a.bc.de.gz. Skipped where the stat() does not fail (root).
 //
 // Input, unsearchable/* (r2: hierSamePath() cannot tell): the loop site, but o/1/2 links to o/1
 // through a directory outside the group home that has no search permission
@@ -501,7 +511,13 @@ func TestDexpireoverGzPairSymlink(t *testing.T) {
 			t.Errorf("after the switch: e2e.test not rewritten")
 		}
 		h.checkKept(t, "after -R with hierarchy-full", snap)
-		h.checkReports(t, out, nil, swAloneLine)
+		var alone []string // a.bc.gz's files, reached as a/ and through the link a.bc
+		for _, d := range []string{"a", "a.bc"} {
+			for _, f := range append([]string{h.over("a.bc.gz")}, h.data("a.bc.gz")...) {
+				alone = append(alone, filepath.Join(h.home, d, filepath.Base(f)))
+			}
+		}
+		h.checkReports(t, out, psLines(t, h, out, "file of a.bc.gz"+swAloneLine, alone))
 		if t.Failed() {
 			t.Logf("dexpireover -a -R -v3 with hierarchy-full:\n%s", out)
 		}
@@ -512,6 +528,47 @@ func TestDexpireoverGzPairSymlink(t *testing.T) {
 		restartReader(t, h.s)
 		for _, g := range h.groups {
 			h.checkOver(t, "after the switch back", g, 1)
+		}
+	})
+
+	t.Run("gz/unsearchable", func(t *testing.T) {
+		groups := []string{"e2e.test", "a.bc.de", "a.bc.de.gz"}
+		h := newHfxSiteOf(t, "hierarchy-full", "*:x30:e4\n", groups, map[string]string{
+			"e2e.test": "e2e/o.0.e2e.test", "a.bc.de": "a/bc/o.0.a.bc.de", "a.bc.de.gz": "a/bc/de/o.0.a.bc.de.gz"})
+		// a.bc, the plain-hierarchy directory of a.bc.de, is a link that cannot be stat()ed
+		if err := os.Symlink("a/bc", filepath.Join(h.home, "a.bc")); err != nil {
+			t.Fatal(err)
+		}
+		restore := psUnsearchableLink(t, h, "a.bc", "a/bc")
+		snap := hfxSnapshot(t, append(h.data("a.bc.de"), h.data("a.bc.de.gz")...))
+
+		out := h.run(t, "-a", "-R", "-v3")
+
+		for g, pair := range map[string]string{"a.bc.de": "a.bc.de.gz", "a.bc.de.gz": "a.bc.de"} {
+			line := g + ": not rewritten: cannot check whether the group " + pair + " has its files in the same directory ("
+			if !strings.Contains(out, line) || strings.Contains(out, "End of rewrite: "+g+"\n") {
+				t.Errorf("%s rewritten, or no %q...)", g, line)
+			}
+		}
+		if !strings.Contains(out, "End of rewrite: e2e.test\n") {
+			t.Errorf("e2e.test not rewritten")
+		}
+		h.checkKept(t, "after -R", snap)
+		// a.bc.de.gz's data in a/bc/de/ may be left alone because the a.bc.de reading's
+		// other-layout directory a.bc cannot be checked (HIERDIR_UNSURE); nothing else
+		allowed := map[string]string{}
+		for _, f := range h.data("a.bc.de.gz") {
+			allowed[f] = "cannot tell whether "
+		}
+		h.checkReports(t, out, allowed, "cannot check whether",
+			"files left alone: the directory of their group cannot be checked")
+		if t.Failed() {
+			t.Logf("dexpireover -a -R -v3:\n%s", out)
+		}
+		restore()
+		restartReader(t, h.s)
+		for _, g := range h.groups {
+			h.checkOver(t, "after dexpireover -a -R", g, 1)
 		}
 	})
 
@@ -771,4 +828,22 @@ func psUnsearchableLink(t *testing.T, h *hfxSite, rel, target string) func() {
 		t.Skipf("stat(%s) with %s not searchable: %v, want EACCES (root?)", h.rel(link), lk, err)
 	}
 	return restore
+}
+
+// psLines checks that out has a line that starts with prefix and ends in each of files, and
+// returns them as allowed lines for checkReports.
+func psLines(t *testing.T, h *hfxSite, out, prefix string, files []string) map[string]string {
+	t.Helper()
+	allowed := map[string]string{}
+	for _, f := range files {
+		allowed[f] = prefix
+		found := false
+		for _, l := range strings.Split(out, "\n") {
+			found = found || (strings.HasPrefix(l, prefix) && strings.HasSuffix(l, f))
+		}
+		if !found {
+			t.Errorf("no %q line for %s", prefix, h.rel(f))
+		}
+	}
+	return allowed
 }
