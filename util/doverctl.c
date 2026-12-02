@@ -33,10 +33,10 @@ void ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHa
 int SetField(char **pptr, const char *str);
 Group *EnterGroup(const char *groupName, artno_t begNo, artno_t endNo, int lmts, int cts, int iter, const char *flags);
 Group *FindGroupByHash(char *Hash, int iter, int hier);
-/* HierDirClass(): where a hierarchy file is for a group (D-336) */
-#define HIERDIR_OFF	0
+#define HIERDIR_OFF	0	/* HierDirClass(): where a hierarchy file is for a group (D-336) */
 #define HIERDIR_IN	1
 #define HIERDIR_OTHER	2
+#define HIERDIR_UNSURE	3
 static int HierDirOf(const char *name, GroupHashType *method, char *dir, size_t size);
 static int HierDirClass(const char *name, const char *dirPath);
 static int HierGroupKnown(const char *name, const char *dirPath);
@@ -700,16 +700,17 @@ HierDirOf(const char *name, GroupHashType *method, char *dir, size_t size)
  * that ignores case).
  *	HIERDIR_IN	the group's directory in the configured layout, or
  *			not known (dirPath not below the group home, a path
- *			too long, a stat() of the group's directory that
- *			fails other than with ENOENT or ENOTDIR, such as
- *			EACCES through a link): the file can be the group's,
- *			as before
+ *			too long): the file can be the group's, as before
  *	HIERDIR_OTHER	the group's directory in the other hierarchy layout
  *			only: a copy left by a switch made by editing
  *			readergrouphash, or the live file of a dreaderd
  *			started before the change (it reads readergrouphash
  *			only when it starts)
  *	HIERDIR_OFF	neither layout puts the group's files there
+ *	HIERDIR_UNSURE	cannot be told: before a layout matched, a stat() of
+ *			the group's directory fails other than with ENOENT or
+ *			ENOTDIR (EACCES through a link, ELOOP, EIO): the
+ *			caller leaves the file alone and touches nothing
  * The same as that of dexpireover.
  */
 static int
@@ -755,7 +756,7 @@ HierDirClass(const char *name, const char *dirPath)
 	if (haveSt) {
 	    if (stat(path, &gst) != 0) {
 		if (errno != ENOENT && errno != ENOTDIR)
-		    return(HIERDIR_IN);	/* cannot be told: as before */
+		    return(HIERDIR_UNSURE);
 	    } else if (st.st_dev == gst.st_dev && st.st_ino == gst.st_ino)
 		return(pass ? HIERDIR_OTHER : HIERDIR_IN);
 	}
@@ -1574,6 +1575,13 @@ ProcessFile(const char *dirPath, const char *name, int top)
 	int cZ = HashZ[0] ? HierDirClass(HashZ, dirPath) : HIERDIR_OFF;
 	const char *other = NULL;
 
+	/* a directory that cannot be told: nothing is done to the file */
+	if (c == HIERDIR_UNSURE || cZ == HIERDIR_UNSURE) {
+	    if (VerboseOpt)
+		printf("cannot tell whether %s is the directory of %s, left alone: %s\n",
+				dirPath, c == HIERDIR_UNSURE ? Hash : HashZ, path);
+	    return;
+	}
 	if (c == HIERDIR_OTHER && HierGroupKnown(Hash, dirPath))
 	    other = Hash;
 	else if (cZ == HIERDIR_OTHER && HierGroupKnown(HashZ, dirPath))
