@@ -692,24 +692,54 @@ HierGroupNameTooLong(const char *group, const GroupHashType *method)
  * HierLongGroupNote() - D-334: log "group <g>: <what>: <why>" (LOG_NOTICE)
  *		for a group that is not made or not written because of the
  *		length of its name.  A feed of crossposts names the same groups
- *		again and again, also several in turn, so a group is logged
- *		once per process while it is one of the last HIER_NOTE_GROUPS
- *		groups logged.
+ *		again and again, also several in turn, so a note (the group and
+ *		what) is logged once per process (dreaderd: per feed process;
+ *		diablo: per incoming connection) while it is one of the last
+ *		HIER_NOTE_GROUPS notes logged; and at most HIER_NOTE_GROUPS notes
+ *		are logged in HIER_NOTE_WINDOW seconds (with one line saying so
+ *		when that is reached), so that more long groups than the ring
+ *		holds, named in turn, do not log every article.  A note not
+ *		logged is logged when it comes again after the window.
  */
 #define HIER_NOTE_GROUPS	32
+#define HIER_NOTE_WINDOW	60
 
 void
 HierLongGroupNote(const char *group, const char *what, const char *why)
 {
-    static char seen[HIER_NOTE_GROUPS][MAXGNAME + 1];
+    static struct {
+	const char *what;
+	char group[MAXGNAME + 1];
+    } seen[HIER_NOTE_GROUPS];
     static int next;
+    static time_t winStart;
+    static int winNotes;
+    time_t now = time(NULL);
     int i;
 
     for (i = 0; i < HIER_NOTE_GROUPS; ++i) {
-	if (strcmp(seen[i], group) == 0)
+	if (seen[i].what != NULL && strcmp(seen[i].what, what) == 0 &&
+	    strcmp(seen[i].group, group) == 0)
 	    return;
     }
-    snprintf(seen[next], sizeof(seen[next]), "%s", group);
+    if (now < winStart || now - winStart >= HIER_NOTE_WINDOW) {
+	winStart = now;
+	winNotes = 0;
+    }
+    if (winNotes >= HIER_NOTE_GROUPS) {
+	if (winNotes == HIER_NOTE_GROUPS) {
+	    ++winNotes;
+	    logit(LOG_NOTICE, "more than %d notes of groups not made or not "
+		"written for the length of their names in %d seconds: no more "
+		"for %d seconds",
+		HIER_NOTE_GROUPS, HIER_NOTE_WINDOW,
+		(int)(winStart + HIER_NOTE_WINDOW - now));
+	}
+	return;
+    }
+    ++winNotes;
+    seen[next].what = what;
+    snprintf(seen[next].group, sizeof(seen[next].group), "%s", group);
     next = (next + 1) % HIER_NOTE_GROUPS;
     logit(LOG_NOTICE, "group %s: %s: %s", group, what, why);
 }

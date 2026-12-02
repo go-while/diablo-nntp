@@ -788,18 +788,28 @@ func TestHierLongNameOnlyLongGroupSupersedes(t *testing.T) {
 }
 
 // TestHierLongNameNoteOnce: the note of a group not made or not written for the length of its
-// name (D-334) is logged once per process while the group is one of the last 32 such groups
-// logged, also when a feed of crossposts names several long groups in turn. Input, dreaderd
-// with readerautoaddtoactive on, a layout hierarchy or hierarchy-full, two groups of 255
-// characters made under crc (A and C) and a group of 230 characters that does not exist (B):
-// IHAVE of 3 articles to e2e.test, A, C and B, each on its own connection. Expected: each is
-// taken (235), general.log has "group <A>: no overview: ...", "group <C>: no overview: ..."
-// and "group <B>: not added to the active file: ..." once each. Input, diablo with
-// feederautoaddtoactive on, the reader's active file and hierarchy: 3 articles to e2e.test and
-// two groups of 230 characters that do not exist, on one connection (one diablo process).
-// Expected: Xref "e2e.test:<n>", general.log "group <g>: not added to the active file: ..."
-// once per group. Fails on ca229694: one static name was remembered, so two long groups in turn
-// were logged for every article (3 times each).
+// name (D-334) is logged once per process while the note (group and kind) is one of the last 32
+// notes logged, also when a feed of crossposts names several long groups in turn, and at most 32
+// notes are logged in 60 seconds. Every dreaderd subtest sets readerfeedforks 1, so that all its
+// connections go to one feed process. Input, dreaderd with readerautoaddtoactive on, a layout
+// hierarchy or hierarchy-full, two groups of 255 characters made under crc (A and C) and a group
+// of 230 characters that does not exist (B): IHAVE of 3 articles to e2e.test, A, C and B, each on
+// its own connection. Expected: each is taken (235), general.log has "group <A>: no overview:
+// ...", "group <C>: no overview: ..." and "group <B>: not added to the active file: ..." once
+// each. Input "dreaderd/kinds": an article to e2e.test and a group G of 252 characters that does
+// not exist, then G made under crc (dgrpctl), then a second article to e2e.test and G. Expected:
+// "group <G>: not added to the active file: ..." and "group <G>: no overview: ..." once each.
+// Input "dreaderd/many": 40 articles, each to e2e.test and its own new group of 230 characters.
+// Expected: all 235, 32 "not added to the active file" notes and one line "more than 32 notes of
+// groups not made or not written for the length of their names in 60 seconds". Input, diablo with
+// feederautoaddtoactive on, the reader's active file and hierarchy: 3 articles to e2e.test and two
+// groups of 230 characters that do not exist, on one connection (one diablo process, which serves
+// one connection). Expected: Xref "e2e.test:<n>", general.log "group <g>: not added to the active
+// file: ..." once per group. On ca229694 (one static name remembered) the two dreaderd layout
+// subtests fail with 3 notes per group; the diablo subtest fails there by the older feeder log
+// format ("group <g> not added ...", 0 lines of the new one), and with the 32-name ring cut to one
+// name (mutant) with 3 lines per group. "kinds" fails on 32807672 (the second note was not logged:
+// the key was the group alone); "many" fails on 32807672 (40 notes).
 func TestHierLongNameNoteOnce(t *testing.T) {
 	for _, layout := range []string{"hierarchy", "hierarchy-full"} {
 		t.Run("dreaderd/"+layout, func(t *testing.T) {
@@ -810,7 +820,7 @@ func TestHierLongNameNoteOnce(t *testing.T) {
 			}
 			spool := fakeserver.New(t, fakeserver.Options{Store: st})
 			s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", gA, gC}, NoStart: true,
-				Config: map[string]string{"readerautoaddtoactive": "on"}})
+				Config: map[string]string{"readerautoaddtoactive": "on", "readerfeedforks": "1"}})
 			s.WriteFile(t, "diablo.config", s.ReadFile(t, "diablo.config")+"readergrouphash\t"+layout+"\n")
 			restartReader(t, s)
 			for i := 1; i <= 3; i++ {
@@ -836,6 +846,57 @@ func TestHierLongNameNoteOnce(t *testing.T) {
 			}
 		})
 	}
+	t.Run("dreaderd/kinds", func(t *testing.T) {
+		g := longName(252, 'k')
+		st := fakeserver.NewStore()
+		for _, x := range []string{"e2e.test", g} {
+			st.AddGroup(x, "long group test")
+		}
+		spool := fakeserver.New(t, fakeserver.Options{Store: st})
+		s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test"},
+			Config: map[string]string{"readergrouphash": "hierarchy", "readerautoaddtoactive": "on", "readerfeedforks": "1"}})
+		if line := offerOnce(t, s, st, "e2e.test", newArticle(msgID(t), "e2e.test,"+g, "kinds 1", "body"), false); !strings.HasPrefix(line, "235") {
+			t.Errorf("article 1: %q, want 235", line)
+		}
+		base := s.ReadFile(t, "diablo.config")
+		s.WriteFile(t, "diablo.config", base+"\nreadergrouphash crc\n")
+		s.Run(t, "dgrpctl", "newgroup", g, "y")
+		s.WriteFile(t, "diablo.config", base)
+		if kpFields(t, s, g) == nil {
+			t.Fatalf("the group of 252 characters was not made under crc")
+		}
+		if line := offerOnce(t, s, st, "e2e.test", newArticle(msgID(t), "e2e.test,"+g, "kinds 2", "body"), false); !strings.HasPrefix(line, "235") {
+			t.Errorf("article 2: %q, want 235", line)
+		}
+		gl := generalLog(s)
+		for _, what := range []string{"not added to the active file: " + longRefused(252, "hierarchy"),
+			"no overview: a file name would be longer than 255 characters"} {
+			if c := strings.Count(gl, "group "+g+": "+what); c != 1 {
+				t.Errorf("general.log has %d \"%s\" lines for the group of 252 characters, want 1", c, what)
+			}
+		}
+	})
+	t.Run("dreaderd/many", func(t *testing.T) {
+		st := fakeserver.NewStore()
+		st.AddGroup("e2e.test", "test")
+		spool := fakeserver.New(t, fakeserver.Options{Store: st})
+		s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test"},
+			Config: map[string]string{"readergrouphash": "hierarchy", "readerautoaddtoactive": "on", "readerfeedforks": "1"}})
+		for i := 1; i <= 40; i++ {
+			p := fmt.Sprintf("e2e.many%02d.", i)
+			g := p + strings.Repeat("m", hierNameMax+1-len(p))
+			if line := offerOnce(t, s, st, "e2e.test", newArticle(msgID(t), "e2e.test,"+g, fmt.Sprintf("many %d", i), "body"), false); !strings.HasPrefix(line, "235") {
+				t.Errorf("article %d: %q, want 235", i, line)
+			}
+		}
+		gl := generalLog(s)
+		if c := strings.Count(gl, ": not added to the active file: "); c != 32 {
+			t.Errorf("general.log has %d \"not added to the active file\" notes for 40 groups, want 32", c)
+		}
+		if c := strings.Count(gl, "more than 32 notes of groups not made or not written for the length of their names in 60 seconds"); c != 1 {
+			t.Errorf("general.log has %d \"more than 32 notes\" lines, want 1", c)
+		}
+	})
 	t.Run("diablo/hierarchy", func(t *testing.T) {
 		s := deepRevXrefSite(t, map[string]string{"readergrouphash": "hierarchy"})
 		gA, gB := longName(hierNameMax+1, 'a'), longName(hierNameMax+1, 'b')
