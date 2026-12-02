@@ -1060,7 +1060,8 @@ ScanActive(int convert, int newOnly)
 	if (GroupMatch && WildCmp(GroupMatch, group) != 0)
 	    continue;
 
-	if (convert) {
+	/* not the record a raised ITER appended: its group was handled (ConvertHash()) */
+	if (convert && !ConvNameHas(ConvRaised, group)) {
 	    ConvertHash(group, &SrcHash, &DstHash, iter, begNo, endNo);
 	    if (++count % 1000 == 0)
 		printf("Scanned %d groups\n", count);
