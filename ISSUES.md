@@ -355,6 +355,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-339](#d-339-the-rewrite-pair-check-compares-path-names-so-a-directory-symlink-can-hide-a-shared-data-file) | Low | The rewrite pair check compares path names, so a directory symlink can hide a shared data file | open |
 | [D-340](#d-340-doverctl-clean-reports-a-removed-nested-directory-under-the-wrong-path) | Low | doverctl clean reports a removed nested directory under the wrong path | open |
 | [D-341](#d-341-dnewslink-does-not-fall-back-to-the-next-address-when-one-does-not-answer-ipv6-to-ipv4) | Medium | dnewslink does not fall back to the next address when one does not answer (IPv6 to IPv4) | fixed |
+| [D-342](#d-342-group-names-outside-rfc-5536-are-accepted) | Low | Group names outside RFC 5536 are accepted | open |
 
 Feature requests are at the end: [F-01 Cancel-Lock](#f-01-cancel-lock-rfc-8315), [F-02 configure script](#f-02-configure-script-for-the-build-options), [F-03 refeed a whole spool](#f-03-refeed-a-whole-spool-to-another-server), [F-04 NoCeM notices](#f-04-nocem-notices), [F-05 init scripts](#f-05-init-scripts-and-adm-script-replacements), [F-06 Perl authentication](#f-06-perl-authentication-for-dreaderd), [F-07 POST as an injecting agent](#f-07-dreaderd-post-as-an-rfc-55365537-injecting-agent), [F-08 smaller overview](#f-08-smaller-overview-overview-fields-only-one-copy-per-article).
 
