@@ -1296,6 +1296,108 @@ func TestDoverctlConvertGzPairSplit(t *testing.T) {
 	})
 }
 
+// unlinkKillSource is an LD_PRELOAD library: an unlink() of a path that holds $KILL_UNLINK kills
+// the process before it removes anything, as a kill or a crash at that point would.
+const unlinkKillSource = `#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+int
+unlink(const char *path)
+{
+    static int (*real)(const char *);
+    const char *k = getenv("KILL_UNLINK");
+
+    if (real == NULL)
+	real = (int (*)(const char *))dlsym(RTLD_NEXT, "unlink");
+    if (k != NULL && *k != 0 && path != NULL && strstr(path, k) != NULL)
+	kill(getpid(), SIGKILL);
+    return real(path);
+}
+`
+
+// TestDoverctlConvertCopyKilledBeforeUnlink (D-317, #537 check L2): `convert -m` copies the over
+// file last, renames the copy into place and then removes the source. Killed between the two,
+// it left the complete copy at the new name and the source in place; with a crc or md5
+// destination a second run took the copy for another file, raised ITER and moved the over file
+// to the next iteration, so the data files the first run had moved stayed behind. A file at a
+// new over name whose header names the group is now refused, nothing moved.
+//
+// Input: e2e.test with e2e/o.0.e2e.test and e2e/d.0.e2e.test; `doverctl -v -m convert hierarchy
+// crc` with unlinkKillSource killing it at the unlink of e2e/o.0.e2e.test; then the same run
+// without it; then the copy removed and the run again. Expected: the second run exits 1 with
+// "Cannot convert e2e.test: the over file <dir>/over.0.<hash> at a new name names the group",
+// no "ITER of" line, the files unchanged; the third exits 0, "Converted e2e.test", no ITER, both
+// files at their crc names of iteration 0 with their bytes. **Fails** on abacbd2e: the second
+// run raises ITER to 1 ("ITER of e2e.test raised from 0 to 1").
+func TestDoverctlConvertCopyKilledBeforeUnlink(t *testing.T) {
+	so := preloadShim(t, "unlinkkill", unlinkKillSource)
+	s, home := overSite(t, nil)
+	db := filepath.Join(s.Dir, "dactive.kp")
+	dir, hash := groupFiles(t, s, "e2e.test")
+	src := []hierFile{
+		{filepath.Join(home, "e2e", "o.0.e2e.test"), append(overHead("e2e.test"), make([]byte, 32*10)...)},
+		{filepath.Join(home, "e2e", "d.0.e2e.test"), []byte("data of base 0")},
+	}
+	hierWrite(t, src)
+	copyOver := filepath.Join(home, dir, "over.0."+hash)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(s.Bin, "doverctl"), "-v", "-m", "convert", "hierarchy", "crc")
+	cmd.Dir = s.Dir
+	cmd.Env = append(append(os.Environ(), s.Env...), lockFaultEnv(so), "KILL_UNLINK=o.0.e2e.test")
+	out, err := cmd.CombinedOutput()
+	ws, ok := syscall.WaitStatus(0), false
+	if cmd.ProcessState != nil {
+		ws, ok = cmd.ProcessState.Sys().(syscall.WaitStatus)
+	}
+	if !ok || !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
+		t.Fatalf("test setup: doverctl -m convert was not killed at the unlink of the over file (%v, or the shim does not load):\n%s", err, out)
+	}
+	if b, err := os.ReadFile(copyOver); err != nil || !bytes.Equal(b, src[0].want) {
+		t.Fatalf("test setup: no complete copy of the over file at %s after the kill (%v)", copyOver, err)
+	}
+	before := filesWithBytes(t, home)
+
+	out2, err := s.TryRun("doverctl", "-v", "-m", "convert", "hierarchy", "crc")
+	want := "Cannot convert e2e.test: the over file " + dir + "/over.0." + hash + " at a new name names the group"
+	if err == nil || !strings.Contains(out2, want) || strings.Contains(out2, "ITER of") {
+		t.Errorf("second run: %v, want exit 1, %q and no ITER line", err, want)
+	}
+	if after := filesWithBytes(t, home); !maps.Equal(after, before) {
+		t.Errorf("the second run changed the files below the group home:\n%q\nbefore:\n%q", after, before)
+	}
+	if t.Failed() {
+		t.Logf("first run:\n%s\nsecond run:\n%s", out, out2)
+		return
+	}
+
+	// as the line says: the copy removed, and the run again
+	if err := os.Remove(copyOver); err != nil {
+		t.Fatal(err)
+	}
+	out3, err := s.TryRun("doverctl", "-v", "-m", "convert", "hierarchy", "crc")
+	if err != nil || !strings.Contains(out3, "Converted e2e.test\n") || strings.Contains(out3, "ITER of") {
+		t.Errorf("third run: %v, want exit 0, e2e.test converted, no ITER line:\n%s", err, out3)
+	}
+	if got := activeIter(t, db, "e2e.test"); got != "" {
+		t.Errorf("ITER of e2e.test: %q, want none", got)
+	}
+	hierCheckKept(t, home, []hierFile{
+		{copyOver, src[0].want},
+		{filepath.Join(home, dir, "data.0."+hash), src[1].want},
+	})
+	for _, f := range src {
+		if _, err := os.Lstat(f.path); err == nil {
+			t.Errorf("%s is still there", strings.TrimPrefix(f.path, home+"/"))
+		}
+	}
+}
+
 // iterDataName turns an over file name of a crc or md5 layout (iterName) into the name of the
 // data file of base 0 of the same iteration: crc <dir>/over.0.<hash>[.<iter>] gives
 // <dir>/data.0.<hash>[.<iter>], md5 <dir>/<hash>.<iter>.o.<bits>.0 gives <hash>.<iter>.d.<bits>.0.

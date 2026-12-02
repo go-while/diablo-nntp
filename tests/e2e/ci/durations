@@ -493,6 +493,7 @@ TestDoverctlConvertCleanSignal 0.40
 TestDoverctlConvertCleanWildcard 0.20
 TestDoverctlConvertCopyFailure 0.02
 TestDoverctlConvertCopyKilled 0.30
+TestDoverctlConvertCopyKilledBeforeUnlink 0.30
 TestDoverctlConvertCopySymlinkDest 0.58
 TestDoverctlConvertDestTaken 0.46
 TestDoverctlConvertGzPair 0.43

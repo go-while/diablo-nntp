@@ -608,7 +608,11 @@ MoveGroupBlock(char *src, char *dst, char *srcGz, char *dstGz, int hasPlain, int
  * looked at, and an ITER above what is needed is kept.  Returns the
  * iteration and its over file name in ovDst; the first taken name in taken
  * ("" when the ITER is kept); -1 when none of CONV_ITER_TRIES iterations is
- * free (or the next would be above CONV_ITER_MAX).
+ * free (or the next would be above CONV_ITER_MAX); -2 when the over file at
+ * a name names the group (in taken): a copy that a convert -m stopped
+ * before it removed the source left, or a second over file of the group,
+ * where going up would leave the group's moved data files behind (#537
+ * check L2).
  */
 static int
 ConvertIter(const char *group, GroupHashType *dstHash, int iter, const char *ovSrc,
@@ -621,6 +625,10 @@ ConvertIter(const char *group, GroupHashType *dstHash, int iter, const char *ovS
 	snprintf(ovDst, dstSize, "%s", GFName(group, GRPFTYPE_OVER, 0, 1, n, dstHash));
 	if (!ConvNameHas(ConvAssigned, ovDst) && ConvertDestFree(ovSrc, ovDst))
 	    return(n);
+	if (OverPathGroup(ovDst, group, NULL, 0, NULL, 0) == 1) {
+	    snprintf(taken, takenSize, "%s", ovDst);
+	    return(-2);
+	}
 	if (taken[0] == 0)
 	    snprintf(taken, takenSize, "%s", ovDst);
 	if (n - iter + 1 >= CONV_ITER_TRIES || n >= CONV_ITER_MAX)
@@ -800,6 +808,12 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     if (dstHash->gh_type != HASHGRP_HIER) {
 	newIter = ConvertIter(group, dstHash, iter, path1, path2, sizeof(path2),
 						taken, sizeof(taken));
+	if (newIter == -2) {
+	    printf("Cannot convert %s: the over file %s at a new name names the group (a copy left by a convert -m stopped before it removed %s, or a second over file of the group), nothing moved: remove the one that is not wanted\n",
+							group, taken, path1);
+	    ++Failures;
+	    return;
+	}
 	if (newIter < 0) {
 	    printf("Cannot convert %s: the over file names of the iterations %d to %d are taken (%s and others), nothing moved\n",
 		group, iter, (iter + CONV_ITER_TRIES - 1 < CONV_ITER_MAX) ?
