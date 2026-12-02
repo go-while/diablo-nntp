@@ -489,6 +489,7 @@ TestDoverctlCleanSignalDuringActiveScan 1.30
 TestDoverctlCleanSkipsNewNameSymlink 0.30
 TestDoverctlConvertCheckFirst 0.55
 TestDoverctlConvertCleanAfterRefusal 0.20
+TestDoverctlConvertCleanSignal 0.40
 TestDoverctlConvertCopyFailure 0.02
 TestDoverctlConvertCopySymlinkDest 0.58
 TestDoverctlConvertDestTaken 0.46

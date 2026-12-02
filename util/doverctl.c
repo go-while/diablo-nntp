@@ -1041,7 +1041,8 @@ ScanActive(int convert, int newOnly)
  * (-n: nothing was moved); after the loop (done) every group -w names
  * was handled, and the reminder of main() still applies.  early: a rescan
  * for a signal that came before it.  main()'s count of failed operations
- * is printed here too.
+ * is printed here too, and with clean its "Clean skipped" line (#537: the
+ * exit here skips the clean).
  */
 static void
 ScanInterrupted(int convert, int done, int handled, int early)
@@ -1068,6 +1069,8 @@ ScanInterrupted(int convert, int done, int handled, int early)
     } else {
 	fprintf(stderr, "Interrupted while reading the active file: stopped, no further file removed\n");
     }
+    if (convert && (Action & ACT_CLEAN))
+	printf("Clean skipped: the conversion was interrupted, the files of a group it did not move are still in the old layout; run clean after a conversion without failures\n");
     if (Failures)
 	printf("%d file operations failed\n", Failures);
     exit(1);
