@@ -384,3 +384,122 @@ func TestOfflineOverviewSQLiteShortGzip(t *testing.T) {
 		t.Fatalf("legacy reader did not verify the retained overview row: %s", out)
 	}
 }
+
+// gzipOverviewBoundary compresses data into a gzip file whose size is an exact
+// multiple of zlib's 8 KiB gzread() input buffer, padded with an RFC 1952 FEXTRA
+// header field. A file of that size ends with a full input buffer, so zlib only
+// sees the end of the file on the read after the end of the gzip member.
+func gzipOverviewBoundary(t *testing.T, data []byte) []byte {
+	t.Helper()
+	const boundary = 8192
+	compress := func(extra []byte) []byte {
+		var buf bytes.Buffer
+		zip := gzip.NewWriter(&buf)
+		zip.Extra = extra
+		if _, err := zip.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := zip.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	// FEXTRA adds its 2-byte length and one subfield with a 4-byte header.
+	pad := (boundary - (len(compress(nil))+2)%boundary) % boundary
+	if pad < 4 {
+		pad += boundary
+	}
+	extra := make([]byte, pad)
+	extra[0], extra[1] = 'D', 'x'
+	binary.LittleEndian.PutUint16(extra[2:], uint16(pad-4))
+	out := compress(extra)
+	if len(out)%boundary != 0 {
+		t.Fatalf("padded gzip fixture has %d bytes, not a multiple of %d", len(out), boundary)
+	}
+	return out
+}
+
+func TestOfflineOverviewSQLiteGzipBufferBoundary(t *testing.T) {
+	tool := os.Getenv("DIABLO_OVERVIEW_TOOL")
+	if tool == "" {
+		t.Skip("set DIABLO_OVERVIEW_TOOL to the path of util/doverstore.py for the optional tool test")
+	}
+	if !builtWithZlib(t) {
+		t.Skip("gzip overview data requires zlib")
+	}
+	st, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{
+		Spool:  spool,
+		Groups: []string{"e2e.test"},
+		Config: map[string]string{"readergrouphash": "hierarchy"},
+		Files:  map[string]string{"dexpire.ctl": "*:x30:l1:a128:e32\n"},
+	})
+	var articles [][]string
+	for number := 1; number <= 8; number++ {
+		articles = append(articles, newArticle(msgID(t), "e2e.test", fmt.Sprintf("boundary article %d", number), "body"))
+	}
+	feedReader(t, s, st, "e2e.test", articles...)
+	waitGroup(t, s, "211 8 1 8")
+	s.Proc.Stop()
+
+	command := func(action, exporter, database string) ([]byte, error) {
+		return exec.Command("python3", tool, action, "--layout", "hierarchy",
+			"--active", filepath.Join(s.Dir, "dactive.kp"),
+			"--group-root", filepath.Join(s.Dir, "spool", "group"),
+			"--expire-ctl", filepath.Join(s.Dir, "dexpire.ctl"),
+			"--exporter", filepath.Join(s.Bin, exporter), database).CombinedOutput()
+	}
+	run := func(action, exporter, database string) string {
+		t.Helper()
+		out, err := command(action, exporter, database)
+		if err != nil {
+			t.Fatalf("%s with %s: %v\n%s", action, exporter, err, out)
+		}
+		return string(out)
+	}
+	work := t.TempDir()
+	const rows = "converted 1 groups and 8 rows"
+	if out := run("convert", "doverstore-export", filepath.Join(work, "plain.sqlite")); !strings.Contains(out, rows) {
+		t.Fatalf("expected all rows before compression: %s", out)
+	}
+	dataPath := filepath.Join(filepath.Dir(overIndexPath(t, s, "e2e.test")), "d.0.e2e.test")
+	data, err := os.ReadFile(dataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 256 {
+		t.Fatalf("overview data has %d bytes; the exporter skips gzip extents below 256", len(data))
+	}
+	compressed := gzipOverviewBoundary(t, data)
+	writeOver(t, dataPath+".gz", compressed)
+	if err := os.Remove(dataPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("gzip overview data: %d bytes, %d uncompressed", len(compressed), len(data))
+	database := filepath.Join(work, "boundary.sqlite")
+	if out := run("convert", "doverstore-export", database); !strings.Contains(out, rows) {
+		t.Fatalf("gzip data at an input buffer boundary did not convert all rows: %s", out)
+	}
+	if out := run("verify", "doverstore-export", database); !strings.Contains(out, "verified 1 groups and 8 rows") {
+		t.Fatalf("gzip data at an input buffer boundary did not verify: %s", out)
+	}
+
+	// The same boundary-sized file with a wrong CRC-32 or uncompressed size in
+	// the gzip trailer (its last 8 bytes).
+	for _, field := range []struct {
+		name   string
+		offset int
+	}{{"crc", 8}, {"size", 4}} {
+		corrupt := bytes.Clone(compressed)
+		corrupt[len(corrupt)-field.offset] ^= 0x01
+		writeOver(t, dataPath+".gz", corrupt)
+		database := filepath.Join(work, "corrupt-"+field.name+".sqlite")
+		out, err := command("convert", "doverstore-export", database)
+		if err == nil || !bytes.Contains(out, []byte("corrupt gzip overview data")) {
+			t.Fatalf("conversion accepted a gzip trailer with a wrong %s: %v\n%s", field.name, err, out)
+		}
+		if _, err := os.Lstat(database); !os.IsNotExist(err) {
+			t.Fatalf("conversion published a database from gzip data with a wrong %s: %v", field.name, err)
+		}
+	}
+}
