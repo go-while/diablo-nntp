@@ -110,17 +110,21 @@ static void
 inflateData(DataFile *data, int fd, off_t length, const char *path)
 {
     unsigned char header[3];
-    unsigned char trailer[4];
+    unsigned char trailer[8];	/* CRC-32 and ISIZE, little-endian */
     unsigned char extra;
     gzFile gz;
+    uint32_t crc;
     int valid;
+    int status;
 
     if (length < 18 || pread(fd, header, sizeof(header), 0) != sizeof(header) ||
 	header[0] != 0x1f || header[1] != 0x8b || header[2] != Z_DEFLATED ||
 	pread(fd, trailer, sizeof(trailer), length - sizeof(trailer)) != sizeof(trailer))
 	sourceError(path, "invalid gzip overview data");
-    data->size = (uint32_t)trailer[0] | (uint32_t)trailer[1] << 8 |
-		 (uint32_t)trailer[2] << 16 | (uint32_t)trailer[3] << 24;
+    crc = (uint32_t)trailer[0] | (uint32_t)trailer[1] << 8 |
+	  (uint32_t)trailer[2] << 16 | (uint32_t)trailer[3] << 24;
+    data->size = (uint32_t)trailer[4] | (uint32_t)trailer[5] << 8 |
+		 (uint32_t)trailer[6] << 16 | (uint32_t)trailer[7] << 24;
     if (data->size < 256 || data->size > 64 * 1024 * 1024) {
 	/* The legacy reader leaves rows from these extents unavailable. */
 	fprintf(stderr, "warning: %s: gzip overview data outside native size limits; rows skipped\n", path);
@@ -135,8 +139,17 @@ inflateData(DataFile *data, int fd, off_t length, const char *path)
     if (gz == NULL)
 	sourceError(path, "unable to open gzip overview data");
     valid = gzread(gz, data->inflated, data->size) == (int)data->size &&
-	    gzread(gz, &extra, 1) == 0;
-    if (gzclose(gz) != Z_OK || !valid)
+	    gzread(gz, &extra, 1) == 0 &&
+	    crc32(0L, data->inflated, data->size) == crc;
+    /*
+     * zlib 1.3.2 also returns Z_BUF_ERROR from gzclose() for a complete file
+     * whose compressed size is a multiple of its 8 KiB input buffer, the same
+     * code as for a truncated one.  The checks above already show the whole
+     * member: all of its data, nothing after it, and a CRC-32 and size at the
+     * end of the file that match the data.
+     */
+    status = gzclose(gz);
+    if (!valid || (status != Z_OK && status != Z_BUF_ERROR))
 	sourceError(path, "corrupt gzip overview data");
 }
 #endif
