@@ -573,26 +573,45 @@ func TestOverToolsActiveGroupTopDirs(t *testing.T) {
 // Input: `hierarchy` and `hierarchy-full`, e2e.gone (in e2e/) and the atdGroups (directories e2e/,
 // lost+found/, foo~bar/), 12 articles crossposted to all, dexpire.ctl "*:x30:e4", dreaderd
 // stopped, then `dgrpctl rmgroup` e2e.gone, lost+found.x and foo~bar.x. Subtests
-// <layout>/dexpireover (`-a -v`) and <layout>/doverctl (`-v clean`). Expected: the over file and
-// the four data files of e2e.gone removed with "Group for over file not found, removing <path>";
-// those of lost+found.x and foo~bar.x kept, unchanged, and no output line names lost+found/ or
-// foo~bar/; the data files of e2e.test unchanged; nothing else reported. **Fails** on main
-// 46b6c659 with dexpireover for lost+found.x and foo~bar.x and with doverctl for foo~bar.x (their
-// files removed with "Group for over file not found, removing").
+// <layout>/dexpireover (`-a -v`) and <layout>/doverctl (`-v clean`); and <layout>/dexpireover-O,
+// where instead of rmgroup the last-article time (LMTS) of the three groups is set ten days back
+// and `dexpireover -O1 -w * -v` deletes them from the active file ("<group>: stale group
+// deleted"; it leaves their files to the next run), then `dexpireover -a -v`. Expected: the over
+// file and the four data files of e2e.gone removed with "Group for over file not found, removing
+// <path>"; those of lost+found.x and foo~bar.x kept, unchanged, and no output line names
+// lost+found/ or foo~bar/; the data files of e2e.test unchanged; nothing else reported. **Fails**
+// on main 46b6c659 with dexpireover (both ways) for lost+found.x and foo~bar.x and with doverctl
+// for foo~bar.x (their files removed with "Group for over file not found, removing").
 func TestOverToolsRemovedNonRFCGroupDir(t *testing.T) {
 	groups := append([]string{"e2e.gone"}, atdGroups...)
 	removed := map[string]bool{"e2e.gone": true, "lost+found.x": true, "foo~bar.x": true}
 	for _, layout := range []string{"hierarchy", "hierarchy-full"} {
-		for _, tool := range []string{"dexpireover", "doverctl"} {
+		for _, tool := range []string{"dexpireover", "doverctl", "dexpireover-O"} {
 			t.Run(layout+"/"+tool, func(t *testing.T) {
 				want := map[string]string{}
 				for _, g := range groups {
 					want[g] = strings.SplitN(g, ".", 2)[0] + "/o.0." + g
 				}
 				h := newHfxSiteOf(t, layout, "*:x30:e4\n", groups, want)
-				for _, g := range h.groups {
-					if removed[g] {
-						h.s.Run(t, "dgrpctl", "rmgroup", g)
+				if tool == "dexpireover-O" {
+					db := filepath.Join(h.s.Dir, "dactive.kp")
+					old := fmt.Sprintf("LMTS=%08x", time.Now().Add(-10*24*time.Hour).Unix())
+					for _, g := range h.groups {
+						if removed[g] {
+							h.s.Run(t, "dkp", "-w", db, g, old)
+						}
+					}
+					outO := h.run(t, "-O1", "-w", "*", "-v")
+					for _, g := range h.groups {
+						if removed[g] && !strings.Contains(outO, g+": stale group deleted\n") {
+							t.Errorf("dexpireover -O1 did not delete %s:\n%s", g, outO)
+						}
+					}
+				} else {
+					for _, g := range h.groups {
+						if removed[g] {
+							h.s.Run(t, "dgrpctl", "rmgroup", g)
+						}
 					}
 				}
 				var gone, keep []string
@@ -614,7 +633,7 @@ func TestOverToolsRemovedNonRFCGroupDir(t *testing.T) {
 				snap := hfxSnapshot(t, keep)
 
 				var out string
-				if tool == "dexpireover" {
+				if tool != "doverctl" {
 					out = h.run(t, "-a", "-v")
 				} else {
 					var err error
