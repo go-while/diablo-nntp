@@ -430,6 +430,7 @@ typedef struct ConvName {
 
 static ConvName *ConvAssigned[CONV_HSIZE];
 static ConvName *ConvRaised[CONV_HSIZE];
+static int ConvStopped;		/* out of memory in ConvNameAdd() */
 
 static int
 ConvNameHas(ConvName **tab, const char *name)
@@ -445,7 +446,9 @@ ConvNameHas(ConvName **tab, const char *name)
 
 /*
  * ConvNameAdd() - 0, or -1 when there is no memory: then the conversion
- * stops (MustExit) and the caller moves nothing more of the group.
+ * stops (ConvStopped: ScanActive() ends the scan, with its own message
+ * here, not the one of a signal) and the caller moves nothing more of the
+ * group; the failure counted skips the clean.
  */
 static int
 ConvNameAdd(ConvName **tab, const char *name)
@@ -457,7 +460,7 @@ ConvNameAdd(ConvName **tab, const char *name)
     if (cn == NULL) {
 	printf("Out of memory: conversion stopped before %s\n", name);
 	++Failures;
-	++MustExit;
+	ConvStopped = 1;
 	return(-1);
     }
     memcpy(cn->cn_Name, name, len + 1);
@@ -1063,6 +1066,8 @@ ScanActive(int convert, int newOnly)
 	/* not the record a raised ITER appended: its group was handled (ConvertHash()) */
 	if (convert && !ConvNameHas(ConvRaised, group)) {
 	    ConvertHash(group, &SrcHash, &DstHash, iter, begNo, endNo);
+	    if (ConvStopped)
+		break;
 	    if (++count % 1000 == 0)
 		printf("Scanned %d groups\n", count);
 	}
