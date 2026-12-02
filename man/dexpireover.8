@@ -268,10 +268,10 @@ directory symlink, or when that
 cannot be checked ("not compressed: ...", with \-v or \-n).
 
 .SH "DIRECTORIES THAT CANNOT BE CHECKED"
-In every mode, with readergrouphash hierarchy or hierarchy-full, a file
-named for a group that exists (with \-w: any group) is left alone, not
-expired, rewritten, compressed or removed, and no first article number is
-taken from it, when dexpireover cannot check whether the directory it is
+With \-a, \-R, \-s, \-z or any other options, and readergrouphash
+hierarchy or hierarchy-full, a file named for a group that exists (with
+\-w: any group) is left alone, not expired, resized, rewritten, compressed
+or removed, and no first article number is taken from it, when dexpireover cannot check whether the directory it is
 in is that group's directory, because a stat() of the group's directory
 (or of the directory the file is in) fails for another reason than that it
 is not there (such as "Permission denied" through a symlink, or an I/O

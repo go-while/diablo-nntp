@@ -1804,8 +1804,8 @@ ProcessOverviewFile(const char *dirPath, const char *name, int type, int top)
 	/*
 	 * A directory that cannot be told (HIERDIR_UNSURE): when that
 	 * reading's group may exist, nothing is done to the file (reported
-	 * also without -v, and counted); a reading of no group cannot own
-	 * the file, so it is OFF.
+	 * by default, not with -v0, and counted); a reading of no group
+	 * cannot own the file, so it is OFF.
 	 */
 	if (u || uZ) {
 	    ++UnsureFiles;

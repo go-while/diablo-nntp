@@ -206,12 +206,15 @@ func newPsLoopSite(t *testing.T, ctl string) *hfxSite {
 //     rewritten; searchable again and a restart, OVER 1-12 of every group as before. Fails on the
 //     PR head 57f48e59 ("Group for over file not found, removing .../o/1/o.0.o.1.2.gz") and on
 //     e43d490e (o.1.2.gz's over file taken as IN: judged for -R, no "cannot tell" lines). The
-//     line names the path that failed, <home>/o/1/2. Then `dexpireover -a -v0`: no "cannot tell"
-//     line, but the count line, and o.1.2.gz's files still byte-identical (r4 check D1).
+//     line names the path that failed, <home>/o/1/2. Then unsearchable/all/no-v, `dexpireover -a`
+//     (no -v): the "cannot tell" lines and the count line, the files byte-identical; and
+//     unsearchable/all/v0, `dexpireover -a -v0`: no "cannot tell" line, but the count line, and
+//     o.1.2.gz's files still byte-identical.
 //   - unsearchable/clean: the same for doverctl's HierDirClass(), `doverctl -v clean`. Expected:
 //     o.1.2.gz's files left alone and byte-identical, nothing else reported but "Unable to
-//     stat(1/2)" (the unsearchable link itself), OVER as before. Fails on 57f48e59 as above and on
-//     e43d490e (no "cannot tell" lines).
+//     stat(1/2)" (the unsearchable link itself), OVER as before; unsearchable/clean/no-v the same
+//     with `doverctl clean` (no -v). Fails on 57f48e59 as above and on e43d490e (no "cannot tell"
+//     lines).
 //
 // Input, switch/unsearchable (r2, the m[1] reading cannot be told; #531 review F4): the
 // switch/rewrite site, but a.bc links to a through the directory psUnsearchable without search
@@ -483,14 +486,26 @@ func TestDexpireoverGzPairSymlink(t *testing.T) {
 		if t.Failed() {
 			t.Logf("dexpireover -a -R -v3:\n%s", out)
 		}
-		// -v0 turns the "cannot tell" lines off, not the count line or the leaving alone
-		gzSnap := hfxSnapshot(t, gzFiles)
-		out0 := h.run(t, "-a", "-v0")
-		if strings.Contains(out0, psAloneLine) || !strings.Contains(out0, fmt.Sprintf("\n%d%s\n", len(gzFiles), psCountLine)) {
-			t.Errorf("dexpireover -a -v0: a \"cannot tell\" line, or no \"%d%s\" line:\n%s", len(gzFiles), psCountLine, out0)
-		}
-		h.checkKept(t, "after -a -v0", gzSnap)
-		h.checkReports(t, out0, nil, psCountLine)
+		t.Run("no-v", func(t *testing.T) {
+			// without -v (level -1) the "cannot tell" lines and the count line are printed
+			gzSnap := hfxSnapshot(t, gzFiles)
+			out1 := h.run(t, "-a")
+			h.checkKept(t, "after -a", gzSnap)
+			h.checkReports(t, out1, psAlone(t, h, out1, gzFiles), psCountLine)
+			if t.Failed() {
+				t.Logf("dexpireover -a:\n%s", out1)
+			}
+		})
+		t.Run("v0", func(t *testing.T) {
+			// -v0 turns the "cannot tell" lines off, not the count line or the leaving alone
+			gzSnap := hfxSnapshot(t, gzFiles)
+			out0 := h.run(t, "-a", "-v0")
+			if strings.Contains(out0, psAloneLine) || !strings.Contains(out0, fmt.Sprintf("\n%d%s\n", len(gzFiles), psCountLine)) {
+				t.Errorf("dexpireover -a -v0: a \"cannot tell\" line, or no \"%d%s\" line:\n%s", len(gzFiles), psCountLine, out0)
+			}
+			h.checkKept(t, "after -a -v0", gzSnap)
+			h.checkReports(t, out0, nil, psCountLine)
+		})
 		restore()
 		restartReader(t, h.s)
 		for _, g := range h.groups {
@@ -518,6 +533,18 @@ func TestDexpireoverGzPairSymlink(t *testing.T) {
 		if t.Failed() {
 			t.Logf("doverctl -v clean:\n%s", out)
 		}
+		t.Run("no-v", func(t *testing.T) {
+			// without -v doverctl prints the "cannot tell" lines and the count line too
+			out, err := h.s.TryRun("doverctl", "clean")
+			if err != nil {
+				t.Errorf("doverctl clean: %v", err)
+			}
+			h.checkKept(t, "after doverctl clean without -v", snap)
+			h.checkReports(t, out, psAlone(t, h, out, gzFiles), "Unable to stat(1/2)", psCountLine)
+			if t.Failed() {
+				t.Logf("doverctl clean:\n%s", out)
+			}
+		})
 		restore()
 		restartReader(t, h.s)
 		for _, g := range h.groups {
