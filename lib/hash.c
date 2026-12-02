@@ -35,6 +35,8 @@ Prototype void bhash(hash_t *h, const char *p, int len);
 Prototype int GFIndex(char c);
 Prototype const char *GFHash(const char *group, GroupHashType *method);
 Prototype const char *GFName(const char *group, int ftype, artno_t artBase, int wantdir, int iter, GroupHashType *method);
+Prototype const char *HierGroupNameTooLong(const char *group, const GroupHashType *method);
+Prototype void HierLongGroupNote(const char *group, const char *what, const char *why);
 static void FindGroupDir(const char *group, char *path, size_t pathsize, int full);
 Prototype int ExtractGroupHashInfo(const char *name, int layout, char *Hash, artno_t *artBase, int *iter);
 Prototype int ExtractGroupHashInfoGz(const char *name, int layout, char *Hash, char *HashZ, artno_t *artBase, int *iter);
@@ -658,6 +660,117 @@ GFName(const char *group, int gftype, artno_t artBase, int wantdir, int iter, Gr
     if (DebugOpt > 4)
 	printf("GFName:%s\n", GFBuf);
     return(GFBuf);
+}
+
+/*
+ * HierGroupNameTooLong() - D-334: NULL when the files of group fit the file
+ *		name limit in the layout method at every article number, else
+ *		a message (static) saying why not, for the callers that create
+ *		a group in the reader's active file.  Only the hierarchy
+ *		layouts put the group name in the file names; for crc and md5
+ *		every name fits (NULL).  The limit, HIER_GROUP_NAME_MAX
+ *		characters, is worked out in lib/defs.h.  RFC 5536 section
+ *		3.1.4 sets no length limit on a newsgroup name; RFC 5537
+ *		section 5.1 lets an agent decline any control message.
+ */
+const char *
+HierGroupNameTooLong(const char *group, const GroupHashType *method)
+{
+    static char why[128];
+    size_t len = strlen(group);
+
+    if (method->gh_type != HASHGRP_HIER || len <= (size_t)HIER_GROUP_NAME_MAX)
+	return(NULL);
+    snprintf(why, sizeof(why),
+	"name of %lu characters, readergrouphash %s allows at most %d",
+	(unsigned long)len, method->gh_hierfull ? "hierarchy-full" : "hierarchy",
+	HIER_GROUP_NAME_MAX);
+    return(why);
+}
+
+/*
+ * HierLongGroupNote() - D-334: log "group <g>: <what>: <why>" (LOG_NOTICE)
+ *		for a group that is not made or not written because of the
+ *		length of its name.  A feed of crossposts names the same groups
+ *		again and again, also several in turn, so a note (the group and
+ *		what) is logged once per process (dreaderd: per feed process;
+ *		diablo: per incoming connection) while it is one of the last
+ *		HIER_NOTE_GROUPS notes logged.  So that more long groups than
+ *		the ring holds, named in turn, do not log every article, each
+ *		kind of note (what) logs at most HIER_NOTE_GROUPS notes in a
+ *		window of HIER_NOTE_WINDOW seconds counted from its first note
+ *		(a fixed window: up to twice that across a window's end), with
+ *		one line saying so when that is reached; the windows run on a
+ *		clock a wall-clock step does not move.  A note held back is not
+ *		remembered: it is logged when its group comes again after the
+ *		window, and never if the group does not come again.  what is
+ *		copied (up to HIER_NOTE_WHAT - 1 characters tell kinds apart);
+ *		more than HIER_NOTE_KINDS kinds share the last window.
+ */
+#define HIER_NOTE_GROUPS	32
+#define HIER_NOTE_WINDOW	60
+#define HIER_NOTE_KINDS		4
+#define HIER_NOTE_WHAT		64
+
+static time_t
+hierNoteNow(void)
+{
+#ifdef CLOCK_MONOTONIC
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+	return(ts.tv_sec);
+#endif
+    return(time(NULL));
+}
+
+void
+HierLongGroupNote(const char *group, const char *what, const char *why)
+{
+    static struct {
+	char what[HIER_NOTE_WHAT];
+	time_t winStart;
+	int winNotes;
+    } kinds[HIER_NOTE_KINDS];
+    static struct {
+	int kind;			/* index into kinds[] + 1, 0: empty */
+	char group[MAXGNAME + 1];
+    } seen[HIER_NOTE_GROUPS];
+    static int next;
+    time_t now = hierNoteNow();
+    int k;
+    int i;
+
+    for (k = 0; k < HIER_NOTE_KINDS - 1 && kinds[k].what[0] &&
+	strncmp(kinds[k].what, what, HIER_NOTE_WHAT - 1) != 0; ++k)
+	;
+    if (kinds[k].what[0] == 0) {
+	snprintf(kinds[k].what, sizeof(kinds[k].what), "%s", what);
+	kinds[k].winStart = now;
+    }
+    for (i = 0; i < HIER_NOTE_GROUPS; ++i) {
+	if (seen[i].kind == k + 1 && strcmp(seen[i].group, group) == 0)
+	    return;
+    }
+    if (now < kinds[k].winStart || now - kinds[k].winStart >= HIER_NOTE_WINDOW) {
+	kinds[k].winStart = now;
+	kinds[k].winNotes = 0;
+    }
+    if (kinds[k].winNotes >= HIER_NOTE_GROUPS) {
+	if (kinds[k].winNotes == HIER_NOTE_GROUPS) {
+	    ++kinds[k].winNotes;
+	    logit(LOG_NOTICE, "more than %d \"%s\" notes of groups with long "
+		"names in %d seconds: no more for %d seconds",
+		HIER_NOTE_GROUPS, what, HIER_NOTE_WINDOW,
+		(int)(kinds[k].winStart + HIER_NOTE_WINDOW - now));
+	}
+	return;
+    }
+    ++kinds[k].winNotes;
+    seen[next].kind = k + 1;
+    snprintf(seen[next].group, sizeof(seen[next].group), "%s", group);
+    next = (next + 1) % HIER_NOTE_GROUPS;
+    logit(LOG_NOTICE, "group %s: %s: %s", group, what, why);
 }
 
 void
