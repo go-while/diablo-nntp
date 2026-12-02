@@ -405,6 +405,8 @@ ArticleHeader(const char *path, const History *h, char *buf, int bufSize, long *
 	{
 	    long left = (long)ah.ArtLen;
 	    int m = 0;
+	    const char *zmsg;
+	    int zerr;
 
 	    if (ah.HeadLen == 0)	/* no spool article header */
 		left = (long)h->bsize;
@@ -423,15 +425,15 @@ ArticleHeader(const char *path, const History *h, char *buf, int bufSize, long *
 	     * the uncompressed length) an article that ends early: it
 	     * cannot be counted, so it is left out; a damaged one (not a
 	     * read error of the file, nor zlib out of memory) is counted as
-	     * damaged.
+	     * damaged.  The error is looked at also when the whole article
+	     * was read: zlib 1.3.2 returns the data decoded before an error
+	     * (a bad CRC32 or ISIZE in the trailer) and defers the error.
 	     */
-	    if (n < 0 || m < 0 || (ah.HeadLen != 0 && left > 0)) {
-		int zerr = Z_OK;
-		const char *zmsg = gzerror(gzf, &zerr);
-
+	    zerr = GzReadError(gzf, &zmsg);
+	    if (n < 0 || m < 0 || (ah.HeadLen != 0 && left > 0) || zerr != Z_OK) {
 		fprintf(stderr, "dspoolrefeed: %s @ %lld: cannot uncompress the article: %s\n",
 		    path, (long long)h->boffset,
-		    (zerr != Z_OK) ? GzErrorText(zmsg) : "it ends early");
+		    (zerr != Z_OK) ? zmsg : "it ends early");
 		gzclose(gzf);
 		return((zerr == Z_ERRNO || zerr == Z_MEM_ERROR) ? -1 : -2);
 	    }

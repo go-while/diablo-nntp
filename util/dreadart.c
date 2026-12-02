@@ -288,16 +288,24 @@ MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSiz
 	*p++ = 0;
 	bcopy(&tah, p, tah.HeadLen);
 	p += tah.HeadLen;
-	if (gzread(gzf, p, tah.ArtLen) != tah.ArtLen) {
-	    int zerr = Z_OK;
-	    const char *zmsg = gzerror(gzf, &zerr);
+	{
+	    int n = gzread(gzf, p, tah.ArtLen);
+	    const char *zmsg;
+	    /*
+	     * Also after the full length: zlib 1.3.2 returns the data
+	     * decoded before an error (a bad CRC32 or ISIZE in the
+	     * trailer) and defers the error.
+	     */
+	    int zerr = GzReadError(gzf, &zmsg);
 
-	    fprintf(LogFo, "Error uncompressing article in %s @ %lld: %s\n",
-		fname, (long long)h->boffset,
-		(zerr != Z_OK) ? GzErrorText(zmsg) : "it ends early");
-	    gzclose(gzf);
-	    free(*base);
-	    return(-1);
+	    if (n != (int)tah.ArtLen || zerr != Z_OK) {
+		fprintf(LogFo, "Error uncompressing article in %s @ %lld: %s\n",
+		    fname, (long long)h->boffset,
+		    (zerr != Z_OK) ? zmsg : "it ends early");
+		gzclose(gzf);
+		free(*base);
+		return(-1);
+	    }
 	}
 	p[tah.ArtLen] = 0;
 	*extra = 1;

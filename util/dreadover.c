@@ -345,24 +345,33 @@ DReadOver(char *data)
 		fwrite(buf, 1, r, stdout);
 		n -= r;
 	    }
-	    if (n > 0) {
-		/* a read error, or the data file ends inside the record */
+	    /* a read error, or the data file ends inside the record */
 #ifdef USE_ZLIB
-		int zerr = Z_OK;
-		const char *zmsg = gzerror(zfd2, &zerr);
+	    {
+		const char *zmsg;
+		/*
+		 * Also after the whole record: zlib 1.3.2 returns the data
+		 * decoded before an error (a bad CRC32 or ISIZE in the
+		 * trailer) and defers the error.
+		 */
+		int zerr = GzReadError(zfd2, &zmsg);
 
-		if (r < 0 || zerr != Z_OK)	/* zlib's text names the file */
+		if (zerr != Z_OK)	/* zlib's text names the file */
 		    fprintf(stderr, "\nCannot read overview data: %s\n", zmsg);
-		else
+		else if (n > 0)
+		    fprintf(stderr, "\nCannot read overview data: %s: "
+					"%d bytes missing\n", path, n);
+	    }
 #else
+	    if (n > 0) {
 		if (ferror((FILE *)zfd2))
 		    fprintf(stderr, "\nCannot read overview data: %s: %s\n",
 						path, strerror(errno));
 		else
-#endif
 		    fprintf(stderr, "\nCannot read overview data: %s: "
 					"%d bytes missing\n", path, n);
 	    }
+#endif
 	}
 	close(fd1);
 	gzclose(zfd2);

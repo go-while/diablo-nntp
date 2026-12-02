@@ -4770,6 +4770,9 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 	gzFile gzf;
 	int dfd;
 	int n;
+	int rerr;
+	int zerr;
+	const char *zmsg;
 	SpoolArtHdr tah = { 0 };
 
 	lseek(mc->mc_Fd, off, 0);
@@ -4829,11 +4832,15 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 	p = ptr;
 	bcopy(&tah, p, tah.HeadLen);
 	p += tah.HeadLen;
-	if ((n = gzread(gzf, p, tah.ArtLen)) != (int)tah.ArtLen) {
-	    int rerr = errno;	/* the read's, before anything else runs */
-	    int zerr = Z_OK;
-	    const char *zmsg = gzerror(gzf, &zerr);
-
+	n = gzread(gzf, p, tah.ArtLen);
+	rerr = errno;		/* the read's, before anything else runs */
+	/*
+	 * Also after the full length: zlib 1.3.2 returns the data decoded
+	 * before an error (a bad CRC32 or ISIZE in the trailer) and defers
+	 * the error.
+	 */
+	zerr = GzReadError(gzf, &zmsg);
+	if (n != (int)tah.ArtLen || zerr != Z_OK) {
 	    if (zerr == Z_ERRNO) {
 		/*
 		 * The spool file could not be read: an error to keep the
@@ -4846,7 +4853,7 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 		cdfault(SPOOL_ERR, ENOMEM);
 	    } else {
 		dl_logit("cannot uncompress article: %s @ %lld: %s",
-		    path, (long long)off, (zerr != Z_OK) ? GzErrorText(zmsg) : "it ends early");
+		    path, (long long)off, (zerr != Z_OK) ? zmsg : "it ends early");
 		cdfault(SPOOL_BAD, 0);
 	    }
 	    free(ptr);

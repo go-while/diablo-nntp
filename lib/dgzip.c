@@ -52,6 +52,7 @@ Prototype int diablo_minigzip(char *file);
 Prototype int dominigzip(int ifd, int ofd, const char *outbase, uint32_t mtime, off_t *osize);
 Prototype int SpoolGunzip(int fd, off_t off, char *buf, int len);
 Prototype const char *GzErrorText(const char *msg);
+Prototype int GzReadError(gzFile f, const char **msg);
 
 /*
  * GzErrorText() - zlib's gzerror() text without the "<fd:N>: " that zlib
@@ -96,6 +97,28 @@ SpoolGunzip(int fd, off_t off, char *buf, int len)
 }
 
 #else
+
+/*
+ * GzReadError() - the error zlib recorded on f, or Z_OK (also for
+ * Z_BUF_ERROR, the end of the input), with its text (GzErrorText()) in
+ * *msg.  Call it after a gzread() that returned all that was asked for,
+ * or after a read loop ends: zlib 1.3.2 returns the data it decoded before
+ * an error and only records the error, so a bad gzip trailer (CRC32,
+ * ISIZE), checked in the call that writes the last byte, leaves the full
+ * length.  Only for builds with zlib.
+ */
+int
+GzReadError(gzFile f, const char **msg)
+{
+    int zerr = Z_OK;
+    const char *m = gzerror(f, &zerr);
+
+    if (zerr == Z_BUF_ERROR)
+	zerr = Z_OK;
+    if (msg != NULL)
+	*msg = (zerr == Z_OK) ? NULL : GzErrorText(m);
+    return(zerr);
+}
 
 static int syncDirOf(const char *path);
 
