@@ -1605,6 +1605,22 @@ stat64(const char *path, void *st)
 }
 #endif
 
+#ifdef __NetBSD__	/* <sys/stat.h> renames stat() to __stat50; "stat" is the old ABI */
+int
+__stat50(const char *path, void *st)
+{
+    static int (*real)(const char *, void *);
+
+    if (hit(path)) {
+	errno = EIO;
+	return -1;
+    }
+    if (real == NULL)
+	real = (int (*)(const char *, void *))dlsym(RTLD_NEXT, "__stat50");
+    return real(path, st);
+}
+#endif
+
 #ifdef __GLIBC__	/* glibc before 2.33: stat() calls __xstat() */
 int
 __xstat(int ver, const char *path, void *st)
