@@ -77,6 +77,34 @@ func damagedSpoolSite(t *testing.T) (s *Site, ids, q []string) {
 	return
 }
 
+// damagedPlace returns the spool file (relative, D.xxxxxxxx/B.xxxx) and the offset of the
+// article id from diablo's queue lines q.
+func damagedPlace(t *testing.T, q []string, id string) (rel, off string) {
+	t.Helper()
+	for _, l := range q {
+		if f := strings.Fields(l); f[1] == id {
+			return f[0], strings.SplitN(f[2], ",", 2)[0]
+		}
+	}
+	t.Fatalf("no queue line for %s: %q", id, q)
+	return
+}
+
+// wantNamed checks that out reports the damaged article with its spool file, its offset and
+// zlib's text alone: no "<fd:N>: " (zlib's name for a gzdopen()ed descriptor) in front of it.
+func wantNamed(t *testing.T, what, out, rel, off string) {
+	t.Helper()
+	if strings.Contains(out, "<fd:") {
+		t.Errorf("%s: zlib's \"<fd:N>\" is in the output:\n%s", what, out)
+	}
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, rel) && strings.Contains(l, off) && strings.HasSuffix(strings.TrimSpace(l), ": invalid block type") {
+			return
+		}
+	}
+	t.Errorf("%s: no line has %q, %q and ends in \": invalid block type\":\n%s", what, rel, off, out)
+}
+
 // TestD347DreadoverGzipDataError: dreadover -v reads an overview record from the .gz of the
 // group's data file. A damaged first block is reported with zlib's text ("Cannot read overview
 // data: <path>.gz: invalid block type"), and nothing of the record is printed. Before, the read
@@ -141,8 +169,9 @@ func TestD347DreadoverGzipDataError(t *testing.T) {
 
 // TestD347DspoolrefeedGzipDataError: dspoolrefeed on a compressed spool whose middle article has
 // a damaged gzip stream. That article cannot be counted: it is left out with a message that
-// names its file, its offset and zlib's error, and the other two get their queue lines. Before,
-// it was left out without a word (or, with zlib 1.3.2, counted as an empty article).
+// names its file, its offset and zlib's error (not zlib's "<fd:N>"), the summary counts it as
+// damaged (not as gone), and the other two get their queue lines. Before, it was left out
+// without a word (or, with zlib 1.3.2, counted as an empty article).
 func TestD347DspoolrefeedGzipDataError(t *testing.T) {
 	s, ids, q := damagedSpoolSite(t)
 	out := s.Run(t, "dspoolrefeed", "-o", "dqueue/refeed")
@@ -162,15 +191,21 @@ func TestD347DspoolrefeedGzipDataError(t *testing.T) {
 	if !strings.Contains(out, "2 written") {
 		t.Errorf("dspoolrefeed counts:\n%s", out)
 	}
+	rel, off := damagedPlace(t, q, ids[1])
+	wantNamed(t, "dspoolrefeed", out, rel, off)
+	if !strings.Contains(out, " 0 file or article gone, 1 damaged,") {
+		t.Errorf("the damaged article is not counted as damaged:\n%s", out)
+	}
 }
 
 // TestD347DiloadfromspoolGzipDataError: diloadfromspool -Q -a on the same spool lists the two
 // intact articles (SOUT lines for drequeue, on standard output) and reports the damaged one on
-// standard error ("Failed at offset N: cannot uncompress the article: ... invalid block type"),
-// so that "diloadfromspool -Q -a > queue" does not put the message into the queue. Before, the
-// article was skipped without a message; then the message went to standard output.
+// standard error ("Failed at offset N of D.x/B.y: cannot uncompress the article: invalid block
+// type", without zlib's "<fd:N>"), so that "diloadfromspool -Q -a > queue" does not put the
+// message into the queue. Before, the article was skipped without a message; then the message
+// went to standard output.
 func TestD347DiloadfromspoolGzipDataError(t *testing.T) {
-	s, ids, _ := damagedSpoolSite(t)
+	s, ids, q := damagedSpoolSite(t)
 	cmd := exec.Command(filepath.Join(s.Bin, "diloadfromspool"), "-Q", "-a")
 	cmd.Dir = s.Dir
 	cmd.Env = append(os.Environ(), s.Env...)
@@ -194,20 +229,25 @@ func TestD347DiloadfromspoolGzipDataError(t *testing.T) {
 	if e := stderr.String(); !strings.Contains(e, "cannot uncompress the article: ") || !strings.Contains(e, "invalid block type") {
 		t.Errorf("the damaged article is not reported with zlib's error on standard error:\n%s", e)
 	}
+	rel, off := damagedPlace(t, q, ids[1])
+	wantNamed(t, "diloadfromspool", stderr.String(), rel, "offset "+off+" ")
 }
 
 // TestD347DreadartGzipDataError: dreadart of the damaged article fails with "Error uncompressing
-// article: ... invalid block type" (before: the message without zlib's reason) and exits
-// non-zero; the intact ones are still printed.
+// article in <spool file> @ <offset>: invalid block type" (before: the message without zlib's
+// reason, then with zlib's "<fd:N>" and no file) and exits non-zero; the intact ones are still
+// printed.
 func TestD347DreadartGzipDataError(t *testing.T) {
-	s, ids, _ := damagedSpoolSite(t)
+	s, ids, q := damagedSpoolSite(t)
 	out, err := s.TryRun("dreadart", ids[1])
 	if err == nil {
 		t.Errorf("dreadart of the damaged article exits 0:\n%s", out)
 	}
-	if !strings.Contains(out, "Error uncompressing article: ") || !strings.Contains(out, "invalid block type") {
+	if !strings.Contains(out, "Error uncompressing article") || !strings.Contains(out, "invalid block type") {
 		t.Errorf("the damaged article is not reported with zlib's error:\n%s", out)
 	}
+	rel, off := damagedPlace(t, q, ids[1])
+	wantNamed(t, "dreadart", out, rel, " @ "+off+":")
 	for _, id := range []string{ids[0], ids[2]} {
 		if da := s.Run(t, "dreadart", id); !strings.Contains(da, "body of "+id) {
 			t.Errorf("dreadart %s:\n%s", id, da)
@@ -217,9 +257,10 @@ func TestD347DreadartGzipDataError(t *testing.T) {
 
 // TestD347DnewslinkGzipDataError: dnewslink sends the two intact articles of the queue; the
 // damaged one is not sent, counted bad (as before) and logged with zlib's error ("cannot
-// uncompress article: <file> @ <offset>: ... invalid block type"). Before, nothing said why.
+// uncompress article: <file> @ <offset>: invalid block type", without zlib's "<fd:N>"). Before,
+// nothing said why.
 func TestD347DnewslinkGzipDataError(t *testing.T) {
-	s, ids, _ := damagedSpoolSite(t)
+	s, ids, q := damagedSpoolSite(t)
 	peer, got := newPeer(t, &fakeserver.PeerOptions{})
 	out := s.dnewslink(t, peer, OutLabel, "-d")
 	if want := []string{ids[0], ids[2]}; !slices.Equal(got.list(), want) {
@@ -233,5 +274,7 @@ func TestD347DnewslinkGzipDataError(t *testing.T) {
 	if !strings.Contains(out, "cannot uncompress article: ") || !strings.Contains(out, "invalid block type") {
 		t.Errorf("the damaged article is not logged with zlib's error:\n%s", out)
 	}
+	rel, off := damagedPlace(t, q, ids[1])
+	wantNamed(t, "dnewslink", out, rel, " @ "+off+":")
 	wantGoneLog(t, out, 0, 1, 0)
 }

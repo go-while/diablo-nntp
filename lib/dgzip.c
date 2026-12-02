@@ -51,6 +51,23 @@
 Prototype int diablo_minigzip(char *file);
 Prototype int dominigzip(int ifd, int ofd, const char *outbase, uint32_t mtime, off_t *osize);
 Prototype int SpoolGunzip(int fd, off_t off, char *buf, int len);
+Prototype const char *GzErrorText(const char *msg);
+
+/*
+ * GzErrorText() - zlib's gzerror() text without the "<fd:N>: " that zlib
+ * puts first for a gzdopen()ed descriptor; the caller names the file.
+ * Other text is returned as it is.
+ */
+const char *
+GzErrorText(const char *msg)
+{
+    const char *e;
+
+    if (msg != NULL && strncmp(msg, "<fd:", 4) == 0 &&
+	(e = strstr(msg, ">: ")) != NULL)
+	return(e + 3);
+    return(msg);
+}
 
 #ifndef USE_ZLIB
 

@@ -292,8 +292,9 @@ MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSiz
 	    int zerr = Z_OK;
 	    const char *zmsg = gzerror(gzf, &zerr);
 
-	    fprintf(LogFo, "Error uncompressing article: %s\n",
-		(zerr != Z_OK) ? zmsg : "it ends early");
+	    fprintf(LogFo, "Error uncompressing article in %s @ %lld: %s\n",
+		fname, (long long)h->boffset,
+		(zerr != Z_OK) ? GzErrorText(zmsg) : "it ends early");
 	    gzclose(gzf);
 	    free(*base);
 	    return(-1);

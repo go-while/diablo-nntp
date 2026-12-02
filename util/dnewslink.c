@@ -4846,7 +4846,7 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 		cdfault(SPOOL_ERR, ENOMEM);
 	    } else {
 		dl_logit("cannot uncompress article: %s @ %lld: %s",
-		    path, (long long)off, (zerr != Z_OK) ? zmsg : "it ends early");
+		    path, (long long)off, (zerr != Z_OK) ? GzErrorText(zmsg) : "it ends early");
 		cdfault(SPOOL_BAD, 0);
 	    }
 	    free(ptr);
