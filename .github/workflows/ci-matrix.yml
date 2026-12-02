@@ -25,8 +25,11 @@ name: ci-matrix
 # Quick and full runs: a pull request or a push to main runs only the quick set
 # (hosted ubuntu-24.04). The full matrix runs once a day on main (schedule), on
 # a manual run (workflow_dispatch), and on a pull request that carries the label
-# "full-ci" (adding the label starts it). The job "ci mode" decides; every other
-# job reads its answer. The test hosts of the maintainers cover the rest.
+# "full-ci" (adding the label starts it; while it is set, every push to the pull
+# request runs the full matrix, so remove it after the full run you need; a
+# re-run of a job uses the labels of the original event). The job "ci mode"
+# decides; every other job reads its answer. The maintainers' own test hosts
+# cover the rest. Adding any other label also restarts the pull request's run.
 
 on:
   pull_request:
@@ -69,7 +72,8 @@ jobs:
   # Native build + test on GitHub-hosted runners (the two ubuntu jobs folded in
   # from the former e2e.yml), plus arm64 and a second ubuntu-24.04 build with
   # libcanlock off (E2E_NO_CANLOCK=1) so TestCancelLockWithoutLibcanlock runs
-  # instead of skipping. A quick run has the ubuntu-24.04 row only.
+  # instead of skipping. A quick run has the ubuntu-24.04 row only; keep that
+  # row equal to the first row of the full list below.
   hosted:
     name: hosted (${{ matrix.name }})
     needs: mode
