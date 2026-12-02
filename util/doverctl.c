@@ -662,20 +662,23 @@ ConvertIter(const char *group, GroupHashType *dstHash, int iter, const char *ovS
  * a free over file name of the new layout would be found by the next group
  * that dreaderd or convert gives that name.  The blocks are those of
  * begNo..endNo, as ConvertHash() moves them (the last one holds endNo).
- * back gets the old plain name of the block when the taken name is the new
- * plain name of a block that has only its .gz file in the old layout and
- * a regular file is there: it may be the group's own, renamed by a run stopped between the
- * two renames of MoveGroupBlock() (#537 r1 F6); else "".
+ * hint gets a line for the admin when a regular file is at the taken name
+ * and may be the group's own (else ""): at the new plain name of a block
+ * that has only its .gz file in the old layout, the plain file renamed by a
+ * run stopped between the two renames of MoveGroupBlock() (#537 r1 F6), or,
+ * with the new .gz name taken too, both copies of a -m run stopped between
+ * its two unlinks; at a name a file moves onto, a copy of a -m run stopped
+ * before it removed the source (#537 check L4).
  */
 static int
 ConvertDataTaken(const char *group, GroupHashType *srcHash, GroupHashType *dstHash,
 			int iter, int newIter, artno_t begNo, artno_t endNo,
 			int dataEntriesMask, char *taken, size_t takenSize,
-			char *back, size_t backSize)
+			char *hint, size_t hintSize)
 {
     artno_t artBase;
 
-    back[0] = 0;
+    hint[0] = 0;
     if (begNo > endNo)
 	return(0);
     for (artBase = begNo & ~dataEntriesMask; ; artBase += dataEntriesMask + 1) {
@@ -703,8 +706,17 @@ ConvertDataTaken(const char *group, GroupHashType *srcHash, GroupHashType *dstHa
 		name = dstGz;
 	    if (name) {
 		snprintf(taken, takenSize, "%s", name);
-		if (name == dst && !hasPlain && lstat(dst, &st) == 0 && S_ISREG(st.st_mode))
-		    snprintf(back, backSize, "%s", src);
+		if (lstat(name, &st) == 0 && S_ISREG(st.st_mode)) {
+		    if (name == dst && !hasPlain && lstat(dstGz, &st) != 0)
+			snprintf(hint, hintSize, "%s may be the group's own plain data file, left there by a convert stopped between the moves of the plain and the .gz file of the block: then move it back to %s and run convert again",
+								dst, src);
+		    else if (name == dst && !hasPlain)
+			snprintf(hint, hintSize, "%s and %s may be the group's own block, copied by a convert -m stopped before it removed %s: then remove %s and run convert again",
+								dst, dstGz, srcGz, srcGz);
+		    else if (name == dst || hasGz)
+			snprintf(hint, hintSize, "%s may be a copy of %s left by a convert -m stopped before it removed it: then remove the copy and run convert again",
+								name, name == dst ? src : srcGz);
+		}
 		return(1);
 	    }
 	}
@@ -725,7 +737,7 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     char dir[PATH_MAX];
     char taken[PATH_MAX];
     char other[PATH_MAX];
-    char back[PATH_MAX];
+    char hint[4 * PATH_MAX + 256];
     char why[256];
     const char *tooLong;
     int rh;
@@ -844,12 +856,15 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
      * crc or md5 destination is free (ConvertIter()).
      */
     other[0] = 0;
-    back[0] = 0;
-    if (!ConvertDestFree(path1, path2))
+    hint[0] = 0;
+    if (!ConvertDestFree(path1, path2)) {
 	snprintf(other, sizeof(other), "%s", path2);
-    else {
+	if (lstat(path2, &st) == 0 && S_ISREG(st.st_mode))
+	    snprintf(hint, sizeof(hint), "%s may be a copy of %s left by a convert -m stopped before it removed it: then remove the copy and run convert again",
+								path2, path1);
+    } else {
 	int r = ConvertDataTaken(group, srcHash, dstHash, srcIter, newIter, begNo, endNo,
-					dataEntriesMask, other, sizeof(other), back, sizeof(back));
+					dataEntriesMask, other, sizeof(other), hint, sizeof(hint));
 
 	if (r < 0) {
 	    printf("Path too long for data file of %s\n", group);
@@ -860,9 +875,8 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     if (other[0]) {
 	printf("Cannot convert %s: another file is at %s, not replaced, nothing moved\n",
 								group, other);
-	if (back[0])
-	    printf("  %s may be the group's own plain data file, left there by a convert stopped between the moves of the plain and the .gz file of the block: then move it back to %s and run convert again\n",
-								other, back);
+	if (hint[0])
+	    printf("  %s\n", hint);
 	++Failures;
 	return;
     }

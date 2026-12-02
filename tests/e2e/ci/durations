@@ -497,6 +497,7 @@ TestDoverctlConvertCopyKilledBeforeUnlink 0.30
 TestDoverctlConvertCopySymlinkDest 0.58
 TestDoverctlConvertDestTaken 0.46
 TestDoverctlConvertGzPair 0.43
+TestDoverctlConvertGzPairCopies 0.10
 TestDoverctlConvertGzPairSplit 0.10
 TestDoverctlConvertHierarchyClean 0.15
 TestDoverctlConvertIterCollision 1.44

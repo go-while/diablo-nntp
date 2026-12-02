@@ -1457,6 +1457,83 @@ func TestDoverctlConvertIterWindowMoved(t *testing.T) {
 	}
 }
 
+// TestDoverctlConvertGzPairCopies (D-317, #537 check L4): `convert -m` copies both files of a
+// block that has a plain and a .gz file, then removes the plain source, then the .gz one. Killed
+// while it copied the .gz file, it leaves the complete plain copy at its new name with both
+// sources in place; killed between the two removals, both copies at the new names and the .gz
+// source. The refusal of the next run said only "another file is at <name>", or (the second
+// state) told the admin to move the plain file back, after which the run was refused at the .gz
+// name. The refusal now adds a line that names the right fix.
+//
+// Input: e2e.test with e2e/o.0.e2e.test, hierarchy to crc. Cases: copy_plain (e2e/d.0.e2e.test,
+// e2e/d.0.e2e.test.gz and a copy of the plain one at data.0.<hash>); copies_both
+// (e2e/d.0.e2e.test.gz, and data.0.<hash> and data.0.<hash>.gz). `doverctl -v convert hierarchy
+// crc`: exit 1, "another file is at <dir>/data.0.<hash>" and the line (copy_plain: "... may be a
+// copy of e2e/d.0.e2e.test left by a convert -m stopped before it removed it: then remove the
+// copy"; copies_both: "... may be the group's own block, copied by a convert -m stopped before it
+// removed e2e/d.0.e2e.test.gz: then remove e2e/d.0.e2e.test.gz"); after that is done the same run
+// exits 0 with the three files at their crc names. **Fails** on abacbd2e: no line (copy_plain),
+// the line says to move the plain file back (copies_both).
+func TestDoverctlConvertGzPairCopies(t *testing.T) {
+	plain, gz := []byte("plain data of block 0"), []byte("compressed data of block 0")
+	for _, tc := range []struct {
+		name      string
+		srcPlain  bool   // e2e/d.0.e2e.test still there
+		dstGz     bool   // data.0.<hash>.gz copied
+		hint, fix string // fix: the file to remove, relative to the group home ("" = the plain copy)
+	}{
+		{"copy_plain", true, false, "may be a copy of e2e/d.0.e2e.test left by a convert -m stopped before it removed it: then remove the copy and run convert again", ""},
+		{"copies_both", false, true, "may be the group's own block, copied by a convert -m stopped before it removed e2e/d.0.e2e.test.gz: then remove e2e/d.0.e2e.test.gz and run convert again", "e2e/d.0.e2e.test.gz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, home := overSite(t, nil)
+			dir, hash := groupFiles(t, s, "e2e.test")
+			if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			over := overHead("e2e.test")
+			dst := filepath.Join(home, dir, "data.0."+hash)
+			files := []hierFile{
+				{filepath.Join(home, "e2e", "o.0.e2e.test"), over},
+				{filepath.Join(home, "e2e", "d.0.e2e.test.gz"), gz},
+				{dst, plain},
+			}
+			if tc.srcPlain {
+				files = append(files, hierFile{filepath.Join(home, "e2e", "d.0.e2e.test"), plain})
+			}
+			if tc.dstGz {
+				files = append(files, hierFile{dst + ".gz", gz})
+			}
+			hierWrite(t, files)
+
+			out, err := s.TryRun("doverctl", "-v", "convert", "hierarchy", "crc")
+			if err == nil || !strings.Contains(out, "another file is at "+dir+"/data.0."+hash+", not replaced") || !strings.Contains(out, tc.hint) {
+				t.Errorf("doverctl -v convert hierarchy crc: %v, want exit 1, the refusal and %q", err, tc.hint)
+			}
+			if t.Failed() {
+				t.Logf("doverctl -v convert hierarchy crc:\n%s", out)
+				return
+			}
+			fix := dst
+			if tc.fix != "" {
+				fix = filepath.Join(home, tc.fix)
+			}
+			if err := os.Remove(fix); err != nil {
+				t.Fatal(err)
+			}
+			out, err = s.TryRun("doverctl", "-v", "convert", "hierarchy", "crc")
+			if err != nil || !strings.Contains(out, "Converted e2e.test\n") {
+				t.Errorf("doverctl -v convert hierarchy crc after the fix: %v, want exit 0 and e2e.test converted:\n%s", err, out)
+			}
+			hierCheckKept(t, home, []hierFile{
+				{filepath.Join(home, dir, "over.0."+hash), over},
+				{dst, plain},
+				{dst + ".gz", gz},
+			})
+		})
+	}
+}
+
 // iterDataName turns an over file name of a crc or md5 layout (iterName) into the name of the
 // data file of base 0 of the same iteration: crc <dir>/over.0.<hash>[.<iter>] gives
 // <dir>/data.0.<hash>[.<iter>], md5 <dir>/<hash>.<iter>.o.<bits>.0 gives <hash>.<iter>.d.<bits>.0.
