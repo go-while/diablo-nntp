@@ -1520,7 +1520,8 @@ DataFileStale(Group *group, artno_t artBase, int iter, const char *path, int own
  * OverHeadBad() - the over file fd has no header of group: it is shorter
  * than the header (empty, a file dreaderd is setting up), of another byte
  * order or a newer version, or (version 2 and later) names another group.
- * oh gets what was read, zeroed when the file is shorter.
+ * oh gets what was read, the rest zeroed when the file is shorter.  A
+ * read error counts as a bad header too.
  */
 static int
 OverHeadBad(int fd, const Group *group, OverHead *oh)
@@ -1555,11 +1556,13 @@ OverHeadBad(int fd, const Group *group, OverHead *oh)
  * file no reader reaches and the overview written to it is lost.  Such a
  * file is kept ("other names"): it is removed only when lstat() of the
  * path shows a regular file, the one of fd, and fstat() of fd shows
- * st_nlink 1.  Gives 0, why set, when another process holds the lock ("in
- * use"), the file has other names, or the path names another file now or
- * none ("replaced meanwhile").  A lock or stat error other than ENOENT
- * keeps the file too, on the safe side, and sets *failed: the caller
- * reports it also without -v and counts it in Failures.
+ * st_nlink 1 (at that moment: a link made between the fstat() and the
+ * remove(), by a snapshot running just then, is not seen).  Gives 0, why
+ * set, when another process holds the lock ("in use"), the file has other
+ * names, or the path names another file now or none ("replaced
+ * meanwhile").  A lock or stat error other than ENOENT keeps the file
+ * too, on the safe side, and sets *failed: the caller reports it also
+ * without -v and counts it in Failures.
  */
 static int
 OverFileFree(int fd, const char *path, char *why, size_t size, int *failed)
