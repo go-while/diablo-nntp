@@ -427,9 +427,14 @@ ArticleHeader(const char *path, const History *h, char *buf, int bufSize, long *
 	     * read error of the file, nor zlib out of memory) is counted as
 	     * damaged.  The error is looked at also when the whole article
 	     * was read: zlib 1.3.2 returns the data decoded before an error
-	     * (a bad CRC32 or ISIZE in the trailer) and defers the error.
+	     * (a bad CRC32 or ISIZE in the trailer) and defers the error,
+	     * and zlib may not have read the trailer yet (GzReadEnd()).
 	     */
-	    zerr = GzReadError(gzf, &zmsg);
+	    if (n >= 0 && m >= 0 && left == 0 && ah.HeadLen != 0 &&
+		(ah.StoreType & STORETYPE_GZIP))
+		zerr = GzReadEnd(gzf, &zmsg);
+	    else
+		zerr = GzReadError(gzf, &zmsg);
 	    if (n < 0 || m < 0 || (ah.HeadLen != 0 && left > 0) || zerr != Z_OK) {
 		fprintf(stderr, "dspoolrefeed: %s @ %lld: cannot uncompress the article: %s\n",
 		    path, (long long)h->boffset,

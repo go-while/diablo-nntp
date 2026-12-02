@@ -4837,9 +4837,15 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 	/*
 	 * Also after the full length: zlib 1.3.2 returns the data decoded
 	 * before an error (a bad CRC32 or ISIZE in the trailer) and defers
-	 * the error.
+	 * the error, and zlib may not have read the trailer yet
+	 * (GzReadEnd()).
 	 */
-	zerr = GzReadError(gzf, &zmsg);
+	if (n == (int)tah.ArtLen && (tah.StoreType & STORETYPE_GZIP)) {
+	    zerr = GzReadEnd(gzf, &zmsg);
+	    rerr = errno;
+	} else {
+	    zerr = GzReadError(gzf, &zmsg);
+	}
 	if (n != (int)tah.ArtLen || zerr != Z_OK) {
 	    if (zerr == Z_ERRNO) {
 		/*

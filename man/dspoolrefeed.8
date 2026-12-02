@@ -69,8 +69,8 @@ that article is left out.
 Expired entries, header-only entries, and entries whose file or article is
 gone are left out too.
 A damaged compressed article is reported on standard error, left out, and
-counted as damaged; one that cannot be read (a read error) is reported too,
-and counted as gone.
+counted as damaged; one that cannot be read (a read error, or zlib out of
+memory) is reported too, and counted as gone.
 At the end, the counts of written and left-out entries go to standard
 error.
 .SH OPTIONS

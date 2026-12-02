@@ -511,9 +511,11 @@ ScanSpoolFileMap(const char *base, int bytes, int gmt, int iter, char *dpath, ui
 		/*
 		 * Also after the full length: zlib 1.3.2 returns the data
 		 * decoded before an error (a bad CRC32 or ISIZE in the
-		 * trailer) and defers the error.
+		 * trailer) and defers the error, and zlib may not have read
+		 * the trailer yet (GzReadEnd()).
 		 */
-		int zerr = GzReadError(gzf, &zmsg);
+		int zerr = (n == len) ? GzReadEnd(gzf, &zmsg) :
+					GzReadError(gzf, &zmsg);
 
 		if (n != len || zerr != Z_OK) {
 		    fprintf(stderr, "\tFailed at offset %d of %s: cannot uncompress the article: %s\n",

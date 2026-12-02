@@ -294,9 +294,11 @@ MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSiz
 	    /*
 	     * Also after the full length: zlib 1.3.2 returns the data
 	     * decoded before an error (a bad CRC32 or ISIZE in the
-	     * trailer) and defers the error.
+	     * trailer) and defers the error, and zlib may not have read the
+	     * trailer yet (GzReadEnd()).
 	     */
-	    int zerr = GzReadError(gzf, &zmsg);
+	    int zerr = (n == (int)tah.ArtLen && gz) ?
+			GzReadEnd(gzf, &zmsg) : GzReadError(gzf, &zmsg);
 
 	    if (n != (int)tah.ArtLen || zerr != Z_OK) {
 		fprintf(LogFo, "Error uncompressing article in %s @ %lld: %s\n",

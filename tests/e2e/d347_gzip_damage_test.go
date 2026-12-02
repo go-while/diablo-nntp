@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/binary"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-while/nntp-testkit/client"
 	"github.com/go-while/nntp-testkit/fakeserver"
 )
 
@@ -27,8 +29,12 @@ import (
 // TestD347GzipTrailerError damages the gzip trailer (CRC32) instead. zlib 1.3.2 returns the data
 // it decoded before an error and only records the error, so gzread() can return the whole length
 // with a bad CRC32 or ISIZE; the readers now ask gzerror() also after a full read. zlib 1.3.1
-// already returns -1 there, so on 1.3.1 these checks pass before that change too; on 1.3.2 they
-// fail without it.
+// already returns -1 there, so on 1.3.1 these checks pass before that change too; without it
+// they were shown failing on zlib 1.4 (an OmniOS VM run), and on 1.3.2 by reading zlib's source.
+// TestD347GzipTrailerNextChunk is a spool article whose trailer zlib has not read when the output
+// is full; it fails without the extra read of GzReadEnd() on every zlib. That check is for spool
+// articles (one gzip member each); an overview data file is one stream, whose trailer is at the
+// end of the file, so dreadover reports a bad trailer only when its read reaches it.
 
 // damageGzip makes the first deflate block of the gzip stream at b[0:] a reserved block type.
 func damageGzip(t *testing.T, b []byte) {
@@ -195,6 +201,8 @@ func TestD347DreadoverGzipDataError(t *testing.T) {
 			}
 
 			out, err := s.TryRun("dreadover", "-v", "e2e.test:1")
+			// exit 0 also on damaged data: this pins D-359 (e), dreadover exits 0 after it
+			// reported a read error
 			if err != nil {
 				t.Errorf("dreadover -v: %v\n%s", err, out)
 			}
@@ -331,10 +339,11 @@ func TestD347DnewslinkGzipDataError(t *testing.T) {
 // tool reports zlib's "incorrect data check" and handles the article as damaged: dnewslink does
 // not send it and counts it bad, dreadart fails, dspoolrefeed leaves it out and counts it
 // damaged, diloadfromspool reports it on standard error and lists only the other two, dreadover
-// reports it. zlib 1.3.2 returns the data decoded before such an error and only records the
-// error, so gzread() returns the whole article; the readers now also ask gzerror() after a full
-// read. On zlib 1.3.1 (gzread() returns -1 there) this passes without that change; on 1.3.2
-// it fails without it.
+// reports it (the .gz is small, so its read reaches the trailer). zlib 1.3.2 returns the data
+// decoded before such an error and only records the error, so gzread() returns the whole
+// article; the readers now also ask gzerror() after a full read. On zlib 1.3.1 (gzread() returns
+// -1 there) this passes without that change; without it, it was shown failing on zlib 1.4 (an
+// OmniOS VM run), and on 1.3.2 by reading zlib's source.
 func TestD347GzipTrailerError(t *testing.T) {
 	const zerr = ": incorrect data check"
 	t.Run("dnewslink", func(t *testing.T) {
@@ -405,11 +414,205 @@ func TestD347GzipTrailerError(t *testing.T) {
 		b[len(b)-8] ^= 0xff // the first byte of the CRC32
 		writeOver(t, data+".gz", b)
 		out, err := s.TryRun("dreadover", "-v", "e2e.test:1")
+		// exit 0 after the report: this pins D-359 (e)
 		if err != nil {
 			t.Errorf("dreadover -v: %v\n%s", err, out)
 		}
 		if !strings.Contains(out, "Cannot read overview data: "+data+".gz"+zerr) {
 			t.Errorf("the bad CRC32 of the .gz is not reported:\n%s", out)
 		}
+	})
+}
+
+// gzChunk is zlib's input piece (GZBUFSIZE): gzread() reads a member in pieces of 8 KB counted
+// from where the gzdopen()ed descriptor starts, the member's first byte.
+const gzChunk = 8192
+
+// nextChunkSite injects into a compressed spool object (compresslvl 6) a small article, then
+// articles of about 40 KB of pseudo-random printable text (fixed seed; such text compresses to a
+// predictable 3/4 or so) whose length it adjusts until one's gzip member ends 5 to 8 bytes past
+// a multiple of gzChunk, then a small article after it. The member ends in CRC32 and ISIZE (4
+// bytes each): its deflate data end before that piece boundary, and its CRC32 does not (inflate
+// checks the CRC32 only once it has all 4 bytes). So a gzread() of exactly the article's length
+// (32 KB or more) stops when the output is full before zlib has read the CRC32. It changes the
+// first byte of that article's CRC32 and returns the site, the ids of all the articles, the
+// changed one's id and diablo's queue lines.
+func nextChunkSite(t *testing.T) (s *Site, ids []string, bad string, q []string) {
+	t.Helper()
+	skipWithoutZlib(t)
+	s = NewSite(t, SiteOptions{Newsfeeds: OutNewsfeeds, SpoolCtl: compressedSpoolCtl})
+	ids = s.Inject(t, "e2e.test", 1)
+	const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	// the same text each time, so that a longer body has a longer member
+	body := func(n int) []string {
+		rnd := rand.New(rand.NewSource(347))
+		var lines []string
+		for n > 0 {
+			l := min(n, 76)
+			b := make([]byte, l)
+			for i := range b {
+				b[i] = chars[rnd.Intn(len(chars))]
+			}
+			lines = append(lines, string(b))
+			n -= l
+		}
+		return lines
+	}
+	member := func(l string) (path string, gz, m int64) {
+		f := strings.Fields(l)
+		off, err := strconv.ParseInt(strings.SplitN(f[2], ",", 2)[0], 10, 64)
+		if err != nil {
+			t.Fatalf("queue line %q: %v", l, err)
+		}
+		var c int64 = -1
+		for _, x := range f[3:] {
+			if strings.HasPrefix(x, "C") {
+				c, _ = strconv.ParseInt(x[1:], 10, 64)
+			}
+		}
+		path = filepath.Join(s.Dir, "spool", "news", f[0])
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c <= 0 || data[off] != 0xff || data[off+1] != 0x99 {
+			t.Fatalf("queue line %q: no C<size> or no spool article header", l)
+		}
+		hl := int64(data[off+3]) // HeadLen; C<size> is HeadLen plus the member
+		gz, m = off+hl, c-hl
+		if data[gz] != 0x1f || data[gz+1] != 0x8b || data[gz+m] != 0 {
+			t.Fatalf("queue line %q: no gzip member of %d bytes ending at the NUL terminator", l, m)
+		}
+		return path, gz, m
+	}
+	n := 40000
+	for try := 0; try < 60; try++ {
+		id := msgID(t)
+		p := s.Peer(t)
+		p.ExpectCmd(335, "IHAVE %s", id)
+		p.MustSend(client.Stuff(newArticle(id, "e2e.test", "next chunk "+strconv.Itoa(try), body(n)...)))
+		p.ExpectStatus(235, "IHAVE "+id)
+		p.ExpectCmd(205, "QUIT")
+		ids = append(ids, id)
+		q = s.waitQueue(t, OutLabel, len(ids))
+		path, gz, m := member(q[len(q)-1])
+		r := m % gzChunk
+		if r >= 5 && r <= 8 {
+			// the deflate data end before the piece boundary at m - r, the CRC32 not
+			ids = append(ids, s.Inject(t, "e2e.test", 1)...)
+			q = s.waitQueue(t, OutLabel, len(ids))
+			t.Logf("article of %d body bytes: member of %d bytes, %d past a multiple of %d", n, m, r, gzChunk)
+			if n < 32768 {
+				t.Fatalf("the article is shorter than 32 KB")
+			}
+			fo, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := []byte{0}
+			at := gz + m - 8 // the first byte of the CRC32
+			if _, err := fo.ReadAt(b, at); err != nil {
+				t.Fatal(err)
+			}
+			b[0] ^= 0xff
+			if _, err := fo.WriteAt(b, at); err != nil {
+				t.Fatal(err)
+			}
+			if err := fo.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return s, ids, id, q
+		}
+		// aim at 7 bytes past the next boundary, at the measured ratio
+		d := (7 - r + gzChunk) % gzChunk
+		if d > gzChunk/2 {
+			d -= gzChunk
+		}
+		step := int(float64(d) * float64(n) / float64(m))
+		if step == 0 {
+			step = 1
+			if d < 0 {
+				step = -1
+			}
+		}
+		n += step
+	}
+	t.Fatalf("no article whose member ends 5 to 8 bytes past a multiple of %d in 60 tries", gzChunk)
+	return
+}
+
+// TestD347GzipTrailerNextChunk: a spool article of about 40 KB whose gzip trailer is not in the
+// 8 KB input piece that holds the end of its deflate data (nextChunkSite), with its CRC32
+// changed. A gzread() of the article's whole length stops when the output is full; zlib, on
+// every version, checks the trailer only once it has read it, so the whole article came back and
+// the bad CRC32 was not seen. The readers now ask for one more byte (GzReadEnd()), which makes
+// zlib read the trailer: dnewslink does not send the article and counts it bad, dreadart fails,
+// dspoolrefeed counts it damaged, diloadfromspool reports it on standard error and leaves it out,
+// each with "incorrect data check". Fails without the extra read on every zlib (shown on 1.3.1).
+func TestD347GzipTrailerNextChunk(t *testing.T) {
+	const zerr = ": incorrect data check"
+	others := func(ids []string, bad string) []string {
+		return slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return id == bad })
+	}
+	t.Run("dnewslink", func(t *testing.T) {
+		s, ids, bad, q := nextChunkSite(t)
+		peer, got := newPeer(t, &fakeserver.PeerOptions{})
+		out := s.dnewslink(t, peer, OutLabel, "-d")
+		if want := others(ids, bad); !slices.Equal(got.list(), want) {
+			t.Errorf("peer accepted %q, want %q\n%s", got.list(), want, out)
+		}
+		rel, off := damagedPlace(t, q, bad)
+		wantNamedErr(t, "dnewslink", out, rel, " @ "+off+":", zerr)
+		wantGoneLog(t, out, 0, 1, 0)
+	})
+	t.Run("dreadart", func(t *testing.T) {
+		s, _, bad, q := nextChunkSite(t)
+		out, err := s.TryRun("dreadart", bad)
+		if err == nil {
+			t.Errorf("dreadart of the article with the bad CRC32 exits 0:\n%.300s", out)
+		}
+		rel, off := damagedPlace(t, q, bad)
+		wantNamedErr(t, "dreadart", out, rel, " @ "+off+":", zerr)
+	})
+	t.Run("dspoolrefeed", func(t *testing.T) {
+		s, ids, bad, q := nextChunkSite(t)
+		out := s.Run(t, "dspoolrefeed", "-o", "dqueue/refeed")
+		got := refeedLines(t, s, "dqueue/refeed")
+		var want []string
+		for _, l := range q {
+			if !strings.Contains(l, bad) {
+				want = append(want, l)
+			}
+		}
+		if !slices.Equal(sorted(got), sorted(want)) {
+			t.Errorf("dspoolrefeed wrote\n%q\nwant the queue lines of the %d intact articles\n%q\n%s", got, len(ids)-1, want, out)
+		}
+		rel, off := damagedPlace(t, q, bad)
+		wantNamedErr(t, "dspoolrefeed", out, rel, " @ "+off+":", zerr)
+		if !strings.Contains(out, " 0 file or article gone, 1 damaged,") {
+			t.Errorf("the article is not counted as damaged:\n%s", out)
+		}
+	})
+	t.Run("diloadfromspool", func(t *testing.T) {
+		s, ids, bad, q := nextChunkSite(t)
+		cmd := exec.Command(filepath.Join(s.Bin, "diloadfromspool"), "-Q", "-a")
+		cmd.Dir = s.Dir
+		cmd.Env = append(os.Environ(), s.Env...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("diloadfromspool -Q -a: %v\n%s%s", err, stdout.String(), stderr.String())
+		}
+		var sout []string
+		for _, l := range strings.Split(stdout.String(), "\n") {
+			if f := strings.Split(l, "\t"); len(f) > 3 && strings.HasSuffix(f[0], "SOUT") {
+				sout = append(sout, f[3])
+			}
+		}
+		if want := others(ids, bad); !slices.Equal(sorted(sout), sorted(want)) {
+			t.Errorf("SOUT lines for %q, want %q", sout, want)
+		}
+		rel, off := damagedPlace(t, q, bad)
+		wantNamedErr(t, "diloadfromspool", stderr.String(), rel, "offset "+off+" ", zerr)
 	})
 }

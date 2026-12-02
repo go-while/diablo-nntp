@@ -53,6 +53,7 @@ Prototype int dominigzip(int ifd, int ofd, const char *outbase, uint32_t mtime, 
 Prototype int SpoolGunzip(int fd, off_t off, char *buf, int len);
 Prototype const char *GzErrorText(const char *msg);
 Prototype int GzReadError(gzFile f, const char **msg);
+Prototype int GzReadEnd(gzFile f, const char **msg);
 
 /*
  * GzErrorText() - zlib's gzerror() text without the "<fd:N>: " that zlib
@@ -118,6 +119,32 @@ GzReadError(gzFile f, const char **msg)
     if (msg != NULL)
 	*msg = (zerr == Z_OK) ? NULL : GzErrorText(m);
     return(zerr);
+}
+
+/*
+ * GzReadEnd() - GzReadError() after a gzread() that returned a whole
+ * spool article from its own gzip member (opened with "rG"), once one
+ * more byte was asked for.  zlib stops when the output is full and checks
+ * the trailer (CRC32, ISIZE) only once it has read it: when the trailer
+ * is not yet in its input (read in GZBUFSIZE, 8 KB, pieces from the start
+ * of the member), the whole article comes back and a bad trailer is never
+ * looked at.  The extra byte makes zlib read the rest of the member.
+ * What follows it (the NUL terminator, the next article's spool header,
+ * or the end of the file) is not gzip, and zlib takes it for the end of
+ * the data without an error.  A byte read means that the member holds
+ * more than the article: Z_DATA_ERROR.  Only for builds with zlib.
+ */
+int
+GzReadEnd(gzFile f, const char **msg)
+{
+    char c;
+
+    if (gzread(f, &c, 1) == 1) {
+	if (msg != NULL)
+	    *msg = "the article is longer than its header says";
+	return(Z_DATA_ERROR);
+    }
+    return(GzReadError(f, msg));
 }
 
 static int syncDirOf(const char *path);
