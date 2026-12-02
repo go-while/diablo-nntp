@@ -483,6 +483,10 @@
 #	Specify the local interface IP address to bind to when creating
 #	the outgoing NNTP session for this label. DEFAULT: kernel
 #	specified IP address.
+#	When the remote host has IPv4 and IPv6 addresses, give a name
+#	with an address of each family: dnewslink binds the one of the
+#	remote address's family and skips remote addresses of a family
+#	the bindaddress has none of.
 #
 #  port			119
 #	Specify the specified destination port when making the connection
@@ -539,6 +543,20 @@
 #	0 turns these periodic lines off; dnewslink still logs a mark
 #	when it reconnects and its final totals when it exits.
 #	Passed to dnewslink as -l N.  DEFAULT: 1000.
+#
+#  greettimeout		N
+#	Seconds dnewslink waits for the peer: for its greeting, and for
+#	every reply during the connection (no reply for N seconds closes
+#	it).  When smaller than 10, it also shortens the wait for each
+#	address of the peer to accept the connection.  1 or more.
+#	Passed to dnewslink as -t N.  DEFAULT: 600.
+#
+#  reconnectdelay	N
+#	Seconds a realtime dnewslink waits between its passes over the
+#	addresses of the peer, when every address failed; after a
+#	connection that failed dnewslink waits a third of it and exits.
+#	0 or more.
+#	Passed to dnewslink as -w N.  DEFAULT: 10.
 #
 #  nobatch		on|off
 #	Tell dspoolout NOT to run any batch dnewslink's for this feed. 
