@@ -552,9 +552,10 @@
 #	Passed to dnewslink as -t N.  DEFAULT: 600.
 #
 #  reconnectdelay	N
-#	Seconds dnewslink waits after a connection failed, or every
-#	address of the peer failed, before it tries again; for a realtime
-#	feed also between its passes over the addresses.  0 or more.
+#	Seconds a realtime dnewslink waits between its passes over the
+#	addresses of the peer, when every address failed; after a
+#	connection that failed dnewslink waits a third of it and exits.
+#	0 or more.
 #	Passed to dnewslink as -w N.  DEFAULT: 10.
 #
 #  nobatch		on|off
