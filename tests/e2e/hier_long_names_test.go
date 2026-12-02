@@ -959,7 +959,8 @@ func noteCapLine(what string) string {
 // 32 "not added to the active file" notes and one cap line in the first window (the 33rd is held
 // back); after the window the 33rd and the 34th are logged, once each, and no second cap line.
 // Waits 62 seconds (runs in parallel with the other parallel tests; skipped with -short).
-// Coverage of the window reset: passes on 4631a031 too.
+// Coverage of the window reset, which 4631a031 already had: there only the cap-line check fails
+// (the line's older text); the 33rd and 34th groups are logged after the window as here.
 func TestHierLongNameNoteWindow(t *testing.T) {
 	if testing.Short() {
 		t.Skip("waits 62 seconds")
