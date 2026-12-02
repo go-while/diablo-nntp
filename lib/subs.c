@@ -1166,10 +1166,11 @@ CopyFile(char *from, char *to)
     /*
      * The output file is created anew (D-332) at a temporary name, "." and
      * the file name in its directory, and renamed to its name when it is
-     * complete (#537 r1 F3): a copy cut short by a kill or a crash leaves
-     * no partial file at the name, where a second doverctl convert would
-     * take it for another file (and raise the group's ITER over a partial
-     * over file, leaving the data files the first run moved behind).  A
+     * complete and fsync()ed (#537 r1 F3, check L3): a copy cut short by a
+     * kill or a crash leaves no partial file at the name, where a second
+     * doverctl convert would take it for another file (and raise the
+     * group's ITER over a partial over file, leaving the data files the
+     * first run moved behind).  A
      * leftover at the temporary name (a symlink too) is unlinked first, and
      * the open uses O_EXCL, so a symlink there is not followed; rename()
      * replaces whatever is at the name, a symlink too, without following
@@ -1183,7 +1184,7 @@ CopyFile(char *from, char *to)
 				slash ? slash + 1 : to) >= (int)sizeof(tmp) ||
 	(unlink(tmp) < 0 && errno != ENOENT) ||
 	(to_fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0644)) < 0) {
-	printf("ERROR: Unable to create output file: %s\n", to);
+	printf("ERROR: Unable to create output file: %s (%s)\n", tmp, strerror(errno));
 	close(from_fd);
 	return(-1);
     }
@@ -1203,8 +1204,9 @@ CopyFile(char *from, char *to)
 	return(-1);
     }
     close(from_fd);
-    if (close(to_fd) != 0) {
-	printf("ERROR: Unable to close file: %s\n", tmp);
+    rlen = fsync(to_fd);
+    if (close(to_fd) != 0 || rlen != 0) {
+	printf("ERROR: Unable to sync or close file: %s (%s)\n", tmp, strerror(errno));
 	unlink(tmp);
 	return(-1);
     }
