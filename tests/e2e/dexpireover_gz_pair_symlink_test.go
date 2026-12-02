@@ -149,6 +149,16 @@ func newPsLoopSite(t *testing.T, ctl string) *hfxSite {
 //     whether <path>.gz is also the data file name of the group o.1.2.gz (<strerror>)" for d.0 and d.4
 //     of o.1.2, the data unchanged, exit 0, then OVER as before. Fails on 360e38c0: "Unable to
 //     compress" for both, "Compression failed for 2 files", exit 1. Skipped without zlib.
+//
+// Input, switch/unsearchable (r2, the m[1] reading cannot be told; #531 review F4): the
+// switch/rewrite site, but a.bc links to a through the directory psUnsearchable without search
+// permission, so stat() of a.bc fails with EACCES, in hierSamePath() and in hierOtherOver()
+// (which then counts an over file of a.bc.gz there); switched to hierarchy-full, `dexpireover -w
+// a.bc -R -v3`. Expected: "a.bc: not rewritten: cannot check whether the group a.bc.gz has its
+// files in the same directory (<strerror(EACCES)>)", no "End of rewrite: a.bc", the data of a.bc
+// and a.bc.gz in a/ byte-identical, nothing else reported; searchable again and switched back,
+// OVER 1-12 of every group as before. Fails on 360e38c0: a.bc is rewritten and removes
+// a/d.<n>.a.bc.gz. Skipped when stat() succeeds anyway (root).
 func TestDexpireoverGzPairSymlink(t *testing.T) {
 	t.Run("loop/rewrite", func(t *testing.T) {
 		h := newPsLoopSite(t, "*:x30:e4\n")
@@ -329,33 +339,7 @@ func TestDexpireoverGzPairSymlink(t *testing.T) {
 	})
 
 	t.Run("switch/rewrite", func(t *testing.T) {
-		groups := []string{"e2e.test", "a.bc", "a.bc.gz"}
-		h := newHfxSiteOf(t, "hierarchy", "*:x30:e4\n", groups,
-			map[string]string{"e2e.test": "e2e/o.0.e2e.test", "a.bc": "o.0.a.bc", "a.bc.gz": "a.bc/o.0.a.bc.gz"})
-		// a.bc.gz's directory a.bc/ becomes a/ (a.bc's directory in hierarchy-full), reached
-		// as a.bc/ through a symlink; a.bc's files move there from the top
-		if err := os.Rename(filepath.Join(h.home, "a.bc"), filepath.Join(h.home, "a")); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink("a", filepath.Join(h.home, "a.bc")); err != nil {
-			t.Fatal(err)
-		}
-		aFiles := append([]string{"o.0.a.bc"}, func() []string {
-			var n []string
-			for _, f := range h.data("a.bc") {
-				n = append(n, filepath.Base(f))
-			}
-			return n
-		}()...)
-		move := func(from, to string) {
-			for _, f := range aFiles {
-				if err := os.Rename(filepath.Join(from, f), filepath.Join(to, f)); err != nil {
-					t.Fatal(err)
-				}
-			}
-		}
-		move(h.home, filepath.Join(h.home, "a"))
-		h.dirs["a.bc"] = filepath.Join(h.home, "a")
+		h, move := newPsSwitchSite(t)
 		var data []string
 		for _, g := range []string{"a.bc", "a.bc.gz"} {
 			data = append(data, h.data(g)...)
@@ -391,6 +375,75 @@ func TestDexpireoverGzPairSymlink(t *testing.T) {
 			h.checkOver(t, "after the switch back", g, 1)
 		}
 	})
+
+	t.Run("switch/unsearchable", func(t *testing.T) {
+		h, move := newPsSwitchSite(t)
+		restore := psUnsearchableLink(t, h, "a.bc", "a")
+		h.dirs["a.bc.gz"] = filepath.Join(h.home, "a") // its files, not through the link
+		var data []string
+		for _, g := range []string{"a.bc", "a.bc.gz"} {
+			data = append(data, h.data(g)...)
+		}
+		snap := hfxSnapshot(t, data)
+		gpSetHash(t, h, "hierarchy", "hierarchy-full")
+
+		out := h.run(t, "-w", "a.bc", "-R", "-v3")
+
+		line := "a.bc: not rewritten: cannot check whether the group a.bc.gz has its files in the same directory ("
+		if !strings.Contains(out, line) || strings.Contains(out, "End of rewrite: a.bc\n") {
+			t.Errorf("after the switch: a.bc rewritten, or no %q...)", line)
+		}
+		h.checkKept(t, "after -R with hierarchy-full", snap)
+		h.checkReports(t, out, nil, "cannot check whether")
+		if t.Failed() {
+			t.Logf("dexpireover -w a.bc -R -v3 with hierarchy-full:\n%s", out)
+		}
+
+		restore()
+		move(filepath.Join(h.home, "a"), h.home)
+		h.dirs["a.bc"] = h.home
+		gpSetHash(t, h, "hierarchy-full", "hierarchy")
+		restartReader(t, h.s)
+		for _, g := range h.groups {
+			h.checkOver(t, "after the switch back", g, 1)
+		}
+	})
+}
+
+// newPsSwitchSite is the site of the switch subtests: fed with plain hierarchy (e2e.test, a.bc at
+// the top, a.bc.gz in a.bc/), dreaderd stopped; a.bc.gz's directory a.bc/ renamed to a/ (a.bc's
+// directory in hierarchy-full) and reached as a.bc/ through a symlink a.bc -> a, and a.bc's files
+// moved there from the top. move(from, to) moves a.bc's files.
+func newPsSwitchSite(t *testing.T) (*hfxSite, func(from, to string)) {
+	t.Helper()
+	groups := []string{"e2e.test", "a.bc", "a.bc.gz"}
+	h := newHfxSiteOf(t, "hierarchy", "*:x30:e4\n", groups,
+		map[string]string{"e2e.test": "e2e/o.0.e2e.test", "a.bc": "o.0.a.bc", "a.bc.gz": "a.bc/o.0.a.bc.gz"})
+	// a.bc.gz's directory a.bc/ becomes a/ (a.bc's directory in hierarchy-full), reached
+	// as a.bc/ through a symlink; a.bc's files move there from the top
+	if err := os.Rename(filepath.Join(h.home, "a.bc"), filepath.Join(h.home, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("a", filepath.Join(h.home, "a.bc")); err != nil {
+		t.Fatal(err)
+	}
+	aFiles := append([]string{"o.0.a.bc"}, func() []string {
+		var n []string
+		for _, f := range h.data("a.bc") {
+			n = append(n, filepath.Base(f))
+		}
+		return n
+	}()...)
+	move := func(from, to string) {
+		for _, f := range aFiles {
+			if err := os.Rename(filepath.Join(from, f), filepath.Join(to, f)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	move(h.home, filepath.Join(h.home, "a"))
+	h.dirs["a.bc"] = filepath.Join(h.home, "a")
+	return h, move
 }
 
 // psUnsearchable makes the link o/1/2 of the loop site h (-> .) a link to o/1 through the
@@ -400,6 +453,15 @@ func TestDexpireoverGzPairSymlink(t *testing.T) {
 // back; it is also called at cleanup. h.dirs of o.1.2.gz becomes o/1, where its files are.
 func psUnsearchable(t *testing.T, h *hfxSite) func() {
 	t.Helper()
+	restore := psUnsearchableLink(t, h, "o/1/2", "o/1")
+	h.dirs["o.1.2.gz"] = filepath.Join(h.home, "o/1") // its files, not through the link
+	return restore
+}
+
+// psUnsearchableLink is psUnsearchable for any link rel below the group home of h (which must
+// exist) and target (below the group home too).
+func psUnsearchableLink(t *testing.T, h *hfxSite, rel, target string) func() {
+	t.Helper()
 	home, err := filepath.EvalSymlinks(h.home)
 	if err != nil {
 		t.Fatal(err)
@@ -408,12 +470,12 @@ func psUnsearchable(t *testing.T, h *hfxSite) func() {
 	if err := os.Mkdir(lk, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(h.home, "o/1/2")
+	link := filepath.Join(h.home, rel)
 	if err := os.Remove(link); err != nil {
 		t.Fatal(err)
 	}
 	// not filepath.Join: the ".." must stay, so that the lookup goes through lk
-	if err := os.Symlink(lk+"/../"+filepath.Base(home)+"/o/1", link); err != nil {
+	if err := os.Symlink(lk+"/../"+filepath.Base(home)+"/"+target, link); err != nil {
 		t.Fatal(err)
 	}
 	if st, err := os.Stat(link); err != nil || !st.IsDir() {
@@ -431,6 +493,5 @@ func psUnsearchable(t *testing.T, h *hfxSite) func() {
 	if _, err := os.Stat(link); !errors.Is(err, fs.ErrPermission) {
 		t.Skipf("stat(%s) with %s not searchable: %v, want EACCES (root?)", h.rel(link), lk, err)
 	}
-	h.dirs["o.1.2.gz"] = filepath.Join(h.home, "o/1") // its files, not through the link
 	return restore
 }
