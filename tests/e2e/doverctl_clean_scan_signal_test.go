@@ -380,7 +380,7 @@ func TestDoverctlConvertSignalDryRunLastGroup(t *testing.T) {
 //     file of e2e.test converted.
 //   - failed_move_last_group: `doverctl -m convert hierarchy crc`, a data file of e2e.test that
 //     cannot be read (mode 0, as TestDoverctlConvertCopyFailure), e2e.zz last. Expected: `not every
-//     group was converted`, `Cannot move`, `1 file operations failed` on stdout.
+//     group was converted`, `Cannot move`, `1 file operations failed` (once) on stdout.
 //   - none_handled: `doverctl -n -w e2e.b convert hierarchy crc`, held at e2e.a, cut before e2e.b.
 //     Expected: `before any group was handled (-n: nothing was moved)`, the files unchanged.
 //
