@@ -362,7 +362,7 @@ func TestDoverctlConvertSignalDuringActiveScan(t *testing.T) {
 // that the message of a cut has. Input as last_group of TestDoverctlConvertSignalDuringActiveScan
 // with `doverctl -n convert hierarchy crc`. Expected: exit status 1, `every group was handled
 // (-n: nothing was moved)` on stderr, the reminder on stdout, the files below the group home
-// unchanged. **Fails** on cf0496dd: no "-n" in the message.
+// unchanged. **Fails** on c5de1d87 (the PR head): the old message, no reminder.
 func TestDoverctlConvertSignalDryRunLastGroup(t *testing.T) {
 	so := preloadShim(t, "scanhold", holdOpendirSource+scanHoldPart)
 	convertSignal(t, so, convertSignalCase{name: "dry_run_last_group", held: "e2e.zz",
@@ -380,9 +380,14 @@ func TestDoverctlConvertSignalDryRunLastGroup(t *testing.T) {
 //     file of e2e.test converted.
 //   - failed_move_last_group: `doverctl -m convert hierarchy crc`, a data file of e2e.test that
 //     cannot be read (mode 0, as TestDoverctlConvertCopyFailure), e2e.zz last. Expected: `not every
-//     group was converted`, `Cannot move`, `1 file operations failed` (once) on stdout.
+//     group was converted` on stderr; `Cannot move` and `1 file operations failed` (once) on stdout.
 //   - none_handled: `doverctl -n -w e2e.b convert hierarchy crc`, held at e2e.a, cut before e2e.b.
 //     Expected: `before any group was handled (-n: nothing was moved)`, the files unchanged.
+//   - none_handled_real: the same without -n. Expected: `before any group was handled` with no
+//     "(-n:", the files unchanged (e2e.test is left out by -w).
+//   - failed_move_cut: `doverctl -m -w 'e2e.*' convert hierarchy crc`, the unreadable data file of
+//     e2e.test, held at e2e.a, cut before e2e.b. Expected: `the groups that -w names before the cut
+//     were handled, not all converted` on stderr, `1 file operations failed` (once) on stdout.
 //
 // Exit status 1 in every case. **Fails** on 98502688: `every group was handled` in the first two,
 // no failure summary, `the groups before the cut were handled` in the third.
@@ -395,18 +400,14 @@ func TestDoverctlConvertSignalMessages(t *testing.T) {
 		{name: "failed_move_last_group", held: "e2e.zz", args: []string{"-m", "convert", "hierarchy", "crc"},
 			stderr: "not every group was converted", notStderr: "every group was handled",
 			stdout: "1 file operations failed", moreStdout: []string{"Cannot move"}, anyFiles: true,
-			setup: func(t *testing.T, home string) {
-				if os.Geteuid() == 0 {
-					t.Skip("root can read any file")
-				}
-				data := filepath.Join(home, "e2e", "d.0.e2e.test")
-				writeOver(t, data, []byte("first"))
-				if err := os.Chmod(data, 0); err != nil {
-					t.Fatal(err)
-				}
-			}},
+			setup: unreadableData},
 		{name: "none_handled", held: "e2e.a", after: []string{"e2e.b"}, args: []string{"-n", "-w", "e2e.b", "convert", "hierarchy", "crc"},
 			stderr: "before any group was handled (-n: nothing was moved)", notStderr: "the groups before the cut were handled"},
+		{name: "none_handled_real", held: "e2e.a", after: []string{"e2e.b"}, args: []string{"-w", "e2e.b", "convert", "hierarchy", "crc"},
+			stderr: "before any group was handled\n", notStderr: "(-n:"},
+		{name: "failed_move_cut", held: "e2e.a", after: []string{"e2e.b"}, args: []string{"-m", "-w", "e2e.*", "convert", "hierarchy", "crc"},
+			stderr: "the groups that -w names before the cut were handled, not all converted", notStderr: "(-n:",
+			stdout: "1 file operations failed", anyFiles: true, setup: unreadableData},
 	} {
 		t.Run(tc.name, func(t *testing.T) { convertSignal(t, so, tc) })
 	}
@@ -531,5 +532,18 @@ func convertSignal(t *testing.T, so string, tc convertSignalCase) {
 	}
 	if t.Failed() {
 		t.Logf("%s stdout:\n%s\nstderr:\n%s", cmdline, stdout.String(), stderr.String())
+	}
+}
+
+// unreadableData gives e2e.test a data file that cannot be read (mode 0), so that `convert -m`
+// fails to move it, as in TestDoverctlConvertCopyFailure.
+func unreadableData(t *testing.T, home string) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read any file")
+	}
+	data := filepath.Join(home, "e2e", "d.0.e2e.test")
+	writeOver(t, data, []byte("first"))
+	if err := os.Chmod(data, 0); err != nil {
+		t.Fatal(err)
 	}
 }

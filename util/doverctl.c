@@ -613,7 +613,8 @@ ScanInterrupted(int convert, int done, int handled, int early)
 	fprintf(stderr, "Interrupted: the conversion stopped while reading the active file, before any group was handled%s\n",
 	    dry);
     } else if (convert) {
-	fprintf(stderr, "Interrupted: the conversion stopped while reading the active file, the groups before the cut were handled%s%s\n",
+	fprintf(stderr, "Interrupted: the conversion stopped while reading the active file, the groups %sbefore the cut were handled%s%s\n",
+	    GroupMatch ? "that -w names " : "",
 	    Failures ? ", not all converted (see the failures above)" : "", dry);
     } else if (early) {
 	fprintf(stderr, "Interrupted before the active file was read again: stopped, no further file removed\n");
