@@ -189,6 +189,8 @@ SUBREV ?= CUR-20261024-BWH
 
 These values produce the version identifier **`6-CUR-20261024-BWH`**. The same definitions are used by GNU `Makefile` and FreeBSD `BSDmakefile`.
 
+`-BWH` is a site suffix and stays only on `6-CUR-20261024-BWH`. Later release identifiers have none: when the next release is cut, `SUBREV` in `build-version.mk` is set to its identifier (for example `CUR-YYYYMMDD`). A site that wants its own mark in the reported version adds it at build time with a `SUBREV` override, as shown below.
+
 To override the version without editing the file:
 
 ```sh
