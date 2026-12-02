@@ -1185,6 +1185,7 @@ OpenOverInfo(const char *group, int create)
 	size_t pathSize;
 	int iter = 0;
 	artno_t endNo = 0;
+	int dirTries = 0;
 
 	bzero(&st, sizeof(st));
 
@@ -1238,6 +1239,13 @@ again:
 	    if (ov->ov_OFd >= 0)
 		OvFdNote(ov->ov_OFd);
 	}
+	/*
+	 * doverctl clean removes a group directory it finds empty: the one
+	 * MakeGroupDirectory() just made or found may be gone again before
+	 * the xopen() that creates the over file in it.  Make it again.
+	 */
+	if (ov->ov_OFd < 0 && create && errno == ENOENT && ++dirTries <= 3)
+	    goto again;
 	if (ov->ov_OFd < 0 && !create && errno == ENOENT) {
 	    /* no index yet: a group without articles, not an error */
 	    FreeOverInfo(ov);

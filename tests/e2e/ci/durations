@@ -473,6 +473,7 @@ TestDoverctlConvertMovesCompressedData 0.02
 TestDoverctlConvertSamePath 3.99
 TestDoverctlConvertSignalDuringActiveScan 0.40
 TestDreadartLongDumpLine 0.04
+TestDreaderdOverDirRemovedBeforeCreate 1.00
 TestDreadoverHeaderOnlyOver 0.02
 TestDrequeueLongCSize 0.00
 TestDrequeueOpenFails 0.00
