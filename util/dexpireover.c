@@ -188,7 +188,8 @@ static int hierName(const char *name);
 static int topRegular(const char *path, const char *name, int say);
 static void topGoneAdd(const char *name);
 static int topGone(const char *name);
-static int gzPairShared(const Group *group, char *pair, size_t size);
+static int gzPairShared(const Group *group, char *pair, size_t size, int *err);
+static int hierSamePath(const char *a, const char *b, int *err);
 static int activeHas(const char *name);
 static int dataRegular(const Group *group, const char *dirPath, artno_t startNo, artno_t endNo, int dataEntries, int top, char *bad, size_t size);
 static int dataOpen(const char *path);
@@ -1323,18 +1324,28 @@ topRegular(const char *path, const char *name, int say)
  * X.gz; RewriteData() of X.gz reads "d.<n>.X.gz" as its plain data although
  * it may be X's compressed data.  So with -R neither group is rewritten.
  * The paths compared are those of GFName() below the group home, so a
- * group anywhere is judged alike.  The other group's name goes in pair.
+ * group anywhere is judged alike, by name or by the identity of their
+ * directories (hierSamePath(), D-339: a directory symlink below the group
+ * home, such as x -> . with hierarchy-full, makes "x/d.<n>.x.gz" and
+ * "d.<n>.x.gz" one file).  1: shared, the other group's name goes in
+ * pair.  -1: no reading is shared, but one cannot be checked (a stat() of
+ * a directory fails other than with ENOENT or ENOTDIR, or its path is too
+ * long), so neither group is rewritten either; the other's name goes in
+ * pair, the errno in *err.  0: not shared.  MAXGNAME keeps names in buffers.
  */
 static int
-gzPairShared(const Group *group, char *pair, size_t size)
+gzPairShared(const Group *group, char *pair, size_t size, int *err)
 {
     const char *g = group->gr_GroupName;
     size_t len = strlen(g);
     GroupHashType m[2];
     char mine[PATH_MAX];
     char other[PATH_MAX];
+    int unsure = 0;
+    int e = 0;
     int i;
     int n;
+    int r;
 
     if (DOpts.ReaderGroupHashMethod.gh_type != HASHGRP_HIER)
 	return(0);			/* crc and md5 names hold a hash */
@@ -1349,10 +1360,21 @@ gzPairShared(const Group *group, char *pair, size_t size)
 	(n = snprintf(other, sizeof(other), "%s.gz", g)) > 0 &&
 	(size_t)n < sizeof(other)) {
 	for (i = 0; i < 2; ++i) {
-	    if (strcmp(mine, GFName(other, GRPFTYPE_DATA, 0, 1, 0, &m[i])) == 0 &&
+	    char p[PATH_MAX];
+
+	    n = snprintf(p, sizeof(p), "%s",
+			GFName(other, GRPFTYPE_DATA, 0, 1, 0, &m[i]));
+	    if (n > 0 && (size_t)n < sizeof(p) &&
+		(r = hierSamePath(mine, p, &e)) != 0 &&
 		(i == 0 || hierOtherOver(other)) && activeHas(other)) {
-		snprintf(pair, size, "%s", other);
-		return(1);
+		if (r > 0) {
+		    snprintf(pair, size, "%s", other);
+		    return(1);
+		}
+		if (!unsure++) {
+		    snprintf(pair, size, "%s", other);
+		    *err = e;
+		}
 	    }
 	}
     }
@@ -1366,14 +1388,79 @@ gzPairShared(const Group *group, char *pair, size_t size)
 
 	    n = snprintf(z, sizeof(z), "%s.gz",
 			GFName(other, GRPFTYPE_DATA, 0, 1, 0, &m[i]));
-	    if (n > 0 && (size_t)n < sizeof(z) && strcmp(mine, z) == 0 &&
+	    if (n > 0 && (size_t)n < sizeof(z) &&
+		(r = hierSamePath(mine, z, &e)) != 0 &&
 		(i == 0 || hierOtherOver(other)) && activeHas(other)) {
-		snprintf(pair, size, "%s", other);
-		return(1);
+		if (r > 0) {
+		    snprintf(pair, size, "%s", other);
+		    return(1);
+		}
+		if (!unsure++) {
+		    snprintf(pair, size, "%s", other);
+		    *err = e;
+		}
 	    }
 	}
     }
-    return(0);
+    return(unsure ? -1 : 0);
+}
+
+/*
+ * hierSamePath() - whether the paths a and b below the group home name one
+ * file.  1: the same string, or the same last component in two directories
+ * that are one by stat() (st_dev and st_ino, as hierDirClass() judges a
+ * directory, D-339).  A directory symlink below the group home can make two
+ * layout directories one: with hierarchy-full and x -> . (x the group home
+ * itself), "x/d.<n>.x.gz" and "d.<n>.x.gz" are one file, and so are
+ * "o/1/2/..." and "o/1/..." with o/1/2 -> .; a file system that ignores
+ * case in a directory name does the same.  0: another last component, two
+ * directories that are not one, or a directory that is not there (stat()
+ * fails with ENOENT or ENOTDIR): no such file is shared.  -1: it cannot be
+ * told (a stat() fails otherwise, such as EACCES or EIO, or a path is too
+ * long); the errno goes in *err (ENAMETOOLONG for a path too long).  The
+ * directories are stat()ed by their path below the group home, not from the
+ * working directory of the caller (the directory being scanned).
+ */
+static int
+hierSamePath(const char *a, const char *b, int *err)
+{
+    const char *sa = strrchr(a, '/');
+    const char *sb = strrchr(b, '/');
+    char da[PATH_MAX];
+    char db[PATH_MAX];
+    struct stat sta;
+    struct stat stb;
+    int ea = 0;
+    int eb = 0;
+    int n;
+
+    if (strcmp(a, b) == 0)
+	return(1);
+    if (strcmp(sa ? sa + 1 : a, sb ? sb + 1 : b) != 0)
+	return(0);
+    n = snprintf(da, sizeof(da), "%s/%.*s", PatExpand(GroupHomePat),
+					sa ? (int)(sa - a) : 0, a);
+    if (n < 0 || (size_t)n >= sizeof(da)) {
+	*err = ENAMETOOLONG;
+	return(-1);
+    }
+    n = snprintf(db, sizeof(db), "%s/%.*s", PatExpand(GroupHomePat),
+					sb ? (int)(sb - b) : 0, b);
+    if (n < 0 || (size_t)n >= sizeof(db)) {
+	*err = ENAMETOOLONG;
+	return(-1);
+    }
+    if (stat(da, &sta) != 0)
+	ea = errno;
+    if (stat(db, &stb) != 0)
+	eb = errno;
+    if (ea == ENOENT || ea == ENOTDIR || eb == ENOENT || eb == ENOTDIR)
+	return(0);			/* no such directory: nothing shared */
+    if (ea != 0 || eb != 0) {
+	*err = ea ? ea : eb;
+	return(-1);
+    }
+    return(sta.st_dev == stb.st_dev && sta.st_ino == stb.st_ino);
 }
 
 /*
@@ -1995,11 +2082,22 @@ again:
 		if (rewrite) {
 		    char why[PATH_MAX];
 
-		    if (gzPairShared(group, why, sizeof(why))) {
+		    int err = 0;
+		    int shared = gzPairShared(group, why, sizeof(why), &err);
+
+		    if (shared > 0) {
 			if (VerboseOpt)
 			    printf("%s: not rewritten: the group %s has its files in the same directory%s (D-325)\n",
 						group->gr_GroupName, why,
 						top ? ", the top of the group home" : "");
+			rewrite = 0;
+		    } else if (shared < 0) {
+			/* maybe shared: the rewrite might remove the other's data */
+			if (VerboseOpt)
+			    printf("%s: not rewritten: cannot check whether the group %s has its files in the same directory%s (%s)\n",
+						group->gr_GroupName, why,
+						top ? ", the top of the group home" : "",
+						strerror(err));
 			rewrite = 0;
 		    } else if (!dataRegular(group, dirPath, group->gr_StartNo,
 				group->gr_EndNo, OldDataEntries, top, why, sizeof(why))) {
@@ -2233,10 +2331,12 @@ again:
  * that exists now, but one made later.  So in this layout the file is never
  * compressed, whether the group "<G>.gz" exists, is loaded (-w) or the
  * compressed file exists.  Only when the two names are the same path
- * (GFName() of "<G>.gz" equals the compressed name; with e2e.foo and
- * e2e.foo.gz, in e2e/ and e2e/foo/, they are not) is the file kept plain;
- * otherwise 0.  A name too long to check counts as taken.  The reason goes
- * in why.
+ * (GFName() of "<G>.gz" equals the compressed name, or names it through a
+ * directory symlink, hierSamePath(), D-339; with e2e.foo and e2e.foo.gz, in
+ * e2e/ and e2e/foo/, they are not) is the file kept plain; otherwise 0.  A
+ * name too long to check, or a directory whose stat() fails other than with
+ * ENOENT or ENOTDIR (hierSamePath() -1), counts as taken.  Only the
+ * configured layout is looked at.  The reason goes in why.
  */
 static int
 gzNameTaken(Group *group, const char *path, artno_t artBase, int hier,
@@ -2245,6 +2345,7 @@ gzNameTaken(Group *group, const char *path, artno_t artBase, int hier,
     char zname[PATH_MAX];
     char plain[PATH_MAX];
     char zplain[PATH_MAX];
+    int err = 0;
     int n;
 
     if (!hier)
@@ -2268,8 +2369,14 @@ gzNameTaken(Group *group, const char *path, artno_t artBase, int hier,
 	snprintf(why, whySize, "name too long");
 	return(1);
     }
-    if (strcmp(plain, zplain) != 0)
+    switch (hierSamePath(plain, zplain, &err)) {
+    case 0:
 	return(0);			/* a directory of its own: no collision */
+    case -1:
+	snprintf(why, whySize, "cannot check whether %s.gz is also the data file name of the group %s (%s)",
+						path, zname, strerror(err));
+	return(1);
+    }
 
     snprintf(why, whySize, "%s.gz is also the data file name of the group %s (D-325)", path, zname);
     return(1);
