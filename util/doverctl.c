@@ -1548,7 +1548,8 @@ OverHeadBad(int fd, const Group *group, OverHead *oh)
 	return(1);
     if (oh->oh_Version > OH_VERSION || oh->oh_ByteOrder != OH_BYTEORDER)
 	return(1);
-    if (oh->oh_Version > 1 && strcmp(oh->oh_Gname, group->gr_GroupName) != 0)
+    if (oh->oh_Version > 1 &&
+	strncmp(oh->oh_Gname, group->gr_GroupName, sizeof(oh->oh_Gname)) != 0)
 	return(1);
     return(0);
 }
@@ -1556,11 +1557,13 @@ OverHeadBad(int fd, const Group *group, OverHead *oh)
 /*
  * OverFileFree() - take the lock at offset 4 of the over file fd (opened
  * read-write from path) exclusive, without waiting, before a bad header is
- * removed (D-310).  Every process that has the file open holds it shared
- * (dreaderd's OpenOverInfo() from right after its open() until the file is
- * closed, dgrpctl, dcancel, dexpireover) and takes the slot lock at offset
- * 0 only under it, so it covers dreaderd's set-up of a new file: create
- * empty, ftruncate(), FileAllocSpace(), fsync(), then the header.  Gives 1
+ * removed (D-310).  Every process that opens the file to write it holds
+ * it shared (dreaderd's OpenOverInfo() from right after its open() until
+ * the file is closed, dgrpctl, dcancel, dexpireover) and takes the slot
+ * lock at offset 0 only under it, so it covers dreaderd's set-up of a new
+ * file (the read-only openers, dreadover, dgrpctl's listing and doverctl's
+ * own header reads, take no lock and write nothing): create empty,
+ * ftruncate(), FileAllocSpace(), fsync(), then the header.  Gives 1
  * with the lock held and fd still the file at path; the caller removes the
  * file under it and close() drops it.  Removing under the lock closes the
  * window between this test and remove(): a dreaderd that opened the file
