@@ -539,6 +539,175 @@ func TestDoverctlCleanOverFileLockError(t *testing.T) {
 	}
 }
 
+// stdoutHoldSource stands in for a stalled stdout (#536 review F1): the first printf() of all
+// processes whose format has "bad file header" makes the marker "held" in STDOUTHOLD_DIR and
+// waits until "go" exists (60 s at most), then prints. Off unless STDOUTHOLD_DIR is set.
+// __printf_chk() is printf() in a program built with _FORTIFY_SOURCE (glibc).
+const stdoutHoldSource = `#define _GNU_SOURCE
+#define __EXTENSIONS__
+#undef _FORTIFY_SOURCE	/* printf() is defined here */
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void
+hold(const char *fmt)
+{
+    const char *dir = getenv("STDOUTHOLD_DIR");
+    char p[4096];
+    struct stat st;
+    int fd, i;
+
+    if (dir == NULL || fmt == NULL || strstr(fmt, "bad file header") == NULL)
+	return;
+    snprintf(p, sizeof(p), "%s/claim", dir);
+    if ((fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0644)) < 0)
+	return;
+    close(fd);
+    snprintf(p, sizeof(p), "%s/held", dir);
+    if ((fd = open(p, O_WRONLY | O_CREAT, 0644)) >= 0)
+	close(fd);
+    snprintf(p, sizeof(p), "%s/go", dir);
+    for (i = 0; i < 12000 && stat(p, &st) != 0; ++i)
+	usleep(5000);
+}
+
+int
+printf(const char *fmt, ...)
+{
+    va_list ap;
+    int r;
+
+    hold(fmt);
+    va_start(ap, fmt);
+    r = vprintf(fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+int __printf_chk(int flag, const char *fmt, ...);
+
+int
+__printf_chk(int flag, const char *fmt, ...)
+{
+    va_list ap;
+    int r;
+
+    (void)flag;
+    hold(fmt);
+    va_start(ap, fmt);
+    r = vprintf(fmt, ap);
+    va_end(ap);
+    return r;
+}
+`
+
+// TestDoverctlCleanOverFileStdoutStalled (D-310, #536 review F1): clean printed `bad file
+// header - removing` while it held the exclusive lock at offset 4 of the over file and closed
+// the file only after that. A printf() blocks while stdout is stalled (`doverctl -v clean |
+// less` waiting on a full screen, a stopped terminal), and a dreaderd that opens the over file
+// of that group asks for the lock shared and waits (F_SETLKW): it hung as long, with all its
+// connections. Now the file is removed under the lock and printed about after close().
+//
+// Input: readergrouphash hierarchy; an empty over file of e2e.test, which the test has open (no
+// lock); a preloaded printf() holds doverctl at its line about the bad header
+// (stdoutHoldSource); `doverctl clean`, and `doverctl -n clean`. While doverctl is held the test
+// asks for the shared lock at offset 4 of the file without waiting. Expected: the lock is given;
+// then `bad file header - removing`, exit 0, the file gone (with -n: still there). **Fails** on
+// c5de1d87: the lock is refused (EAGAIN) while doverctl prints.
+func TestDoverctlCleanOverFileStdoutStalled(t *testing.T) {
+	so := preloadShim(t, "stdouthold", stdoutHoldSource)
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"remove", []string{"clean"}},
+		{"dry_run", []string{"-n", "clean"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dry := tc.args[0] == "-n"
+			s, home := overSite(t, map[string]string{"readergrouphash": "hierarchy"})
+			over := filepath.Join(home, "e2e", "o.0.e2e.test")
+			writeOver(t, over, nil)
+			f, err := os.OpenFile(over, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			hold := t.TempDir()
+			// whatever happens, nothing stays held
+			defer os.WriteFile(filepath.Join(hold, "go"), nil, 0o644)
+
+			name := "doverctl " + strings.Join(tc.args, " ")
+			ctx, cancel := context.WithTimeout(context.Background(), testkit.Deadline())
+			defer cancel()
+			cmd := exec.CommandContext(ctx, filepath.Join(s.Bin, "doverctl"), tc.args...)
+			cmd.Dir = s.Dir
+			cmd.Env = append(append(os.Environ(), s.Env...), lockFaultEnv(so), "STDOUTHOLD_DIR="+hold)
+			var out bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &out, &out
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+				if _, err := os.Stat(filepath.Join(hold, "held")); err == nil {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("test setup: %s ended before its line about the bad header (%v, or the shim does not load):\n%s",
+						name, err, out.String())
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("test setup: %s did not reach its line about the bad header", name)
+				}
+			}
+			// doverctl is held at its printf(), as at a stalled stdout: a reader asks for the
+			// shared lock now (dreaderd's OpenOverInfo() would wait for it)
+			lk := syscall.Flock_t{Type: syscall.F_RDLCK, Whence: 0, Start: 4, Len: 4}
+			lockErr := syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &lk)
+			if lockErr == nil {
+				lk.Type = syscall.F_UNLCK
+				syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &lk)
+			}
+			os.WriteFile(filepath.Join(hold, "go"), nil, 0o644)
+			select {
+			case err = <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatalf("%s did not finish", name)
+			}
+
+			if lockErr != nil {
+				t.Errorf("shared lock at offset 4 of the over file while %s printed about it: %v, want it given (clean holds its exclusive lock while stdout is stalled)",
+					name, lockErr)
+			}
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+			if !strings.Contains(out.String(), `e2e/o.0.e2e.test" bad file header - removing`) {
+				t.Errorf("%s did not report the over file as removed", name)
+			}
+			_, serr := os.Stat(over)
+			if dry && serr != nil {
+				t.Errorf("%s removed the over file: %v", name, serr)
+			}
+			if !dry && serr == nil {
+				t.Errorf("%s did not remove the over file", name)
+			}
+			if t.Failed() {
+				t.Logf("%s:\n%s", name, out.String())
+			}
+		})
+	}
+}
+
 // TestDoverctlCleanOverFileSymlink (D-310, review of #536, #536 council): in the trees where
 // the scan follows symlinks (a top-level directory whose name starts with two alphanumerics,
 // D-326), the over file name of a live group may be a link to an over file; open() follows

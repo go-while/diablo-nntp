@@ -1833,18 +1833,30 @@ ProcessFile(const char *dirPath, const char *name, int top)
 	if ((fd = open(path, O_RDWR)) >= 0) {
 	    char why[128];
 	    int failed = 0;
+	    int removing = 0;
+	    int rmErrno = 0;
 
 	    /*
 	     * A bad header is removed only when no process has the file
 	     * open (OverFileFree(), D-310): an empty file may be one that
 	     * dreaderd is setting up for a live group.  The header is read
 	     * again under the lock, as it may have been written meanwhile.
-	     * -n takes the same decision.
+	     * -n takes the same decision.  The file is removed under the
+	     * lock and printed about only after close() has dropped it: a
+	     * printf() blocks while stdout is stalled (a pager, a stopped
+	     * terminal), and a dreaderd opening the file would wait for the
+	     * lock as long (#536 review).
 	     */
 	    why[0] = 0;
 	    if (OverHeadBad(fd, group, &oh) &&
 		OverFileFree(fd, path, why, sizeof(why), &failed) &&
 		OverHeadBad(fd, group, &oh)) {
+		removing = 1;
+		if (ForReal && remove(path) != 0)
+		    rmErrno = errno;
+	    }
+	    close(fd);	/* drops the lock */
+	    if (removing) {
 		printf("group %s, file \"%s\" bad file header - removing\n",
 		    group->gr_GroupName,
 		    path
@@ -1852,14 +1864,19 @@ ProcessFile(const char *dirPath, const char *name, int top)
 		if (oh.oh_Version > OH_VERSION)
 		    printf("   expected version %d, got version %d\n",
 						OH_VERSION, oh.oh_Version);
-		DeleteFile(dirPath, name);	/* under the lock */
+		/* as DeleteFile() */
+		if (rmErrno) {
+		    printf("Unable to remove %s: %s\n", path, strerror(rmErrno));
+		    ++Failures;
+		} else {
+		    ++RemovedFiles;
+		}
 	    } else if (why[0] && (VerboseOpt || failed)) {
 		printf("group %s, file \"%s\" bad file header, %s - kept\n",
 		    group->gr_GroupName, path, why);
 		if (failed)
 		    ++Failures;
 	    }
-	    close(fd);	/* drops the lock */
 	}
     } else if (type & HASHGRPTYPE_DATA) {
 	char why[PATH_MAX];

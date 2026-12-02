@@ -461,6 +461,7 @@ TestDoverctlCleanOverFileLockError 0.10
 TestDoverctlCleanOverFileLocked 0.15
 TestDoverctlCleanOverFileOtherNames 0.10
 TestDoverctlCleanOverFileSetUp 1.80
+TestDoverctlCleanOverFileStdoutStalled 0.20
 TestDoverctlCleanOverFileSymlink 0.10
 TestDoverctlCleanRemovesUnknownEntries 0.02
 TestDoverctlCleanSignalDuringActiveScan 1.30
