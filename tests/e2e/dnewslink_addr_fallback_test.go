@@ -722,7 +722,8 @@ fcntl(int fd, int cmd, ...)
     void *arg;
 
     va_start(va, cmd);
-    arg = va_arg(va, void *);
+    /* F_GETFD and F_GETFL have no third argument */
+    arg = (cmd == F_GETFD || cmd == F_GETFL) ? NULL : va_arg(va, void *);
     va_end(va);
     return fcntlCall("fcntl", fd, cmd, arg);
 }
@@ -734,7 +735,8 @@ fcntl64(int fd, int cmd, ...)
     void *arg;
 
     va_start(va, cmd);
-    arg = va_arg(va, void *);
+    /* F_GETFD and F_GETFL have no third argument */
+    arg = (cmd == F_GETFD || cmd == F_GETFL) ? NULL : va_arg(va, void *);
     va_end(va);
     return fcntlCall("fcntl64", fd, cmd, arg);
 }
