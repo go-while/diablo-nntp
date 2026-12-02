@@ -1537,7 +1537,7 @@ func TestDoverctlConvertIterWindowEarlierRun(t *testing.T) {
 // Input: e2e.test (range 1..300, ITER 0), no file at its crc over name of iteration 0, a 10-byte
 // file at the over name of iteration 1 and a data file of base 0 of iteration 1; `doverctl -v
 // convert crc hierarchy clean`. Expected: exit 1, "Cannot convert e2e.test: no over file at
-// iteration 0, and whose <dir>/over.0.<hash>.1 above it is cannot be told (10 bytes, shorter than
+// iteration 0, and the owner of <dir>/over.0.<hash>.1 above it cannot be told (10 bytes, shorter than
 // a header", "Clean skipped: the conversion failed", both files unchanged. **Fails** on 6136f7cf:
 // exit 0, the clean removes both files.
 func TestDoverctlConvertIterGapUnreadable(t *testing.T) {
@@ -1553,7 +1553,7 @@ func TestDoverctlConvertIterGapUnreadable(t *testing.T) {
 	hierWrite(t, files)
 
 	out, err := s.TryRun("doverctl", "-v", "convert", "crc", "hierarchy", "clean")
-	want := "Cannot convert e2e.test: no over file at iteration 0, and whose " + dir + "/over.0." + hash + ".1 above it is cannot be told (10 bytes, shorter than a header"
+	want := "Cannot convert e2e.test: no over file at iteration 0, and the owner of " + dir + "/over.0." + hash + ".1 above it cannot be told (10 bytes, shorter than a header"
 	if err == nil || !strings.Contains(out, want) || !strings.Contains(out, "Clean skipped: the conversion failed") {
 		t.Errorf("doverctl -v convert crc hierarchy clean: %v, want exit 1, %q and the clean skipped:\n%s", err, want, out)
 	}

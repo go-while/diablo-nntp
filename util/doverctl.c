@@ -799,7 +799,7 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 		    return;
 		}
 		if (rh < 0) {
-		    printf("Cannot convert %s: no over file at iteration %d, and whose %s above it is cannot be told (%s), nothing moved: if it is the group's, set its ITER to %06d in the active file (dkp), else move it away, and run convert again\n",
+		    printf("Cannot convert %s: no over file at iteration %d, and the owner of %s above it cannot be told (%s), nothing moved: if it is the group's, set its ITER to %06d in the active file (dkp), else move it away, and run convert again\n",
 							group, srcIter, ovDst, why, n);
 		    ++Failures;
 		    return;
