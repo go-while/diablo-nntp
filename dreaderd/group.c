@@ -97,7 +97,6 @@ Prototype const char *NNRetrieveHead(Connection *conn, int *povlen, const char *
 const OverArt *GetOverArt(OverInfo *ov, artno_t artNo, off_t *ppos);
 void AssignArticleNo(Connection *conn, ArtNumAss **pan, const char *group, const char *xref, int approved, const char *art, int artLen, const char *msgid);
 static int ArtNumAssigned(const ArtNumAss *an, const char *group);
-static void LongGroupNote(const char *group, const char *what, const char *why);
 static int OverNameTooLong(const char *group, int gftype, artno_t artBase, int iter);
 static void SkipLongGroup(Connection *conn, const char *group, char *logbuf);
 int WriteOverview(Connection *conn, ArtNumAss *an, const char *group, const char *xref, const char *art, int artLen, const char *msgid);
@@ -756,7 +755,7 @@ AssignArticleNo(Connection *conn, ArtNumAss **pan, const char *group, const char
 	    } else if ((why = HierGroupNameTooLong(group,
 				&DOpts.ReaderGroupHashMethod)) != NULL) {
 		/* not made: the reader layout cannot name its files (D-334) */
-		LongGroupNote(group, "not added to the active file", why);
+		HierLongGroupNote(group, "not added to the active file", why);
 	    } else {
 		char tsBuf[64];
 
@@ -905,22 +904,6 @@ AssignArticleNo(Connection *conn, ArtNumAss **pan, const char *group, const char
 }
 
 /*
- * LongGroupNote() - log (D-334) that group is not written or made because of
- *		     the length of its name: once while the same group comes
- *		     again and again, as a feed of a crosspost to it does.
- */
-static void
-LongGroupNote(const char *group, const char *what, const char *why)
-{
-    static char last[MAXGNAME];
-
-    if (strncmp(last, group, sizeof(last)) == 0)
-	return;
-    snprintf(last, sizeof(last), "%s", group);
-    logit(LOG_NOTICE, "group %s: %s: %s", group, what, why);
-}
-
-/*
  * OverNameTooLong() - D-334: the file name GFName() gives group (gftype,
  *		       artBase, iter; no directory) is longer than a file
  *		       name can be (HIER_FILE_NAME_MAX).  Only a hierarchy
@@ -944,7 +927,7 @@ SkipLongGroup(Connection *conn, const char *group, char *logbuf)
 
     snprintf(why, sizeof(why), "a file name would be longer than %d characters",
 							HIER_FILE_NAME_MAX);
-    LongGroupNote(group, "no overview", why);
+    HierLongGroupNote(group, "no overview", why);
     LogCmd(conn, '-', logbuf);
     if (DRIncomingLogPat != NULL)
 	LogIncoming("%s - %s%s", conn->co_Auth.dr_Host, "", logbuf);

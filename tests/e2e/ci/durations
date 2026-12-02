@@ -570,6 +570,7 @@ TestHierLongNameDgrpctl 0.30
 TestHierLongNameDsyncgroupsFile 0.30
 TestHierLongNameExistingGroupFeed 1.04
 TestHierLongNameFeederAutoAdd 0.23
+TestHierLongNameNoteOnce 0.60
 TestHierLongNameOnlyLongGroup 0.45
 TestHierLongNameReaderCreate 1.59
 TestHiscachesizePowerOfTwo 0.10

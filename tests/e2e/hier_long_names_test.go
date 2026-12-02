@@ -288,7 +288,7 @@ func TestHierLongNameReaderCreate(t *testing.T) {
 // TestHierLongNameFeederAutoAdd: diablo with feederautoaddtoactive on and the reader's active
 // file (the same dactive.kp, the default). Input: an article to e2e.test, a group of 230 and a
 // group of 229 characters. Expected with hierarchy: Xref "e2e.test:1 <229>:1", no record for the
-// 230-character group, general.log "group <g> not added to the active file: name of 230
+// 230-character group, general.log "group <g>: not added to the active file: name of 230
 // characters, readergrouphash hierarchy allows at most 229". With crc: all three in the Xref.
 // Fails on 40d63ede: the 230-character group is created and in the Xref.
 func TestHierLongNameFeederAutoAdd(t *testing.T) {
@@ -306,7 +306,7 @@ func TestHierLongNameFeederAutoAdd(t *testing.T) {
 				if f := kpFields(t, s, g230); f != nil {
 					t.Errorf("the group of 230 characters was created: %v", f)
 				}
-				if !strings.Contains(generalLog(s), "group "+g230+" not added to the active file: "+longRefused(hierNameMax+1, layout)) {
+				if !strings.Contains(generalLog(s), "group "+g230+": not added to the active file: "+longRefused(hierNameMax+1, layout)) {
 					t.Errorf("no \"not added to the active file\" in general.log")
 				}
 			}
@@ -550,7 +550,7 @@ func TestHierLongNameAtLimitOver(t *testing.T) {
 // (rlink.kp -> dactive.kp) or "%s/./dactive.kp". The two paths are one file (the same st_dev
 // and st_ino), so diablo's active file is the reader's. Input: an article to e2e.test and a
 // group of 230 characters; then "dgrpctl -s newgroup" of another group of 230 characters.
-// Expected: Xref "e2e.test:1", no record for either group, general.log "group <g> not added
+// Expected: Xref "e2e.test:1", no record for either group, general.log "group <g>: not added
 // to the active file: name of 230 characters, readergrouphash hierarchy allows at most 229",
 // dgrpctl ">> Newgroup: group <g> not created: ...". Control "separate": path_reader_dactive
 // is another file (rdactive.kp), so the server's active file is not the reader's and gets both
@@ -585,7 +585,7 @@ func TestHierLongNameActiveSpelling(t *testing.T) {
 			want := PathHost + " e2e.test:1 " + g230 + ":1"
 			if same {
 				want = PathHost + " e2e.test:1"
-				if !strings.Contains(generalLog(s), "group "+g230+" not added to the active file: "+why) {
+				if !strings.Contains(generalLog(s), "group "+g230+": not added to the active file: "+why) {
 					t.Errorf("no \"not added to the active file\" in general.log")
 				}
 			}
@@ -729,4 +729,74 @@ func TestHierLongNameOnlyLongGroup(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHierLongNameNoteOnce: the note of a group not made or not written for the length of its
+// name (D-334) is logged once per process while the group is one of the last 32 such groups
+// logged, also when a feed of crossposts names several long groups in turn. Input, dreaderd
+// with readerautoaddtoactive on, a layout hierarchy or hierarchy-full, two groups of 255
+// characters made under crc (A and C) and a group of 230 characters that does not exist (B):
+// IHAVE of 3 articles to e2e.test, A, C and B, each on its own connection. Expected: each is
+// taken (235), general.log has "group <A>: no overview: ...", "group <C>: no overview: ..."
+// and "group <B>: not added to the active file: ..." once each. Input, diablo with
+// feederautoaddtoactive on, the reader's active file and hierarchy: 3 articles to e2e.test and
+// two groups of 230 characters that do not exist, on one connection (one diablo process).
+// Expected: Xref "e2e.test:<n>", general.log "group <g>: not added to the active file: ..."
+// once per group. Fails on ca229694: one static name was remembered, so two long groups in turn
+// were logged for every article (3 times each).
+func TestHierLongNameNoteOnce(t *testing.T) {
+	for _, layout := range []string{"hierarchy", "hierarchy-full"} {
+		t.Run("dreaderd/"+layout, func(t *testing.T) {
+			gA, gC, gB := longName(255, 'z'), longName(255, 'y'), longName(hierNameMax+1, 'w')
+			st := fakeserver.NewStore()
+			for _, g := range []string{"e2e.test", gA, gC, gB} {
+				st.AddGroup(g, "long group test")
+			}
+			spool := fakeserver.New(t, fakeserver.Options{Store: st})
+			s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", gA, gC}, NoStart: true,
+				Config: map[string]string{"readerautoaddtoactive": "on"}})
+			s.WriteFile(t, "diablo.config", s.ReadFile(t, "diablo.config")+"readergrouphash\t"+layout+"\n")
+			restartReader(t, s)
+			for i := 1; i <= 3; i++ {
+				id := msgID(t)
+				line := offerOnce(t, s, st, "e2e.test", newArticle(id, "e2e.test,"+gA+","+gC+","+gB,
+					fmt.Sprintf("note once %d", i), "body"), false)
+				if !strings.HasPrefix(line, "235") {
+					t.Errorf("article %d: %q, want 235", i, line)
+				}
+			}
+			if ov := longOverLines(t, s, "e2e.test", 1, 100); len(ov) != 3 {
+				t.Errorf("OVER of e2e.test: %d lines, want 3", len(ov))
+			}
+			gl := generalLog(s)
+			for _, n := range []struct{ g, what string }{
+				{gA, "no overview: a file name would be longer than 255 characters"},
+				{gC, "no overview: a file name would be longer than 255 characters"},
+				{gB, "not added to the active file: " + longRefused(hierNameMax+1, layout)},
+			} {
+				if c := strings.Count(gl, "group "+n.g+": "+n.what); c != 1 {
+					t.Errorf("general.log has %d \"%s\" lines for the group of %d characters, want 1", c, n.what, len(n.g))
+				}
+			}
+		})
+	}
+	t.Run("diablo/hierarchy", func(t *testing.T) {
+		s := deepRevXrefSite(t, map[string]string{"readergrouphash": "hierarchy"})
+		gA, gB := longName(hierNameMax+1, 'a'), longName(hierNameMax+1, 'b')
+		p := s.Peer(t)
+		for i := 1; i <= 3; i++ {
+			id := msgID(t)
+			x := deepRevXref(t, p, id, newArticle(id, "e2e.test,"+gA+","+gB, fmt.Sprintf("note once %d", i), "body"))
+			if want := fmt.Sprintf("%s e2e.test:%d", PathHost, i); x != want {
+				t.Errorf("Xref of article %d: %q, want %q", i, x, want)
+			}
+		}
+		p.ExpectCmd(205, "QUIT")
+		gl := generalLog(s)
+		for _, g := range []string{gA, gB} {
+			if c := strings.Count(gl, "group "+g+": not added to the active file: "); c != 1 {
+				t.Errorf("general.log has %d \"not added\" lines for a group of 230 characters, want 1", c)
+			}
+		}
+	})
 }

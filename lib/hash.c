@@ -36,6 +36,7 @@ Prototype int GFIndex(char c);
 Prototype const char *GFHash(const char *group, GroupHashType *method);
 Prototype const char *GFName(const char *group, int ftype, artno_t artBase, int wantdir, int iter, GroupHashType *method);
 Prototype const char *HierGroupNameTooLong(const char *group, const GroupHashType *method);
+Prototype void HierLongGroupNote(const char *group, const char *what, const char *why);
 static void FindGroupDir(const char *group, char *path, size_t pathsize, int full);
 Prototype int ExtractGroupHashInfo(const char *name, int layout, char *Hash, artno_t *artBase, int *iter);
 Prototype int ExtractGroupHashInfoGz(const char *name, int layout, char *Hash, char *HashZ, artno_t *artBase, int *iter);
@@ -685,6 +686,32 @@ HierGroupNameTooLong(const char *group, const GroupHashType *method)
 	(unsigned long)len, method->gh_hierfull ? "hierarchy-full" : "hierarchy",
 	HIER_GROUP_NAME_MAX);
     return(why);
+}
+
+/*
+ * HierLongGroupNote() - D-334: log "group <g>: <what>: <why>" (LOG_NOTICE)
+ *		for a group that is not made or not written because of the
+ *		length of its name.  A feed of crossposts names the same groups
+ *		again and again, also several in turn, so a group is logged
+ *		once per process while it is one of the last HIER_NOTE_GROUPS
+ *		groups logged.
+ */
+#define HIER_NOTE_GROUPS	32
+
+void
+HierLongGroupNote(const char *group, const char *what, const char *why)
+{
+    static char seen[HIER_NOTE_GROUPS][MAXGNAME + 1];
+    static int next;
+    int i;
+
+    for (i = 0; i < HIER_NOTE_GROUPS; ++i) {
+	if (strcmp(seen[i], group) == 0)
+	    return;
+    }
+    snprintf(seen[next], sizeof(seen[next]), "%s", group);
+    next = (next + 1) % HIER_NOTE_GROUPS;
+    logit(LOG_NOTICE, "group %s: %s: %s", group, what, why);
 }
 
 void

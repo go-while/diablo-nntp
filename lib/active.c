@@ -246,17 +246,8 @@ GenerateXRef(Buffer *b, const char *nglist, const char *npName, const char *ctl)
 		    /* logit(LOG_ERR, "group %s illegal", group); */
 		} else if (DActiveIsReader && (why = HierGroupNameTooLong(group,
 				    &DOpts.ReaderGroupHashMethod)) != NULL) {
-		    /*
-		     * not made: the reader layout cannot name its files
-		     * (D-334); logged once while the same group comes again
-		     */
-		    static char last[MAXGNAME];
-
-		    if (strncmp(last, group, sizeof(last)) != 0) {
-			snprintf(last, sizeof(last), "%s", group);
-			logit(LOG_NOTICE, "group %s not added to the active file: %s",
-								group, why);
-		    }
+		    /* not made: the reader layout cannot name its files (D-334) */
+		    HierLongGroupNote(group, "not added to the active file", why);
 		} else {
 		    char tsBuf[64];
 
