@@ -2118,8 +2118,8 @@ waitConnect(int fd, const struct sockaddr *sa, socklen_t len)
  * long it took: a refusing greeting (400, 502, ...) or none (the peer
  * closed, or -t ran out) fails the address like a failed connect(), so
  * that the next one is tried.  Returns -2 for an address skipped (no local
- * address of its family).  The time spent waiting for a greeting that
- * failed is added to *greetMs.
+ * address of its family).  Every greeting wait is added to *greetMs
+ * (connectTo() reads it only when every address of a pass failed).
  */
 static int
 connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba, long long *greetMs)
@@ -2225,9 +2225,13 @@ connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba, long long *greetMs)
 			target, CurrentBatchFile + CBFIndex, ptr,
 			ms / 1000, ms % 1000);
     } else if (TermFlag && !GreetTimedOut) {
-	/* (without poll() the -t alarm ends the wait, GreetTimedOut) */
 	dl_logit("%s %s connect: greeting wait ended by a termination signal (%lld.%03lld s)",
 			target, CurrentBatchFile + CBFIndex,
+			ms / 1000, ms % 1000);
+    } else if (TermFlag) {
+	/* without poll() the read goes on after the signal until -t */
+	dl_logit("%s %s connect: greeting wait ended by -t (%d s) after a termination signal (%lld.%03lld s)",
+			target, CurrentBatchFile + CBFIndex, Timeout,
 			ms / 1000, ms % 1000);
     } else if (Timeout <= 0) {
 	dl_logit("%s %s connect: no greeting (closed) (%lld.%03lld s)",

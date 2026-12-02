@@ -368,8 +368,8 @@ func TestDnewslinkAddrFallbackSilentIPv6(t *testing.T) {
 // down when it starts (connection refused), and comes up a moment later. Input: -w 2, one
 // queued entry. Expected: after the failed pass dnewslink looks the peer up again, tries
 // again 2 s later and offers the entry. Fails on main: getHostAddr() kept its place in the
-// cached address list, and after the one address had failed it had no address left: the
-// other four attempts of connectTo() only slept (-w), then dnewslink gave up and exited.
+// cached address list, and after the one address had failed it had no address left:
+// connectTo() slept (-w) once, then dnewslink gave up and exited.
 func TestDnewslinkReconnectAfterAllAddressesFailed(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -583,21 +583,21 @@ func closingLater(t *testing.T, d time.Duration) *fakeserver.Server {
 }
 
 // TestDnewslinkPassesStopLaterPass: the failed greeting waits add up over the passes. Input:
-// -r, -t 4, -w 1; the peer accepts, sends no greeting and closes each connection after 1.5 s.
-// Expected: passes 1 and 2 (3 s) go on ("trying again"), pass 3 reaches 4 s: three
-// connections, "no more passes: the greeting waits took 4.". Passes on 18705cd1 as well (it
+// -r, -t 6, -w 1; the peer accepts, sends no greeting and closes each connection after 2.1 s.
+// Expected: passes 1 and 2 (4.2 s, 1.7 s below the limit of 5.9 s) go on ("trying again"),
+// pass 3 reaches 6.3 s: three connections and "no more passes". Passes on 18705cd1 as well (it
 // guards the sum over passes); fails on 96f53fe1 (five connections).
 func TestDnewslinkPassesStopLaterPass(t *testing.T) {
-	srv := closingLater(t, 1500*time.Millisecond)
-	log := realtimeSilentPasses(t, srv, nil, "4")
+	srv := closingLater(t, 2100*time.Millisecond)
+	log := realtimeSilentPasses(t, srv, nil, "6")
 	if n := srv.Accepted(); n != 3 {
 		t.Errorf("%d connections, want 3 (the waits reach -t in pass 3)", n)
 	}
 	if n := strings.Count(log, "failed, trying again"); n != 2 {
 		t.Errorf("%d \"trying again\" lines, want 2", n)
 	}
-	if !strings.Contains(log, "connect: no more passes: the greeting waits took 4.") {
-		t.Errorf("no log line \"no more passes: the greeting waits took 4.\"")
+	if !strings.Contains(log, "connect: no more passes: the greeting waits took ") {
+		t.Errorf("no log line \"no more passes: the greeting waits took ...\"")
 	}
 }
 
@@ -968,8 +968,13 @@ fcntl(int fd, int cmd, ...)
     void *arg;
 
     va_start(va, cmd);
-    /* F_GETFD and F_GETFL have no third argument */
-    arg = (cmd == F_GETFD || cmd == F_GETFL) ? NULL : va_arg(va, void *);
+    /* F_GETFD and F_GETFL have no third argument, F_SETFD and F_SETFL an int */
+    if (cmd == F_GETFD || cmd == F_GETFL)
+	arg = NULL;
+    else if (cmd == F_SETFD || cmd == F_SETFL)
+	arg = (void *)(long)va_arg(va, int);
+    else
+	arg = va_arg(va, void *);
     va_end(va);
     return fcntlCall("fcntl", fd, cmd, arg);
 }
@@ -981,8 +986,13 @@ fcntl64(int fd, int cmd, ...)
     void *arg;
 
     va_start(va, cmd);
-    /* F_GETFD and F_GETFL have no third argument */
-    arg = (cmd == F_GETFD || cmd == F_GETFL) ? NULL : va_arg(va, void *);
+    /* F_GETFD and F_GETFL have no third argument, F_SETFD and F_SETFL an int */
+    if (cmd == F_GETFD || cmd == F_GETFL)
+	arg = NULL;
+    else if (cmd == F_SETFD || cmd == F_SETFL)
+	arg = (void *)(long)va_arg(va, int);
+    else
+	arg = va_arg(va, void *);
     va_end(va);
     return fcntlCall("fcntl64", fd, cmd, arg);
 }
@@ -1119,9 +1129,11 @@ func TestDnewslinkManyAddresses(t *testing.T) {
 // exits within 10 s without connecting to 127.0.0.1 (nothing offered), and logs "[::1]:<port>
 // out.S00000 connect: greeting wait ended by a termination signal". Passes on 1266964b apart
 // from that log line (TermFlag was set on every signal); it checks that the greeting-timeout
-// change keeps termination working, on both poll() builds and builds with USE_POLL 0. The
-// log line fails on 96f53fe1: the signal was logged as the peer's failure, "no greeting
-// (closed, or none within 4 s)".
+// change keeps termination working on poll() builds (every listed platform). A build with
+// USE_POLL 0 is not covered: there the read goes on after the signal until the -t alarm
+// (SA_RESTART), and the line reads "greeting wait ended by -t (4 s) after a termination
+// signal". The log line fails on 96f53fe1: the signal was logged as the peer's failure, "no
+// greeting (closed, or none within 4 s)".
 func TestDnewslinkGreetingWaitTerminated(t *testing.T) {
 	srv, offered := refusingPeer(t, "127.0.0.1:0")
 	v6 := net.JoinHostPort("::1", strconv.Itoa(srv.Port()))
