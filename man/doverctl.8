@@ -140,6 +140,9 @@ By default, doverctl uses the rename() library call for speed, but this
 is unlikely to work across filesystem boundaries. If your spool is split
 across filesystems, you will need to use this option to to force a
 file copy, instead of a rename.
+The copy is written to a temporary name (a "." before the file name) and
+renamed to the new name when it is complete, so a copy cut short leaves
+no partial file at the new name.
 .PP
 .B \-o
 With

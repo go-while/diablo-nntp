@@ -224,7 +224,8 @@ typedef struct GroupHashType {
  * dexpireover -z writes "." + "d.<artBase>.G.gz" (diablo_minigzip()).  The
  * others are shorter: "o.0.G" and ".o.0.G" (over file, -R), "d.<artBase>.G"
  * and ".d.<artBase>.G" (data, -R), "d.<artBase>.G.gz" (-z); doverctl convert
- * renames to these names (MoveGroupFile(), MoveFile(): no temporary name).
+ * renames to these names (MoveGroupFile(), MoveGroupBlock()), and with -m
+ * copies to "." + the name and renames that (CopyFile(), MoveFile()).
  * artBase is an article number (artno_t, long long) with its low bits
  * cleared, at least 0 (dreaderd numbers from 1), so it prints with at most
  * the 19 digits of LLONG_MAX (9223372036854775807).  ".d." (3) + 19 + "."

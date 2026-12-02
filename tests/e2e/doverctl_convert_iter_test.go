@@ -1047,6 +1047,138 @@ func TestDoverctlConvertCleanWildcard(t *testing.T) {
 	}
 }
 
+// copyKillSource is an LD_PRELOAD library: the first write() to a file opened O_CREAT|O_EXCL
+// whose path holds "over.0." (the copy of a crc over file, at its name or at its temporary name)
+// writes half of the bytes and kills the process, as a kill or a crash during the copy would.
+const copyKillSource = `#define _GNU_SOURCE
+#define __EXTENSIONS__
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <string.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+static int overFd = -1;
+
+static int
+open_note(const char *name, const char *path, int flags, va_list ap)
+{
+    int (*real)(const char *, int, ...) = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, name);
+    mode_t mode = 0;
+    int fd;
+
+    if (flags & O_CREAT)
+	mode = (mode_t)va_arg(ap, int);
+    fd = real(path, flags, mode);
+    if (fd >= 0 && (flags & O_CREAT) && (flags & O_EXCL) && strstr(path, "over.0.") != NULL)
+	overFd = fd;
+    return fd;
+}
+
+int
+open(const char *path, int flags, ...)
+{
+    va_list ap;
+    int r;
+
+    va_start(ap, flags);
+    r = open_note("open", path, flags, ap);
+    va_end(ap);
+    return r;
+}
+
+#ifdef __linux__	/* glibc with _FILE_OFFSET_BITS=64 */
+int
+open64(const char *path, int flags, ...)
+{
+    va_list ap;
+    int r;
+
+    va_start(ap, flags);
+    r = open_note("open64", path, flags, ap);
+    va_end(ap);
+    return r;
+}
+#endif
+
+ssize_t
+write(int fd, const void *buf, size_t n)
+{
+    static ssize_t (*real)(int, const void *, size_t);
+
+    if (real == NULL)
+	real = (ssize_t (*)(int, const void *, size_t))dlsym(RTLD_NEXT, "write");
+    if (fd >= 0 && fd == overFd && n > 1) {
+	real(fd, buf, n / 2);
+	kill(getpid(), SIGKILL);
+    }
+    return real(fd, buf, n);
+}
+`
+
+// TestDoverctlConvertCopyKilled (D-317, #537 r1 F3 of the wave-2 review): `convert -m` copied a
+// file straight to its new name. Killed while it copied the over file (the data files already
+// copied and their sources removed), it left a partial over file at the new name; with a crc or
+// md5 destination a second run took that for another group's file, raised the group's ITER and
+// moved the over file to the next iteration, so the data files the first run had moved stayed
+// at the names of the old iteration, where dreaderd does not look. The copy is now written to
+// "." and the name and renamed into place when complete.
+//
+// Input: e2e.test with the hierarchy files e2e/o.0.e2e.test (header and 10 slots) and
+// e2e/d.0.e2e.test; `doverctl -v -m convert hierarchy crc` with copyKillSource preloaded (killed
+// in the copy of the over file), then the same without it. Expected: the first run is killed;
+// the second exits 0 with "Converted e2e.test" and no "ITER of" line, e2e.test has no ITER, its
+// over and data file are at over.0.<hash> and data.0.<hash> with their bytes, nothing is left at
+// the hierarchy names or at the temporary name .over.0.<hash>. **Fails** on d7777a36: the second
+// run prints "ITER of e2e.test raised from 0 to 1: <dir>/over.0.<hash> is taken", ITER=000001.
+func TestDoverctlConvertCopyKilled(t *testing.T) {
+	so := preloadShim(t, "copykill", copyKillSource)
+	s, home := overSite(t, nil)
+	db := filepath.Join(s.Dir, "dactive.kp")
+	dir, hash := groupFiles(t, s, "e2e.test")
+	src := []hierFile{
+		{filepath.Join(home, "e2e", "o.0.e2e.test"), append(overHead("e2e.test"), make([]byte, 32*10)...)},
+		{filepath.Join(home, "e2e", "d.0.e2e.test"), []byte("data of base 0")},
+	}
+	hierWrite(t, src)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(s.Bin, "doverctl"), "-v", "-m", "convert", "hierarchy", "crc")
+	cmd.Dir = s.Dir
+	cmd.Env = append(append(os.Environ(), s.Env...), lockFaultEnv(so))
+	out, err := cmd.CombinedOutput()
+	ws, ok := syscall.WaitStatus(0), false
+	if cmd.ProcessState != nil {
+		ws, ok = cmd.ProcessState.Sys().(syscall.WaitStatus)
+	}
+	if !ok || !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
+		t.Fatalf("test setup: doverctl -m convert was not killed in the copy of the over file (%v, or the shim does not load):\n%s", err, out)
+	}
+
+	out2, err := s.TryRun("doverctl", "-v", "-m", "convert", "hierarchy", "crc")
+	if err != nil || !strings.Contains(out2, "Converted e2e.test\n") || strings.Contains(out2, "ITER of") {
+		t.Errorf("second doverctl -v -m convert hierarchy crc: %v, want exit 0, e2e.test converted, no ITER line", err)
+	}
+	if got := activeIter(t, db, "e2e.test"); got != "" {
+		t.Errorf("ITER of e2e.test: %q, want none", got)
+	}
+	hierCheckKept(t, home, []hierFile{
+		{filepath.Join(home, dir, "over.0."+hash), src[0].want},
+		{filepath.Join(home, dir, "data.0."+hash), src[1].want},
+	})
+	for _, p := range []string{src[0].path, src[1].path, filepath.Join(home, dir, ".over.0."+hash)} {
+		if _, err := os.Lstat(p); err == nil {
+			t.Errorf("%s is still there", strings.TrimPrefix(p, home+"/"))
+		}
+	}
+	if t.Failed() {
+		t.Logf("first run:\n%s\nsecond run:\n%s", out, out2)
+	}
+}
+
 // iterDataName turns an over file name of a crc or md5 layout (iterName) into the name of the
 // data file of base 0 of the same iteration: crc <dir>/over.0.<hash>[.<iter>] gives
 // <dir>/data.0.<hash>[.<iter>], md5 <dir>/<hash>.<iter>.o.<bits>.0 gives <hash>.<iter>.d.<bits>.0.

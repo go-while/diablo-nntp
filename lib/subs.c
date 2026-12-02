@@ -1141,6 +1141,8 @@ CopyFile(char *from, char *to)
     int rlen;
     struct stat from_st;
     struct stat to_st;
+    char tmp[PATH_MAX];
+    const char *slash = strrchr(to, '/');
 
     if ((from_fd = open(from, O_RDONLY, 0)) < 0) {
 	printf("ERROR: Unable to open input file: %s\n", from);
@@ -1162,40 +1164,53 @@ CopyFile(char *from, char *to)
 	return(1);
     }
     /*
-     * The output file is created anew (D-332): whatever is at its name, a
-     * file of an interrupted run or a symlink, is unlinked first, and the
-     * open uses O_EXCL, so a symlink there is not followed and its target,
-     * wherever it points, is not truncated or written.  Unlike O_TRUNC on
-     * a file already there, the new file has mode 0644 (less the umask) and
+     * The output file is created anew (D-332) at a temporary name, "." and
+     * the file name in its directory, and renamed to its name when it is
+     * complete (#537 r1 F3): a copy cut short by a kill or a crash leaves
+     * no partial file at the name, where a second doverctl convert would
+     * take it for another file (and raise the group's ITER over a partial
+     * over file, leaving the data files the first run moved behind).  A
+     * leftover at the temporary name (a symlink too) is unlinked first, and
+     * the open uses O_EXCL, so a symlink there is not followed; rename()
+     * replaces whatever is at the name, a symlink too, without following
+     * it, so its target is not truncated or written.  Unlike O_TRUNC on a
+     * file already there, the new file has mode 0644 (less the umask) and
      * the caller as owner, a hard link at the name is left with the old
      * contents, and the directory must be writable.  As createTempFile()
-     * in dexpireover.
+     * in dexpireover, which also removes a leftover temporary file (D-333).
      */
-    if ((unlink(to) < 0 && errno != ENOENT) ||
-	(to_fd = open(to, O_CREAT | O_EXCL | O_WRONLY, 0644)) < 0) {
+    if (snprintf(tmp, sizeof(tmp), "%.*s.%s", (int)(slash ? slash - to + 1 : 0), to,
+				slash ? slash + 1 : to) >= (int)sizeof(tmp) ||
+	(unlink(tmp) < 0 && errno != ENOENT) ||
+	(to_fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0644)) < 0) {
 	printf("ERROR: Unable to create output file: %s\n", to);
 	close(from_fd);
 	return(-1);
     }
     while ((rlen = read(from_fd, buffer, 32768)) > 0)
 	if (write(to_fd, buffer, rlen) != rlen) {
-	    printf("ERROR: Unable to writing to file: %s\n", to);
+	    printf("ERROR: Unable to writing to file: %s\n", tmp);
 	    close(from_fd);
 	    close(to_fd);
-	    unlink(to);
+	    unlink(tmp);
 	    return(-1);
 	}
     if (rlen < 0) {
 	printf("ERROR: Unable to read from file: %s\n", from);
 	close(from_fd);
 	close(to_fd);
-	unlink(to);
+	unlink(tmp);
 	return(-1);
     }
     close(from_fd);
     if (close(to_fd) != 0) {
-	printf("ERROR: Unable to close file: %s\n", to);
-	unlink(to);
+	printf("ERROR: Unable to close file: %s\n", tmp);
+	unlink(tmp);
+	return(-1);
+    }
+    if (rename(tmp, to) != 0) {
+	printf("ERROR: Unable to rename %s to %s (%s)\n", tmp, to, strerror(errno));
+	unlink(tmp);
 	return(-1);
     }
     return(0);
