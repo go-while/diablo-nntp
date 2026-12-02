@@ -620,11 +620,15 @@ func TestDnewslinkPassesNoTimeout(t *testing.T) {
 }
 
 // earlyPollShimSource is an LD_PRELOAD poll() that ends every wait of 1 s or more 50 ms early,
-// as a kernel timer that fires a little early would.
+// as a kernel timer that fires a little early would, and then creates the file SHIM_POLL_MARK
+// (so the test knows the shim was in effect).
 const earlyPollShimSource = `#define _GNU_SOURCE
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 typedef int (*poll_fn)(struct pollfd *, nfds_t, int);
 
@@ -635,8 +639,17 @@ poll(struct pollfd *fds, nfds_t n, int timeout)
 
     if (real == NULL)
 	real = (poll_fn)dlsym(RTLD_NEXT, "poll");
-    if (timeout >= 1000)
+    if (timeout >= 1000) {
+	const char *mark = getenv("SHIM_POLL_MARK");
+
 	timeout -= 50;
+	if (mark != NULL) {
+	    int fd = open(mark, O_WRONLY|O_CREAT, 0644);
+
+	    if (fd >= 0)
+		close(fd);
+	}
+    }
     return real(fds, n, timeout);
 }
 
@@ -654,19 +667,25 @@ __poll_chk(struct pollfd *fds, nfds_t n, int timeout, size_t fdslen)
 // TestDnewslinkPassesStopEarlyTimer: the pass limit holds when the greeting's timer ends the
 // wait a little early. Input: -r, -t 2, -w 1, a peer on 127.0.0.1 that accepts and never
 // greets, and an LD_PRELOAD poll() that ends the 2 s wait 50 ms early (1.95 s). Expected: one
-// connection and "no more passes". Fails on 18705cd1: 1.95 s did not reach -t, five passes.
+// connection, "no more passes", and the shim's marker file (it shortened a wait). The time in
+// the log line is not checked (a busy host may run the wait past 2 s). Fails on 18705cd1: 1.95 s
+// did not reach -t, a second pass (two connections).
 func TestDnewslinkPassesStopEarlyTimer(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the poll() shim is checked on Linux only")
 	}
 	so := preloadShim(t, "earlypoll", earlyPollShimSource)
+	mark := filepath.Join(t.TempDir(), "shortened")
 	silent := fakeserver.New(t, fakeserver.Options{Addr: "127.0.0.1:0", NoGreeting: true})
-	log := realtimeSilentPasses(t, silent, []string{lockFaultEnv(so)}, "2")
+	log := realtimeSilentPasses(t, silent, []string{lockFaultEnv(so), "SHIM_POLL_MARK=" + mark}, "2")
+	if _, err := os.Stat(mark); err != nil {
+		t.Fatalf("the poll() shim shortened no wait (not in effect?): %v", err)
+	}
 	if n := silent.Accepted(); n != 1 {
 		t.Errorf("%d connections to the server that sends no greeting, want 1 (one pass)", n)
 	}
-	if !strings.Contains(log, "connect: no more passes: the greeting waits took 1.9") {
-		t.Errorf("no log line \"no more passes: the greeting waits took 1.9...\" (shim not in effect?)")
+	if !strings.Contains(log, "connect: no more passes: the greeting waits took ") {
+		t.Errorf("no log line \"no more passes: the greeting waits took ...\"")
 	}
 }
 
