@@ -501,6 +501,7 @@ TestDoverctlConvertGzPairCopies 0.10
 TestDoverctlConvertGzPairSplit 0.10
 TestDoverctlConvertHierarchyClean 0.15
 TestDoverctlConvertIterCollision 1.44
+TestDoverctlConvertIterGapStatError 0.05
 TestDoverctlConvertIterGapUnreadable 0.05
 TestDoverctlConvertIterWindowEarlierRun 0.15
 TestDoverctlConvertIterWindowMoved 0.10

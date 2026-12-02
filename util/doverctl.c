@@ -784,15 +784,23 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	     * run moved (ConvMoved knows this run's moves only).  Refused, a
 	     * failure, so that a clean in the same command does not remove it
 	     * (#537 L5); the admin sets the ITER and runs convert again.  A
-	     * file there whose owner cannot be told (a header that cannot be
-	     * read, of version 1 or blank) is refused the same way.
+	     * file there whose owner cannot be told (a stat() error other than
+	     * ENOENT or ENOTDIR, a header that cannot be read, of version 1 or
+	     * blank) is refused the same way.
 	     */
 	    for (n = srcIter + 1; srcHash->gh_type != HASHGRP_HIER && n <= srcIter + CONV_GAP_LOOK; ++n) {
 		snprintf(ovDst, sizeof(ovDst), "%s", GFName(group, GRPFTYPE_OVER, 0, 1, n, srcHash));
-		if (stat(ovDst, &st) != 0)
-		    continue;
-		snprintf(why, sizeof(why), "a header of version 1 has no group name");
-		if ((rh = OverPathGroup(ovDst, group, NULL, 0, why, sizeof(why))) == 1) {
+		/* only no file is no candidate: another stat() error is refused */
+		if (stat(ovDst, &st) != 0) {
+		    if (errno == ENOENT || errno == ENOTDIR)
+			continue;
+		    snprintf(why, sizeof(why), "%s", strerror(errno));
+		    rh = -2;
+		} else {
+		    snprintf(why, sizeof(why), "a header of version 1 has no group name");
+		    rh = OverPathGroup(ovDst, group, NULL, 0, why, sizeof(why));
+		}
+		if (rh == 1) {
 		    printf("Cannot convert %s: no over file at iteration %d, but %s above it names the group (left there by a dreaderd killed before its ITER write), nothing moved: set its ITER to %06d in the active file (dkp) and run convert again\n",
 							group, srcIter, ovDst, n);
 		    ++Failures;

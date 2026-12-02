@@ -1560,6 +1560,121 @@ func TestDoverctlConvertIterGapUnreadable(t *testing.T) {
 	hierCheckKept(t, home, files)
 }
 
+// statEIOSource is an LD_PRELOAD library: stat() of a path that holds $STAT_EIO fails with EIO.
+const statEIOSource = `#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int
+hit(const char *path)
+{
+    const char *k = getenv("STAT_EIO");
+
+    return k != NULL && *k != 0 && path != NULL && strstr(path, k) != NULL;
+}
+
+int
+stat(const char *path, void *st)
+{
+    static int (*real)(const char *, void *);
+
+    if (hit(path)) {
+	errno = EIO;
+	return -1;
+    }
+    if (real == NULL)
+	real = (int (*)(const char *, void *))dlsym(RTLD_NEXT, "stat");
+    return real(path, st);
+}
+
+#ifdef __linux__	/* glibc with _FILE_OFFSET_BITS=64 */
+int
+stat64(const char *path, void *st)
+{
+    static int (*real)(const char *, void *);
+
+    if (hit(path)) {
+	errno = EIO;
+	return -1;
+    }
+    if (real == NULL)
+	real = (int (*)(const char *, void *))dlsym(RTLD_NEXT, "stat64");
+    return real(path, st);
+}
+#endif
+
+#ifdef __GLIBC__	/* glibc before 2.33: stat() calls __xstat() */
+int
+__xstat(int ver, const char *path, void *st)
+{
+    static int (*real)(int, const char *, void *);
+
+    if (hit(path)) {
+	errno = EIO;
+	return -1;
+    }
+    if (real == NULL)
+	real = (int (*)(int, const char *, void *))dlsym(RTLD_NEXT, "__xstat");
+    return real(ver, path, st);
+}
+
+int
+__xstat64(int ver, const char *path, void *st)
+{
+    static int (*real)(int, const char *, void *);
+
+    if (hit(path)) {
+	errno = EIO;
+	return -1;
+    }
+    if (real == NULL)
+	real = (int (*)(int, const char *, void *))dlsym(RTLD_NEXT, "__xstat64");
+    return real(ver, path, st);
+}
+#endif
+`
+
+// TestDoverctlConvertIterGapStatError (D-317, #537 L5 follow-up by chatgpt-1): the look-ahead
+// above a gap at a group's ITER took every stat() error on a candidate over file as "no file";
+// only ENOENT and ENOTDIR mean that. Another error (here EIO, from statEIOSource) now refuses the
+// group as a counted failure, with the error in the line, so the clean is skipped.
+//
+// Input: e2e.test (range 1..300, ITER 0), no file at its crc over name of iteration 0, an over
+// file (header of e2e.other) and a data file at the names of iteration 1, whose over name gives
+// EIO to stat(); `doverctl -v convert crc hierarchy clean`. Expected: exit 1, "Cannot convert
+// e2e.test: no over file at iteration 0, and the owner of <dir>/over.0.<hash>.1 above it cannot
+// be told (", "Clean skipped: the conversion failed", both files unchanged. **Fails** on
+// fdc8dab5: exit 0, the clean removes the files.
+func TestDoverctlConvertIterGapStatError(t *testing.T) {
+	so := preloadShim(t, "stateio", statEIOSource)
+	s, home := overSite(t, nil)
+	dir, hash := groupFiles(t, s, "e2e.test")
+	if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	over1 := "over.0." + hash + ".1"
+	files := []hierFile{
+		{filepath.Join(home, dir, over1), overHead("e2e.other")},
+		{filepath.Join(home, dir, "data.0."+hash+".1"), []byte("data of base 0")},
+	}
+	hierWrite(t, files)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(s.Bin, "doverctl"), "-v", "convert", "crc", "hierarchy", "clean")
+	cmd.Dir = s.Dir
+	cmd.Env = append(append(os.Environ(), s.Env...), lockFaultEnv(so), "STAT_EIO="+over1)
+	b, err := cmd.CombinedOutput()
+	out := string(b)
+	want := "Cannot convert e2e.test: no over file at iteration 0, and the owner of " + dir + "/" + over1 + " above it cannot be told ("
+	if err == nil || !strings.Contains(out, want) || strings.Contains(out, want+"a header") || !strings.Contains(out, "Clean skipped: the conversion failed") {
+		t.Errorf("doverctl -v convert crc hierarchy clean with EIO on %s: %v, want exit 1, %q with the stat error and the clean skipped:\n%s", over1, err, want, out)
+	}
+	hierCheckKept(t, home, files)
+}
+
 // TestDoverctlConvertGzPairCopies (D-317, #537 check L4): `convert -m` copies both files of a
 // block that has a plain and a .gz file, then removes the plain source, then the .gz one. Killed
 // while it copied the .gz file, it leaves the complete plain copy at its new name with both
