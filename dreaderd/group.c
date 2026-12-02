@@ -1353,6 +1353,7 @@ OpenOverInfo(const char *group, int create)
 	size_t pathSize;
 	int iter = 0;
 	artno_t endNo = 0;
+	int dirTries = 0;
 
 	bzero(&st, sizeof(st));
 
@@ -1397,15 +1398,30 @@ again:
 
 	    snprintf(path, pathSize, "%s/%s", MyGroupHome, gfname);
 	    ov->ov_OFd = -1;
-	    if (create && MakeGroupDirectory(path) == -1)
+	    if (create && MakeGroupDirectory(path) == -1) {
+		int e = errno;
+
+		/* a directory above was removed meanwhile: see below */
+		if (e == ENOENT && ++dirTries <= 3)
+		    goto again;
 		logit(LOG_ERR, "Error on overview dir open/create: %s (%s)",
-						path, strerror(errno));
-	    else if ((ov->ov_OFd = xopen(oflags, 0644, "%s", path)) < 0 &&
+						path, strerror(e));
+		errno = e;
+	    } else if ((ov->ov_OFd = xopen(oflags, 0644, "%s", path)) < 0 &&
 		     OvCacheReclaim(errno))
 		ov->ov_OFd = xopen(oflags, 0644, "%s", path);
 	    if (ov->ov_OFd >= 0)
 		OvFdNote(ov->ov_OFd);
 	}
+	/*
+	 * doverctl clean removes a group directory it finds empty: the one
+	 * MakeGroupDirectory() just made or found may be gone again before
+	 * the xopen() that creates the over file in it, or (two levels and
+	 * more) the one above before the mkdir() below it.  Make it again,
+	 * three times at most, before an error is logged.
+	 */
+	if (ov->ov_OFd < 0 && create && errno == ENOENT && ++dirTries <= 3)
+	    goto again;
 	if (ov->ov_OFd < 0 && !create && errno == ENOENT) {
 	    /* no index yet: a group without articles, not an error */
 	    FreeOverInfo(ov);
