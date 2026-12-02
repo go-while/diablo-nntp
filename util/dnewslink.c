@@ -2224,7 +2224,8 @@ connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba, long long *greetMs)
 	dl_logit("%s %s connect: refused by the greeting: %.80s (%lld.%03lld s)",
 			target, CurrentBatchFile + CBFIndex, ptr,
 			ms / 1000, ms % 1000);
-    } else if (TermFlag) {
+    } else if (TermFlag && !GreetTimedOut) {
+	/* (without poll() the -t alarm ends the wait, GreetTimedOut) */
 	dl_logit("%s %s connect: greeting wait ended by a termination signal (%lld.%03lld s)",
 			target, CurrentBatchFile + CBFIndex,
 			ms / 1000, ms % 1000);
@@ -2380,10 +2381,11 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
 	    /*
 	     * No further pass once the greetings waited for in vain add up
 	     * to -t: a peer that accepts connections but does not greet
-	     * would otherwise cost passes x addresses x -t.
+	     * would otherwise cost passes x addresses x -t.  100 ms short of
+	     * -t counts too: a timer may end the wait a little early.
 	     */
 	    int more = (pass < passes &&
-			!(Timeout > 0 && greetMs >= Timeout * 1000LL));
+			!(Timeout > 0 && greetMs >= Timeout * 1000LL - 100));
 	    char skip[32];
 
 	    skip[0] = 0;

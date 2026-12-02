@@ -556,6 +556,75 @@ func TestDnewslinkPassesStopAfterGreetingWaits(t *testing.T) {
 	}
 }
 
+// realtimeSilentPasses runs a realtime dnewslink (-r1, -w 1, -t tArg) against server (the peer
+// on 127.0.0.1) with env, waits for it to exit (30 s at most) and returns its log.
+func realtimeSilentPasses(t *testing.T, server *fakeserver.Server, env []string, tArg string) string {
+	t.Helper()
+	s := NewSite(t, SiteOptions{NoStart: true})
+	addrQueue(t, s, "<passes-t"+tArg+"@e2e.test>")
+	start := time.Now()
+	_, out, done := startDnewslink(t, s, env, "-d", "-r1", "-S", "0", "-b", "out.S%05d",
+		"-h", "127.0.0.1", "-P", strconv.Itoa(server.Port()), "-t", tArg, "-w", "1")
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("dnewslink still running after 30 s (%d connections)\n%s", server.Accepted(), out.String())
+	}
+	t.Logf("dnewslink took %v, %d connection(s)\n%s", time.Since(start).Round(time.Millisecond), server.Accepted(), out.String())
+	return out.String()
+}
+
+// earlyPollShimSource is an LD_PRELOAD poll() that ends every wait of 1 s or more 50 ms early,
+// as a kernel timer that fires a little early would.
+const earlyPollShimSource = `#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <poll.h>
+#include <stddef.h>
+
+typedef int (*poll_fn)(struct pollfd *, nfds_t, int);
+
+int
+poll(struct pollfd *fds, nfds_t n, int timeout)
+{
+    static poll_fn real;
+
+    if (real == NULL)
+	real = (poll_fn)dlsym(RTLD_NEXT, "poll");
+    if (timeout >= 1000)
+	timeout -= 50;
+    return real(fds, n, timeout);
+}
+
+/* glibc with _FORTIFY_SOURCE calls this for a pollfd array of known size */
+int __poll_chk(struct pollfd *fds, nfds_t n, int timeout, size_t fdslen);
+
+int
+__poll_chk(struct pollfd *fds, nfds_t n, int timeout, size_t fdslen)
+{
+    (void)fdslen;
+    return poll(fds, n, timeout);
+}
+`
+
+// TestDnewslinkPassesStopEarlyTimer: the pass limit holds when the greeting's timer ends the
+// wait a little early. Input: -r, -t 2, -w 1, a peer on 127.0.0.1 that accepts and never
+// greets, and an LD_PRELOAD poll() that ends the 2 s wait 50 ms early (1.95 s). Expected: one
+// connection and "no more passes". Fails on 18705cd1: 1.95 s did not reach -t, five passes.
+func TestDnewslinkPassesStopEarlyTimer(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the poll() shim is checked on Linux only")
+	}
+	so := preloadShim(t, "earlypoll", earlyPollShimSource)
+	silent := fakeserver.New(t, fakeserver.Options{Addr: "127.0.0.1:0", NoGreeting: true})
+	log := realtimeSilentPasses(t, silent, []string{lockFaultEnv(so)}, "2")
+	if n := silent.Accepted(); n != 1 {
+		t.Errorf("%d connections to the server that sends no greeting, want 1 (one pass)", n)
+	}
+	if !strings.Contains(log, "connect: no more passes: the greeting waits took 1.9") {
+		t.Errorf("no log line \"no more passes: the greeting waits took 1.9...\" (shim not in effect?)")
+	}
+}
+
 // TestDnewslinkBindAddressPerFamily: with a bindaddress that has only an IPv4 address
 // (-B 127.0.0.1), an IPv6 address of the peer cannot be connected from it. Input: the peer's
 // name resolves to IPv6 addresses (::1) and then 127.0.0.1, where it listens. Expected: each
