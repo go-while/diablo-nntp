@@ -703,6 +703,7 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     char taken[PATH_MAX];
     char other[PATH_MAX];
     char why[256];
+    const char *tooLong;
     OverHead oh;
     struct stat st;
     artno_t artBase;
@@ -759,6 +760,17 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	}
 	if (srcHash->gh_type == HASHGRP_HIER || OverHeadGroup(&oh, group, NULL, 0) != 0)
 	    break;
+    }
+    /*
+     * A group name too long for the hierarchy layouts (D-334) has data file
+     * names there above the file name limit: lstat() fails on them with
+     * ENAMETOOLONG, which the check before the first move takes as free,
+     * and the move would stop half-way (#537 r1 F4).
+     */
+    if ((tooLong = HierGroupNameTooLong(group, dstHash)) != NULL) {
+	printf("Cannot convert %s: %s, nothing moved\n", group, tooLong);
+	++Failures;
+	return;
     }
     snprintf(path2, sizeof(path2), "%s", GFName(group, GRPFTYPE_OVER, 0, 1, iter, dstHash));
     if (DebugOpt > 1)

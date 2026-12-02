@@ -498,6 +498,7 @@ TestDoverctlConvertDestTaken 0.46
 TestDoverctlConvertGzPair 0.43
 TestDoverctlConvertHierarchyClean 0.15
 TestDoverctlConvertIterCollision 1.44
+TestDoverctlConvertLongGroupHierarchy 0.10
 TestDoverctlConvertMovesCompressedData 0.02
 TestDoverctlConvertNeverFedCollision 0.60
 TestDoverctlConvertReadOnlySource 0.10

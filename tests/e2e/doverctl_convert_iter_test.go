@@ -1179,6 +1179,58 @@ func TestDoverctlConvertCopyKilled(t *testing.T) {
 	}
 }
 
+// TestDoverctlConvertLongGroupHierarchy (D-317 with D-334, #537 r1 F4 of the wave-2 review): a
+// group name of 230 to 255 characters is valid on a crc or md5 spool, but some of its file names
+// in the hierarchy layouts are longer than 255 characters (d.256.<group> of a name of 250). The
+// check of every new name before the first move took lstat()'s ENAMETOOLONG as a free name, so
+// convert moved block 0 and stopped at block 256 with the over file in the old layout (-n
+// reported the group converted). The group is now refused before anything moves.
+//
+// Input: "e2e." and 246 letters (250 characters), range 1..300, its crc over file and the data
+// files of the bases 0 and 256; `doverctl -n -v convert crc hierarchy`, then without -n.
+// Expected: exit 1, "Cannot convert <group>: name of 250 characters, readergrouphash hierarchy
+// allows at most 229, nothing moved", no "Converted", every file below the group home unchanged.
+// **Fails** on d7777a36: -n exits 0 with "Converted"; without -n the data file of base 0 moves
+// and the rename of the one of base 256 fails.
+func TestDoverctlConvertLongGroupHierarchy(t *testing.T) {
+	long := "e2e." + strings.Repeat("a", 246)
+	s := NewReaderSite(t, ReaderOptions{SpoolAddr: "127.0.0.1:1", Groups: []string{long}, NoStart: true})
+	home := strings.TrimSpace(s.Run(t, "dpath", "group"))
+	s.Run(t, "dgrpctl", "adjust", long, "NB", "=1")
+	s.Run(t, "dgrpctl", "adjust", long, "NE", "=300")
+	dir, hash := groupFiles(t, s, long)
+	if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hierWrite(t, []hierFile{
+		{filepath.Join(home, dir, "over.0."+hash), overHead(long)},
+		{filepath.Join(home, dir, "data.0."+hash), []byte("data of base 0")},
+		{filepath.Join(home, dir, "data.256."+hash), []byte("data of base 256")},
+	})
+	before := filesWithBytes(t, home)
+
+	for _, args := range [][]string{{"-n", "-v"}, {"-v"}} {
+		a := append(slices.Clone(args), "convert", "crc", "hierarchy")
+		out, err := s.TryRun("doverctl", a...)
+		if err == nil {
+			t.Errorf("doverctl %v exits 0", a)
+		}
+		if want := "Cannot convert " + long + ": name of 250 characters, readergrouphash hierarchy allows at most 229, nothing moved\n"; !strings.Contains(out, want) {
+			t.Errorf("doverctl %v: no %q", a, want)
+		}
+		if strings.Contains(out, "Converted ") {
+			t.Errorf("doverctl %v reports the group converted", a)
+		}
+		if after := filesWithBytes(t, home); !maps.Equal(after, before) {
+			t.Errorf("doverctl %v changed the files below the group home:\n%q\nbefore:\n%q", a, after, before)
+		}
+		if t.Failed() {
+			t.Logf("doverctl %v:\n%s", a, out)
+			return
+		}
+	}
+}
+
 // iterDataName turns an over file name of a crc or md5 layout (iterName) into the name of the
 // data file of base 0 of the same iteration: crc <dir>/over.0.<hash>[.<iter>] gives
 // <dir>/data.0.<hash>[.<iter>], md5 <dir>/<hash>.<iter>.o.<bits>.0 gives <hash>.<iter>.d.<bits>.0.
