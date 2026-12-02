@@ -24,7 +24,9 @@ import (
 
 // gaiShimSource is an LD_PRELOAD getaddrinfo(): the name in SHIM_GAI_NAME resolves to the
 // numeric addresses in SHIM_GAI_ADDRS (comma-separated, in that order), with the caller's
-// service and socket type; every such lookup appends a line to SHIM_GAI_LOG. Other names go
+// service and socket type; every such lookup appends a line to SHIM_GAI_LOG. With
+// SHIM_GAI_FAIL_AFTER=N every lookup of the name after the first N fails with EAI_AGAIN (the
+// resolver is down). Other names go
 // to the system's resolver, so no hosts file or DNS server is needed. The shim allocates the
 // list itself and its freeaddrinfo() gives it back (the C libraries free their own lists in
 // different ways: musl allocates one block per lookup). dnewslink is single-threaded, so the
@@ -107,6 +109,13 @@ lookup(gai_fn real, const char *node, const char *service, const struct addrinfo
 	    (void)write(fd, line, n);
 	    close(fd);
 	}
+    }
+    {
+	static int lookups;
+	const char *after = getenv("SHIM_GAI_FAIL_AFTER");
+
+	if (after != NULL && ++lookups > atoi(after))
+	    return EAI_AGAIN;
     }
     if (hints != NULL)
 	h = *hints;
@@ -405,6 +414,70 @@ func TestDnewslinkReconnectAfterAllAddressesFailed(t *testing.T) {
 	}
 	if !strings.Contains(log, "all 1 address of 127.0.0.1 failed, trying again") {
 		t.Errorf("no log line for the failed pass")
+	}
+}
+
+// lineWith is the first line of log that contains s, or "".
+func lineWith(log, s string) string {
+	for _, l := range strings.Split(log, "\n") {
+		if strings.Contains(l, s) {
+			return l
+		}
+	}
+	return ""
+}
+
+// TestDnewslinkLookupFailsAfterConnect: a lookup that fails (the resolver is down) after a
+// connection that worked falls back to that connection's addresses. Input: two batch files of
+// one entry each (-N 2, a new connect for the second), and a name the shim resolves to
+// 127.0.0.1 only once (SHIM_GAI_FAIL_AFTER=1: later lookups fail with EAI_AGAIN). "peer": the
+// peer's name (-h) is that name; "bind": the peer is 127.0.0.1 and the bindaddress (-B) is
+// that name. Expected: the second connect logs the failed lookup ("hostname lookup failure:
+// <name>:<port>: ..., trying the address of the last connection", or "local bind address
+// lookup failure: <name>: ..., using its addresses of the last connection") and both entries
+// are offered. Fails on 96f53fe1: the second connect gave up after the failed lookup, and the
+// second entry was not offered.
+func TestDnewslinkLookupFailsAfterConnect(t *testing.T) {
+	for _, tc := range []string{"peer", "bind"} {
+		t.Run(tc, func(t *testing.T) {
+			srv, offered := refusingPeer(t, "127.0.0.1:0")
+			env, lookups := gaiShimEnv(t, "127.0.0.1")
+			env = append(env, "SHIM_GAI_FAIL_AFTER=1")
+			s := NewSite(t, SiteOptions{NoStart: true})
+			dnlSpool(t, s)
+			ids := []string{"<lookup-" + tc + "-1@e2e.test>", "<lookup-" + tc + "-2@e2e.test>"}
+			for i, id := range ids {
+				s.WriteFile(t, fmt.Sprintf("dqueue/out.S%05d", i), "D.00000001/B.0001 "+id+" 0,100\n")
+			}
+			args := []string{"-d", "-N", "2", "-S", "0", "-b", "out.S%05d", "-P", strconv.Itoa(srv.Port()), "-t", "5"}
+			want, tail := fmt.Sprintf("hostname lookup failure: %s:%d: ", dualName, srv.Port()),
+				", trying the address of the last connection"
+			if tc == "peer" {
+				args = append(args, "-h", dualName)
+			} else {
+				args = append(args, "-h", "127.0.0.1", "-B", dualName)
+				want, tail = "local bind address lookup failure: "+dualName+": ",
+					", using its addresses of the last connection"
+			}
+			_, out, done := startDnewslink(t, s, env, args...)
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatalf("dnewslink still running after 30 s\n%s", out.String())
+			}
+			log := out.String()
+			b, _ := os.ReadFile(lookups)
+			t.Logf("lookups:\n%s%s", b, log)
+			if got := offered(); len(got) != 2 || got[0] != ids[0] || got[1] != ids[1] {
+				t.Errorf("the peer was offered %q, want %q", got, ids)
+			}
+			if n := strings.Count(string(b), "lookup "+dualName+" "); n != 2 {
+				t.Errorf("%d lookups of %s, want 2 (the second one fails)", n, dualName)
+			}
+			if l := lineWith(log, want); l == "" || !strings.HasSuffix(strings.TrimRight(l, "\r"), tail) {
+				t.Errorf("log line %q, want one with %q ... %q", l, want, tail)
+			}
+		})
 	}
 }
 

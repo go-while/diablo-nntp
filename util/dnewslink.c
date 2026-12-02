@@ -1862,7 +1862,9 @@ setSocketOptions(int fd)
  *
  * Every connectTo() looks the peer's name up again and tries each of its
  * addresses once, in the resolver's order, the address of the last
- * connection that worked first while it is still listed.  One connect()
+ * connection that worked first while it is still listed; when the lookup
+ * fails after such a connection, that address alone (and the bindaddress's
+ * addresses of then).  One connect()
  * may take ConnectWait() seconds, so an address that does not answer at all
  * (a path that drops the SYN) costs that long instead of the kernel's SYN
  * timeout (FreeBSD net.inet.tcp.keepinit 75 s, Linux about 127 s) before
@@ -2235,9 +2237,12 @@ int
 connectTo(const char *hostName, const char *serviceName, int defPort)
 {
     static PeerAddr Saved;	/* the address of the last connection that worked */
+    static PeerAddr *SavedBa;	/* the bindaddress's addresses then */
+    static int SavedNba = 0;
     static int HaveSaved = 0;
     PeerAddr *pa = NULL;	/* the peer's addresses, this pass */
     PeerAddr *ba = NULL;	/* the bindaddress's, this pass */
+    int usedNba = 0;
     PeerAddr used;
     int fd = -1;
     int cfd = -1;
@@ -2297,14 +2302,30 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
 	    if (TermFlag)
 		break;
 	}
+	/*
+	 * A lookup that fails (the resolver is down) after a connection that
+	 * worked falls back to that connection's addresses, as when the
+	 * name was looked up only once per process.
+	 */
 	n = lookupAddrs(hostName, defPort, 0, &pa, &why);
-	if (n < 0) {
+	if (n < 0 && HaveSaved && (pa = malloc(sizeof(*pa))) != NULL) {
+	    dl_logit("hostname lookup failure: %s:%d: %s, trying the address of the last connection",
+							hostName, defPort, why);
+	    pa[0] = Saved;
+	    n = 1;
+	} else if (n < 0) {
 	    dl_logit("hostname lookup failure: %s:%d: %s", hostName, defPort, why);
 	    continue;
 	}
 	if (OutboundIpName != NULL) {
 	    nba = lookupAddrs(OutboundIpName, 0, 1, &ba, &why);
-	    if (nba < 0) {
+	    if (nba < 0 && HaveSaved && SavedNba > 0 &&
+		(ba = malloc(SavedNba * sizeof(*ba))) != NULL) {
+		dl_logit("local bind address lookup failure: %s: %s, using its addresses of the last connection",
+							OutboundIpName, why);
+		memcpy(ba, SavedBa, SavedNba * sizeof(*ba));
+		nba = SavedNba;
+	    } else if (nba < 0) {
 		dl_logit("local bind address lookup failure: %s: %s",
 							OutboundIpName, why);
 		continue;
@@ -2344,9 +2365,14 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
 			st ? st : "<unknown address>", CurrentBatchFile + CBFIndex,
 			failed, (failed == 1) ? "" : "es");
 	}
+	if (fd >= 0)
+	    usedNba = nba;
     }
     free(pa);
-    free(ba);
+    if (fd < 0) {
+	free(ba);
+	ba = NULL;
+    }
 
     /*
      * Sometimes setting the transmit and receive buffer sizes prior to
@@ -2535,8 +2561,13 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
 	}
 
 	Saved = used;
+	free(SavedBa);
+	SavedBa = ba;		/* kept for a lookup that fails later */
+	SavedNba = usedNba;
+	ba = NULL;
 	HaveSaved = 1;
     }
+    free(ba);
 
     KillFd = fd;
     return(cfd);
