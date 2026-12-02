@@ -32,6 +32,16 @@ cleans up the directory structure by removing empty directories and
 invalid or old files that are not used by the current overview hash
 method. This option can be used at any time.
 .PP
+With readergrouphash hierarchy or hierarchy-full, a file named for a
+group that exists is left alone when doverctl cannot check whether the
+directory it is in is that group's directory, because a stat() of the
+group's directory fails for another reason than that it is not there
+(such as "Permission denied" through a symlink, or an I/O error): it
+prints "cannot tell whether <dir> is the directory of <group> (<path>:
+<error>), left alone: <file>" for each such file, also without \-v, and
+"<n> files left alone: the directory of their group cannot be checked" at
+the end; the exit status does not change.
+.PP
 .B convert
 srchash dsthash
 .PP
@@ -113,6 +123,9 @@ write them, and dexpireover does not move the first article number of
 such a group while it has an over file there.  A data file whose name is
 also that of a file of the configured layout (with hierarchy, X and X.gz
 share a directory: d.<n>.X.gz) is not removed but judged by both groups.
+A file whose group's directory cannot be checked (see
+.BR clean )
+is not removed either.
 Nothing else changes; with
 .B \-w
 only the files of the matching groups are removed, and

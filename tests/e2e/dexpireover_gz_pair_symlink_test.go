@@ -583,14 +583,10 @@ func TestDexpireoverGzPairSymlink(t *testing.T) {
 			t.Errorf("e2e.test not rewritten")
 		}
 		h.checkKept(t, "after -R", snap)
-		// a.bc.de.gz's data in a/bc/de/ may be left alone because the a.bc.de reading's
+		// a.bc.de.gz's data in a/bc/de/ is left alone because the a.bc.de reading's
 		// other-layout directory a.bc cannot be checked (HIERDIR_UNSURE); nothing else
-		allowed := map[string]string{}
-		for _, f := range h.data("a.bc.de.gz") {
-			allowed[f] = "cannot tell whether "
-		}
-		h.checkReports(t, out, allowed, "cannot check whether",
-			"files left alone: the directory of their group cannot be checked")
+		h.checkReports(t, out, psAlone(t, h, out, h.data("a.bc.de.gz")), "cannot check whether",
+			psCountLine)
 		if t.Failed() {
 			t.Logf("dexpireover -a -R -v3:\n%s", out)
 		}

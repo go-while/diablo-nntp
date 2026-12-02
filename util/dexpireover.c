@@ -1809,7 +1809,8 @@ ProcessOverviewFile(const char *dirPath, const char *name, int type, int top)
 	 */
 	if (u || uZ) {
 	    ++UnsureFiles;
-	    printf("cannot tell whether %s is the directory of %s (%s: %s), left alone: %s\n",
+	    if (VerboseOpt)		/* as the -R refusals: off only with -v0 */
+		printf("cannot tell whether %s is the directory of %s (%s: %s), left alone: %s\n",
 				dirPath, u ? Hash : HashZ, u ? bad : badZ,
 				strerror(u ? err : errZ), path);
 	    return;
@@ -2683,7 +2684,8 @@ hierDirOf(const char *name, GroupHashType *method, char *dir, size_t size)
  *			other than with ENOENT or ENOTDIR (EACCES through a
  *			link, ELOOP, EIO; the path in bad, the errno in *err):
  *			the caller leaves the file alone and touches nothing
- *			when the group may exist, else takes it as OFF
+ *			when the group may exist (hierGroupKnown(): with -w
+ *			any group), else takes it as OFF
  * The same as that of doverctl.
  */
 static int

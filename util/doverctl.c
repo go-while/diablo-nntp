@@ -715,7 +715,8 @@ HierDirOf(const char *name, GroupHashType *method, char *dir, size_t size)
  *			other than with ENOENT or ENOTDIR (EACCES through a
  *			link, ELOOP, EIO; the path in bad, the errno in *err):
  *			the caller leaves the file alone and touches nothing
- *			when the group may exist, else takes it as OFF
+ *			when the group may exist (HierGroupKnown(): every
+ *			group is loaded, also with -w), else takes it as OFF
  * The same as that of dexpireover.
  */
 static int
