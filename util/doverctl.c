@@ -46,7 +46,7 @@ Group *FindGroupByName(const char *groupName);
 int IterInProgress(char *Hash, int iter);
 int ScanActive(int convert, int newOnly);
 int RescanActive(void);
-static void ScanInterrupted(int convert, int done);
+static void ScanInterrupted(int convert, int done, int handled, int early);
 void CleanSpool(char *cleanDir);
 /*
  * DirFrame - one directory of the path from the group home down to the
@@ -536,6 +536,8 @@ ScanActive(int convert, int newOnly)
      * runs may be missed by it, and the count then still differs afterwards.
      */
     int seq = KPDBAppendCount(KDBActive);
+    /* a rescan for a signal that came before it (ProcessFile()) */
+    int early = (newOnly && MustExit);
 
     for (recOff = KPDBScanFirst(KDBActive, 0, &recLen);
 	 recOff;
@@ -548,7 +550,7 @@ ScanActive(int convert, int newOnly)
 	artno_t endNo;
 	int iter;
 
-	ScanInterrupted(convert, 0);
+	ScanInterrupted(convert, 0, count, early);
 	rec = KPDBReadRecordAt(KDBActive, recOff, 0, NULL);
 	group = KPDBGetField(rec, recLen, NULL, &groupLen, NULL);
 	begNo = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "-1"), NULL, 10);
@@ -576,7 +578,7 @@ ScanActive(int convert, int newOnly)
 		printf("Scanned %d groups\n", count);
 	}
     }
-    ScanInterrupted(convert, 1);
+    ScanInterrupted(convert, 1, count, early);
     ActiveSeq = seq;
     return(entered);
 }
@@ -587,24 +589,38 @@ ScanActive(int convert, int newOnly)
  * ActiveSeq is set, so that no file is judged by a table that misses the
  * groups after the cut, at the start scan (CleanSpool() would remove
  * their files) or at a rescan (RescanActive(): the file in hand would be
- * removed as of no group) (D-311).  With convert the groups before the
- * cut were handled (-n: nothing was moved); after the loop (done) every
- * group was, and the reminder of main() still applies.
+ * removed as of no group) (D-311).  With convert the handled groups
+ * before the cut (handled: how many) were converted, unless a move failed
+ * (-n: nothing was moved); after the loop (done) every group -w names
+ * was handled, and the reminder of main() still applies.  early: a rescan
+ * for a signal that came before it.  main()'s count of failed operations
+ * is printed here too.
  */
 static void
-ScanInterrupted(int convert, int done)
+ScanInterrupted(int convert, int done, int handled, int early)
 {
+    const char *dry = ForReal ? "" : " (-n: nothing was moved)";
+
     if (MustExit == 0)
 	return;
     if (convert && done) {
-	fprintf(stderr, "Interrupted: the conversion had read the whole active file, every group was handled%s; stopped\n",
-				ForReal ? "" : " (-n: nothing was moved)");
+	fprintf(stderr, "Interrupted: the conversion had read the whole active file, %s%s; stopped\n",
+	    Failures ? "not every group was converted (see the failures above)" :
+	    GroupMatch ? "every group that -w names was handled" :
+	    "every group was handled", dry);
 	printf("Don't forget to set the new hash method in diablo.config\n");
-    } else if (convert)
-	fprintf(stderr, "Interrupted: the conversion stopped while reading the active file, the groups before the cut were handled%s\n",
-				ForReal ? "" : " (-n: nothing was moved)");
-    else
+    } else if (convert && handled == 0) {
+	fprintf(stderr, "Interrupted: the conversion stopped while reading the active file, before any group was handled\n");
+    } else if (convert) {
+	fprintf(stderr, "Interrupted: the conversion stopped while reading the active file, the groups before the cut were handled%s%s\n",
+	    Failures ? ", not all converted (see the failures above)" : "", dry);
+    } else if (early) {
+	fprintf(stderr, "Interrupted before the active file was read again: stopped, no further file removed\n");
+    } else {
 	fprintf(stderr, "Interrupted while reading the active file: stopped, no further file removed\n");
+    }
+    if (Failures)
+	printf("%d file operations failed\n", Failures);
     exit(1);
 }
 

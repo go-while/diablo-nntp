@@ -246,6 +246,88 @@ func TestDoverctlCleanSignalDuringActiveScan(t *testing.T) {
 	}
 }
 
+// TestDoverctlCleanSignalBeforeRescan (D-311, #536 review r4, Opus N4 / Haiku F4): a signal that
+// came while clean scanned the directories, followed by a rescan (RescanActive() for a file of a
+// group not in the table), was reported as "Interrupted while reading the active file", although
+// the signal came before that read. The outcome was right (exit 1, the file in hand kept).
+//
+// Input: readergrouphash hierarchy; the preloaded opendir() holds `doverctl -v clean` at its first
+// directory scan (the start scan is complete); the test sends SIGTERM, creates e2e.d (with the
+// over and data file below e2e/), and lets clean go on: the file of e2e.d makes it rescan.
+// Expected: exit status 1, `Interrupted before the active file was read again` on stderr and not
+// "while reading", the files below the group home unchanged. **Fails** on 98502688: `Interrupted
+// while reading the active file`.
+func TestDoverctlCleanSignalBeforeRescan(t *testing.T) {
+	so := preloadShim(t, "scanhold", holdOpendirSource+scanHoldPart)
+	s, home := overSite(t, map[string]string{"readergrouphash": "hierarchy"})
+	dir := filepath.Join(home, "e2e")
+	writeOver(t, filepath.Join(dir, "o.0.e2e.d"), overHead("e2e.d"))
+	writeOver(t, filepath.Join(dir, "d.256.e2e.d"), []byte("xxxxxxxxxx"))
+	before := filesBelow(t, home)
+
+	work := t.TempDir()
+	mark := func(n string) string { return filepath.Join(work, n) }
+	defer os.WriteFile(mark("go"), nil, 0o644)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.Deadline())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(s.Bin, "doverctl"), "-v", "clean")
+	cmd.Dir = s.Dir
+	cmd.Env = append(append(os.Environ(), s.Env...), lockFaultEnv(so), "HOLD_MARK="+mark("mark"), "HOLD_GO="+mark("go"))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if _, err := os.Stat(mark("mark")); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("test setup: doverctl ended before its first directory scan (%v, or the shim does not load):\n%s%s",
+				err, stdout.String(), stderr.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("test setup: doverctl did not reach its first directory scan")
+		}
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond) // the handler has run before clean goes on
+	s.Run(t, "dgrpctl", "newgroup", "e2e.d", "y")
+	s.Run(t, "dgrpctl", "adjust", "e2e.d", "NB", "=1")
+	s.Run(t, "dgrpctl", "adjust", "e2e.d", "NE", "=300")
+	os.WriteFile(mark("go"), nil, 0o644)
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("doverctl did not finish:\n%s%s", stdout.String(), stderr.String())
+	}
+
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+		t.Errorf("doverctl -v clean after SIGTERM before the rescan: %v, want exit status 1", err)
+	}
+	if !strings.Contains(stderr.String(), "Interrupted before the active file was read again") ||
+		strings.Contains(stderr.String(), "while reading") {
+		t.Errorf("message for a signal before the rescan: %q", stderr.String())
+	}
+	if after := filesBelow(t, home); !slices.Equal(before, after) {
+		t.Errorf("files below the group home changed: before %q, after %q", before, after)
+	}
+	if strings.Contains(stdout.String(), "not found, removing") {
+		t.Errorf("clean removed a file as of no group")
+	}
+	if t.Failed() {
+		t.Logf("doverctl -v clean stdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
+	}
+}
+
 // TestDoverctlConvertSignalDuringActiveScan (D-311, #536 review F6): the message of a convert
 // that a signal stopped in the active scan said "the groups before are converted" also with -n,
 // which moves nothing, and a signal while the last group was handled exited with that message
@@ -266,10 +348,10 @@ func TestDoverctlCleanSignalDuringActiveScan(t *testing.T) {
 func TestDoverctlConvertSignalDuringActiveScan(t *testing.T) {
 	so := preloadShim(t, "scanhold", holdOpendirSource+scanHoldPart)
 	for _, tc := range []convertSignalCase{
-		{"dry_run_cut", "e2e.a", []string{"e2e.b"}, []string{"-n", "convert", "hierarchy", "crc"},
-			"the groups before the cut were handled (-n: nothing was moved)", "", false},
-		{"last_group", "e2e.zz", nil, []string{"convert", "hierarchy", "crc"},
-			"every group was handled", "Don't forget to set the new hash method in diablo.config", true},
+		{name: "dry_run_cut", held: "e2e.a", after: []string{"e2e.b"}, args: []string{"-n", "convert", "hierarchy", "crc"},
+			stderr: "the groups before the cut were handled (-n: nothing was moved)"},
+		{name: "last_group", held: "e2e.zz", args: []string{"convert", "hierarchy", "crc"},
+			stderr: "every group was handled", stdout: "Don't forget to set the new hash method in diablo.config", moved: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) { convertSignal(t, so, tc) })
 	}
@@ -283,9 +365,51 @@ func TestDoverctlConvertSignalDuringActiveScan(t *testing.T) {
 // unchanged. **Fails** on cf0496dd: no "-n" in the message.
 func TestDoverctlConvertSignalDryRunLastGroup(t *testing.T) {
 	so := preloadShim(t, "scanhold", holdOpendirSource+scanHoldPart)
-	convertSignal(t, so, convertSignalCase{"dry_run_last_group", "e2e.zz", nil,
-		[]string{"-n", "convert", "hierarchy", "crc"},
-		"every group was handled (-n: nothing was moved)", "Don't forget to set the new hash method in diablo.config", false})
+	convertSignal(t, so, convertSignalCase{name: "dry_run_last_group", held: "e2e.zz",
+		args:   []string{"-n", "convert", "hierarchy", "crc"},
+		stderr: "every group was handled (-n: nothing was moved)", stdout: "Don't forget to set the new hash method in diablo.config"})
+}
+
+// TestDoverctlConvertSignalMessages (D-311, #536 review r4, Haiku F1/F4, Opus N1): the message of
+// an interrupted convert said "every group was handled" also when -w had left groups out or a
+// move had failed, said "the groups before the cut were handled" when none was, and main()'s
+// summary "N file operations failed" was not printed. readergrouphash hierarchy, e2e.test with
+// its over file, SIGTERM while the preloaded strtoll() holds the scan at the group with NB 4242:
+//   - wild_last_group: `doverctl -w e2e.test convert hierarchy crc`, e2e.zz (left out by -w) is
+//     the last record. Expected: `every group that -w names was handled`, the reminder, the over
+//     file of e2e.test converted.
+//   - failed_move_last_group: `doverctl -m convert hierarchy crc`, a data file of e2e.test that
+//     cannot be read (mode 0, as TestDoverctlConvertCopyFailure), e2e.zz last. Expected: `not every
+//     group was converted`, `Cannot move`, `1 file operations failed` on stdout.
+//   - none_handled: `doverctl -n -w e2e.b convert hierarchy crc`, held at e2e.a, cut before e2e.b.
+//     Expected: `before any group was handled`, the files unchanged.
+//
+// Exit status 1 in every case. **Fails** on 98502688: `every group was handled` in the first two,
+// no failure summary, `the groups before the cut were handled` in the third.
+func TestDoverctlConvertSignalMessages(t *testing.T) {
+	so := preloadShim(t, "scanhold", holdOpendirSource+scanHoldPart)
+	for _, tc := range []convertSignalCase{
+		{name: "wild_last_group", held: "e2e.zz", args: []string{"-w", "e2e.test", "convert", "hierarchy", "crc"},
+			stderr: "every group that -w names was handled", notStderr: "every group was handled",
+			stdout: "Don't forget to set the new hash method in diablo.config", moved: true},
+		{name: "failed_move_last_group", held: "e2e.zz", args: []string{"-m", "convert", "hierarchy", "crc"},
+			stderr: "not every group was converted", notStderr: "every group was handled",
+			stdout: "1 file operations failed", anyFiles: true,
+			setup: func(t *testing.T, home string) {
+				if os.Geteuid() == 0 {
+					t.Skip("root can read any file")
+				}
+				data := filepath.Join(home, "e2e", "d.0.e2e.test")
+				writeOver(t, data, []byte("first"))
+				if err := os.Chmod(data, 0); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		{name: "none_handled", held: "e2e.a", after: []string{"e2e.b"}, args: []string{"-n", "-w", "e2e.b", "convert", "hierarchy", "crc"},
+			stderr: "before any group was handled", notStderr: "the groups before the cut were handled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) { convertSignal(t, so, tc) })
+	}
 }
 
 // convertSignalCase is one case of the convert signal tests.
@@ -297,6 +421,10 @@ type convertSignalCase struct {
 	stderr string
 	stdout string
 	moved  bool // the over file of e2e.test is converted (else the files stay as they were)
+
+	notStderr string                          // must not be on stderr
+	anyFiles  bool                            // the files below the group home are not checked
+	setup     func(t *testing.T, home string) // more files, before the run
 }
 
 // convertSignal runs tc: doverctl held at the record of tc.held in its active scan, SIGTERM, then
@@ -314,6 +442,9 @@ func convertSignal(t *testing.T, so string, tc convertSignalCase) {
 		s.Run(t, "dgrpctl", "newgroup", g, "y")
 		s.Run(t, "dgrpctl", "adjust", g, "NB", nb)
 		s.Run(t, "dgrpctl", "adjust", g, "NE", ne)
+	}
+	if tc.setup != nil {
+		tc.setup(t, home)
 	}
 	before := filesBelow(t, home)
 
@@ -370,11 +501,16 @@ func convertSignal(t *testing.T, so string, tc convertSignalCase) {
 	if strings.Contains(stderr.String(), "are converted") {
 		t.Errorf("%s: stderr says groups were converted: %q", cmdline, stderr.String())
 	}
+	if tc.notStderr != "" && strings.Contains(stderr.String(), tc.notStderr) {
+		t.Errorf("%s: stderr %q has %q", cmdline, stderr.String(), tc.notStderr)
+	}
 	if tc.stdout != "" && !strings.Contains(stdout.String(), tc.stdout) {
 		t.Errorf("%s: no %q on stdout", cmdline, tc.stdout)
 	}
 	after := filesBelow(t, home)
-	if !tc.moved {
+	if tc.anyFiles {
+		// not checked
+	} else if !tc.moved {
 		if !slices.Equal(before, after) {
 			t.Errorf("%s: files below the group home changed: before %q, after %q", cmdline, before, after)
 		}

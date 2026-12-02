@@ -464,6 +464,7 @@ TestDoverctlCleanOverFileSetUp 1.80
 TestDoverctlCleanOverFileStdoutStalled 0.20
 TestDoverctlCleanOverFileSymlink 0.10
 TestDoverctlCleanRemovesUnknownEntries 0.02
+TestDoverctlCleanSignalBeforeRescan 0.40
 TestDoverctlCleanSignalDuringActiveScan 1.30
 TestDoverctlCleanSkipsNewNameSymlink 0.30
 TestDoverctlConvertCopyFailure 0.02
@@ -473,6 +474,7 @@ TestDoverctlConvertMovesCompressedData 0.02
 TestDoverctlConvertSamePath 3.99
 TestDoverctlConvertSignalDryRunLastGroup 0.20
 TestDoverctlConvertSignalDuringActiveScan 0.40
+TestDoverctlConvertSignalMessages 0.60
 TestDreadartLongDumpLine 0.04
 TestDreaderdOverDirRemovedBeforeCreate 1.00
 TestDreaderdOverDirRemovedBeforeMkdir 1.00
