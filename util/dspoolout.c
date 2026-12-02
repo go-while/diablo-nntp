@@ -478,6 +478,10 @@ processDspoolout(const char *fname, char *qFile)
 			NewslinkInfo li;
 
 			memset((char *)&li, 0, sizeof(li));
+			/* not in this format: dnewslink's own -t, -w and -l */
+			li.li_GreetTimeout = -1;
+			li.li_ReconnectDelay = -1;
+			li.li_LogAfter = -1;
 			li.li_HostName = hostName;
 			li.li_MaxQueueFile = maxq;
 			li.li_MaxParallel = maxr;
@@ -563,6 +567,8 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
     char delayStr[32];
     char connlifeStr[32];
     char logafterStr[32];
+    char greetStr[32];
+    char reconnectStr[32];
 
     if (VerboseOpt)
 	printf("spool_file(%s, %d, %s, %d)\n",
@@ -591,6 +597,8 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
     sprintf(delayStr, "-nop");
     sprintf(connlifeStr, "-nop");
     sprintf(logafterStr, "-nop");
+    sprintf(greetStr, "-nop");
+    sprintf(reconnectStr, "-nop");
 
     if (li->li_TransmitBuf > 0 && li->li_TransmitBuf < 16 * 1024 * 1024)
 	sprintf(txBufSizeStr, "-T%d", li->li_TransmitBuf);
@@ -608,6 +616,10 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 	sprintf(connlifeStr, "-K%d", li->li_ConnLife);
     if (li->li_LogAfter >= 0)
 	sprintf(logafterStr, "-l%d", li->li_LogAfter);
+    if (li->li_GreetTimeout > 0)
+	sprintf(greetStr, "-t%d", li->li_GreetTimeout);
+    if (li->li_ReconnectDelay >= 0)
+	sprintf(reconnectStr, "-w%d", li->li_ReconnectDelay);
 
     /*
      * Outbound article logging.
@@ -861,7 +873,7 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 		    }
 		    sprintf(seqName, "%d", use);
 		    if (VerboseOpt)
-			    printf("%s %s%s %s%s %s%s %s%s %s%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n",
+			    printf("%s %s%s %s%s %s%s %s%s %s%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n",
 				"dnewslink",
 				"-h", li->li_HostName,
 				"-b", templateFile,
@@ -884,7 +896,9 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 				TOSStr,
 				delayStr,
 				maxStreamStr,
-				logafterStr
+				logafterStr,
+				greetStr,
+				reconnectStr
 			    );
 		    if (ForReal && fork() == 0) {
 			char binPath[PATH_MAX];
@@ -935,6 +949,8 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 				delayStr,
 				maxStreamStr,
 				logafterStr,
+				greetStr,
+				reconnectStr,
 				NULL
 			    );
 			exit(0);
@@ -967,7 +983,7 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 			printf("dspoolout: run realtime %s\n", spoolFile);
 
 		    if (VerboseOpt)
-			printf("%s %s%s %s%s %s%s %s%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n",
+			printf("%s %s%s %s%s %s%s %s%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n",
 				"dnewslink",
 				"-h", li->li_HostName,
 				"-b", spoolFile,
@@ -991,7 +1007,9 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 				delayStr,
 				connlifeStr,
 				maxStreamStr,
-				logafterStr
+				logafterStr,
+				greetStr,
+				reconnectStr
 			    );
 		    if (ForReal && fork() == 0) {
 			char binPath[PATH_MAX];
@@ -1040,6 +1058,8 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 				connlifeStr,
 				maxStreamStr,
 				logafterStr,
+				greetStr,
+				reconnectStr,
 				NULL
 			    );
 			exit(0);
