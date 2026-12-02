@@ -74,6 +74,7 @@ static int TopGone(const char *name);
 static int TopOverIrregular(const Group *group, int iter, char *bad, size_t size);
 static int ReaderRunning(char *why, size_t size);
 static int ReaderConnect(int fd, const struct sockaddr_un *soun, int secs);
+static long long ReaderNowMs(void);
 static Group *CleanOtherGroup(const char *name);
 static int OverName(const char *name);
 static void OtherGoneAdd(const char *name);
@@ -2233,12 +2234,15 @@ ReaderRunning(char *why, size_t size)
  * pending, which poll() waits for.  Returns 0 when connected, else the
  * error: ETIMEDOUT when no answer came in time (a listener that does not
  * answer: ReaderRunning() takes it as running), the connect() or SO_ERROR
- * error otherwise (ECONNREFUSED, ENOENT: nobody listens).
+ * error otherwise (ECONNREFUSED, ENOENT: nobody listens).  A signal does
+ * not restart the wait: secs is the whole wait (#530 r1 N4).
  */
 static int
 ReaderConnect(int fd, const struct sockaddr_un *soun, int secs)
 {
     socklen_t len = (socklen_t)offsetof(struct sockaddr_un, sun_path[strlen(soun->sun_path) + 1]);
+    long long end = ReaderNowMs() + secs * 1000LL;
+    long long left;
     struct pollfd pfd;
     socklen_t elen;
     int flags;
@@ -2256,7 +2260,8 @@ ReaderConnect(int fd, const struct sockaddr_un *soun, int secs)
     pfd.events = POLLOUT;
     pfd.revents = 0;
     do {
-	r = poll(&pfd, 1, secs * 1000);
+	left = end - ReaderNowMs();
+	r = (left > 0) ? poll(&pfd, 1, (int)left) : 0;
     } while (r < 0 && errno == EINTR);
     if (r < 0)
 	return(errno);
@@ -2267,6 +2272,22 @@ ReaderConnect(int fd, const struct sockaddr_un *soun, int secs)
     if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) < 0)
 	return(errno);
     return(err);
+}
+
+/*
+ * ReaderNowMs() - milliseconds of CLOCK_MONOTONIC (time() where there is
+ * none), for ReaderConnect()'s deadline.
+ */
+static long long
+ReaderNowMs(void)
+{
+#ifdef CLOCK_MONOTONIC
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+	return((long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000L);
+#endif
+    return((long long)time(NULL) * 1000LL);
 }
 
 int
