@@ -111,7 +111,8 @@ of the other groups are still in the old layout, and clean would remove
 them.
 A group without an over file at its ITER but with one that names it a
 few iterations higher (left by a dreaderd killed before it wrote the
-ITER, behind a colliding group that an earlier, stopped run moved) is
+ITER, behind a colliding group that an earlier, stopped run moved), or
+with a file there whose header cannot tell whose it is, is
 not converted: doverctl names the file, exits 1 and skips the clean; set
 the group's ITER to that iteration in the active file and run convert
 again.

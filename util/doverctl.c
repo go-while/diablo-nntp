@@ -783,13 +783,24 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	     * D-319 window behind a colliding group that an earlier, stopped
 	     * run moved (ConvMoved knows this run's moves only).  Refused, a
 	     * failure, so that a clean in the same command does not remove it
-	     * (#537 L5); the admin sets the ITER and runs convert again.
+	     * (#537 L5); the admin sets the ITER and runs convert again.  A
+	     * file there whose owner cannot be told (a header that cannot be
+	     * read, of version 1 or blank) is refused the same way.
 	     */
 	    for (n = srcIter + 1; srcHash->gh_type != HASHGRP_HIER && n <= srcIter + CONV_GAP_LOOK; ++n) {
 		snprintf(ovDst, sizeof(ovDst), "%s", GFName(group, GRPFTYPE_OVER, 0, 1, n, srcHash));
-		if (OverPathGroup(ovDst, group, NULL, 0, NULL, 0) == 1) {
+		if (stat(ovDst, &st) != 0)
+		    continue;
+		snprintf(why, sizeof(why), "a header of version 1 has no group name");
+		if ((rh = OverPathGroup(ovDst, group, NULL, 0, why, sizeof(why))) == 1) {
 		    printf("Cannot convert %s: no over file at iteration %d, but %s above it names the group (left there by a dreaderd killed before its ITER write), nothing moved: set its ITER to %06d in the active file (dkp) and run convert again\n",
 							group, srcIter, ovDst, n);
+		    ++Failures;
+		    return;
+		}
+		if (rh < 0) {
+		    printf("Cannot convert %s: no over file at iteration %d, and whose %s above it is cannot be told (%s), nothing moved: if it is the group's, set its ITER to %06d in the active file (dkp), else move it away, and run convert again\n",
+							group, srcIter, ovDst, why, n);
 		    ++Failures;
 		    return;
 		}
