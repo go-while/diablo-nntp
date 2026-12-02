@@ -1199,13 +1199,18 @@ func TestDoverctlCleanNestedPaths(t *testing.T) {
 	}
 
 	if os.Geteuid() == 0 {
-		t.Log("root removes a directory in a read-only parent: the \"Unable to remove directory\" step is skipped")
+		t.Log("root removes a directory in a read-only parent: the \"Unable to remove directory\" and \"Unable to chdir\" steps are skipped")
 		return
 	}
 	y := filepath.Join(home, "e2e", "y")
 	if err := os.Mkdir(y, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	w := filepath.Join(home, "e2e", "w")
+	if err := os.Mkdir(w, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(w, 0o755) })
 	e2e := filepath.Join(home, "e2e")
 	if err := os.Chmod(e2e, 0o555); err != nil {
 		t.Fatal(err)
@@ -1217,6 +1222,9 @@ func TestDoverctlCleanNestedPaths(t *testing.T) {
 		t.Errorf("doverctl -v clean with a directory it cannot remove: exit 0, want 1")
 	}
 	if l := "Unable to remove directory " + y + ": Permission denied\n"; strings.Count(out, l) != 1 {
+		t.Errorf("doverctl -v clean: not once %q", strings.TrimSpace(l))
+	}
+	if l := "Unable to chdir(" + w + ")\n"; strings.Count(out, l) != 1 {
 		t.Errorf("doverctl -v clean: not once %q", strings.TrimSpace(l))
 	}
 	if !hfxExists(y) {

@@ -1372,11 +1372,11 @@ scanDirectory(const char *dirpath, char *dirname, int *level, int noLinks,
      * of the group home would go on there (as dexpireover does).
      */
     if (getcwd(origpath, sizeof(origpath)) == NULL) {
-	printf("Unable to getcwd(%s): %s\n", dirname, strerror(errno));
+	printf("Unable to getcwd(%s): %s\n", path, strerror(errno));
 	return;
     }
     if (chdir(dirname) != 0) {
-	printf("Unable to chdir(%s)\n", dirname);
+	printf("Unable to chdir(%s)\n", path);
 	return;
     }
 
