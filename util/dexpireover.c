@@ -1295,7 +1295,7 @@ topRegular(const char *path, const char *name, int say)
  * pair.  -1: no reading is shared, but one cannot be checked (a stat() of
  * a directory fails other than with ENOENT or ENOTDIR, or its path is too
  * long), so neither group is rewritten either; the other's name goes in
- * pair, the errno in *err.  0: not shared (or a name too long for mine, p, z).
+ * pair, the errno in *err.  0: not shared.  MAXGNAME keeps names in buffers.
  */
 static int
 gzPairShared(const Group *group, char *pair, size_t size, int *err)
