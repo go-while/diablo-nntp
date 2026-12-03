@@ -113,8 +113,9 @@ var distQueueLine = regexp.MustCompile(`^[^ \t]+ (<[^ \t]+>) [0-9]+,[0-9]+ L1$`)
 //   - "Distribution: world,<TAB>local", "Distribution: world ,<TAB> local" and
 //     "Distribution: <TAB>world,local<TAB> " -> 235 and 239. Before, 437 and 439
 //     DistributionTab.
-//   - "Distribution: world , local" (spaces only) and "Distribution: world,local" -> 235 and
-//     239, as before.
+//   - "Distribution: world , local" (spaces only), "Distribution: world,local" and
+//     "Distribution: world,local<TAB><CR> " (trailing white space with a bare CR in it, which
+//     the copy of the list drops and trims) -> 235 and 239, as before.
 //   - The article is stored with its Distribution: line as it came (RFC 5537 3.6), TAB
 //     included, and dnewslink sends it to the peer with the same bytes.
 //   - Feed matching sees both names: dlocal ("adddist local") gets every one of these
@@ -145,7 +146,8 @@ func TestDistributionWhiteSpaceAccepted(t *testing.T) {
 				" \tworld,local\t ",
 				" world , local",
 				" world,local",
-				" other", // the control, last
+				" world,local\t\r ", // TAB, bare CR, space at the end: trimmed, as before
+				" other",            // the control, last
 			}) {
 				want := 235
 				if o.cmd == "TAKETHIS" {

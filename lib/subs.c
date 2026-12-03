@@ -145,8 +145,10 @@ NewsgroupsSpaceInName(const char *ng)
  * character on both sides ("wor<TAB>ld", or two names with no comma between
  * them) is not allowed, and neither is one next to a CR inside the line: a
  * bare CR is not FWS, and the copy of the value (diablo_strlcpynl()) drops
- * it, so the TAB would get other neighbours there.  v is the value after the
- * colon, with its line end (CR LF or LF, if any), len its length.
+ * it, so the TAB would get other neighbours there.  A TAB followed by
+ * nothing but white space, CR and LF is trailing white space: the copy
+ * trims it.  v is the value after the colon, with its line end (CR LF or
+ * LF, if any), len its length.
  */
 int
 DistributionBadTab(const char *v, int len)
@@ -164,8 +166,12 @@ DistributionBadTab(const char *v, int len)
 	    ;
 	for (b = i; b < len && (v[b] == ' ' || v[b] == '\t'); ++b)
 	    ;
-	/* only the line end follows: trailing white space, trimmed by the copy */
-	for (e = b; e < len && (v[e] == '\r' || v[e] == '\n'); ++e)
+	/*
+	 * only white space, CR and LF follow: the copy drops CR and LF and
+	 * trims the white space at the end
+	 */
+	for (e = b; e < len && (v[e] == '\r' || v[e] == '\n' ||
+					v[e] == ' ' || v[e] == '\t'); ++e)
 	    ;
 	if (e == len)
 	    continue;
