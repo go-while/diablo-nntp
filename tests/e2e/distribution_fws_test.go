@@ -120,9 +120,10 @@ var distQueueLine = regexp.MustCompile(`^[^ \t]+ (<[^ \t]+>) [0-9]+,[0-9]+ L1$`)
 //   - Feed matching sees both names: dlocal ("adddist local") gets every one of these
 //     articles, dother ("adddist other") and dnolocal ("deldist local") none. Before, "local"
 //     after "world ," was not seen: dlocal did not get "world , local", dnolocal did.
-//   - The queue entry for dlocal is "<file> <id> <offset>,<size> L1": the TAB is not in
-//     diablo's own copy of the list, which goes into the TAB-separated SOUT line from which
-//     the master writes the entry.
+//   - Every queue entry is "<file> <id> <offset>,<size> L1": the TAB is not in diablo's own
+//     copy of the list, which goes into the TAB-separated SOUT line from which the master
+//     writes the entries. A TAB there shifts the fields: "<file> <id> <offset>,<size>
+//     C000001" (the article type as the compressed size, no L1).
 //
 // A last article with "Distribution: other" goes to dother and dnolocal, not to dlocal.
 func TestDistributionWhiteSpaceAccepted(t *testing.T) {
@@ -169,6 +170,15 @@ func TestDistributionWhiteSpaceAccepted(t *testing.T) {
 			for _, c := range control {
 				if queueHas(local, c.id) != "" || queueHas(nolocal, c.id) == "" {
 					t.Errorf("Distribution: other: dlocal %q, dnolocal %q; want it in dnolocal only", local, nolocal)
+				}
+			}
+			// Every entry has its fields in place: a TAB in the SOUT line would shift them
+			// (the article type in the C<size> slot, no L1).
+			for label, q := range map[string][]string{"dlocal": local, "dother": other, "dnolocal": nolocal} {
+				for _, l := range q {
+					if !distQueueLine.MatchString(l) {
+						t.Errorf("dqueue/%s line %q, want \"<file> <id> <offset>,<size> L1\"", label, l)
+					}
 				}
 			}
 
