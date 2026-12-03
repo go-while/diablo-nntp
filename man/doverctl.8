@@ -105,10 +105,74 @@ a long time (depending on the size of the overview database and number
 of groups) and
 .B must not be run whilst other programs are accessing the overview database.
 Do not forget to set the new hash method in diablo.config. This change
-can be made before or after doverctl is run.
+can be made before or after doverctl is run, but dreaderd must not run
+with the new method before the conversion: the over files it makes name
+their groups, and doverctl refuses a group whose new over file name holds
+such a file (see below).
+When the destination is crc or md5 and a group's over file name in the
+new layout is already taken (by a group with the same hash, or by another
+file), the group gets the next free iteration, as dreaderd gives it: its
+files are moved to the names of that iteration, its ITER in
+\fIdactive.kp\fR is raised, and doverctl prints the change.
+A file at that name whose header names the group itself (a copy left by
+a
+.B convert \-m
+that was stopped, or an over file that dreaderd made with the new
+method) is not passed: nothing of the group is moved, doverctl exits 1,
+and the file that is not wanted is removed by hand before the next run.
+doverctl never replaces a file at a new name; a symlink at a name it
+moves a file onto is replaced, and its target is left alone. It checks all new names
+of a group (the over file, and the plain and .gz name of each data file)
+before it moves the first one; if another file is at one of them,
+nothing of the group is moved, doverctl names the file and exits 1, also
+with
+.BR \-n .
+doverctl reads the header of each group's over file before it moves
+anything; if it cannot be read (the file cannot be opened, is shorter
+than a header, or has an unknown version or byte order), nothing of the
+group is moved, doverctl names the file and exits 1.
+An empty or zero-filled over file, left by a set-up that dreaderd did not
+finish, holds no overview and is moved as the group's; dreaderd sets it
+up again.
+A data block with both a plain and a .gz file moves whole; if doverctl
+is stopped part way (killed, or a fourth signal), a file of the group can
+be left at a new name: without
+.B \-m
+the plain file, between the two renames; with
+.B \-m
+a complete copy, while the .gz file is copied or before a source is
+removed.  A later run refuses the group there, says that the file may be
+the group's own, and names what to do: move it back to its old name, or
+remove the copy, or remove the source that was copied; then run convert
+again.
+A group whose name is longer than the hierarchy layouts allow (229
+characters) is not converted to hierarchy or hierarchy-full: nothing of
+it is moved, and doverctl exits 1.
+With a crc or md5 source, when the header names another group with the
+same hash (the group was never fed, or a second run looks for it under
+an ITER that the first run raised), doverctl goes up to the next
+iteration, as dreaderd does, and converts the over file that names the
+group (one without a name, of version 1, is taken as the group's); a
+group with no such file has nothing to convert and is skipped.
 A signal while the active file is being read stops the conversion with
 status 1; the groups before the cut were handled, and a second run
 converts the rest.
+.B convert
+with
+.B clean
+skips the clean when a group was not converted, the run was
+interrupted, or
+.B \-w
+limited the conversion to some groups, says so and exits 1: the files
+of the other groups are still in the old layout, and clean would remove
+them.
+A group without an over file at its ITER but with one that names it a
+few iterations higher (left by a dreaderd killed before it wrote the
+ITER, behind a colliding group that an earlier, stopped run moved), or
+with a file there whose header cannot tell whose it is, is
+not converted: doverctl names the file, exits 1 and skips the clean; if
+the file is the group's, set the group's ITER to that iteration in the
+active file, else move the file away, and run convert again.
 The currently supported hash methods are:
 .PP
 .B crc
@@ -166,6 +230,10 @@ By default, doverctl uses the rename() library call for speed, but this
 is unlikely to work across filesystem boundaries. If your spool is split
 across filesystems, you will need to use this option to to force a
 file copy, instead of a rename.
+The copy is written to a temporary name (a "." before the file name) and
+renamed to the new name when it is complete, so a copy cut short leaves
+no partial file at the new name; the copy and its directory are synced
+before the source is removed.
 .PP
 .B \-o
 With

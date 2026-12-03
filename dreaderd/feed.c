@@ -18,6 +18,10 @@ Prototype void NNTPTakeThis(Connection *conn, char **pptr);
 Prototype void NNDiscardArticleStart(Connection *conn, const char *reply);
 Prototype void NNTPPost(Connection *conn, char **pptr);
 Prototype int ValidXRef(const char *buf, int len);
+Prototype void NocemFeedEnd(Connection *conn, int accepted);
+static void nocemHeaderLine(Connection *conn, const char *buf, int len);
+static void nocemStart(Connection *conn);
+static void nocemBodyLine(Connection *conn, const char *buf, int len);
 
 void NNAcceptArticleStart(Connection *conn, const char *msgid);
 void NNAcceptArticle(Connection *conn);
@@ -217,6 +221,8 @@ NNAcceptArticleStart(Connection *conn, const char *msgid)
     conn->co_BodyLines = 0;
     conn->co_PrevCrlf = 1;	/* the command line ended the line before */
     MBFree(&conn->co_ArtBuf);
+    NocemFeedEnd(conn, 0);	/* a candidate left from a broken article */
+    conn->co_NcmState = 0;
     NNAcceptArticle(conn);
 }
 
@@ -245,6 +251,7 @@ NNAcceptArticle(Connection *conn)
 	    conn->co_Flags |= COF_POSTTOOBIG;
 	    /* its ending is known once the line is dropped: mh_LongCR */
 	    conn->co_PrevCrlf = -1;
+	    NocemFeedEnd(conn, 0);	/* a line is missing from the copy */
 	    continue;
 	}
 	thisCrlf = (len >= 2 && buf[len-2] == '\r');
@@ -297,13 +304,22 @@ NNAcceptArticle(Connection *conn)
 	bareLF = ((conn->co_Flags & COF_POST) &&
 		    (len == 1 || buf[len-2] != '\r'));
 
-	if ((conn->co_Flags & COF_INHEADER) == 0)
+	if ((conn->co_Flags & COF_INHEADER) == 0) {
 	    ++conn->co_BodyLines;
+	    if (conn->co_NcmFo != NULL)
+		nocemBodyLine(conn, buf, len);
+	}
 
 	if (conn->co_Flags & COF_INHEADER) {
 	    char ch = tolower((unsigned char)*buf);
+	    if (DOpts.ReaderNocem && (conn->co_Flags & COF_POST) == 0)
+		nocemHeaderLine(conn, buf, len);
 	    if (strcmp(buf, "\r") == 0 || len == 1) {	/* CRLF or LF only */
 		conn->co_Flags &= ~COF_INHEADER;
+		if (DOpts.ReaderNocem && (conn->co_Flags & COF_POST) == 0 &&
+		    (conn->co_NcmState & (NCMS_GROUP|NCMS_SUBJ|NCMS_REFS)) ==
+		    (NCMS_GROUP|NCMS_SUBJ))
+		    nocemStart(conn);
 	    } else if (ch == 'b' && strncasecmp(buf, "Bytes:", 6) == 0) {
 		/*
 		 * save received Bytes: header (for header-only feed), but
@@ -481,3 +497,178 @@ ValidXRef(const char *buf, int len)
     return(0);
 }
 
+
+/*
+ * readernocem (F-04): a fed article of a nocemgroups group whose (first)
+ * Subject starts with "@@" and a word character and that has no
+ * References is copied, as it comes in, into a temporary file of the
+ * reader's NoCeM queue: the headers kept so far (CR LF line ends; the
+ * feed drops Bytes: and an Xref: it does not keep), a blank line, and
+ * every body line, its dot-stuffing undone.  The feed does not keep the
+ * body of an article otherwise, and the copy does not count towards
+ * readermaxartsize.  NocemFeedEnd() queues it (and starts dnocem) when the
+ * article was accepted and its body had "@@BEGIN NCM HEADERS"; else, and
+ * for a copy over NocemMaxArt() bytes (feedermaxartsize), it is dropped.
+ */
+
+static int
+nocemIsHeader(const char *buf, int len, const char *name)
+{
+    int l = strlen(name);
+
+    return(len > l && strncasecmp(buf, name, l) == 0);
+}
+
+/* the groups in buf (a header line, len bytes with its end), nocemgroups? */
+static void
+nocemGroups(Connection *conn, const char *buf, int len)
+{
+    char tmp[1024];
+    int l = len;
+
+    /* a longer line is looked at in its first 1023 bytes */
+    if (l > (int)sizeof(tmp) - 1)
+	l = sizeof(tmp) - 1;
+    memcpy(tmp, buf, l);
+    tmp[l] = 0;
+    if (NocemGroupsMatch(tmp))
+	conn->co_NcmState |= NCMS_GROUP;
+}
+
+static void
+nocemHeaderLine(Connection *conn, const char *buf, int len)
+{
+    if (buf[0] == ' ' || buf[0] == '\t') {
+	if (conn->co_NcmState & NCMS_INNG)
+	    nocemGroups(conn, buf, len - 1);
+	return;
+    }
+    conn->co_NcmState &= ~NCMS_INNG;
+    if (nocemIsHeader(buf, len, "Newsgroups:")) {
+	conn->co_NcmState |= NCMS_INNG;
+	nocemGroups(conn, buf + 11, len - 1 - 11);
+    } else if (nocemIsHeader(buf, len, "Subject:")) {
+	if ((conn->co_NcmState & NCMS_SUBJSEEN) == 0) {
+	    char tmp[16];
+	    int s = 8;
+	    int l;
+
+	    conn->co_NcmState |= NCMS_SUBJSEEN;
+	    /* the blanks before the value, however many, then its start */
+	    while (s < len - 1 && (buf[s] == ' ' || buf[s] == '\t'))
+		++s;
+	    l = len - 1 - s;
+	    if (l > (int)sizeof(tmp) - 1)
+		l = sizeof(tmp) - 1;
+	    memcpy(tmp, buf + s, l);
+	    tmp[l] = 0;
+	    if (NocemSubjectOK(tmp))
+		conn->co_NcmState |= NCMS_SUBJ;
+	}
+    } else if (nocemIsHeader(buf, len, "References:")) {
+	conn->co_NcmState |= NCMS_REFS;
+    }
+}
+
+static void
+nocemDrop(Connection *conn, const char *why)
+{
+    if (conn->co_NcmFo != NULL) {
+	if (why != NULL)
+	    logit(LOG_NOTICE, "nocem: %s: %s", conn->co_NcmTmp, why);
+	fclose(conn->co_NcmFo);
+	conn->co_NcmFo = NULL;
+	NocemQueueAbort(conn->co_NcmTmp);
+    }
+    free(conn->co_NcmTmp);
+    conn->co_NcmTmp = NULL;
+}
+
+static void
+nocemStart(Connection *conn)
+{
+    char tmp[PATH_MAX];
+    MBuf *mb;
+    int fd;
+
+    nocemDrop(conn, NULL);
+    if ((fd = NocemQueueOpen("reader", tmp, sizeof(tmp))) < 0)
+	return;
+    if ((conn->co_NcmFo = fdopen(fd, "w")) == NULL ||
+	(conn->co_NcmTmp = strdup(tmp)) == NULL) {
+	if (conn->co_NcmFo != NULL)
+	    fclose(conn->co_NcmFo);
+	else
+	    close(fd);
+	conn->co_NcmFo = NULL;
+	NocemQueueAbort(tmp);
+	return;
+    }
+    conn->co_NcmBytes = 0;
+    for (mb = conn->co_ArtBuf.mh_MBuf; mb != NULL; mb = mb->mb_Next) {
+	fwrite(mb->mb_Buf + mb->mb_Index, 1, mb->mb_Size - mb->mb_Index, conn->co_NcmFo);
+	conn->co_NcmBytes += mb->mb_Size - mb->mb_Index;
+    }
+    fputs("\r\n", conn->co_NcmFo);
+}
+
+/* buf: a body line, len bytes with its end (the last byte is not data) */
+static void
+nocemBodyLine(Connection *conn, const char *buf, int len)
+{
+    static const char m[] = "@@BEGIN NCM HEADERS";
+    const char *p = buf;
+
+    if (len <= 0)
+	return;
+    if (conn->co_NcmBytes + len > NocemMaxArt()) {
+	char why[128];
+
+	snprintf(why, sizeof(why), "notice dropped: more than %ld bytes (%s)",
+	    NocemMaxArt(), NocemMaxArtName());
+	nocemDrop(conn, why);
+	return;
+    }
+    if (len - 1 >= 2 && p[0] == '-' && p[1] == ' ')
+	p += 2;
+    if (buf + len - 1 - p >= (int)sizeof(m) - 1 && memcmp(p, m, sizeof(m) - 1) == 0)
+	conn->co_NcmState |= NCMS_MARK;
+    fwrite(buf, 1, len - 1, conn->co_NcmFo);
+    fputc('\n', conn->co_NcmFo);
+    conn->co_NcmBytes += len;
+}
+
+/*
+ * NocemFeedEnd() - the fed article is done: queue its copy if it was
+ * accepted and is a notice, else drop it (also when the connection goes).
+ */
+void
+NocemFeedEnd(Connection *conn, int accepted)
+{
+    if (conn->co_NcmFo == NULL) {
+	free(conn->co_NcmTmp);
+	conn->co_NcmTmp = NULL;
+	return;
+    }
+    if (accepted && (conn->co_NcmState & NCMS_MARK)) {
+	int bad = (fflush(conn->co_NcmFo) != 0 || ferror(conn->co_NcmFo));
+	int err = errno;
+
+	/* a failed fclose (EIO, a deferred NFS write error) loses the copy too */
+	if (fclose(conn->co_NcmFo) != 0 && !bad) {
+	    bad = 1;
+	    err = errno;
+	}
+	conn->co_NcmFo = NULL;
+	if (bad) {
+	    logit(LOG_ERR, "nocem: cannot write %s: %s", conn->co_NcmTmp, strerror(err));
+	    NocemQueueAbort(conn->co_NcmTmp);
+	} else {
+	    (void)NocemQueueCommit("reader", conn->co_NcmTmp);
+	}
+	free(conn->co_NcmTmp);
+	conn->co_NcmTmp = NULL;
+	return;
+    }
+    nocemDrop(conn, NULL);
+}

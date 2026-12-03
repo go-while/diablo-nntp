@@ -224,7 +224,8 @@ typedef struct GroupHashType {
  * dexpireover -z writes "." + "d.<artBase>.G.gz" (diablo_minigzip()).  The
  * others are shorter: "o.0.G" and ".o.0.G" (over file, -R), "d.<artBase>.G"
  * and ".d.<artBase>.G" (data, -R), "d.<artBase>.G.gz" (-z); doverctl convert
- * renames to these names (MoveGroupFile(), MoveFile(): no temporary name).
+ * renames to these names (MoveGroupFile(), MoveGroupBlock()), and with -m
+ * copies to "." + the name and renames that (CopyFile(), MoveFile()).
  * artBase is an article number (artno_t, long long) with its low bits
  * cleared, at least 0 (dreaderd numbers from 1), so it prints with at most
  * the 19 digits of LLONG_MAX (9223372036854775807).  ".d." (3) + 19 + "."
@@ -309,6 +310,10 @@ struct DiabloOpts {
     int ReaderIdentTimeout;
     int ReaderAuthTimeout;	/* readerauthtimeout: seconds per auth backend, 0 = none */
     char *SpamFilterOpt;
+    int FeederNocem;		/* feedernocem: queue NoCeM notices, dnocem -h -p */
+    int FeederNocemSpool;	/* feedernocemspool: and -s */
+    int ReaderNocem;		/* readernocem: queue NoCeM notices, dnocem -r */
+    char *NocemGroups;		/* nocemgroups: where notices are looked for */
     char *FeederPathHost;
     char *FeederXRefHost;
     char *FeederHostName;
@@ -630,6 +635,11 @@ typedef struct Node {
 
 #define MAXLINE		16384
 #define MAXMSGIDLEN	250
+
+/* NoCeM queues (lib/nocem.c, util/dnocem.c) */
+#define NOCEM_QUEUE_MAXFILES	1000			/* notices waiting */
+#define NOCEM_QUEUE_MAXBYTES	(256 * 1024 * 1024)	/* bytes waiting */
+#define NOCEM_GROUPS		"news.lists.filters,alt.nocem.misc"
 #define MAXGNAME	256
 #ifndef	MAXFORKS
 #define MAXFORKS	512
