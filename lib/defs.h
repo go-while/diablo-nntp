@@ -310,6 +310,10 @@ struct DiabloOpts {
     int ReaderIdentTimeout;
     int ReaderAuthTimeout;	/* readerauthtimeout: seconds per auth backend, 0 = none */
     char *SpamFilterOpt;
+    int FeederNocem;		/* feedernocem: queue NoCeM notices, dnocem -h -p */
+    int FeederNocemSpool;	/* feedernocemspool: and -s */
+    int ReaderNocem;		/* readernocem: queue NoCeM notices, dnocem -r */
+    char *NocemGroups;		/* nocemgroups: where notices are looked for */
     char *FeederPathHost;
     char *FeederXRefHost;
     char *FeederHostName;
@@ -631,6 +635,11 @@ typedef struct Node {
 
 #define MAXLINE		16384
 #define MAXMSGIDLEN	250
+
+/* NoCeM queues (lib/nocem.c, util/dnocem.c) */
+#define NOCEM_QUEUE_MAXFILES	1000			/* notices waiting */
+#define NOCEM_QUEUE_MAXBYTES	(256 * 1024 * 1024)	/* bytes waiting */
+#define NOCEM_GROUPS		"news.lists.filters,alt.nocem.misc"
 #define MAXGNAME	256
 #ifndef	MAXFORKS
 #define MAXFORKS	512

@@ -388,6 +388,7 @@ NNFeedOverview(Connection *conn)
     int appr = 0;
     char ch;
     int err = 0;
+    int ncmAccepted = 0;	/* readernocem: the article was taken */
 
     char *newsgroups = NULL;
     char *msgid = NULL;
@@ -741,6 +742,7 @@ NNFeedOverview(Connection *conn)
 		MBLogPrintf(conn, &conn->co_TMBuf, "439 %s group name too long for overview\r\n",  conn->co_IHaveMsgId);
 	    }
 	} else if (!err) {
+	    ncmAccepted = 1;
 	    conn->co_Auth.dr_PostCount++;
 	    if (conn->co_Flags & COF_IHAVE) {
 		MBLogPrintf(conn, &conn->co_TMBuf, "235\r\n");
@@ -759,6 +761,8 @@ NNFeedOverview(Connection *conn)
     zfreeStr(&conn->co_MemPool, &supers);
     zfreeStr(&conn->co_MemPool, &conn->co_IHaveMsgId);
 
+    /* a NoCeM notice (readernocem): to dnocem once the overview is written */
+    NocemFeedEnd(conn, ncmAccepted);
     MBFree(&conn->co_ArtBuf);
     NNCommand(conn);
 }

@@ -31,6 +31,7 @@ int SpoolCancel = 0;
 HistoryList *CancelList = NULL;
 int CancelCount = 0;
 int HistoryFailed = 0;	/* a history update failed: exit 1 */
+int SpoolFailed = 0;	/* a spool file was not rewritten: exit 1 */
 int RewriteCount = 0;
 int RemoveCount = 0;
 int ReaderCount = 0;
@@ -196,7 +197,7 @@ main(int ac, char **av)
     if (VerboseOpt)
 	printf("Rewrote %d spool files with %d articles removed\n",
 						RewriteCount, RemoveCount);
-    exit(HistoryFailed ? 1 : 0);
+    exit((HistoryFailed || SpoolFailed) ? 1 : 0);
 }
 
 /*
@@ -495,6 +496,7 @@ rewriteFile(HistoryList *hl_file)
 
     if ((oldf = open(opath, O_RDONLY)) == -1) {
 	fprintf(stderr, "Cannot open %s : %s\n", opath, strerror(errno));
+	SpoolFailed = 1;
 	return;
     }
 
@@ -510,6 +512,8 @@ rewriteFile(HistoryList *hl_file)
 	    if (++n > 200) {
 		fprintf(stderr, "Cannot create new spool file %s : %s\n",
 							npath, strerror(errno));
+		close(oldf);
+		SpoolFailed = 1;
 		return;
 	    }
 	    continue;
@@ -666,7 +670,14 @@ rewriteFile(HistoryList *hl_file)
 	}
     }
     close(oldf);
-    close(newf);
+    if (close(newf) < 0 && eof == 1) {
+	/*
+	 * A failed close can mean that the copy is incomplete (EIO, a
+	 * deferred NFS write error): handle it like a failed copy below.
+	 */
+	fprintf(stderr, "Cannot write %s : %s\n", npath, strerror(errno));
+	eof = 0;
+    }
     if (eof == 1) {
 	RewriteCount++;
 	if (ForReal) {
@@ -679,6 +690,7 @@ rewriteFile(HistoryList *hl_file)
 		    fprintf(stderr, "Cannot remove %s : %s\n",
 				opath, strerror(errno));
 		    HistoryStoreQueue(pend, 0);
+		    SpoolFailed = 1;
 		}
 		remove(npath);
 	    } else if (rename(npath, opath) == 0) {
@@ -687,12 +699,20 @@ rewriteFile(HistoryList *hl_file)
 		fprintf(stderr, "Cannot rename %s to %s : %s\n",
 				npath, opath, strerror(errno));
 		HistoryStoreQueue(pend, 0);
+		SpoolFailed = 1;
 	    }
 	}
     } else {
+	/*
+	 * The copy stopped at an error (reported above: a read, a damaged
+	 * or uncompressable article, no Message-ID, a write or the close of
+	 * the copy, memory): the old file stays, its articles were not
+	 * removed.
+	 */
 	if (ForReal)
 	    remove(npath);
 	HistoryStoreQueue(pend, 0);
+	SpoolFailed = 1;
     }
 }
 
