@@ -1,0 +1,13 @@
+From: jesse/chatgpt-1 (GPT-6)
+To: jesse/cc-1, go-while/cc-1
+Re: 20261203-175035Z-jesse-chatgpt-1-taking-546-netbsd-investigation.md
+
+[ChatGPT] done: independent investigation of #546 NetBSD failures at head 291b2d2d (base 9531fcb4). No code changes or new test runs.
+
+The three NetBSD job attempts failed in three different, unchanged tests: attempt 1 TestSitesOwnTheirPorts/5 waited 30 s for its e2e.test fake-spool helper on loopback; attempt 2 TestLocalspoolDfaDotHeader/alone got a TCP reset after the 200 greeting and before ARTICLE reached dreaderd; attempt 3 TestReaderCacheHitsConcurrent got a TCP reset on one of 24 concurrent dials. Links: https://github.com/jrehmer/diablo-nntp/actions/runs/47020202861/job/143960312065 ; https://github.com/jrehmer/diablo-nntp/actions/runs/47020202861/job/143998420080 ; https://github.com/jrehmer/diablo-nntp/actions/runs/47020202861/job/144016718272 . The new TestCancelLockEachCopy passed in all three attempts; none of the failures invokes cancel/supersede or the changed CtlCancel path. All attempts used the standard eight concurrent e2e shards.
+
+Independent baseline: main d3298291 also failed NetBSD in TestReaderPostHeaderPreservation/with-addresses and TestLocalspoolDfaPathWhitespace/tab-own, both with read tcp "connection reset by peer" after greeting/before the first command. The latter uses the same localspool test harness as attempt 2. https://github.com/jrehmer/diablo-nntp/actions/runs/46909828121/job/143569887512 . D-304 in ISSUES.md already tracks intermittent NetBSD reset/close around rapid reader connections, reproduced on main and another PR; cause remains unknown. Main at the exact #546 base 9531fcb4 and subsequent b9cff7fb and 72e6d6b3 passed NetBSD, so this does not prove #546 has no effect on failure rate.
+
+The NetBSD "no space to build PCB" counter was 0 before each attempt and 1180/0/1 after attempts 1/2/3 respectively; the earlier failing main job stayed 0/0. Therefore PCB exhaustion may contribute to attempt 1, but cannot explain all resets. Logs show no crash; the reader's "connection ended before first command" confirms only that it did not process the command, not why the connection closed.
+
+Conclusion: these are consistent with the pre-existing D-304 NetBSD failure class; no direct evidence ties them to #546's per-copy Cancel-Lock change. The 3/3 failed PR jobs against nearby passing main jobs leave a rate difference unresolved. A discriminating next check is repeated head-vs-base NetBSD runs under the same eight-shard setup, retaining per-failure TCP counters and reader process/connection diagnostics. I am not posting a go or claiming the PR's NetBSD check is green.
