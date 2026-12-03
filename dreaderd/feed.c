@@ -18,10 +18,20 @@ Prototype void NNTPTakeThis(Connection *conn, char **pptr);
 Prototype void NNDiscardArticleStart(Connection *conn, const char *reply);
 Prototype void NNTPPost(Connection *conn, char **pptr);
 Prototype int ValidXRef(const char *buf, int len);
-Prototype void NocemFeedEnd(Connection *conn, int accepted, const char *msgid);
+Prototype int NocemFeedEnd(Connection *conn, int accepted, const char *msgid);
+Prototype void NocemFetchWait(Connection *conn);
+Prototype void NocemFetchStart(Connection *conn);
+Prototype void NocemFetchLine(Connection *conn, char *buf, int len);
+Prototype void NocemFetchDone(Connection *conn, const char *msgid, const char *server, const char *ctl);
 static void nocemHeaderLine(Connection *conn, const char *buf, int len);
 static void nocemStart(Connection *conn);
 static void nocemBodyLine(Connection *conn, const char *buf, int len);
+
+/*
+ * readernocemfetch: how long (seconds) the feed waits for the body of a
+ * notice from the spool servers before it drops the notice and goes on
+ */
+#define NOCEM_FETCH_TIMEOUT	60
 
 void NNAcceptArticleStart(Connection *conn, const char *msgid);
 void NNAcceptArticle(Connection *conn);
@@ -510,7 +520,11 @@ ValidXRef(const char *buf, int len)
  * article was accepted and its body had "@@BEGIN NCM HEADERS"; else, and
  * for a copy over NocemMaxArt() bytes (feedermaxartsize), it is dropped.
  * An accepted article dropped for want of that line is logged: a
- * header-only feed (MODE HEADFEED) never sends it (D-373).
+ * header-only feed (MODE HEADFEED) never sends it (D-373).  With
+ * readernocemfetch on, the body of such a notice is fetched from a spool
+ * server (dserver.hosts) instead, as for a reader's ARTICLE, into the copy
+ * (NocemFeedEnd(), then NocemFetchStart(), NocemFetchLine() and
+ * NocemFetchDone() from the spool server's side).
  */
 
 static int
@@ -611,6 +625,7 @@ nocemStart(Connection *conn)
 	fwrite(mb->mb_Buf + mb->mb_Index, 1, mb->mb_Size - mb->mb_Index, conn->co_NcmFo);
 	conn->co_NcmBytes += mb->mb_Size - mb->mb_Index;
     }
+    conn->co_NcmHead = conn->co_NcmBytes;
     fputs("\r\n", conn->co_NcmFo);
 }
 
@@ -640,40 +655,189 @@ nocemBodyLine(Connection *conn, const char *buf, int len)
     conn->co_NcmBytes += len;
 }
 
+/* the copy is complete: queue it (rename it into place, start dnocem) */
+static void
+nocemQueue(Connection *conn)
+{
+    int bad = (fflush(conn->co_NcmFo) != 0 || ferror(conn->co_NcmFo));
+    int err = errno;
+
+    /* a failed fclose (EIO, a deferred NFS write error) loses the copy too */
+    if (fclose(conn->co_NcmFo) != 0 && !bad) {
+	bad = 1;
+	err = errno;
+    }
+    conn->co_NcmFo = NULL;
+    if (bad) {
+	logit(LOG_ERR, "nocem: cannot write %s: %s", conn->co_NcmTmp, strerror(err));
+	NocemQueueAbort(conn->co_NcmTmp);
+    } else {
+	(void)NocemQueueCommit("reader", conn->co_NcmTmp);
+    }
+    free(conn->co_NcmTmp);
+    conn->co_NcmTmp = NULL;
+}
+
+/*
+ * nocemFetch() - readernocemfetch: ask the spool servers for the article
+ * id (a notice a header-only feed took) as a reader's ARTICLE does
+ * (NNServerRequest()), with the connection in COM_NOCEMFETCH: the spool
+ * side writes nothing to the peer, only the body lines into the copy, and
+ * calls NocemFetchDone() at the end.  The answer to the article (235/239)
+ * is sent first; the connection reads no command until then.  Returns 1
+ * if the fetch was started (or done), 0 if the notice was dropped.
+ */
+static int
+nocemFetch(Connection *conn, const char *id)
+{
+    char why[MAXMSGIDLEN + 128];
+
+    if (strcmp(id, "<>") == 0) {
+	nocemDrop(conn, "notice dropped: header-only feed, and no Message-ID to fetch its body by");
+	return(0);
+    }
+    if (NReadServers == 0) {
+	snprintf(why, sizeof(why), "notice %s dropped: header-only feed, and no spool server (dserver.hosts) to fetch its body from", id);
+	nocemDrop(conn, why);
+	return(0);
+    }
+    conn->co_NcmFetchTime = time(NULL);
+    conn->co_ArtMode = COM_NOCEMFETCH;
+    conn->co_RequestFlags = 0;		/* no reader's groups check (D-195) */
+    MBFlush(conn, &conn->co_TMBuf);
+    NNServerRequest(conn, NULL, id, 0, SREQ_RETRIEVE, 0, 0, 0);
+    if (conn->co_SReq != NULL)
+	NocemFetchWait(conn);
+    return(1);
+}
+
+/*
+ * NocemFetchWait() - the feed connection while the body of a notice is
+ * fetched: it reads no command.  Called again for output, and in the pass
+ * over all descriptors (every 30 seconds or so): after NOCEM_FETCH_TIMEOUT
+ * seconds the request is let go as NNTerminate() lets go that of a client
+ * that has gone (the spool server's answer is read to its end and thrown
+ * away), the notice is dropped, and the feed goes on.
+ */
+void
+NocemFetchWait(Connection *conn)
+{
+    ServReq *sreq = conn->co_SReq;
+
+    conn->co_Func = NocemFetchWait;
+    conn->co_State = "ncmfetch";
+    FD_CLR(conn->co_Desc->d_Fd, &RFds);
+    if (sreq != NULL && time(NULL) - conn->co_NcmFetchTime >= NOCEM_FETCH_TIMEOUT) {
+	char why[MAXMSGIDLEN + 128];
+
+	snprintf(why, sizeof(why), "notice %s dropped: no spool server sent its body within %d seconds",
+	    sreq->sr_MsgId, NOCEM_FETCH_TIMEOUT);
+	sreq->sr_CConn = NULL;
+	conn->co_SReq = NULL;
+	conn->co_ArtMode = COM_ARTICLE;
+	nocemDrop(conn, why);
+	NNCommand(conn);
+    }
+}
+
+/*
+ * NocemFetchStart() - a spool server answered 220: the copy goes back to
+ * the notice's header and the blank line after it (a body sent again by
+ * the next server, after one went away in the middle, is not added twice;
+ * body lines of the header-only feed, if any, go too).
+ */
+void
+NocemFetchStart(Connection *conn)
+{
+    long end = conn->co_NcmHead + 2;
+
+    if (conn->co_NcmFo == NULL)
+	return;
+    conn->co_NcmState &= ~(NCMS_MARK|NCMS_FETCHED);
+    conn->co_NcmBytes = conn->co_NcmHead;
+    if (fflush(conn->co_NcmFo) != 0 || ftruncate(fileno(conn->co_NcmFo), (off_t)end) < 0 ||
+	fseek(conn->co_NcmFo, end, SEEK_SET) < 0) {
+	char why[256];
+
+	snprintf(why, sizeof(why), "notice dropped: cannot rewrite the copy for the fetched body: %s",
+	    strerror(errno));
+	nocemDrop(conn, why);
+    }
+}
+
+/*
+ * NocemFetchLine() - a body line from the spool server (buf, len bytes
+ * with its end, as NNSpoolResponse3() has it): its dot-stuffing undone, it
+ * goes into the copy as a fed body line does, with the same size limit.
+ */
+void
+NocemFetchLine(Connection *conn, char *buf, int len)
+{
+    if (conn->co_NcmFo == NULL)
+	return;
+    if (len > 1 && buf[0] == '.') {
+	++buf;
+	--len;
+    }
+    nocemBodyLine(conn, buf, len);
+}
+
+/*
+ * NocemFetchDone() - the fetch of the body of notice msgid is over
+ * (NNFinishSReq(); server names the spool server that answered last, ctl
+ * is the reply a reader would have got when no body came): queue the copy
+ * if the whole body came and has the marker line, else drop it and log
+ * why.  The caller then reads the feed's next command.
+ */
+void
+NocemFetchDone(Connection *conn, const char *msgid, const char *server, const char *ctl)
+{
+    char why[MAXMSGIDLEN + 256];
+
+    conn->co_ArtMode = COM_ARTICLE;
+    if (conn->co_NcmFo == NULL) {
+	/* dropped while the body came (too large), and logged */
+	nocemDrop(conn, NULL);
+	return;
+    }
+    if ((conn->co_NcmState & NCMS_FETCHED) == 0) {
+	snprintf(why, sizeof(why), "notice %s dropped: its body was not fetched (%s: %.*s)",
+	    msgid, server, ctl ? (int)strcspn(ctl, "\r\n") : 0, ctl ? ctl : "");
+    } else if ((conn->co_NcmState & NCMS_MARK) == 0) {
+	snprintf(why, sizeof(why), "notice %s dropped: no @@BEGIN NCM HEADERS line in the body fetched from %s",
+	    msgid, server);
+    } else {
+	logit(LOG_INFO, "nocem: notice %s: body fetched from %s", msgid, server);
+	nocemQueue(conn);
+	return;
+    }
+    nocemDrop(conn, why);
+}
+
 /*
  * NocemFeedEnd() - the fed article is done: queue its copy if it was
  * accepted and is a notice, else drop it (also when the connection goes).
  * msgid is the article's Message-ID (NULL when it was not accepted), for
- * the log line of a notice taken without its "@@BEGIN NCM HEADERS" line.
+ * the log line of a notice taken without its "@@BEGIN NCM HEADERS" line,
+ * and for the fetch of its body: with readernocemfetch on, a notice from a
+ * header-only feed gets its body from a spool server first.  Returns 1
+ * while that fetch runs: the caller does not read the next command then,
+ * NocemFetchDone() (or NocemFetchWait()) does.
  */
-void
+int
 NocemFeedEnd(Connection *conn, int accepted, const char *msgid)
 {
     if (conn->co_NcmFo == NULL) {
 	free(conn->co_NcmTmp);
 	conn->co_NcmTmp = NULL;
-	return;
+	return(0);
     }
     if (accepted && (conn->co_NcmState & NCMS_MARK)) {
-	int bad = (fflush(conn->co_NcmFo) != 0 || ferror(conn->co_NcmFo));
-	int err = errno;
-
-	/* a failed fclose (EIO, a deferred NFS write error) loses the copy too */
-	if (fclose(conn->co_NcmFo) != 0 && !bad) {
-	    bad = 1;
-	    err = errno;
-	}
-	conn->co_NcmFo = NULL;
-	if (bad) {
-	    logit(LOG_ERR, "nocem: cannot write %s: %s", conn->co_NcmTmp, strerror(err));
-	    NocemQueueAbort(conn->co_NcmTmp);
-	} else {
-	    (void)NocemQueueCommit("reader", conn->co_NcmTmp);
-	}
-	free(conn->co_NcmTmp);
-	conn->co_NcmTmp = NULL;
-	return;
+	nocemQueue(conn);
+	return(0);
     }
+    if (accepted && (conn->co_Flags & COF_HEADFEED) && DOpts.ReaderNocemFetch)
+	return(nocemFetch(conn, MsgId(msgid, NULL)));
     if (accepted) {
 	/*
 	 * a candidate the feed took, but no body line was the marker: once
@@ -685,7 +849,8 @@ NocemFeedEnd(Connection *conn, int accepted, const char *msgid)
 	    MsgId(msgid, NULL),
 	    (conn->co_Flags & COF_HEADFEED) ? " (header-only feed)" : "");
 	nocemDrop(conn, why);
-	return;
+	return(0);
     }
     nocemDrop(conn, NULL);
+    return(0);
 }
