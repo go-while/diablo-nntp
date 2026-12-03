@@ -407,6 +407,36 @@ print the version and exit.
 dreaderd will assign article numbers based on the supplied Xref:
 header or, if the header does not exist, will assign article numbers
 in sequence.
+
+.PP
+With
+.B readernocem
+on in diablo.config, the feed copies a NoCeM notice it takes (an article
+of a group that
+.B nocemgroups
+matches, with a Subject that starts with "@@" and a letter, digit or
+underscore, no References header and a body line "@@BEGIN NCM
+HEADERS") into the queue
+.IR path_nocem /reader
+while it comes in, and once the article is accepted starts
+.B dnocem \-Q
+on the queue with
+.BR \-r ,
+without waiting for it; see
+.BR dnocem (8).
+The copy holds the body too, which the feed does not keep otherwise; it
+does not count towards
+.BR readermaxartsize ,
+but a copy larger than
+.B feedermaxartsize
+(256 MB when that is 0) is dropped, and that is logged; the article itself
+is still taken.
+When it starts, with
+.B readernocem
+on, dreaderd starts
+.B dnocem \-Q
+on its queue if notices wait there, for example ones left after an error
+or a stop.
 .SH "CRON JOBS"
 
 .PP
@@ -442,6 +472,7 @@ dilookup(8),
 dkp(8),
 dlockhistory(8),
 dnewslink(8),
+dnocem(8),
 doutq(8),
 doverctl(8),
 dpath(8),
