@@ -18,7 +18,7 @@ Prototype void diablo_strlcpy(char *d, const char *s, int ssize, int dsize);
 Prototype void NormalizeNewsgroups(char *ng);
 Prototype int NewsgroupsSpaceInName(const char *ng);
 Prototype int DistributionBadTab(const char *v, int len);
-Prototype void NormalizeDistribution(char *dist);
+Prototype void NormalizeDistribution(char *d, int dsize, const char *s, int ssize);
 Prototype void diablo_strlcpynl(char *d, const char *s, int ssize, int dsize);
 Prototype void diablo_strlcpynl2(char *d, int trimwsafter, const char *s, int ssize, int dsize);
 Prototype const char *PatExpand(const char *pat);
@@ -200,39 +200,57 @@ DistributionBadTab(const char *v, int len)
 }
 
 /*
- * NormalizeDistribution() - rewrite diablo's own copy of a Distribution:
- * value in place, for feed matching and the TAB-separated SOUT line: the
- * spaces and TABs at either end and next to a comma are dropped, so
- * "world ,<TAB>local" becomes "world,local" (RFC 5536 3.2.4), and any other
- * TAB becomes a space.  White space between two names with no comma, which
- * the syntax does not allow, stays (as spaces): feed matching stops there,
- * as before.  The article keeps its own bytes (RFC 5537 3.6).
+ * NormalizeDistribution() - make diablo's own copy of a Distribution: value,
+ * for feed matching and the TAB-separated SOUT line, from the whole value s
+ * (ssize bytes, or up to a NUL) into d (dsize bytes with its NUL).  CR and LF
+ * are dropped, as diablo_strlcpynl() drops them.  The spaces and TABs at
+ * either end and next to a comma are dropped, so "world ,<TAB>local" becomes
+ * "world,local" (RFC 5536 3.2.4); any other run of them, between two names
+ * with no comma, which the syntax does not allow, becomes as many spaces
+ * (feed matching stops there, as before).  White space that is dropped takes
+ * no room in d.  The article keeps its own bytes (RFC 5537 3.6).
+ *
+ * A list longer than dsize - 1 bytes is cut before the first name that does
+ * not fit whole, and the comma before that name goes too, so d ends with a
+ * whole name.  A first name that does not fit alone keeps its first
+ * dsize - 1 bytes.  One pass over s.
  */
 void
-NormalizeDistribution(char *dist)
+NormalizeDistribution(char *d, int dsize, const char *s, int ssize)
 {
-    char *d = dist;
-    const char *s = dist;
+    int n = 0;		/* bytes in d */
+    int seg = 0;	/* where the name after the last comma in d starts */
+    int ws = 0;		/* spaces and TABs after the last byte written */
 
-    while (*s == ' ' || *s == '\t')
-	++s;
-    while (*s) {
+    if (dsize <= 0)
+	return;
+    for (; ssize > 0 && *s; ++s, --ssize) {
+	if (*s == '\r' || *s == '\n')
+	    continue;
 	if (*s == ' ' || *s == '\t') {
-	    const char *q = s;
-
-	    while (*q == ' ' || *q == '\t')
-		++q;
-	    if (*q == 0 || *q == ',' || (d != dist && d[-1] == ',')) {
-		s = q;
-		continue;
-	    }
-	    for (; s < q; ++s)
-		*d++ = ' ';
+	    ++ws;
 	    continue;
 	}
-	*d++ = *s++;
+	/* white space at the start, before or after a comma is dropped */
+	if (n == 0 || *s == ',' || d[n-1] == ',')
+	    ws = 0;
+	if (n + ws + 1 > dsize - 1) {
+	    /*
+	     * full: in the middle of a name (or at the start of one after a
+	     * comma), go back to before that comma, unless it is the first
+	     * name; before a comma or after white space d ends with a name
+	     */
+	    if (*s != ',' && ws == 0 && seg > 1)
+		n = seg - 1;
+	    break;
+	}
+	for (; ws > 0; --ws)
+	    d[n++] = ' ';
+	d[n++] = *s;
+	if (*s == ',')
+	    seg = n;
     }
-    *d = 0;
+    d[n] = 0;
 }
 
 void 

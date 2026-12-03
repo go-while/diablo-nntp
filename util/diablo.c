@@ -3715,23 +3715,24 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		    /* write thru */
 		} else if (hch == 'd' && bytes >= 13 &&
 			   strncasecmp(p, "Distribution:", 13) == 0) {
-		    diablo_strlcpynl(dist, p + 13, bytes - 13 - aflen, sizeof(dist));
 		    /*
 		     * The SOUT line uses tabs as field separators and
 		     * FeedAdd() requires every string object to be free of
 		     * them.  RFC 5536 3.2.4 allows white space, a TAB too,
 		     * at either end of the list and around its commas
 		     * ("world,<TAB>local"), and it MUST be accepted: that
-		     * white space is taken out of our copy, which feed
+		     * white space is left out of our copy, which feed
 		     * matching and the SOUT line use, while the article
-		     * keeps its bytes (RFC 5537 3.6).  A TAB anywhere else
-		     * ("wor<TAB>ld", or next to a CR inside the line, which
-		     * the copy drops) still drops the article, as a TAB
-		     * in Path: or Newsgroups: does.
+		     * keeps its bytes (RFC 5537 3.6).  The copy is made
+		     * from the whole value, so that white space takes no
+		     * room in dist.  A TAB anywhere else ("wor<TAB>ld", or
+		     * next to a CR inside the line, which the copy drops)
+		     * still drops the article, as a TAB in Path: or
+		     * Newsgroups: does.
 		     */
 		    if (DistributionBadTab(p + 13, bytes - 13))
 			artError |= LAERR_DISTTAB;
-		    NormalizeDistribution(dist);
+		    NormalizeDistribution(dist, sizeof(dist), p + 13, bytes - 13);
 		    /* write thru */
 		} else if (hch == 'n' && bytes >= 11 &&
 			   strncasecmp(p, "Newsgroups:", 11) == 0) {

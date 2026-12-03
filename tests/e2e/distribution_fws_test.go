@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bytes"
+	"maps"
 	"os"
 	"regexp"
 	"slices"
@@ -280,6 +281,86 @@ func TestDistributionTabRefused(t *testing.T) {
 	q := s.waitQueue(t, OutLabel, 1)
 	if queueHas(q, plain[0]) == "" {
 		t.Errorf("dqueue/%s: %q, want only the plain article %s", OutLabel, q, plain[0])
+	}
+}
+
+// TestDistributionWhiteSpaceTakesNoRoom: diablo keeps at most 79 bytes of the Distribution:
+// list (dist in LoadArticle()) for feed matching. It cut the value to that size first and took
+// the white space out after, so white space the grammar allows (RFC 5536 3.2.4) used up the
+// room and the names after it were lost. Now the list is taken out of the whole value.
+// distNewsfeeds plus dloc ("adddist loc"); input -> expected, by IHAVE and TAKETHIS:
+//
+//   - "Distribution: world," + 100 spaces + "local", the same with 100 TABs, and "world" +
+//     100 spaces + "," + 100 TABs + "local" -> 235 and 239; dlocal ("adddist local") gets
+//     them and dnolocal ("deldist local") not, and the spool holds the line as it came.
+//     Before, "local" was lost: dnolocal got them, dlocal not.
+//   - A list longer than 79 bytes without white space, "world," + 7 x "abcdefghi," +
+//     "localdist" (85 bytes): the name the limit cuts is left out, not matched by its first
+//     bytes. dloc does not get it, dnolocal does. Before, "loc" was matched: dloc got it.
+//
+// A last article with "Distribution: other" goes to dother; once it is there, the others are
+// decided.
+func TestDistributionWhiteSpaceTakesNoRoom(t *testing.T) {
+	s := NewSite(t, SiteOptions{Newsfeeds: distNewsfeeds + `label dloc
+    hostname 127.0.0.1
+    alias e2e.dloc
+    addgroup *
+    adddist loc
+end
+`})
+	spaces, tabs := strings.Repeat(" ", 100), strings.Repeat("\t", 100)
+	long := " world," + strings.Repeat("abcdefghi,", 7) + "localdist"
+	name := map[string]string{ // for the messages
+		" world," + spaces + "local":             "world, + 100 spaces + local",
+		" world," + tabs + "local":               "world, + 100 TABs + local",
+		" world" + spaces + "," + tabs + "local": "world + 100 spaces + , + 100 TABs + local",
+		long:                                     "world,abcdefghi,... (85 bytes)",
+		" other":                                 "other",
+	}
+	values := slices.Sorted(maps.Keys(name))
+	values = append(slices.DeleteFunc(values, func(v string) bool { return v == " other" }), " other") // the control, last
+	offers := offerDist(t, s, values)
+	for _, o := range offers {
+		want := 235
+		if o.cmd == "TAKETHIS" {
+			want = 239
+		}
+		if o.code != want {
+			t.Errorf("%s with Distribution: %s: %q, want %d", o.cmd, name[o.value], o.line, want)
+		}
+	}
+	s.waitQueue(t, "dother", 2)
+	local, nolocal, loc := s.queue(t, "dlocal"), s.queue(t, "dnolocal"), s.queue(t, "dloc")
+	for label, q := range map[string][]string{"dlocal": local, "dnolocal": nolocal, "dloc": loc} {
+		for _, l := range q {
+			if !distQueueLine.MatchString(l) {
+				t.Errorf("dqueue/%s line %q, want \"<file> <id> <offset>,<size> L1\"", label, l)
+			}
+		}
+	}
+	for _, o := range offers {
+		inLocal, inNolocal, inLoc := queueHas(local, o.id) != "", queueHas(nolocal, o.id) != "", queueHas(loc, o.id) != ""
+		switch o.value {
+		case " other":
+			continue
+		case long:
+			if inLoc || !inNolocal || inLocal {
+				t.Errorf("%s Distribution: %s: dloc %v, dnolocal %v, dlocal %v; want it in dnolocal only, not matched by \"loc\"",
+					o.cmd, name[o.value], inLoc, inNolocal, inLocal)
+			}
+			continue
+		}
+		if !inLocal || inNolocal {
+			t.Errorf("%s Distribution: %s: dlocal (adddist local) %v, dnolocal (deldist local) %v; want it in dlocal only",
+				o.cmd, name[o.value], inLocal, inNolocal)
+		}
+		b, err := os.ReadFile(spoolFileOf(t, s, o.id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored := "Message-ID: " + o.id + "\nDistribution:" + o.value + "\n"; !bytes.Contains(b, []byte(stored)) {
+			t.Errorf("%s Distribution: %s: the spool does not hold the line as it came", o.cmd, name[o.value])
+		}
 	}
 }
 
