@@ -136,6 +136,7 @@ TotalStatsType	TtlStats;
 StoreStatsType	StoreStats;
 
 char	*HName;
+char	HAddr[64] = "-";	/* the peer's address, for the session's log lines */
 char	HLabel[256];
 int	MaxFds = 0;
 char	PipeMore[MAXFDS];	/* DoPipe() left lines in this pipe's buffer */
@@ -1421,6 +1422,12 @@ authenticate:
 		    goto authenticate;
 		}
 
+		/*
+		 * The address the last Authenticate() used: since D-242 several
+		 * servers of one peer can share HName (a dnewsfeeds name entry).
+		 */
+		snprintf(HAddr, sizeof(HAddr), "%s", addrst[0] ? addrst : "-");
+
 		if (HLabel[0] == 0) {
 		    FILE *fo = fdopen(fd, "w");
 
@@ -1435,7 +1442,7 @@ authenticate:
 		    else
 			xfprintf(fo, "502 %s DIABLO Misconfiguration, label missing in dnewsfeeds\r\n",
 						DOpts.FeederHostName);
-		    logit(LOG_CRIT, "Diablo misconfiguration, label for %s not found in dnewsfeeds", HName);
+		    logit(LOG_CRIT, "Diablo misconfiguration, label for %s not found in dnewsfeeds addr=%s", HName, HAddr);
 		    exit(0);
 		}
 
@@ -2117,7 +2124,7 @@ DoSession(int fd, int count)
 	);
 	logit(
 	    LOG_WARNING, 
-	    "Connect Limit exceeded (from dnewsfeeds) for %s", HName
+	    "Connect Limit exceeded (from dnewsfeeds) for %s addr=%s", HName, HAddr
 	);
 	fflush(fo);
 	exit(0);
@@ -2189,8 +2196,8 @@ DoSession(int fd, int count)
 	char *cmd;
 
 	if (SpoolFailRun >= SPOOL_FAIL_BACKOFF) {
-	    logit(LOG_NOTICE, "%s: %d spool files in a row could not be created, asking the peer to back off",
-		HName, SpoolFailRun);
+	    logit(LOG_NOTICE, "%s: %d spool files in a row could not be created, asking the peer to back off addr=%s",
+		HName, SpoolFailRun, HAddr);
 	    xfprintf(fo, "400 %s: no space in the spool, try again later\r\n",
 		DOpts.FeederHostName);
 	    fflush(fo);
@@ -2352,10 +2359,11 @@ DoSession(int fd, int count)
 		     * An I/O error of some sort (e.g. disk full).
 		     */
 		    LogIncoming("%s - %s %s", HLabel, msgid, strerror(-r));
-                    logit(LOG_ERR, "%-20s %s code 400 File Error: %s",
+                    logit(LOG_ERR, "%-20s %s code 400 File Error: %s addr=%s",
                         HName,
                         msgid,
-                        strerror(-r)
+                        strerror(-r),
+                        HAddr
                     ); 
 		    LogSession();
 		    sleep(30);	/* reduce remote reconnection rate */
@@ -2515,10 +2523,11 @@ DoSession(int fd, int count)
 		    strcat(rejMsg, ", ");
 		    strcat(rejMsg, strerror(-r));
 		    LogIncoming("%s - %s %s", HLabel, msgid, rejMsg);
-		    logit(LOG_ERR, "%-20s %s code 400 File Error: %s",
+		    logit(LOG_ERR, "%-20s %s code 400 File Error: %s addr=%s",
 			HName,
 			msgid,
-			strerror(-r)
+			strerror(-r),
+			HAddr
 		    ); 
 		    LogSession();
 		    sleep(30);	/* reduce remote reconnection rate */
@@ -2995,20 +3004,21 @@ DoSession(int fd, int count)
 
 #ifdef	USE_ZLIB
     if (bi->bu_CBuf) {
-	logit(LOG_INFO, "%-20s compbytes=%.0f decompbytes=%.0f (%.2f%% compression)",
+	logit(LOG_INFO, "%-20s compbytes=%.0f decompbytes=%.0f (%.2f%% compression) addr=%s",
 			HName,
 			bi->bu_CBuf->orig,
 			bi->bu_CBuf->decomp,
-			100 - ((bi->bu_CBuf->orig/bi->bu_CBuf->decomp)*100)
+			100 - ((bi->bu_CBuf->orig/bi->bu_CBuf->decomp)*100),
+			HAddr
 	);
     }
 #endif
 
     if (SessionExitReq)
-	logit(LOG_INFO, "%s: session ended by the master (exit or pause)", HName);
+	logit(LOG_INFO, "%s: session ended by the master (exit or pause) addr=%s", HName, HAddr);
     if (ReadOnlyNotifyErr)
-	logit(LOG_ERR, "%s: unable to tell the master about read-only mode: %s",
-	    HName, strerror(ReadOnlyNotifyErr));
+	logit(LOG_ERR, "%s: unable to tell the master about read-only mode: %s addr=%s",
+	    HName, strerror(ReadOnlyNotifyErr), HAddr);
     SessionFd = -1;		/* before the descriptor is closed */
     bclose(bi, 1);
     fclose(fo);
@@ -3642,8 +3652,8 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 			sprintf(ipfail, "%s.MISMATCH!", PeerIpName);
 			if (ReportedNoMatch == 0) {
 			    ReportedNoMatch = 1;
-			    logit(LOG_NOTICE, "%-20s Path element fails to match aliases: %*.*s in %s",
-				    HName, idx, idx, p, msgid);
+			    logit(LOG_NOTICE, "%-20s Path element fails to match aliases: %*.*s in %s addr=%s",
+				    HName, idx, idx, p, msgid, HAddr);
 			}
 		    } else {
 			strcpy(ipfail, "");
@@ -3804,10 +3814,11 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		    if (haveMsgId == 0) {
 			int l = bytes - (ps - p);
 
-			logit(LOG_NOTICE, "%-20s message-id mismatch, command: %s, article: %*.*s",
+			logit(LOG_NOTICE, "%-20s message-id mismatch, command: %s, article: %*.*s addr=%s",
 			    HName,
 			    msgid,
-			    l, l, ps
+			    l, l, ps,
+			    HAddr
 			);
 		    }
 		} else if (hch == 'c' && bytes > 8 &&
@@ -3896,10 +3907,10 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	if (!artError && (hdrDate != 1 || hdrSubject != 1 ||
 				hdrMessageId != 1 || hdrPath != 1 ||
 				hdrXref > 1 || hdrNewsgroups != 1)) {
-	    logit(LOG_INFO, "%-20s header error in article %s: #Date=%d, #Subject=%d, #MessageId=%d, #Path=%d, #Xref=%d, #Newsgroups=%d",
+	    logit(LOG_INFO, "%-20s header error in article %s: #Date=%d, #Subject=%d, #MessageId=%d, #Path=%d, #Xref=%d, #Newsgroups=%d addr=%s",
 					HName, msgid,
 					hdrDate, hdrSubject, hdrMessageId,
-					hdrPath, hdrXref, hdrNewsgroups
+					hdrPath, hdrXref, hdrNewsgroups, HAddr
 	    );
 	    artError |= LAERR_HEADER;
 	}
@@ -4333,8 +4344,8 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	    int rcode;
 	    if ((rcode = berror(buffer)) != 0) {
 		sleep(1);		/* failsafe */
-		logit(LOG_CRIT, "%s Error writing article file (%s)",
-						HName, strerror(rcode));
+		logit(LOG_CRIT, "%s Error writing article file (%s) addr=%s",
+						HName, strerror(rcode), HAddr);
 		DoArtStats(STATS_REJECTED, STATS_REJ_FAILSAFE, size);
 		DEBUGLOG(msgid, "FileWriteError");
 		SETREJECT("FileWriteError");
@@ -4702,7 +4713,7 @@ LogSession(void)
 	bzero(&StoreStats, sizeof(StoreStats));
     }
 
-    logit(LOG_NOTICE, "%-20s secs=%d ihave=%d chk=%d takethis=%d rec=%d acc=%d ref=%d precom=%d postcom=%d his=%d badmsgid=%d ifilthash=%d rej=%d ctl=%d spam=%d err=%d recbytes=%.0f accbytes=%.0f rejbytes=%.0f (%d/sec)",
+    logit(LOG_NOTICE, "%-20s secs=%d ihave=%d chk=%d takethis=%d rec=%d acc=%d ref=%d precom=%d postcom=%d his=%d badmsgid=%d ifilthash=%d rej=%d ctl=%d spam=%d err=%d recbytes=%.0f accbytes=%.0f rejbytes=%.0f (%d/sec) addr=%s",
 	HName,
 	dt,
 	Stats.RecStats.Stats[STATS_IHAVE],
@@ -4724,23 +4735,25 @@ LogSession(void)
 	Stats.RecStats.ReceivedBytes,
 	Stats.RecStats.AcceptedBytes,
 	Stats.RecStats.RejectedBytes,
-	nuse / ((dt == 0) ? 1 : dt)
+	nuse / ((dt == 0) ? 1 : dt),
+	HAddr
     );
     if (Stats.SpoolStats.Arts[STATS_S_ARTICLE] ||
 			Stats.SpoolStats.Arts[STATS_S_HEAD] ||
 			Stats.SpoolStats.Arts[STATS_S_BODY] ||
 			Stats.SpoolStats.Arts[STATS_S_STAT])
-	logit(LOG_INFO, "%-20s spoolstats secs=%d stat=%d head=%d body=%d article=%d bytes=%.0f",
+	logit(LOG_INFO, "%-20s spoolstats secs=%d stat=%d head=%d body=%d article=%d bytes=%.0f addr=%s",
 		HName,
 		dt,
 		Stats.SpoolStats.Arts[STATS_S_STAT],
 		Stats.SpoolStats.Arts[STATS_S_HEAD],
 		Stats.SpoolStats.Arts[STATS_S_BODY],
 		Stats.SpoolStats.Arts[STATS_S_ARTICLE],
-		Stats.SpoolStats.ArtsBytesSent
+		Stats.SpoolStats.ArtsBytesSent,
+		HAddr
     );
     if (Stats.RecStats.Stats[STATS_REJECTED] > 0)
-	logit(LOG_INFO, "%-20s rejstats rej=%d failsafe=%d misshdrs=%d tooold=%d grpfilt=%d intspamfilt=%d extspamfilt=%d incfilter=%d nospool=%d ioerr=%d notinactv=%d pathtab=%d ngtab=%d posdup=%d hdrerr=%d toosmall=%d incompl=%d nul=%d nobytes=%d proto=%d msgidmis=%d nohdrend=%d bighdr=%d barecr=%d err=%d",
+	logit(LOG_INFO, "%-20s rejstats rej=%d failsafe=%d misshdrs=%d tooold=%d grpfilt=%d intspamfilt=%d extspamfilt=%d incfilter=%d nospool=%d ioerr=%d notinactv=%d pathtab=%d ngtab=%d posdup=%d hdrerr=%d toosmall=%d incompl=%d nul=%d nobytes=%d proto=%d msgidmis=%d nohdrend=%d bighdr=%d barecr=%d err=%d addr=%s",
 	HName,
 	Stats.RecStats.Stats[STATS_REJECTED],
 	Stats.RecStats.Stats[STATS_REJ_FAILSAFE],
@@ -4766,7 +4779,8 @@ LogSession(void)
 	Stats.RecStats.Stats[STATS_REJ_NOHDREND],
 	Stats.RecStats.Stats[STATS_REJ_BIGHEADER],
 	Stats.RecStats.Stats[STATS_REJ_BARECR],
-	Stats.RecStats.Stats[STATS_REJ_ERR]
+	Stats.RecStats.Stats[STATS_REJ_ERR],
+	HAddr
     );
     bzero(&Stats, sizeof(Stats));
     SessionMark = t;

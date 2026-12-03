@@ -407,6 +407,13 @@ time_t LastNotify = 0;
 time_t LastFeedData = 0;
 
 volatile sig_atomic_t TermFlag;
+/*
+ * connectAddr() waits for a greeting (GreetWait): SIGALRM, the -t alarm
+ * where there is no poll(), then closes KillFd and sets GreetTimedOut,
+ * which fails only that address, instead of setting TermFlag.
+ */
+static volatile sig_atomic_t GreetWait;
+static volatile sig_atomic_t GreetTimedOut;
 static int PeerWait(void);
 static int modeRefused(int code, const char *line);
 
@@ -1784,15 +1791,25 @@ FeedLabelGone(void)
     return(gone);
 }
 
-/* Connection age is deliberately independent of queue rotation count. */
-static time_t
-monotonicSeconds(void)
+/*
+ * monotonicMs() - milliseconds of CLOCK_MONOTONIC.  64-bit, because a 32-bit
+ * long overflows after 24.8 days of uptime (and at once for time()).
+ */
+static long long
+monotonicMs(void)
 {
     struct timespec ts;
 
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
-	return(ts.tv_sec);
-    return(time(NULL));
+	return((long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000L);
+    return((long long)time(NULL) * 1000LL);
+}
+
+/* Connection age is deliberately independent of queue rotation count. */
+static time_t
+monotonicSeconds(void)
+{
+    return((time_t)(monotonicMs() / 1000));
 }
 
 static void
@@ -1851,194 +1868,407 @@ setSocketOptions(int fd)
 }
 
 /*
- * Figure out the ip address and port.  Try to use our cached lookup
- * info because a host might have multiple IN A's and we want to connect
- * to the same one we succesfully connected to before.
+ * Connecting to the peer (D-341).
+ *
+ * Every connectTo() looks the peer's name up again and tries each of its
+ * addresses once, in the resolver's order, the address of the last
+ * connection that worked first while it is still listed; when the lookup
+ * fails after such a connection, that address alone (and the bindaddress's
+ * addresses of then).  One connect()
+ * may take ConnectWait() seconds, so an address that does not answer at all
+ * (a path that drops the SYN) costs that long instead of the kernel's SYN
+ * timeout (FreeBSD net.inet.tcp.keepinit 75 s, Linux about 127 s) before
+ * the next one is tried.  With a bindaddress (-B) each address is connected
+ * from a local address of its own family; an address with no local address
+ * of its family is skipped.  An address whose greeting is not 200 or 201
+ * (400, 502 from a peer that knows only our other address, or none within
+ * -t) fails like one that does not answer, and the next one is tried; a
+ * failure after a good greeting (MODE STREAM, MODE COMPRESS, MODE HEADFEED)
+ * ends the attempt as before.  A realtime feed (-r) goes over the list up
+ * to CONNECT_PASSES times, WaitTime (-w) apart, but starts no further pass
+ * once the greetings it waited for in vain add up to -t (a peer that
+ * accepts and never greets would cost passes x addresses x -t); a batch
+ * run makes one pass.
+ *
+ * A later improvement would be RFC 8305 (Happy Eyeballs): alternate the
+ * families in the list, and start the next connect() before the previous
+ * one has given up.
  */
 
-void
-getHostAddr(int *fd, const char *hostName, const char *serviceName, int defPort, struct sockaddr **addr, int *addrLen, int useSaved)
+#define CONNECT_WAIT	10	/* seconds for one connect(), -t caps it */
+#define CONNECT_PASSES	5	/* realtime: passes over the addresses	*/
+
+typedef struct PeerAddr {
+    struct sockaddr_storage pa_Addr;
+    socklen_t	pa_Len;
+    int		pa_Family;
+} PeerAddr;
+
+/*
+ * ConnectWait() - how long one connect() may take, in seconds: CONNECT_WAIT,
+ * or the inactivity timeout (-t) if that is shorter.
+ */
+static int
+ConnectWait(void)
 {
+    if (Timeout > 0 && Timeout < CONNECT_WAIT)
+	return(Timeout);
+    return(CONNECT_WAIT);
+}
+
+static const char *
+familyName(int family)
+{
+    switch (family) {
+    case AF_INET:
+	return("inet");
 #ifdef INET6
-    static struct addrinfo *res0 = NULL;
-    static struct addrinfo *res = NULL;
-    if (useSaved && res != NULL) {
-	*addr = res->ai_addr;
-	*addrLen = res->ai_addrlen;
-	*fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    } else {
-	struct addrinfo hints;
-	char p[10];
-	int error;
-
-	/*
-	 * Open a wildcard listening socket
-	 */
-	memset(&hints, 0, sizeof(hints));
-	hints.ai_family = PF_UNSPEC;
-	hints.ai_socktype = SOCK_STREAM;
-	snprintf(p, sizeof(p), "%d", defPort);
-	if (res0 == NULL) {
-	    error = getaddrinfo(HostName, p, &hints, &res0);
-	    if (error == 0) {
-		res = res0;
-	    } else {
-		dl_logit("hostname lookup failure: %s:%s: %s\n",
-				HostName, serviceName, gai_strerror(error));
-		*fd = -1;
-		*addr = NULL;
-		return;
-	    }
-	} else if (res != NULL) {
-	    res = res->ai_next;
-	}
-	if (res == NULL) {
-	    *fd = -1;
-	    *addr = NULL;
-	} else {
-	    *fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-	    *addr = res->ai_addr;
-	    *addrLen = res->ai_addrlen;
-	}
+    case AF_INET6:
+	return("inet6");
+#endif
     }
+    return("unknown");
+}
 
+/*
+ * lookupAddrs() - all the addresses of name, with port (0 and passive for a
+ * local bind address), in the resolver's order, in *list (malloc()ed, for
+ * the caller to free()).  Returns their number, or -1 with the reason in
+ * *why and *list NULL.
+ */
+static int
+lookupAddrs(const char *name, int port, int passive, PeerAddr **list, const char **why)
+{
+    PeerAddr *pa = NULL;
+    int n = 0;
+    int max = 0;
+#ifdef INET6
+    struct addrinfo hints;
+    struct addrinfo *res0 = NULL;
+    struct addrinfo *res;
+    char p[16];
+    int error;
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = PF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (passive)
+	hints.ai_flags = AI_PASSIVE;
+    snprintf(p, sizeof(p), "%d", port);
+    *list = NULL;
+    error = getaddrinfo(name, passive ? NULL : p, &hints, &res0);
+    if (error != 0) {
+	*why = gai_strerror(error);
+	return(-1);
+    }
+    for (res = res0; res != NULL; res = res->ai_next)
+	++max;
+    if (max > 0 && (pa = calloc(max, sizeof(*pa))) == NULL) {
+	freeaddrinfo(res0);
+	*why = "out of memory for the address list";
+	return(-1);
+    }
+    for (res = res0; res != NULL && n < max; res = res->ai_next) {
+	if ((res->ai_family != AF_INET && res->ai_family != AF_INET6) ||
+	    res->ai_addrlen > sizeof(pa[n].pa_Addr))
+	    continue;
+	memset(&pa[n], 0, sizeof(pa[n]));
+	memcpy(&pa[n].pa_Addr, res->ai_addr, res->ai_addrlen);
+	pa[n].pa_Len = res->ai_addrlen;
+	pa[n].pa_Family = res->ai_family;
+	++n;
+    }
+    freeaddrinfo(res0);
 #else
-    static struct sockaddr_in sin;
+    struct hostent *hent = gethostbyname(name);
+    struct sockaddr_in sin;
+    int i;
 
-    if (useSaved) {
-	*addr = (struct sockaddr *)&sin;
-	*addrLen = sizeof(sin);
+    *list = NULL;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(port);
+    if (hent != NULL && hent->h_addrtype == AF_INET) {
+	while (hent->h_addr_list[max] != NULL)
+	    ++max;
+    } else if (IsIpAddr((char *)name)) {
+	max = 1;
+    }
+    if (max > 0 && (pa = calloc(max, sizeof(*pa))) == NULL) {
+	*why = "out of memory for the address list";
+	return(-1);
+    }
+    if (hent != NULL && hent->h_addrtype == AF_INET) {
+	for (i = 0; hent->h_addr_list[i] != NULL && n < max; ++i) {
+	    memmove(&sin.sin_addr, hent->h_addr_list[i], sizeof(sin.sin_addr));
+	    memset(&pa[n], 0, sizeof(pa[n]));
+	    memcpy(&pa[n].pa_Addr, &sin, sizeof(sin));
+	    pa[n].pa_Len = sizeof(sin);
+	    pa[n].pa_Family = AF_INET;
+	    ++n;
+	}
+    } else if (IsIpAddr((char *)name)) {
+	sin.sin_addr.s_addr = inet_addr(name);
+	memset(&pa[n], 0, sizeof(pa[n]));
+	memcpy(&pa[n].pa_Addr, &sin, sizeof(sin));
+	pa[n].pa_Len = sizeof(sin);
+	pa[n].pa_Family = AF_INET;
+	++n;
     } else {
-	struct hostent *hent0 = NULL;
-	static int hindex = 0;
-	char *hent;
+	*why = "host not found";
+	return(-1);
+    }
+#endif
+    if (n == 0) {
+	free(pa);
+	*why = "no inet or inet6 address";
+	return(-1);
+    }
+    *list = pa;
+    return(n);
+}
 
-	memset(&sin, 0, sizeof(sin));
+static int
+sameAddr(const PeerAddr *a, const PeerAddr *b)
+{
+    return(a->pa_Len == b->pa_Len && a->pa_Family == b->pa_Family &&
+	memcmp(&a->pa_Addr, &b->pa_Addr, a->pa_Len) == 0);
+}
 
-	if (hent0 == NULL) {
-	    hent0 = gethostbyname(hostName);
-	    if (hent0 == NULL) {
-		dl_logit("hostname lookup failure: %s", strerror(errno));
-		*fd = -1;
-		*addr = NULL;
-		return;
+/*
+ * waitConnect() - connect() fd to sa, waiting at most ConnectWait() seconds
+ * (non-blocking connect(), then poll() for POLLOUT and SO_ERROR).  The socket
+ * is in blocking mode again afterwards.  Returns 0, an errno value (also when
+ * the socket's mode cannot be changed: the wait could not be bounded, or the
+ * socket would stay non-blocking), or -1 when the wait ran out.
+ */
+static int
+waitConnect(int fd, const struct sockaddr *sa, socklen_t len)
+{
+    int flags = fcntl(fd, F_GETFL);
+    int err = 0;
+
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+	return(errno > 0 ? errno : EINVAL);
+
+    if (connect(fd, sa, len) == 0) {
+	err = 0;
+    } else if (errno == EINPROGRESS || errno == EALREADY || errno == EINTR) {
+	long long deadline = monotonicMs() + ConnectWait() * 1000LL;
+
+	for (;;) {
+	    long long left = deadline - monotonicMs();
+	    int pr;
+#if USE_POLL
+	    struct pollfd pfd;
+#else
+	    fd_set wfds;
+	    struct timeval tv;
+#endif
+
+	    if (TermFlag) {
+		err = EINTR;
+		break;
 	    }
-	    hindex = 0;
-	} else {
-	    hindex++;
-	}
-	hent = hent0->h_addr_list[hindex];
-	if (hent == NULL) {
-	    dl_logit("hostname lookup failure: %s", strerror(errno));
-	    *fd = -1;
-	    *addr = NULL;
-	    hent0 = NULL;
-	    return;
-	} else {
-	    sin.sin_family = hent0->h_addrtype;
-	    memmove(&sin.sin_addr, hent, hent0->h_length);
-	}
-	{
-	    struct servent *serv = serviceName ?
-				getservbyname(serviceName, "tcp") : NULL;
-	    if (serv != NULL) {
-		sin.sin_port = serv->s_port;
-	    } else {
-		sin.sin_port = htons(defPort);
-		if (serviceName) {
-		    dl_logit("unable to lookup service '%s', using port %d", 
-			serviceName, 
-			defPort
-		    );
-		}
+	    if (left <= 0) {
+		err = -1;
+		break;
+	    }
+#if USE_POLL
+	    pfd.fd = fd;
+	    pfd.events = POLLOUT;
+	    pfd.revents = 0;
+	    pr = poll(&pfd, 1, (int)left);
+#else
+	    FD_ZERO(&wfds);
+	    FD_SET(fd, &wfds);
+	    tv.tv_sec = left / 1000;
+	    tv.tv_usec = (left % 1000) * 1000;
+	    pr = select(fd + 1, NULL, &wfds, NULL, &tv);
+#endif
+	    if (pr > 0) {
+		socklen_t elen = sizeof(err);
+
+		if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (void *)&err, &elen) < 0)
+		    err = errno;
+		break;
+	    }
+	    if (pr == 0) {
+		err = -1;
+		break;
+	    }
+	    if (errno != EINTR) {
+		err = errno;
+		break;
 	    }
 	}
-	*addr = (struct sockaddr *)&sin;
-	*addrLen = sizeof(sin);
+    } else {
+	err = errno;
+    }
+    if (fcntl(fd, F_SETFL, flags) < 0 && err == 0)
+	err = (errno > 0) ? errno : EINVAL;
+    return(err);
+}
+
+/*
+ * connectAddr() - a socket connected to the address pa of the peer, bound
+ * to a local address of pa's family among the nba of ba (the bindaddress,
+ * -B) when there are any, whose greeting (read with the -t timeout) is 200
+ * or 201.  Returns it, or -1 after logging why this address failed and how
+ * long it took: a refusing greeting (400, 502, ...) or none (the peer
+ * closed, or -t ran out) fails the address like a failed connect(), so
+ * that the next one is tried.  Returns -2 for an address skipped (no local
+ * address of its family).  Every greeting wait is added to *greetMs
+ * (connectTo() reads it only when every address of a pass failed).
+ */
+static int
+connectAddr(const PeerAddr *pa, const PeerAddr *ba, int nba, long long *greetMs)
+{
+    char target[NI_MAXHOST + 16];
+    const char *st = NetAddrToSt(0, (struct sockaddr *)&pa->pa_Addr, 1, 1, 1);
+    long long t0 = monotonicMs();
+    long long t1;
+    long long ms;
+    int fd;
+    int err = 0;
+    int code;
+    int i;
+    char *ptr = NULL;
+
+    snprintf(target, sizeof(target), "%s", st ? st : "<unknown address>");
+    LastErrBuf[0] = 0;	/* the greeting's reply goes there, as before */
+
+    if (nba > 0) {
+	for (i = 0; i < nba; ++i) {
+	    if (ba[i].pa_Family == pa->pa_Family)
+		break;
+	}
+	if (i == nba) {
+	    dl_logit("%s %s connect: no local bind address of family %s (bindaddress %s), skipped",
+			target, CurrentBatchFile + CBFIndex,
+			familyName(pa->pa_Family), OutboundIpName);
+	    return(-2);
+	}
     }
 
-#endif	/* INET6 */
+    if ((fd = socket(pa->pa_Family, SOCK_STREAM, 0)) < 0) {
+	dl_logit("%s %s connect: socket: %s", target,
+			CurrentBatchFile + CBFIndex, strerror(errno));
+	return(-1);
+    }
+    setSocketOptions(fd);
 
-}
-
-#ifdef INET6
-void
-bindOutboundInterface(int *fd, struct sockaddr *addr)
-{
-    if (OutboundIpName != NULL) {
-	int error;
-	struct addrinfo hints;
-	static struct addrinfo *bres=NULL;
-	struct addrinfo *loop;
-
-	if (!bres) { 
-	    memset(&hints, 0, sizeof(hints));
-	    hints.ai_flags = AI_PASSIVE;
-	    hints.ai_family = PF_UNSPEC;
-	    hints.ai_socktype = SOCK_STREAM;
-	    error = getaddrinfo(OutboundIpName, 0, &hints, &bres); 
-	    if (error != 0) {
-		dl_logit("local bind address lookup failure: %s",
-							gai_strerror(error));
-		close(*fd);
-		*fd = -1;
-	    }
+    if (nba > 0) {
+	for (i = 0; i < nba; ++i) {
+	    if (ba[i].pa_Family != pa->pa_Family)
+		continue;
+	    if (bind(fd, (struct sockaddr *)&ba[i].pa_Addr, ba[i].pa_Len) == 0)
+		break;
+	    err = errno;
 	}
-
-	for (loop = bres; loop; loop = loop->ai_next) {
-		if ( addr->sa_family == loop->ai_family   && 
-		     bind(*fd, loop->ai_addr, loop->ai_addrlen) == 0) {
-			return; /* keep bres for next connection */
-		}
-	}
-	dl_logit("local bind address failed: %s", strerror(errno));
-	close(*fd);
-	*fd = -1;
-	freeaddrinfo(bres);
-	bres=NULL;
-   }
-}
-#else	/* INET4 */
-void
-bindOutboundInterface(int *fd)
-{
-    if (OutboundIpName != NULL) {
-	struct hostent *host = gethostbyname(OutboundIpName);
-	struct sockaddr_in bsin;
-
-	bzero(&bsin, sizeof(bsin));
-
-	if (host != NULL) {
-	    bsin.sin_family = host->h_addrtype;
-	    memmove(&bsin.sin_addr, host->h_addr, host->h_length);
-	} else if (IsIpAddr(OutboundIpName)) {
-	    bsin.sin_family = AF_INET;
-	    bsin.sin_addr.s_addr = inet_addr(OutboundIpName);
-	} else {
-	    dl_logit("local bind address lookup failure: %s", strerror(errno));
-	    close(*fd);
-	    *fd = -1;
-	}
-	if (bind(*fd, (struct sockaddr *)&bsin, sizeof(bsin)) < 0) {
-	    dl_logit("local bind address failed: %s", strerror(errno));
-	    close(*fd);
-	    *fd = -1;
+	if (i == nba) {
+	    dl_logit("%s %s connect: local bind address %s failed: %s", target,
+			CurrentBatchFile + CBFIndex, OutboundIpName, strerror(err));
+	    close(fd);
+	    return(-1);
 	}
     }
+
+    err = waitConnect(fd, (struct sockaddr *)&pa->pa_Addr, pa->pa_Len);
+    if (err != 0) {
+	ms = monotonicMs() - t0;
+	if (err < 0) {
+	    dl_logit("%s %s connect: no answer within %d s (%lld.%03lld s)", target,
+			CurrentBatchFile + CBFIndex, ConnectWait(),
+			ms / 1000, ms % 1000);
+	} else {
+	    dl_logit("%s %s connect: %s (%lld.%03lld s)", target,
+			CurrentBatchFile + CBFIndex, strerror(err),
+			ms / 1000, ms % 1000);
+	}
+	close(fd);
+	return(-1);
+    }
+
+    /*
+     * The greeting.  KillFd lets SIGALRM (the -t alarm where there is no
+     * poll()) close the socket of a peer that never sends one; sigTerm()
+     * has then closed fd and set GreetTimedOut (see GreetWait).
+     */
+    clearResponseBuf();
+    clearCommandBuffer();
+    KillFd = fd;
+    GreetTimedOut = 0;
+    GreetWait = 1;
+    t1 = monotonicMs();
+    code = commandResponse(fd, &ptr, NULL);
+    GreetWait = 0;
+    *greetMs += monotonicMs() - t1;
+    if (GreetTimedOut) {
+	fd = -1;	/* closed by sigTerm() */
+	ptr = NULL;
+	code = -1;
+    }
+    switch(code) {
+    case OK_CANPOST:	/* innd	*/
+    case OK_NOPOST:		/* nntpd may still allow news transfers */
+	KillFd = -1;
+	credreset();
+	return(fd);
+    default:
+	break;
+    }
+    KillFd = -1;
+    ms = monotonicMs() - t0;
+    if (ptr != NULL) {
+	dl_logit("%s %s connect: refused by the greeting: %.80s (%lld.%03lld s)",
+			target, CurrentBatchFile + CBFIndex, ptr,
+			ms / 1000, ms % 1000);
+    } else if (TermFlag && !GreetTimedOut) {
+	dl_logit("%s %s connect: greeting wait ended by a termination signal (%lld.%03lld s)",
+			target, CurrentBatchFile + CBFIndex,
+			ms / 1000, ms % 1000);
+    } else if (TermFlag) {
+	/* without poll() the read goes on after the signal until -t */
+	dl_logit("%s %s connect: greeting wait ended by -t (%d s) after a termination signal (%lld.%03lld s)",
+			target, CurrentBatchFile + CBFIndex, Timeout,
+			ms / 1000, ms % 1000);
+    } else if (Timeout <= 0) {
+	dl_logit("%s %s connect: no greeting (closed) (%lld.%03lld s)",
+			target, CurrentBatchFile + CBFIndex,
+			ms / 1000, ms % 1000);
+    } else {
+	dl_logit("%s %s connect: no greeting (closed, or none within %d s) (%lld.%03lld s)",
+			target, CurrentBatchFile + CBFIndex, Timeout,
+			ms / 1000, ms % 1000);
+    }
+    stprintf("%s %s connect: err resp", HostName, CurrentBatchFile + CBFIndex);
+    clearResponseBuf();
+    clearCommandBuffer();
+    if (fd >= 0)
+	close(fd);
+    return(-1);
 }
-#endif	/* INET6 */
 
 int
 connectTo(const char *hostName, const char *serviceName, int defPort)
 {
-    static int UseSaved = 0;
+    static PeerAddr Saved;	/* the address of the last connection that worked */
+    static PeerAddr *SavedBa;	/* the bindaddress's addresses then */
+    static int SavedNba = 0;
+    static int HaveSaved = 0;
+    PeerAddr *pa = NULL;	/* the peer's addresses, this pass */
+    PeerAddr *ba = NULL;	/* the bindaddress's, this pass */
+    int usedNba = 0;
+    PeerAddr used;
     int fd = -1;
     int cfd = -1;
     static int ConnectCount;
-    struct sockaddr *addr = NULL;
-    int addrLen = 0;
-    int connected = 0;
-    int connectattempts = 0;
+    int pass;
+    int passes = RealTimeOpt ? CONNECT_PASSES : 1;
+    long long greetMs = 0;	/* waited for greetings that failed */
+
+    (void)serviceName;	/* the port is defPort (-P) */
 
     WritesLosing = 0;
 
@@ -2069,67 +2299,126 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
     stprintf("%s %s connect: %d", HostName, CurrentBatchFile + CBFIndex,
 							Stats->SentStats.ConnectCnt);
 
-/*
- * This gets a little messy.
- *
- * The INET6 based host lookups allow us to keep track of the result
- * of an address lookup across multiple getaddrinfo() calls. The INET4
- * lookups don't without making a copy of the result.
- *
- * This means we need to do a socket() and local bind() before we lookup
- * the host for INET4. In the INET6 case, we only want to do the bind()
- * after we have done the lookup, so that we can do a local bind() using
- * the correct protocol.
- *
- * Not sure if this is the right way, but that's how it is done for now.
- *
- */
-    while (!TermFlag && !connected && ++connectattempts <= 5) {
+    /*
+     * One pass: look the peer (and the bindaddress) up again, then try
+     * each address once.  See "Connecting to the peer" above.
+     */
+    memset(&used, 0, sizeof(used));
+    for (pass = 1; !TermFlag && fd < 0 && pass <= passes; ++pass) {
+	const char *why = "";
+	int n;
+	int nba = 0;
+	int first = -1;
+	int failed = 0;
+	int skipped = 0;
+	int i;
+	int r;
 
-#ifndef INET6
-	fd = socket(AF_INET, SOCK_STREAM, 0);
-	if (addr == NULL && fd != -1) {
-	    setSocketOptions(fd);
-	    bindOutboundInterface(&fd);
+	free(pa);
+	free(ba);
+	pa = ba = NULL;
+	if (pass > 1) {
+	    sleep(WaitTime);
+	    if (TermFlag)
+		break;
 	}
-#endif
+	/*
+	 * A lookup that fails (the resolver is down) after a connection that
+	 * worked falls back to that connection's addresses, as when the
+	 * name was looked up only once per process.
+	 */
+	n = lookupAddrs(hostName, defPort, 0, &pa, &why);
+	if (n < 0 && HaveSaved && (pa = malloc(sizeof(*pa))) != NULL) {
+	    dl_logit("hostname lookup failure: %s:%d: %s, trying the address of the last connection",
+							hostName, defPort, why);
+	    pa[0] = Saved;
+	    n = 1;
+	} else if (n < 0) {
+	    dl_logit("hostname lookup failure: %s:%d: %s", hostName, defPort, why);
+	    continue;
+	}
+	if (OutboundIpName != NULL) {
+	    nba = lookupAddrs(OutboundIpName, 0, 1, &ba, &why);
+	    if (nba < 0 && HaveSaved && SavedNba > 0 &&
+		(ba = malloc(SavedNba * sizeof(*ba))) != NULL) {
+		dl_logit("local bind address lookup failure: %s: %s, using its addresses of the last connection",
+							OutboundIpName, why);
+		memcpy(ba, SavedBa, SavedNba * sizeof(*ba));
+		nba = SavedNba;
+	    } else if (nba < 0) {
+		dl_logit("local bind address lookup failure: %s: %s",
+							OutboundIpName, why);
+		continue;
+	    }
+	}
+	if (HaveSaved) {
+	    for (i = 0; i < n; ++i) {
+		if (sameAddr(&pa[i], &Saved)) {
+		    first = i;
+		    break;
+		}
+	    }
+	}
+	if (first >= 0) {
+	    if ((r = connectAddr(&pa[first], ba, nba, &greetMs)) >= 0) {
+		fd = r;
+		used = pa[first];
+	    } else if (r == -2) {
+		++skipped;
+	    } else {
+		++failed;
+	    }
+	}
+	for (i = 0; fd < 0 && !TermFlag && i < n; ++i) {
+	    if (i == first)
+		continue;
+	    if ((r = connectAddr(&pa[i], ba, nba, &greetMs)) >= 0) {
+		fd = r;
+		used = pa[i];
+	    } else if (r == -2) {
+		++skipped;	/* no local address of its family */
+	    } else {
+		++failed;
+	    }
+	}
+	if (fd < 0 && !TermFlag) {
+	    /*
+	     * No further pass once the greetings waited for in vain add up
+	     * to -t: a peer that accepts connections but does not greet
+	     * would otherwise cost passes x addresses x -t.  100 ms short of
+	     * -t counts too: a timer may end the wait a little early.
+	     */
+	    int more = (pass < passes &&
+			!(Timeout > 0 && greetMs >= Timeout * 1000LL - 100));
+	    char skip[32];
 
-	getHostAddr(&fd, hostName, serviceName, defPort, &addr, &addrLen, UseSaved);
+	    skip[0] = 0;
+	    if (skipped > 0)
+		snprintf(skip, sizeof(skip), " (%d skipped)", skipped);
+	    stprintf("%s %s connect: fail", HostName, CurrentBatchFile + CBFIndex);
+	    dl_logit("%s connect: all %d address%s of %s failed%s%s",
+			CurrentBatchFile + CBFIndex, n, (n == 1) ? "" : "es",
+			hostName, skip, more ? ", trying again" : "");
+	    if (!more && pass < passes) {
+		dl_logit("%s connect: no more passes: the greeting waits took %lld.%03lld s (-t %d)",
+			CurrentBatchFile + CBFIndex, greetMs / 1000, greetMs % 1000,
+			Timeout);
+		break;
+	    }
+	} else if (fd >= 0 && failed > 0) {
+	    const char *st = NetAddrToSt(0, (struct sockaddr *)&used.pa_Addr, 1, 1, 1);
 
-#ifdef INET6
-	if (addr != NULL && fd != -1) {
-	    setSocketOptions(fd);
-	    bindOutboundInterface(&fd,addr);
+	    dl_logit("%s %s connect: connected after %d failed address%s",
+			st ? st : "<unknown address>", CurrentBatchFile + CBFIndex,
+			failed, (failed == 1) ? "" : "es");
 	}
-#endif
-	if (addr == NULL) {
-	    close(fd);
-	    fd = -1;
-	    connected = -1;
-	    UseSaved = 0;
-	} else if (fd == -1) {
-	    connected = 0;
-	    UseSaved = 0;
-	} else if (connect(fd, addr, addrLen) < 0) {
-	    dl_logit("%s %s connect: %s", NetAddrToSt(0, addr, 1, 1, 1),
-					CurrentBatchFile + CBFIndex,
-					strerror(errno));
-	    close(fd);
-	    fd = -1;
-	    stprintf("%s %s connect: fail", HostName,
-					CurrentBatchFile + CBFIndex);
-	    connected = 0;
-	    UseSaved = 0;
-	} else {
-	    connected = 1;
-	    connectattempts = 0;
-	}
-	if (connected == -1) {
-	    if (RealTimeOpt)
-		sleep(WaitTime);
-	    else
-		connectattempts = 999;
-	}
+	if (fd >= 0)
+	    usedNba = nba;
+    }
+    free(pa);
+    if (fd < 0) {
+	free(ba);
+	ba = NULL;
     }
 
     /*
@@ -2150,40 +2439,12 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
     }
 #endif
 
-    LastErrBuf[0] = 0;
-
-    /*
-     * get initial message from remote
-     */
-
-    UseSaved = 0;
+    HaveSaved = 0;
 
     if (fd >= 0) {
-	char *ptr;
-
-	clearCommandBuffer();
+	/* connectAddr() has read the greeting (200 or 201) */
 	cfd = fd;
-
-	/* Set KillFd here to avoid deadlock when the remote server fails
-	 * to respond after initial connection
-	 */
 	KillFd = cfd;
-
-	switch(commandResponse(cfd, &ptr, NULL)) {
-	case OK_CANPOST:	/* innd	*/
-	case OK_NOPOST:		/* nntpd may still allow news transfers */
-	    break;
-	default:
-	    dl_logit("connect: %s", (ptr ? ptr : "(unknown error)"));
-	    stprintf("%s %s connect: err resp", HostName, CurrentBatchFile + CBFIndex);
-	    clearCommandBuffer();
-	    KillFd = -1;
-	    close(cfd);
-	    cfd = -1;
-	    fd = -1;
-	    break;
-	}
-	credreset();
     }
 
     /*
@@ -2328,7 +2589,12 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
     if (cfd < 0) {
 	if (LastErrBuf[0] == 0)
 	    sprintf(LastErrBuf, "connect-timeout");
-	sleep(WaitTime / 3);
+	/*
+	 * A signal that asked us to terminate (it ended the connect wait)
+	 * must not wait out the delay: with a large -w that takes minutes.
+	 */
+	if (!TermFlag)
+	    sleep(WaitTime / 3);
     } else {
 	int n;
 
@@ -2341,8 +2607,14 @@ connectTo(const char *hostName, const char *serviceName, int defPort)
 	    }
 	}
 
-	UseSaved = 1;
+	Saved = used;
+	free(SavedBa);
+	SavedBa = ba;		/* kept for a lookup that fails later */
+	SavedNba = usedNba;
+	ba = NULL;
+	HaveSaved = 1;
     }
+    free(ba);
 
     KillFd = fd;
     return(cfd);
@@ -3881,6 +4153,15 @@ PeerWait(void)
 void
 sigTerm(int sigNo)
 {
+    if (sigNo == SIGALRM && GreetWait) {
+	/* -t ran out on a greeting: only that address fails */
+	GreetWait = 0;
+	GreetTimedOut = 1;
+	if (KillFd >= 0)
+	    close(KillFd);
+	KillFd = -1;
+	return;
+    }
     TermFlag = 1;
     if (sigNo == SIGALRM) {
 	if (KillFd >= 0)
@@ -4489,6 +4770,9 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 	gzFile gzf;
 	int dfd;
 	int n;
+	int rerr;
+	int zerr;
+	const char *zmsg;
 	SpoolArtHdr tah = { 0 };
 
 	lseek(mc->mc_Fd, off, 0);
@@ -4522,7 +4806,13 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 	    cdfault(SPOOL_ERR, errno);
 	    return(NULL);
 	}
-	if ((gzf = gzdopen(dfd, "r")) == NULL) {
+	/*
+	 * An article whose header says gzip is read as gzip only ("G"): in
+	 * the auto-detect mode zlib 1.3.2 reads a damaged first block as
+	 * the end of an empty stream (D-347).  Others (no spool article
+	 * header: STORETYPE_TEXT above) are read as before.
+	 */
+	if ((gzf = gzdopen(dfd, (tah.StoreType & STORETYPE_GZIP) ? "rG" : "r")) == NULL) {
 	    cdfault(SPOOL_ERR, errno ? errno : ENOMEM);
 	    close(dfd);
 	    return(NULL);
@@ -4542,14 +4832,36 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 	p = ptr;
 	bcopy(&tah, p, tah.HeadLen);
 	p += tah.HeadLen;
-	if ((n = gzread(gzf, p, tah.ArtLen)) != (int)tah.ArtLen) {
-	    int zerr = Z_OK;
-
-	    (void)gzerror(gzf, &zerr);
-	    if (n < 0 && zerr == Z_ERRNO)
-		cdfault(SPOOL_ERR, errno);
-	    else
+	n = gzread(gzf, p, tah.ArtLen);
+	rerr = errno;		/* the read's, before anything else runs */
+	/*
+	 * Also after the full length: zlib 1.3.2 returns the data decoded
+	 * before an error (a bad CRC32 or ISIZE in the trailer) and defers
+	 * the error, and zlib may not have read the trailer yet
+	 * (GzReadEnd()).
+	 */
+	if (n == (int)tah.ArtLen && (tah.StoreType & STORETYPE_GZIP)) {
+	    zerr = GzReadEnd(gzf, &zmsg);
+	    rerr = errno;
+	} else {
+	    zerr = GzReadError(gzf, &zmsg);
+	}
+	if (n != (int)tah.ArtLen || zerr != Z_OK) {
+	    if (zerr == Z_ERRNO) {
+		/*
+		 * The spool file could not be read: an error to keep the
+		 * entry for, also when some bytes were decoded before it
+		 * (gzread() then returns a short count).
+		 */
+		cdfault(SPOOL_ERR, rerr ? rerr : EIO);
+	    } else if (zerr == Z_MEM_ERROR) {
+		/* zlib ran out of memory: the article may read next time */
+		cdfault(SPOOL_ERR, ENOMEM);
+	    } else {
+		dl_logit("cannot uncompress article: %s @ %lld: %s",
+		    path, (long long)off, (zerr != Z_OK) ? zmsg : "it ends early");
 		cdfault(SPOOL_BAD, 0);
+	    }
 	    free(ptr);
 	    gzclose(gzf);
 	    return(NULL);

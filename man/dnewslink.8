@@ -81,9 +81,9 @@ On any other error (permission, I/O, too many open files) the error is
 logged, the entry stays in the queue and is counted as
 .IR spoolerr .
 An article is read only when it is to be sent.  If it cannot be read then
-(a corrupt queue entry, counted as
+(a corrupt queue entry or a damaged compressed article, counted as
 .IR bad ,
-or a read error, kept as above),
+or a read error or zlib running out of memory, kept as above),
 a streaming feed sends no TAKETHIS after the 238; in IHAVE mode the peer,
 which has answered 335, gets an empty article and rejects it.  The counts
 are logged with the statistics as
@@ -231,17 +231,43 @@ pass \-L to dnewslink.
 .B \-h remote-host
 .PP
 This option specifies the remote system to connect to.  See also: -P option.
+If the name has several addresses (IPv6 and IPv4), dnewslink tries each
+in the order the resolver returns them. After a connection that worked,
+the next connection tries that address first if the resolver still
+returns it. It looks the name up
+again for every connection; if that lookup fails after a connection that
+worked, it tries the address of that connection.  A resolver that does
+not answer (rather than fail) delays every connection, and every
+realtime pass, by its own timeouts (resolv.conf).  An address that does not answer, refuses the connection, or
+answers with a greeting other than 200 or 201 (for example 502 from a
+peer that lets in only the feeder's other address) is given up and the
+next one is tried.
 
 .PP
 .B \-w delay
 .PP
 This option specifies the connection fail / reconnection delay in seconds.
 The default is 10 seconds.
+In realtime mode (-r) dnewslink goes over the addresses up to five
+times, this many seconds apart, before it gives up (see -t for fewer).
+After a connection that failed it waits a third of this before it exits.
+Set per label with reconnectdelay in dnewsfeeds; dspoolout passes it.
 
 .PP
 .B \-t timeout
 .PP
 This option specifies the inactivity timeout.  The default is 10 minutes.
+It also caps the wait for one connect: dnewslink waits at most 10
+seconds, or this timeout if it is shorter, for each address of the
+remote host before it tries the next one.  It is also the inactivity
+timeout of each read of the greeting of a connected address, not a limit
+on the whole greeting: a peer that accepts the connection but sends no
+greeting costs up to this many seconds before the next address is tried.
+In realtime mode no further pass over the addresses starts once the
+greetings waited for in vain add up to this timeout.  Connect waits are
+not counted: a pass over n addresses that do not answer costs n times
+10 seconds (or this timeout if shorter), up to five times.
+Set per label with greettimeout in dnewsfeeds; dspoolout passes it.
 
 .PP
 .B \-l logFrequency
@@ -289,6 +315,12 @@ option is not given.
 This option sets the source ip address for outbound connections. It
 can be either an ip address or a hostname which will be resolved by
 DNS.
+If the name resolves to addresses of both families, the one of each
+remote address's family is used; a remote address of a family the -B
+name has no address of is skipped (logged as "no local bind address of
+family inet6").  The name is looked up again for every connection; if
+that lookup fails after a connection that worked, the addresses it had
+then are used.
 .PP
 .B \-K seconds
 .PP

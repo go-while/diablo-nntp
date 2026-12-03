@@ -214,6 +214,19 @@ endef
 
 $(foreach prog,$(UTIL_PROGS),$(eval $(call util_rule,$(prog))))
 
+# Native source reader for the opt-in offline SQLite tool.
+$(eval $(call util_rule,doverstore-export))
+
+# Test oracle using the unmodified reader code on a disposable fixture.
+obj/ovlegacy_main.o: dreaderd/main.c $(PROTOS) | obj
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Dmain=legacy_daemon_main -c $< -o $@
+
+obj/ovlegacy_test.o: tests/overview/legacy_oracle.c $(PROTOS) | obj
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+dbin/ovlegacy-test: obj/ovlegacy_test.o obj/ovlegacy_main.o $(DR_LIB_OBJS) $(ILLUMOS_COMPAT_OBJS) obj/libfilter.a obj/libdiablo.a | dbin
+	$(CC) $(LDFLAGS) obj/ovlegacy_test.o obj/ovlegacy_main.o $(DR_LIB_OBJS) $(ILLUMOS_COMPAT_OBJS) -o $@ $(LDLIBS)
+
 # Support executables
 
 define sup_rule

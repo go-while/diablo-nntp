@@ -33,6 +33,14 @@ invalid or old files that are not used by the current overview hash
 method. It can be run at any time, except on its own after a
 .BR convert :
 see the conditions below.
+An over file with a bad header that another process has open (dreaderd
+creating it) is left alone.
+So is one that has another name (a hard link, or a symbolic link as
+its name).
+A lock or stat error on an over file with a bad header keeps it too;
+it is reported also without \-v and makes the exit status 1.
+A signal while the active file is being read stops doverctl with status 1
+before it removes any further files.
 .PP
 .B clean
 enters only the top-level directories of the group home whose names the
@@ -98,6 +106,9 @@ of groups) and
 .B must not be run whilst other programs are accessing the overview database.
 Do not forget to set the new hash method in diablo.config. This change
 can be made before or after doverctl is run.
+A signal while the active file is being read stops the conversion with
+status 1; the groups before the cut were handled, and a second run
+converts the rest.
 The currently supported hash methods are:
 .PP
 .B crc
@@ -170,6 +181,8 @@ write them, and dexpireover does not move the first article number of
 such a group while it has an over file there.  A data file whose name is
 also that of a file of the configured layout (with hierarchy, X and X.gz
 share a directory: d.<n>.X.gz) is not removed but judged by both groups.
+A data file there is removed only when the group's over file there was
+removed in the same run, or there is none.
 Nothing else changes; with
 .B \-w
 only the files of the matching groups are removed, and
@@ -177,7 +190,9 @@ only the files of the matching groups are removed, and
 lists them.  dreaderd must be stopped, and must stay stopped until doverctl
 has finished: doverctl refuses (exit 1, nothing done) while dreaderd's pid
 file (dreaderd.pid in path_log) names a live process or its control socket
-(dreader_socket) accepts a connection, and when readergrouphash is not
+(dreader_socket) accepts a connection, or (on Linux) takes none because
+its backlog is full, or gives no answer within 3 seconds, and when
+readergrouphash is not
 hierarchy or hierarchy-full.  This check is no lock: it is made again
 before each removal, and a dreaderd started during the run stops doverctl
 (exit 1) with the files not yet removed left in place.  It cannot see a

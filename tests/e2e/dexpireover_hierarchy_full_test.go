@@ -181,9 +181,9 @@ var hfxBad = []string{"bad file header", "stale overview data", "not found, remo
 	"Unable", "failed", "lost", "Error", "entry removed", "unable to rewrite", "Removing old temp file",
 	"left alone", "not compressed:", "Bad zlen", "inflate error"}
 
-// checkReports fails for every line of out that reports a problem, except the lines that end
-// in one of the paths of allowed (as said by prefix: the expected removals) and the lines that
-// contain one of skip.
+// checkReports fails for every line of out (of dexpireover or doverctl) that reports a problem,
+// except the lines that end in one of the paths of allowed (as said by prefix: the expected
+// removals) and the lines that contain one of skip.
 func (h *hfxSite) checkReports(t *testing.T, out string, allowed map[string]string, skip ...string) {
 	t.Helper()
 	for _, l := range strings.Split(out, "\n") {
@@ -204,7 +204,7 @@ func (h *hfxSite) checkReports(t *testing.T, out string, allowed map[string]stri
 			ok = ok || strings.Contains(l, s)
 		}
 		if !ok {
-			t.Errorf("dexpireover reports: %s", l)
+			t.Errorf("the tool reports: %s", l)
 		}
 	}
 }

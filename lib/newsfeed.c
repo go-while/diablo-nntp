@@ -1837,6 +1837,38 @@ LoadNewsFeed(time_t t, int force, const char *hlabel)
 				err = 0;
 			    }
 			}
+		    } else if (strcmp(s1, "greettimeout") == 0) {
+			/*
+			 * dnewslink -t: 0 would mean no timeout at all (a
+			 * silent peer holds the feed for ever), and dnewslink
+			 * waits Timeout * 1000 ms in an int.
+			 */
+			if (nf && s2 != NULL) {
+			    char *end;
+			    long value;
+
+			    errno = 0;
+			    value = strtol(s2, &end, 10);
+			    if (errno == 0 && end != s2 && *end == '\0' &&
+				value >= 1 && value <= INT_MAX / 1000) {
+				nf->nf_LinkInfo.li_GreetTimeout = (int)value;
+				err = 0;
+			    }
+			}
+		    } else if (strcmp(s1, "reconnectdelay") == 0) {
+			/* dnewslink -w: 0 retries at once, a bounded number of times */
+			if (nf && s2 != NULL) {
+			    char *end;
+			    long value;
+
+			    errno = 0;
+			    value = strtol(s2, &end, 10);
+			    if (errno == 0 && end != s2 && *end == '\0' &&
+				value >= 0 && value <= INT_MAX) {
+				nf->nf_LinkInfo.li_ReconnectDelay = (int)value;
+				err = 0;
+			    }
+			}
 		    } else if (strcmp(s1, "notify") == 0) {
 			if (nf) {
 			    nf->nf_LinkInfo.li_Notify = enabled(s2);
@@ -2316,6 +2348,8 @@ setLinkGLOBAL(NewslinkInfo *nf)
     nf->li_RealTime = 0;
     nf->li_ConnLife = 0;
     nf->li_LogAfter = -1;
+    nf->li_GreetTimeout = -1;
+    nf->li_ReconnectDelay = -1;
     nf->li_Notify = 0;
     nf->li_MaxQueueFile = 0;
     nf->li_HeadFeed = 0;
@@ -2354,6 +2388,8 @@ setLinkStart(NewslinkInfo *nf)
     nf->li_RealTime = -1;
     nf->li_ConnLife = -1;
     nf->li_LogAfter = -1;
+    nf->li_GreetTimeout = -1;
+    nf->li_ReconnectDelay = -1;
     nf->li_Notify = -1;
     nf->li_MaxQueueFile = -1;
     nf->li_HeadFeed = -1;
@@ -2399,6 +2435,10 @@ setLinkDefaults(NewslinkInfo *nf, NewslinkInfo *gl)
 	nf->li_ConnLife = gl->li_ConnLife;
     if (nf->li_LogAfter < 0 && gl->li_LogAfter >= 0)
 	nf->li_LogAfter = gl->li_LogAfter;
+    if (nf->li_GreetTimeout < 0 && gl->li_GreetTimeout >= 0)
+	nf->li_GreetTimeout = gl->li_GreetTimeout;
+    if (nf->li_ReconnectDelay < 0 && gl->li_ReconnectDelay >= 0)
+	nf->li_ReconnectDelay = gl->li_ReconnectDelay;
     if (nf->li_Notify < 0 && gl->li_Notify >= 0)
 	nf->li_Notify = gl->li_Notify;
     if (nf->li_MaxQueueFile < 0 && gl->li_MaxQueueFile >= 0)
@@ -3006,6 +3046,8 @@ DumpFeedInfo(FILE *fo, char *label)
     fprintf(fo, "  RealTime       : %d\n", nf->nf_LinkInfo.li_RealTime);
     fprintf(fo, "  ConnLife       : %d\n", nf->nf_LinkInfo.li_ConnLife);
     fprintf(fo, "  LogAfter       : %d\n", nf->nf_LinkInfo.li_LogAfter);
+    fprintf(fo, "  GreetTimeout   : %d\n", nf->nf_LinkInfo.li_GreetTimeout);
+    fprintf(fo, "  ReconnectDelay : %d\n", nf->nf_LinkInfo.li_ReconnectDelay);
     fprintf(fo, "  Notify         : %d\n", nf->nf_LinkInfo.li_Notify);
     fprintf(fo, "  MaxQueueFile   : %d\n", nf->nf_LinkInfo.li_MaxQueueFile);
     fprintf(fo, "  PreserveBytes  : %d\n", nf->nf_LinkInfo.li_PreserveBytes);
