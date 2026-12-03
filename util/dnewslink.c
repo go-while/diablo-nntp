@@ -4770,6 +4770,9 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 	gzFile gzf;
 	int dfd;
 	int n;
+	int rerr;
+	int zerr;
+	const char *zmsg;
 	SpoolArtHdr tah = { 0 };
 
 	lseek(mc->mc_Fd, off, 0);
@@ -4803,7 +4806,13 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 	    cdfault(SPOOL_ERR, errno);
 	    return(NULL);
 	}
-	if ((gzf = gzdopen(dfd, "r")) == NULL) {
+	/*
+	 * An article whose header says gzip is read as gzip only ("G"): in
+	 * the auto-detect mode zlib 1.3.2 reads a damaged first block as
+	 * the end of an empty stream (D-347).  Others (no spool article
+	 * header: STORETYPE_TEXT above) are read as before.
+	 */
+	if ((gzf = gzdopen(dfd, (tah.StoreType & STORETYPE_GZIP) ? "rG" : "r")) == NULL) {
 	    cdfault(SPOOL_ERR, errno ? errno : ENOMEM);
 	    close(dfd);
 	    return(NULL);
@@ -4823,14 +4832,36 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 	p = ptr;
 	bcopy(&tah, p, tah.HeadLen);
 	p += tah.HeadLen;
-	if ((n = gzread(gzf, p, tah.ArtLen)) != (int)tah.ArtLen) {
-	    int zerr = Z_OK;
-
-	    (void)gzerror(gzf, &zerr);
-	    if (n < 0 && zerr == Z_ERRNO)
-		cdfault(SPOOL_ERR, errno);
-	    else
+	n = gzread(gzf, p, tah.ArtLen);
+	rerr = errno;		/* the read's, before anything else runs */
+	/*
+	 * Also after the full length: zlib 1.3.2 returns the data decoded
+	 * before an error (a bad CRC32 or ISIZE in the trailer) and defers
+	 * the error, and zlib may not have read the trailer yet
+	 * (GzReadEnd()).
+	 */
+	if (n == (int)tah.ArtLen && (tah.StoreType & STORETYPE_GZIP)) {
+	    zerr = GzReadEnd(gzf, &zmsg);
+	    rerr = errno;
+	} else {
+	    zerr = GzReadError(gzf, &zmsg);
+	}
+	if (n != (int)tah.ArtLen || zerr != Z_OK) {
+	    if (zerr == Z_ERRNO) {
+		/*
+		 * The spool file could not be read: an error to keep the
+		 * entry for, also when some bytes were decoded before it
+		 * (gzread() then returns a short count).
+		 */
+		cdfault(SPOOL_ERR, rerr ? rerr : EIO);
+	    } else if (zerr == Z_MEM_ERROR) {
+		/* zlib ran out of memory: the article may read next time */
+		cdfault(SPOOL_ERR, ENOMEM);
+	    } else {
+		dl_logit("cannot uncompress article: %s @ %lld: %s",
+		    path, (long long)off, (zerr != Z_OK) ? zmsg : "it ends early");
 		cdfault(SPOOL_BAD, 0);
+	    }
 	    free(ptr);
 	    gzclose(gzf);
 	    return(NULL);
