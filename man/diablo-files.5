@@ -204,8 +204,12 @@ article's overview line in its data file, a hash of its Message-ID,
 the article's size, its number of lines and the time it arrived.
 A new article takes over the slot of the article maxarts numbers
 before it.
-dexpireover \-s (part of \-a) adjusts maxarts to the number of
-articles in the group.
+dexpireover \-s (part of \-a) changes maxarts in steps, by the span of
+article numbers in the active file (NE \- NB + 1): a step up when the
+span is more than two thirds of maxarts, a step down when it is less
+than half (dexpireover \-x uses another rule).
+The result stays within options i and j, and a small change is not
+made, so maxarts can stay as it is.
 The data files are read only through the slots: without its over
 file, the overview of a group is lost.
 .TP
@@ -218,6 +222,10 @@ A block starts at a multiple of that number, and its data file is
 named after that first article number.
 dexpireover \-z compresses data files with gzip and adds .gz to their
 names; dreaderd reads the .gz file when there is no plain one.
+Both need a build with zlib; without it, dexpireover \-z exits with an
+error.
+\-z works only together with \-a, \-e, \-O, \-o, \-R, \-s or \-y; on its
+own, dexpireover prints its usage and exits.
 .TP
 .B iteration number
 With readergrouphash crc, md5-32 or md5-64, the file names are made
@@ -228,6 +236,8 @@ iteration 1, and so on.
 dreaderd stores it in the ITER field of the group's record in the
 reader's active file (path_reader_dactive, /news/dactive.kp by
 default) as six digits, such as 000001.
+File names have it without leading zeros: .1, as in
+\fIhash\fR.1.o.32.0 (md5-32).
 A group without an ITER field has iteration 0.
 When dreaderd opens a group's over file, it starts at the iteration in
 ITER and goes up past over files whose header names another group;
