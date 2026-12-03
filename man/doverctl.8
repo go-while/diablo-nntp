@@ -30,15 +30,18 @@ used by dreaderd. The functions it performs are:
 .PP
 cleans up the directory structure by removing empty directories and
 invalid or old files that are not used by the current overview hash
-method. This option can be used at any time.
+method. It can be run at any time, except on its own after a
+.BR convert :
+see the conditions below.
 .PP
 .B clean
 enters only the top-level directories of the group home whose names the
 configured readergrouphash can make: for crc two lowercase hex digits;
 for md5-32\\N and md5-64\\N the first N characters of the hash (at most
 22, and at most :B minus 1); for md5 /N a bucket number below N in
-lowercase hex, zero-padded to as many digits as N\-1 has in decimal
-(md5-32/16 makes 00 to 0f); for hierarchy and hierarchy-full a name of
+lowercase hex, zero-padded to 1 digit for N up to 10, 2 digits for N
+from 11 to 110, 3 from 111 to 1110, and so on (md5-32/16 makes 00 to
+0f); for hierarchy and hierarchy-full a name of
 letters, digits, +, \- and _ only, with one dot allowed after a
 one-character first component (as in
 .IR a.bcd ),
