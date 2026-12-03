@@ -48,8 +48,8 @@ func activeIter(t *testing.T, db, group string) string {
 	return ""
 }
 
-// iterName turns the over file name of iteration 0 that `dgrpctl listgrouphashfile` gives
-// (crc: <dir>/over.0.<hash>, md5: <dir>/<hash>.0.o.<bits>.0) into the name of iteration iter.
+// iterName turns the over file name of iteration 0 that cleanDirsOver gives (crc:
+// <dir>/over.0.<hash>, md5: <dir>/<hash>.0.o.<bits>.0) into the name of iteration iter.
 func iterName(t *testing.T, over string, iter int) string {
 	t.Helper()
 	if iter == 0 {
