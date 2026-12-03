@@ -27,10 +27,19 @@
  *
  *	LOCKING INFO
  *
- *	The data file will have an advisory lock at offset 4 from dreaderd
- *	when it has the file open (can't rewrite data)
- *	The info file will have an advisory lock at offset 4 from dreaderd
- *	when it has the file open (can't resize)
+ *	dreaderd holds a shared advisory lock at offset 4 on the over.*
+ *	index while it is open. It takes an exclusive lock at offset 0 on
+ *	the index to initialize it or to write or cancel a slot.
+ *
+ *	The feed takes an exclusive lock at offset 0 on the data.* file
+ *	before appending and keeps it through the index slot write. It
+ *	takes the data lock even in index-only mode. There is no offset 4
+ *	lock on the data file.
+ *
+ *	dexpireover starts with a shared lock at offset 4 on the index.
+ *	It holds that lock exclusively for an index resize or a data
+ *	rewrite. To mark a slot expired, it takes the exclusive lock at
+ *	offset 0 on the index while still holding the lock at offset 4.
  *
  *	od_HFd = data. file
  *	ov_OFd = over. file
