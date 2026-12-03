@@ -17,6 +17,8 @@ Prototype const char *PatSubst(char *buf, size_t size, const char *pat, const ch
 Prototype void diablo_strlcpy(char *d, const char *s, int ssize, int dsize);
 Prototype void NormalizeNewsgroups(char *ng);
 Prototype int NewsgroupsSpaceInName(const char *ng);
+Prototype int DistributionBadTab(const char *v, int len);
+Prototype void NormalizeDistribution(char *d, int dsize, const char *s, int ssize);
 Prototype void diablo_strlcpynl(char *d, const char *s, int ssize, int dsize);
 Prototype void diablo_strlcpynl2(char *d, int trimwsafter, const char *s, int ssize, int dsize);
 Prototype const char *PatExpand(const char *pat);
@@ -131,6 +133,125 @@ NewsgroupsSpaceInName(const char *ng)
 	prev = *p;
     }
     return(0);
+}
+
+/*
+ * DistributionBadTab() - 1 if a Distribution: value has a TAB where RFC 5536
+ * 3.2.4 allows no white space:
+ *
+ *	dist-list = *WSP dist-name *( [FWS] "," [FWS] dist-name ) *WSP
+ *
+ * White space may stand at either end of the list and next to a comma, and
+ * "MUST be accepted" there.  A TAB in a run of spaces and TABs with a list
+ * character on both sides ("wor<TAB>ld", or two names with no comma between
+ * them) is not allowed, and neither is one next to a CR inside the line: a
+ * bare CR is not FWS, and the copy of the value (diablo_strlcpynl()) drops
+ * it, so the TAB would get other neighbours there.  A TAB followed by
+ * nothing but white space, CR and LF is trailing white space: the copy
+ * trims it.  v is the value after the colon, with its line end (CR LF or
+ * LF, if any), len its length.
+ *
+ * Every TAB of a run of spaces and TABs gets the same answer, so the value
+ * is read one run at a time, and the look for what follows a run (e) only
+ * moves forward: one linear pass over v.
+ */
+int
+DistributionBadTab(const char *v, int len)
+{
+    int i = 0;
+    int e = 0;	/* past the white space, CR and LF after the last run */
+
+    while (i < len) {
+	int a = i;
+	int b;
+	int tab = 0;
+
+	if (v[i] != ' ' && v[i] != '\t') {
+	    ++i;
+	    continue;
+	}
+	/* the run [a, b) of spaces and TABs */
+	while (i < len && (v[i] == ' ' || v[i] == '\t')) {
+	    if (v[i] == '\t')
+		tab = 1;
+	    ++i;
+	}
+	b = i;
+	if (tab == 0)
+	    continue;
+	/*
+	 * only white space, CR and LF follow: the copy drops CR and LF and
+	 * trims the white space at the end, so this TAB and every one after
+	 * it is trailing white space
+	 */
+	if (e < b)
+	    e = b;
+	while (e < len && (v[e] == '\r' || v[e] == '\n' ||
+					v[e] == ' ' || v[e] == '\t'))
+	    ++e;
+	if (e == len)
+	    return(0);
+	if ((a > 0 && v[a-1] == '\r') || v[b] == '\r')
+	    return(1);
+	if (a == 0 || v[a-1] == ',' || v[b] == ',')
+	    continue;
+	return(1);
+    }
+    return(0);
+}
+
+/*
+ * NormalizeDistribution() - make diablo's own copy of a Distribution: value,
+ * for feed matching and the TAB-separated SOUT line, from the whole value s
+ * (ssize bytes, or up to a NUL) into d (dsize bytes with its NUL).  CR and LF
+ * are dropped, as diablo_strlcpynl() drops them.  The spaces and TABs at
+ * either end and next to a comma are dropped, so "world ,<TAB>local" becomes
+ * "world,local" (RFC 5536 3.2.4); any other run of them, between two names
+ * with no comma, which the syntax does not allow, becomes as many spaces
+ * (feed matching stops there, as before).  White space that is dropped takes
+ * no room in d.  The article keeps its own bytes (RFC 5537 3.6).
+ *
+ * A list longer than dsize - 1 bytes is cut before the first name that does
+ * not fit whole, and the comma before that name goes too, so d ends with a
+ * whole name.  A first name that does not fit alone keeps its first
+ * dsize - 1 bytes.  One pass over s.
+ */
+void
+NormalizeDistribution(char *d, int dsize, const char *s, int ssize)
+{
+    int n = 0;		/* bytes in d */
+    int seg = 0;	/* where the name after the last comma in d starts */
+    int ws = 0;		/* spaces and TABs after the last byte written */
+
+    if (dsize <= 0)
+	return;
+    for (; ssize > 0 && *s; ++s, --ssize) {
+	if (*s == '\r' || *s == '\n')
+	    continue;
+	if (*s == ' ' || *s == '\t') {
+	    ++ws;
+	    continue;
+	}
+	/* white space at the start, before or after a comma is dropped */
+	if (n == 0 || *s == ',' || d[n-1] == ',')
+	    ws = 0;
+	if (n + ws + 1 > dsize - 1) {
+	    /*
+	     * full: in the middle of a name (or at the start of one after a
+	     * comma), go back to before that comma, unless it is the first
+	     * name; before a comma or after white space d ends with a name
+	     */
+	    if (*s != ',' && ws == 0 && seg > 1)
+		n = seg - 1;
+	    break;
+	}
+	for (; ws > 0; --ws)
+	    d[n++] = ' ';
+	d[n++] = *s;
+	if (*s == ',')
+	    seg = n;
+    }
+    d[n] = 0;
 }
 
 void 
