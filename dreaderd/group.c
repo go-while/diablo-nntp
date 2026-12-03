@@ -2129,8 +2129,9 @@ FindCanceledMsg(const char *group, const char *msgid, artno_t *partNo, int *pval
  *		      its header has msgid (OverMsgIdCheck()); a collision
  *		      is skipped and the scan goes on, and an entry whose
  *		      header cannot be read counts as not found (D-211).  It
- *		      looks at no more than maxScan articles,
- *		      newest first, so a reader cannot make a reader process walk
+ *		      looks at no more than maxScan article numbers, from
+ *		      the group's highest article number down, so a reader
+ *		      cannot make a reader process walk
  *		      a whole big group, or hold the record the feed side needs,
  *		      with an unknown message-id.
  */
