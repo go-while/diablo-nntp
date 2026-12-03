@@ -51,6 +51,7 @@ Prototype int enabled(char *st);
 Prototype HashFeed_MatchList *DiabHashFeedParse(MemPool **mp, char *hashconfig);
 Prototype int DiabHashFeedBad(const HashFeed_MatchList *hf);
 Prototype int MoveFile(char *from, char *to);
+Prototype int CopyFile(char *from, char *to);
 Prototype int SameFile(const char *a, const char *b);
 Prototype int TimeSpec(char *t, char *def);
 Prototype int ParseIntRange(const char *str, int base, long min, long max, int *out);
@@ -1105,8 +1106,34 @@ SameFile(const char *a, const char *b)
     return(strcmp(a, b) == 0);
 }
 
+/*
+ * MoveFile() - copy from to to (CopyFile()) and remove from: 0, or -1 with a
+ * message.  When the copy fails, the partial output is removed and from is
+ * kept.
+ */
 int
 MoveFile(char *from, char *to)
+{
+    int r = CopyFile(from, to);
+
+    if (r != 0)
+	return((r < 0) ? -1 : 0);
+    if (unlink(from) != 0) {
+	printf("ERROR: Unable to remove input file: %s\n", from);
+	return(-1);
+    }
+    return(0);
+}
+
+/*
+ * CopyFile() - the copy of MoveFile(), which keeps from (D-317: doverctl
+ * convert copies both files of a data block before it removes either).  0
+ * when copied; 1 when the two names are one file already and nothing was
+ * done (from must then not be removed, it is to); -1 with a message on a
+ * failure, with the partial output removed.
+ */
+int
+CopyFile(char *from, char *to)
 {
     int from_fd;
     int to_fd;
@@ -1114,6 +1141,8 @@ MoveFile(char *from, char *to)
     int rlen;
     struct stat from_st;
     struct stat to_st;
+    char tmp[PATH_MAX];
+    const char *slash = strrchr(to, '/');
 
     if ((from_fd = open(from, O_RDONLY, 0)) < 0) {
 	printf("ERROR: Unable to open input file: %s\n", from);
@@ -1123,57 +1152,90 @@ MoveFile(char *from, char *to)
      * The file is already at its new name (#519 r2): the two names are one
      * path, or one file (the same inode: two methods that give a group the
      * same path, such as md5-32:30\1 and md5-32:40\1, or a hard link).  As
-     * rename() does then, nothing is done and the move succeeds; unlinking
-     * the destination or truncating it would remove the only copy.  A
-     * symlink at the name is not this file (lstat()), it is replaced below.
+     * rename() does then, nothing is done and the move succeeds (1: from is
+     * not removed); unlinking the destination or truncating it would remove
+     * the only copy.  A symlink at the name is not this file (lstat()), it
+     * is replaced below.
      */
     if (strcmp(from, to) == 0 ||
 	(fstat(from_fd, &from_st) == 0 && lstat(to, &to_st) == 0 &&
 	 from_st.st_dev == to_st.st_dev && from_st.st_ino == to_st.st_ino)) {
 	close(from_fd);
-	return(0);
+	return(1);
     }
     /*
-     * The output file is created anew (D-332): whatever is at its name, a
-     * file of an interrupted run or a symlink, is unlinked first, and the
-     * open uses O_EXCL, so a symlink there is not followed and its target,
-     * wherever it points, is not truncated or written.  Unlike O_TRUNC on
-     * a file already there, the new file has mode 0644 (less the umask) and
+     * The output file is created anew (D-332) at a temporary name, "." and
+     * the file name in its directory, and renamed to its name when it is
+     * complete and fsync()ed (#537 r1 F3, check L3): a copy cut short by a
+     * kill or a crash leaves no partial file at the name, where a second
+     * doverctl convert would take it for another file (and raise the
+     * group's ITER over a partial over file, leaving the data files the
+     * first run moved behind).  A
+     * leftover at the temporary name (a symlink too) is unlinked first, and
+     * the open uses O_EXCL, so a symlink there is not followed; rename()
+     * replaces whatever is at the name, a symlink too, without following
+     * it, so its target is not truncated or written.  Unlike O_TRUNC on a
+     * file already there, the new file has mode 0644 (less the umask) and
      * the caller as owner, a hard link at the name is left with the old
      * contents, and the directory must be writable.  As createTempFile()
-     * in dexpireover.
+     * in dexpireover, which also removes a leftover temporary file (D-333).
      */
-    if ((unlink(to) < 0 && errno != ENOENT) ||
-	(to_fd = open(to, O_CREAT | O_EXCL | O_WRONLY, 0644)) < 0) {
-	printf("ERROR: Unable to create output file: %s\n", to);
+    to_fd = -1;
+    if (snprintf(tmp, sizeof(tmp), "%.*s.%s", (int)(slash ? slash - to + 1 : 0), to,
+				slash ? slash + 1 : to) >= (int)sizeof(tmp))
+	errno = ENAMETOOLONG;
+    else if (unlink(tmp) == 0 || errno == ENOENT)
+	to_fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0644);
+    if (to_fd < 0) {
+	printf("ERROR: Unable to create output file: %s (%s)\n", tmp, strerror(errno));
 	close(from_fd);
 	return(-1);
     }
     while ((rlen = read(from_fd, buffer, 32768)) > 0)
 	if (write(to_fd, buffer, rlen) != rlen) {
-	    printf("ERROR: Unable to writing to file: %s\n", to);
+	    printf("ERROR: Unable to writing to file: %s\n", tmp);
 	    close(from_fd);
 	    close(to_fd);
-	    unlink(to);
+	    unlink(tmp);
 	    return(-1);
 	}
     if (rlen < 0) {
 	printf("ERROR: Unable to read from file: %s\n", from);
 	close(from_fd);
 	close(to_fd);
-	unlink(to);
+	unlink(tmp);
 	return(-1);
     }
     close(from_fd);
-    if (close(to_fd) != 0) {
-	printf("ERROR: Unable to close file: %s\n", to);
+    rlen = fsync(to_fd);
+    if (close(to_fd) != 0 || rlen != 0) {
+	printf("ERROR: Unable to sync or close file: %s (%s)\n", tmp, strerror(errno));
+	unlink(tmp);
+	return(-1);
+    }
+    if (rename(tmp, to) != 0) {
+	printf("ERROR: Unable to rename %s to %s (%s)\n", tmp, to, strerror(errno));
+	unlink(tmp);
+	return(-1);
+    }
+    /*
+     * The directory too, before the caller removes the source: after a
+     * power loss it could have that unlink and not the rename (as
+     * lib/dgzip.c does it).  EINVAL (no sync for directories there) is no
+     * failure; on another one the copy goes again and the source stays.
+     */
+    if (slash)
+	snprintf(tmp, sizeof(tmp), "%.*s", (int)(slash - to + 1), to);
+    else
+	snprintf(tmp, sizeof(tmp), ".");
+    if ((to_fd = open(tmp, O_RDONLY)) < 0 || (fsync(to_fd) != 0 && errno != EINVAL)) {
+	printf("ERROR: Unable to sync the directory of %s (%s)\n", to, strerror(errno));
+	if (to_fd >= 0)
+	    close(to_fd);
 	unlink(to);
 	return(-1);
     }
-    if (unlink(from) != 0) {
-	printf("ERROR: Unable to remove input file: %s\n", from);
-	return(-1);
-    }
+    close(to_fd);
     return(0);
 }
 
