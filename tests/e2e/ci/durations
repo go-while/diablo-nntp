@@ -303,6 +303,8 @@ TestDexpireoverRewriteTempLeftovers 0.27
 TestDexpireoverRewriteTempSymlink 0.84
 TestDexpireoverRewriteTrackonly 0.24
 TestDexpireoverRewriteTrackonlyGzip 0.17
+TestDexpireoverSignDirsExpire 1.99
+TestDexpireoverSignDirsParallel 1.19
 TestDexpireoverStaleGroupDryRun 0.03
 TestDexpireoverStaleGroupNewArticle 0.11
 TestDexpireoverTopLevelCompress 0.41
@@ -737,6 +739,7 @@ TestNoZlibCompressionOff 0.00
 TestNulTakethisFraming 0.12
 TestOfflineOverviewSQLite 8.00
 TestOverGzipTruncatedHeader 0.02
+TestOverToolsActiveGroupTopDirs 0.65
 TestOverToolsDirLoopSymlink 0.13
 TestOverToolsGroupRemovedWhileWaiting 0.07
 TestOverToolsHierMD5LikeNames 4.25
@@ -749,6 +752,10 @@ TestOverToolsMd564SignDirChildSymlink 0.09
 TestOverToolsMd564SignDirFileSymlink 0.58
 TestOverToolsOldNameDirChildSymlink 0.09
 TestOverToolsOldNameDirFileSymlink 0.14
+TestOverToolsRemovedNonRFCGroupDir 1.80
+TestOverToolsSignDirsAdminDirs 0.10
+TestOverToolsSignDirsRemovedGroup 2.68
+TestOverToolsSignDirsSymlink 0.23
 TestOverToolsTopLevelDryRun 0.68
 TestOverToolsTopLevelFifo 0.65
 TestOverToolsTopLevelOverFifo 0.59
