@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-while/nntp-testkit/client"
 	"github.com/go-while/nntp-testkit/fakeserver"
@@ -280,4 +281,65 @@ func TestDistributionTabRefused(t *testing.T) {
 	if queueHas(q, plain[0]) == "" {
 		t.Errorf("dqueue/%s: %q, want only the plain article %s", OutLabel, q, plain[0])
 	}
+}
+
+// distLongRunBound is how long diablo may take to answer IHAVE for an article whose
+// Distribution: line holds a run of 60000 TABs. On the Debian test VM one pass over the line
+// took 1-1.5 ms; the scan that looked at the whole run again for every TAB took 3.1-3.6 s
+// for trailing TABs, 2.7-3.4 s for TABs after a comma and 0.5-0.7 s for TAB CR pairs.
+const distLongRunBound = 250 * time.Millisecond
+
+// TestDistributionLongTabRun: DistributionBadTab() decides in one pass over the
+// Distribution: value. It used to look at the whole run of white space, and at what follows
+// it, again for every TAB in it, so a long run took time in the square of its length. With
+// feederbuffersize 64k a header line of 60000 octets comes to LoadArticle() in one piece.
+//
+// Input -> expected, by IHAVE, answered within distLongRunBound (a case that takes longer is
+// offered once more, and fails only if that takes longer too):
+//
+//   - "Distribution: world" + 60000 TABs (trailing white space) -> 235.
+//   - "Distribution: world," + 60000 TABs + "local" (after a comma) -> 235.
+//   - "Distribution: world" + 30000 x TAB CR (TABs and bare CRs at the end, which the copy of
+//     the list drops and trims) -> 235.
+//   - "Distribution: world" + 60000 TABs + "local" (between two names) -> 437 ... DistributionTab.
+//   - "Distribution: world" + 60000 spaces (no TAB, the control) -> 235.
+//
+// It runs alone (ci/serial-tests): it measures time.
+func TestDistributionLongTabRun(t *testing.T) {
+	const n = 60000
+	tabs := strings.Repeat("\t", n)
+	s := NewSite(t, SiteOptions{Config: map[string]string{"feederbuffersize": "64k"}})
+	p := s.Peer(t)
+	for _, c := range []struct {
+		name, value string
+		want        int
+	}{
+		{"trailing TABs", " world" + tabs, 235},
+		{"TABs after a comma", " world," + tabs + "local", 235},
+		{"TAB CR pairs at the end", " world" + strings.Repeat("\t\r", n/2), 235},
+		{"TABs between two names", " world" + tabs + "local", 437},
+		{"spaces (control)", " world" + strings.Repeat(" ", n), 235},
+	} {
+		var took []time.Duration
+		for len(took) < 2 && (len(took) == 0 || took[len(took)-1] > distLongRunBound) {
+			id := msgID(t)
+			p.ExpectCmd(335, "IHAVE %s", id)
+			art := client.Stuff(distArticle(id, c.value))
+			start := time.Now()
+			p.MustSend(art)
+			code, line, err := p.ReadStatus()
+			took = append(took, time.Since(start))
+			if err != nil {
+				t.Fatalf("%s: IHAVE: %v (%q) after %v", c.name, err, line, took)
+			}
+			t.Logf("%s: %q in %v", c.name, line, took[len(took)-1])
+			if code != c.want || (code == 437 && !strings.HasSuffix(line, " DistributionTab")) {
+				t.Errorf("%s: %q, want %d", c.name, line, c.want)
+			}
+		}
+		if slices.Min(took) > distLongRunBound {
+			t.Errorf("%s: the replies took %v, want at most %v", c.name, took, distLongRunBound)
+		}
+	}
+	p.ExpectCmd(205, "QUIT")
 }

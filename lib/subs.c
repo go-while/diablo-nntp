@@ -149,32 +149,47 @@ NewsgroupsSpaceInName(const char *ng)
  * nothing but white space, CR and LF is trailing white space: the copy
  * trims it.  v is the value after the colon, with its line end (CR LF or
  * LF, if any), len its length.
+ *
+ * Every TAB of a run of spaces and TABs gets the same answer, so the value
+ * is read one run at a time, and the look for what follows a run (e) only
+ * moves forward: one linear pass over v.
  */
 int
 DistributionBadTab(const char *v, int len)
 {
-    int i;
+    int i = 0;
+    int e = 0;	/* past the white space, CR and LF after the last run */
 
-    for (i = 0; i < len; ++i) {
-	int a;
+    while (i < len) {
+	int a = i;
 	int b;
-	int e;
+	int tab = 0;
 
-	if (v[i] != '\t')
+	if (v[i] != ' ' && v[i] != '\t') {
+	    ++i;
 	    continue;
-	for (a = i; a > 0 && (v[a-1] == ' ' || v[a-1] == '\t'); --a)
-	    ;
-	for (b = i; b < len && (v[b] == ' ' || v[b] == '\t'); ++b)
-	    ;
+	}
+	/* the run [a, b) of spaces and TABs */
+	while (i < len && (v[i] == ' ' || v[i] == '\t')) {
+	    if (v[i] == '\t')
+		tab = 1;
+	    ++i;
+	}
+	b = i;
+	if (tab == 0)
+	    continue;
 	/*
 	 * only white space, CR and LF follow: the copy drops CR and LF and
-	 * trims the white space at the end
+	 * trims the white space at the end, so this TAB and every one after
+	 * it is trailing white space
 	 */
-	for (e = b; e < len && (v[e] == '\r' || v[e] == '\n' ||
-					v[e] == ' ' || v[e] == '\t'); ++e)
-	    ;
+	if (e < b)
+	    e = b;
+	while (e < len && (v[e] == '\r' || v[e] == '\n' ||
+					v[e] == ' ' || v[e] == '\t'))
+	    ++e;
 	if (e == len)
-	    continue;
+	    return(0);
 	if ((a > 0 && v[a-1] == '\r') || v[b] == '\r')
 	    return(1);
 	if (a == 0 || v[a-1] == ',' || v[b] == ',')
