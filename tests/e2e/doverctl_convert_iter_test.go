@@ -1691,6 +1691,154 @@ func TestDoverctlConvertIterGapStatError(t *testing.T) {
 	hierCheckKept(t, home, files)
 }
 
+// doverctlStatEIO runs doverctl with args and statEIOSource (built as so) preloaded: stat() of
+// a path that holds key fails with EIO.
+func doverctlStatEIO(t *testing.T, s *Site, so, key string, args ...string) (string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(s.Bin, "doverctl"), args...)
+	cmd.Dir = s.Dir
+	cmd.Env = append(append(os.Environ(), s.Env...), lockFaultEnv(so), "STAT_EIO="+key)
+	b, err := cmd.CombinedOutput()
+	return string(b), err
+}
+
+// TestDoverctlConvertOverStatError (D-317, #537): convert looked for the group's over file at
+// the name of its iteration number with stat() and took every error as "no file": with EIO the
+// group was skipped as one with nothing to convert, no failure was counted, and the clean of
+// `convert ... clean` removed its old-layout files. Only ENOENT and ENOTDIR mean no file now;
+// another error refuses the group as a counted failure, so the clean is skipped.
+//
+// Input: e2e.test (range 1..300, ITER 2) with its crc over file (header of e2e.test) and data
+// file of base 0 at the names of iteration 2, a preloaded stat() (statEIOSource) that gives EIO
+// for the over name; `doverctl -v convert crc hierarchy clean`. ITER 2 and not 0: the shim
+// matches a part of the path, and the over name of iteration 0 (or 1) is a part of the names of
+// the higher iterations (1 to 16, or 10 to 17) that the look-ahead above a gap stats, which
+// would refuse the group there. Expected: exit 1, "Cannot convert e2e.test: cannot stat the over
+// file <dir>/over.0.<hash>.2 (<EIO text>), nothing moved", "Clean skipped: the conversion
+// failed", no "Converted e2e.test", both files unchanged. **Fails** on c9ca7ce6: exit 0, the
+// group skipped, the clean runs and removes the files.
+func TestDoverctlConvertOverStatError(t *testing.T) {
+	so := preloadShim(t, "stateio", statEIOSource)
+	s, home := overSite(t, nil)
+	db := filepath.Join(s.Dir, "dactive.kp")
+	if o := dkpRun(t, "", "-w", db, "e2e.test", "ITER=000002"); strings.Contains(o, "rror") {
+		t.Fatalf("dkp -w ITER: %s", o)
+	}
+	dir, hash := groupFiles(t, s, "e2e.test")
+	if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	over2 := "over.0." + hash + ".2"
+	files := []hierFile{
+		{filepath.Join(home, dir, over2), overHead("e2e.test")},
+		{filepath.Join(home, dir, "data.0."+hash+".2"), []byte("data of base 0")},
+	}
+	hierWrite(t, files)
+
+	out, err := doverctlStatEIO(t, s, so, over2, "-v", "convert", "crc", "hierarchy", "clean")
+	want := "Cannot convert e2e.test: cannot stat the over file " + dir + "/" + over2 + " ("
+	if err == nil || !strings.Contains(out, want) || !strings.Contains(out, "Clean skipped: the conversion failed") ||
+		strings.Contains(out, "Converted e2e.test") {
+		t.Errorf("doverctl -v convert crc hierarchy clean with EIO on %s: %v, want exit 1, %q with the stat error and the clean skipped:\n%s", over2, err, want, out)
+	}
+	hierCheckKept(t, home, files)
+}
+
+// TestDoverctlConvertDataStatError (D-317, #537): convert looked for each plain data file of the
+// group with stat() and took every error as "no file": with EIO the block was not moved, the
+// group's over file was, "Converted" was printed with no failure counted, and the clean of
+// `convert ... clean` removed the data file left at its old-layout name. Only ENOENT and ENOTDIR
+// mean no file now; another error refuses the group as a counted failure before the block moves.
+//
+// Input: e2e.test (range 1..300, ITER 0) with its crc over file (header of e2e.test) and plain
+// data file of base 0 data.0.<hash>, a preloaded stat() (statEIOSource) that gives EIO for
+// data.0.<hash> (and its .gz name, where no file is); `doverctl -v convert crc hierarchy
+// clean`. Expected: exit 1, "Cannot convert e2e.test: cannot stat the data file
+// <dir>/data.0.<hash> (<EIO text>), it and the over file <dir>/over.0.<hash> not moved",
+// "Clean skipped: the conversion failed", no "Converted e2e.test", both files unchanged at their
+// crc names. **Fails** on c9ca7ce6: exit 0, "Converted e2e.test" with only the over file
+// moved, the clean removes the data file.
+func TestDoverctlConvertDataStatError(t *testing.T) {
+	so := preloadShim(t, "stateio", statEIOSource)
+	s, home := overSite(t, nil)
+	dir, hash := groupFiles(t, s, "e2e.test")
+	if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data := "data.0." + hash
+	files := []hierFile{
+		{filepath.Join(home, dir, "over.0."+hash), overHead("e2e.test")},
+		{filepath.Join(home, dir, data), []byte("data of base 0")},
+	}
+	hierWrite(t, files)
+
+	out, err := doverctlStatEIO(t, s, so, data, "-v", "convert", "crc", "hierarchy", "clean")
+	want := "Cannot convert e2e.test: cannot stat the data file " + dir + "/" + data + " ("
+	if err == nil || !strings.Contains(out, want) ||
+		!strings.Contains(out, "), it and the over file "+dir+"/over.0."+hash+" not moved") ||
+		!strings.Contains(out, "Clean skipped: the conversion failed") || strings.Contains(out, "Converted e2e.test") {
+		t.Errorf("doverctl -v convert crc hierarchy clean with EIO on %s: %v, want exit 1, %q with the stat error and the clean skipped:\n%s", data, err, want, out)
+	}
+	hierCheckKept(t, home, files)
+}
+
+// TestDoverctlConvertGzStatError (D-317, #537): as TestDoverctlConvertDataStatError for the .gz
+// file of a data block: with EIO from stat() it was taken as no file, the block moved without it
+// (the plain file alone, or nothing), the over file moved, and the clean of `convert ... clean`
+// removed the .gz file left at its old-layout name. Another error than ENOENT or ENOTDIR now
+// refuses the group before the block moves.
+//
+// Input: e2e.test (range 1..300, ITER 0) with its crc over file (header of e2e.test) and, as
+// block 0, data.0.<hash>.gz (case gz) or data.0.<hash> and data.0.<hash>.gz (case plain_gz, the
+// block moves whole), a preloaded stat() (statEIOSource) that gives EIO for data.0.<hash>.gz
+// only; `doverctl -v convert crc hierarchy clean`. Expected: exit 1, "Cannot convert e2e.test:
+// cannot stat the data file <dir>/data.0.<hash>.gz (<EIO text>), it and the over file
+// <dir>/over.0.<hash> not moved", "Clean skipped: the conversion failed", no "Converted
+// e2e.test", every file unchanged at its crc name, nothing at e2e/d.0.e2e.test. **Fails** on
+// c9ca7ce6: exit 0, "Converted e2e.test" (plain_gz: the plain file moved alone), the clean
+// removes the .gz file.
+func TestDoverctlConvertGzStatError(t *testing.T) {
+	so := preloadShim(t, "stateio", statEIOSource)
+	for _, tc := range []struct {
+		name  string
+		plain bool // data.0.<hash> there too
+	}{
+		{"gz", false},
+		{"plain_gz", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, home := overSite(t, nil)
+			dir, hash := groupFiles(t, s, "e2e.test")
+			if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			gz := "data.0." + hash + ".gz"
+			files := []hierFile{
+				{filepath.Join(home, dir, "over.0."+hash), overHead("e2e.test")},
+				{filepath.Join(home, dir, gz), []byte("compressed data of base 0")},
+			}
+			if tc.plain {
+				files = append(files, hierFile{filepath.Join(home, dir, "data.0."+hash), []byte("plain data of base 0")})
+			}
+			hierWrite(t, files)
+
+			out, err := doverctlStatEIO(t, s, so, gz, "-v", "convert", "crc", "hierarchy", "clean")
+			want := "Cannot convert e2e.test: cannot stat the data file " + dir + "/" + gz + " ("
+			if err == nil || !strings.Contains(out, want) ||
+				!strings.Contains(out, "), it and the over file "+dir+"/over.0."+hash+" not moved") ||
+				!strings.Contains(out, "Clean skipped: the conversion failed") || strings.Contains(out, "Converted e2e.test") {
+				t.Errorf("doverctl -v convert crc hierarchy clean with EIO on %s: %v, want exit 1, %q with the stat error and the clean skipped:\n%s", gz, err, want, out)
+			}
+			hierCheckKept(t, home, files)
+			if _, err := os.Lstat(filepath.Join(home, "e2e", "d.0.e2e.test")); err == nil {
+				t.Errorf("e2e/d.0.e2e.test is there: the block was moved by half")
+			}
+		})
+	}
+}
+
 // TestDoverctlConvertGzPairCopies (D-317, #537 check L4): `convert -m` copies both files of a
 // block that has a plain and a .gz file, then removes the plain source, then the .gz one. Killed
 // while it copied the .gz file, it leaves the complete plain copy at its new name with both

@@ -776,6 +776,18 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     for (srcIter = iter; ; ++srcIter) {
 	snprintf(path1, sizeof(path1), "%s", GFName(group, GRPFTYPE_OVER, 0, 1, srcIter, srcHash));
 	if (stat(path1, &st) != 0) {
+	    /*
+	     * Only no file (ENOENT, ENOTDIR) is no over file: on another stat()
+	     * error the file may be there, and a group skipped as one with none
+	     * would lose its files to a clean in the same command (#537):
+	     * refused, a failure, as a header that cannot be read.
+	     */
+	    if (errno != ENOENT && errno != ENOTDIR) {
+		printf("Cannot convert %s: cannot stat the over file %s (%s), nothing moved\n",
+							group, path1, strerror(errno));
+		++Failures;
+		return;
+	    }
 	    if (ConvNameHas(ConvMoved, path1))
 		continue;
 	    /*
@@ -925,6 +937,7 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     for (artBase = begNo & ~dataEntriesMask; begNo <= endNo; artBase += dataEntriesMask + 1) {
 	char srcGz[PATH_MAX];
 	char dstGz[PATH_MAX];
+	const char *bad;
 	int hasPlain;
 	int hasGz;
 
@@ -937,8 +950,24 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	    ++Failures;
 	    return;
 	}
+	/*
+	 * Only no file (ENOENT, ENOTDIR) is no file of the block: on another
+	 * stat() error the file may be there, and a group converted without
+	 * it would lose it to a clean in the same command (#537): refused, a
+	 * failure, before the block moves.  The over file stays at its old
+	 * name, and a second run converts what is left.
+	 */
 	hasPlain = (stat(path1, &st) == 0);
-	hasGz = (stat(srcGz, &st) == 0);
+	bad = (!hasPlain && errno != ENOENT && errno != ENOTDIR) ? path1 : NULL;
+	hasGz = (bad == NULL && stat(srcGz, &st) == 0);
+	if (bad == NULL && !hasGz && errno != ENOENT && errno != ENOTDIR)
+	    bad = srcGz;
+	if (bad != NULL) {
+	    printf("Cannot convert %s: cannot stat the data file %s (%s), it and the over file %s not moved: fix the error and run convert again\n",
+							group, bad, strerror(errno), ovSrc);
+	    ++Failures;
+	    return;
+	}
 	if (!hasPlain && VerboseOpt > 1)
 	    printf("data file for %s not found - ignoring\n", group);
 	if (hasPlain && DebugOpt > 1)
