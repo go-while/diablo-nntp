@@ -17,6 +17,8 @@ Prototype const char *PatSubst(char *buf, size_t size, const char *pat, const ch
 Prototype void diablo_strlcpy(char *d, const char *s, int ssize, int dsize);
 Prototype void NormalizeNewsgroups(char *ng);
 Prototype int NewsgroupsSpaceInName(const char *ng);
+Prototype int DistributionBadTab(const char *v, int len);
+Prototype void NormalizeDistribution(char *dist);
 Prototype void diablo_strlcpynl(char *d, const char *s, int ssize, int dsize);
 Prototype void diablo_strlcpynl2(char *d, int trimwsafter, const char *s, int ssize, int dsize);
 Prototype const char *PatExpand(const char *pat);
@@ -130,6 +132,86 @@ NewsgroupsSpaceInName(const char *ng)
 	prev = *p;
     }
     return(0);
+}
+
+/*
+ * DistributionBadTab() - 1 if a Distribution: value has a TAB where RFC 5536
+ * 3.2.4 allows no white space:
+ *
+ *	dist-list = *WSP dist-name *( [FWS] "," [FWS] dist-name ) *WSP
+ *
+ * White space may stand at either end of the list and next to a comma, and
+ * "MUST be accepted" there.  A TAB in a run of spaces and TABs with a list
+ * character on both sides ("wor<TAB>ld", or two names with no comma between
+ * them) is not allowed, and neither is one next to a CR inside the line: a
+ * bare CR is not FWS, and the copy of the value (diablo_strlcpynl()) drops
+ * it, so the TAB would get other neighbours there.  v is the value after the
+ * colon, with its line end (CR LF or LF, if any), len its length.
+ */
+int
+DistributionBadTab(const char *v, int len)
+{
+    int i;
+
+    for (i = 0; i < len; ++i) {
+	int a;
+	int b;
+	int e;
+
+	if (v[i] != '\t')
+	    continue;
+	for (a = i; a > 0 && (v[a-1] == ' ' || v[a-1] == '\t'); --a)
+	    ;
+	for (b = i; b < len && (v[b] == ' ' || v[b] == '\t'); ++b)
+	    ;
+	/* only the line end follows: trailing white space, trimmed by the copy */
+	for (e = b; e < len && (v[e] == '\r' || v[e] == '\n'); ++e)
+	    ;
+	if (e == len)
+	    continue;
+	if ((a > 0 && v[a-1] == '\r') || v[b] == '\r')
+	    return(1);
+	if (a == 0 || v[a-1] == ',' || v[b] == ',')
+	    continue;
+	return(1);
+    }
+    return(0);
+}
+
+/*
+ * NormalizeDistribution() - rewrite diablo's own copy of a Distribution:
+ * value in place, for feed matching and the TAB-separated SOUT line: the
+ * spaces and TABs at either end and next to a comma are dropped, so
+ * "world ,<TAB>local" becomes "world,local" (RFC 5536 3.2.4), and any other
+ * TAB becomes a space.  White space between two names with no comma, which
+ * the syntax does not allow, stays (as spaces): feed matching stops there,
+ * as before.  The article keeps its own bytes (RFC 5537 3.6).
+ */
+void
+NormalizeDistribution(char *dist)
+{
+    char *d = dist;
+    const char *s = dist;
+
+    while (*s == ' ' || *s == '\t')
+	++s;
+    while (*s) {
+	if (*s == ' ' || *s == '\t') {
+	    const char *q = s;
+
+	    while (*q == ' ' || *q == '\t')
+		++q;
+	    if (*q == 0 || *q == ',' || (d != dist && d[-1] == ',')) {
+		s = q;
+		continue;
+	    }
+	    for (; s < q; ++s)
+		*d++ = ' ';
+	    continue;
+	}
+	*d++ = *s++;
+    }
+    *d = 0;
 }
 
 void 

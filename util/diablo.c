@@ -3166,7 +3166,7 @@ SendArticle(const char *data, int fsize, FILE *fo, int doHead, int doBody)
 #define	LAERR_NOHDREND		0x200000
 #define	LAERR_ARTHASBARECR	0x400000
 #define	LAERR_UNAPPROVED	0x800000	/* moderated group, no Approved: */
-#define	LAERR_DISTTAB		0x1000000	/* TAB in Distribution: header */
+#define	LAERR_DISTTAB		0x1000000	/* TAB in Distribution: where RFC 5536 allows none */
 #define	LAERR_BADDATE		0x2000000
 
 int
@@ -3715,24 +3715,23 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		    /* write thru */
 		} else if (hch == 'd' && bytes >= 13 &&
 			   strncasecmp(p, "Distribution:", 13) == 0) {
-		    int i;
-
 		    diablo_strlcpynl(dist, p + 13, bytes - 13 - aflen, sizeof(dist));
-		    /* as for Path: a TAB before a CR survives the copy */
-		    if (strchr(dist, '\t') != NULL)
-			artError |= LAERR_DISTTAB;
 		    /*
 		     * The SOUT line uses tabs as field separators and
 		     * FeedAdd() requires every string object to be free of
-		     * them.  Drop the article if the header carries one
-		     * (Path: and Newsgroups: are checked the same way above).
+		     * them.  RFC 5536 3.2.4 allows white space, a TAB too,
+		     * at either end of the list and around its commas
+		     * ("world,<TAB>local"), and it MUST be accepted: that
+		     * white space is taken out of our copy, which feed
+		     * matching and the SOUT line use, while the article
+		     * keeps its bytes (RFC 5537 3.6).  A TAB anywhere else
+		     * ("wor<TAB>ld", or next to a CR inside the line, which
+		     * the copy drops) still drops the article, as a TAB
+		     * in Path: or Newsgroups: does.
 		     */
-		    for (i = 13; i < bytes; ++i) {
-			if (p[i] == '\t' &&
-				p[i+1] != '\n' && p[i+1] != '\r') {
-			    artError |= LAERR_DISTTAB;
-			}
-		    }
+		    if (DistributionBadTab(p + 13, bytes - 13))
+			artError |= LAERR_DISTTAB;
+		    NormalizeDistribution(dist);
 		    /* write thru */
 		} else if (hch == 'n' && bytes >= 11 &&
 			   strncasecmp(p, "Newsgroups:", 11) == 0) {
