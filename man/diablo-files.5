@@ -206,8 +206,10 @@ A new article takes over the slot of the article maxarts numbers
 before it.
 dexpireover \-s (part of \-a) changes maxarts in steps, by the span of
 article numbers in the active file (NE \- NB + 1).
-When the span is larger than the index can hold, dexpireover first
-raises the starting number (NB) so that the span equals maxarts.
+When the span is larger than the index can hold, dexpireover raises
+the starting number (NB) for this calculation so that the span equals
+maxarts; it writes that number to the active file only with \-a or
+\-NB, not with \-s alone.
 It takes a step up when the span is more than two thirds of maxarts,
 and a step down when it is less than half (dexpireover \-x uses
 another rule).
@@ -248,14 +250,18 @@ ITER and goes up past over files whose header names another group;
 it writes the iteration it ends at to ITER when that is above 0.
 With hierarchy and hierarchy-full the file names hold the group name
 itself, and the iteration number is not used.
+In the commands below,
+.I activefile
+is the reader's active file: the file doverctl(8) was given with \-f,
+or else path_reader_dactive.
 To show a group's record, with ITER among its fields:
 .nf
-    dkp \-r /news/dactive.kp \fIgroup\fR
+    dkp \-r \fIactivefile\fR \fIgroup\fR
 .fi
 To set it, only while dreaderd is stopped and only when doverctl(8)
 tells you to:
 .nf
-    dkp \-w /news/dactive.kp \fIgroup\fR ITER=000002
+    dkp \-w \fIactivefile\fR \fIgroup\fR ITER=000002
 .fi
 A wrong number can make dreaderd start a new, empty over file for the
 group.

@@ -178,8 +178,10 @@ stopped run moved), or with a file there whose header cannot tell whose
 it is, is not converted: doverctl names the file, exits 1 and skips the
 clean; if the file is the group's, set the group's iteration number to
 the six digits that doverctl prints, with
-dkp \-w /news/dactive.kp \fIgroup\fR ITER=\fInnnnnn\fR
-(see diablo-files(5)), else move the file away, and run convert again.
+dkp \-w \fIactivefile\fR \fIgroup\fR ITER=\fInnnnnn\fR
+on the same active file that doverctl used (the one given with \-f,
+or else path_reader_dactive; see diablo-files(5)),
+else move the file away, and run convert again.
 The currently supported hash methods are:
 .PP
 .B crc
