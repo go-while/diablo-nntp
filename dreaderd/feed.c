@@ -18,7 +18,7 @@ Prototype void NNTPTakeThis(Connection *conn, char **pptr);
 Prototype void NNDiscardArticleStart(Connection *conn, const char *reply);
 Prototype void NNTPPost(Connection *conn, char **pptr);
 Prototype int ValidXRef(const char *buf, int len);
-Prototype void NocemFeedEnd(Connection *conn, int accepted);
+Prototype void NocemFeedEnd(Connection *conn, int accepted, const char *msgid);
 static void nocemHeaderLine(Connection *conn, const char *buf, int len);
 static void nocemStart(Connection *conn);
 static void nocemBodyLine(Connection *conn, const char *buf, int len);
@@ -221,7 +221,7 @@ NNAcceptArticleStart(Connection *conn, const char *msgid)
     conn->co_BodyLines = 0;
     conn->co_PrevCrlf = 1;	/* the command line ended the line before */
     MBFree(&conn->co_ArtBuf);
-    NocemFeedEnd(conn, 0);	/* a candidate left from a broken article */
+    NocemFeedEnd(conn, 0, NULL);	/* a candidate left from a broken article */
     conn->co_NcmState = 0;
     NNAcceptArticle(conn);
 }
@@ -251,7 +251,7 @@ NNAcceptArticle(Connection *conn)
 	    conn->co_Flags |= COF_POSTTOOBIG;
 	    /* its ending is known once the line is dropped: mh_LongCR */
 	    conn->co_PrevCrlf = -1;
-	    NocemFeedEnd(conn, 0);	/* a line is missing from the copy */
+	    NocemFeedEnd(conn, 0, NULL);	/* a line is missing from the copy */
 	    continue;
 	}
 	thisCrlf = (len >= 2 && buf[len-2] == '\r');
@@ -509,6 +509,8 @@ ValidXRef(const char *buf, int len)
  * readermaxartsize.  NocemFeedEnd() queues it (and starts dnocem) when the
  * article was accepted and its body had "@@BEGIN NCM HEADERS"; else, and
  * for a copy over NocemMaxArt() bytes (feedermaxartsize), it is dropped.
+ * An accepted article dropped for want of that line is logged: a
+ * header-only feed (MODE HEADFEED) never sends it (D-373).
  */
 
 static int
@@ -641,9 +643,11 @@ nocemBodyLine(Connection *conn, const char *buf, int len)
 /*
  * NocemFeedEnd() - the fed article is done: queue its copy if it was
  * accepted and is a notice, else drop it (also when the connection goes).
+ * msgid is the article's Message-ID (NULL when it was not accepted), for
+ * the log line of a notice taken without its "@@BEGIN NCM HEADERS" line.
  */
 void
-NocemFeedEnd(Connection *conn, int accepted)
+NocemFeedEnd(Connection *conn, int accepted, const char *msgid)
 {
     if (conn->co_NcmFo == NULL) {
 	free(conn->co_NcmTmp);
@@ -668,6 +672,19 @@ NocemFeedEnd(Connection *conn, int accepted)
 	}
 	free(conn->co_NcmTmp);
 	conn->co_NcmTmp = NULL;
+	return;
+    }
+    if (accepted) {
+	/*
+	 * a candidate the feed took, but no body line was the marker: once
+	 * per article.  On a header-only feed there is no body at all.
+	 */
+	char why[MAXMSGIDLEN + 128];
+
+	snprintf(why, sizeof(why), "notice %s dropped: no @@BEGIN NCM HEADERS line%s",
+	    MsgId(msgid, NULL),
+	    (conn->co_Flags & COF_HEADFEED) ? " (header-only feed)" : "");
+	nocemDrop(conn, why);
 	return;
     }
     nocemDrop(conn, NULL);

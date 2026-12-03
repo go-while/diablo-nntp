@@ -681,7 +681,7 @@ DeleteConnection(Connection *conn)
 {
     MemPool *mpool = conn->co_MemPool;
 
-    NocemFeedEnd(conn, 0);	/* a NoCeM copy of an article cut off */
+    NocemFeedEnd(conn, 0, NULL);	/* a NoCeM copy of an article cut off */
 
     if (conn->co_Desc->d_Type == THREAD_SPOOL) {
 	conn->co_LastServerLog = 1;

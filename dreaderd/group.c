@@ -752,6 +752,12 @@ NNFeedOverview(Connection *conn)
 	}
     }
 
+    /*
+     * a NoCeM notice (readernocem): to dnocem once the overview is written;
+     * its Message-ID names it in the log when it is dropped
+     */
+    NocemFeedEnd(conn, ncmAccepted, msgid);
+
     zfreeStr(&conn->co_MemPool, &newsgroups);
     zfreeStr(&conn->co_MemPool, &msgid);
     zfreeStr(&conn->co_MemPool, &subject);
@@ -761,8 +767,6 @@ NNFeedOverview(Connection *conn)
     zfreeStr(&conn->co_MemPool, &supers);
     zfreeStr(&conn->co_MemPool, &conn->co_IHaveMsgId);
 
-    /* a NoCeM notice (readernocem): to dnocem once the overview is written */
-    NocemFeedEnd(conn, ncmAccepted);
     MBFree(&conn->co_ArtBuf);
     NNCommand(conn);
 }
