@@ -34,7 +34,9 @@ The functions it performs are:
 .PP
 cleans up the directory structure by removing empty directories and
 invalid or old files that are not used by the current overview hash
-method. This option can be used at any time.
+method. It can be run at any time, except on its own after a
+.BR convert :
+see the conditions below.
 An over file with a bad header that another process has open (dreaderd
 creating it) is left alone.
 So is one that has another name (a hard link, or a symbolic link as
@@ -43,6 +45,61 @@ A lock or stat error on an over file with a bad header keeps it too;
 it is reported also without \-v and makes the exit status 1.
 A signal while the active file is being read stops doverctl with status 1
 before it removes any further files.
+.PP
+.B clean
+enters only the top-level directories of the group home whose names the
+configured readergrouphash can make: for crc two lowercase hex digits;
+for md5-32\\N and md5-64\\N the first N characters of the hash (at most
+22, and at most :B minus 1); for md5 /N a bucket number below N in
+lowercase hex, zero-padded to 1 digit for N up to 10, 2 digits for N
+from 11 to 110, 3 from 111 to 1110, and so on (md5-32/16 makes 00 to
+0f); for hierarchy and hierarchy-full a name of
+letters, digits, +, \- and _ only, with one dot allowed after a
+one-character first component (as in
+.IR a.bcd ),
+and also the directory of any group in the active file.
+.I lost+found
+is never entered.
+After a
+.B convert
+to another hash method, a directory of the old method is entered only
+when its name also fits the new one.
+After crc to md5-32\\1, none of the two-digit crc directories is
+entered; after hierarchy to crc, directories such as
+.I e2e
+and
+.I a.bcd
+are not.
+Before removing old directories by hand, or running
+.B clean
+on its own after a
+.BR convert ,
+complete a
+.B convert
+of every group (without
+.B \-n
+or
+.BR \-w )
+that exited 0, and set readergrouphash in diablo.config to the new
+method.
+A failed
+.BR convert ,
+or one run with
+.B \-n
+or limited by
+.BR \-w ,
+leaves the groups it did not move in the old directories, where their
+files are the only copy; and
+.BR clean ,
+which judges files by the configured method, removes the files it does
+not recognize in every directory whose name fits both methods.
+In the top-level directory scan, a symlink whose name passes the
+directory-name filter can be followed only if its first two characters
+are letters or digits. With
+.BR \-v ,
+.B clean
+reports a symlink it skips for this reason. The directory scan ignores
+names that fail the filter.
 .PP
 .B convert
 srchash dsthash
