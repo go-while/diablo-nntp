@@ -125,6 +125,13 @@ static CacheStamp Cache_Stamp;
 static int Cache_Refused = 0;
 static CacheStamp Cache_RefusedStamp;
 
+/*
+ * The stamp of the last set this process could not map (ReadAccessCache()):
+ * it is tried again on every call, but the failure is logged once per set.
+ */
+static int Cache_MapFailed = 0;
+static CacheStamp Cache_MapFailedStamp;
+
 /* POSIX.1-2008 st_mtim; macOS spells it st_mtimespec */
 #if defined(__APPLE__)
 #define ST_MTIME_NSEC(st)	((long)(st)->st_mtimespec.tv_nsec)
@@ -4698,6 +4705,65 @@ checkAccessCache(int fd, int kind, off_t *size, char *why, size_t whyLen)
 }
 
 /*
+ * mapAccessRecords() - map the records of the access cache file fd of size
+ * bytes (checked by checkAccessCache()), which follow the header, and count
+ * them in *count.  Returns the first record, NULL when there are none (not
+ * mapped, not a failure) or when the map failed (*count > 0, errno set).
+ */
+static void *
+mapAccessRecords(int fd, off_t size, size_t recSize, int *count)
+{
+    *count = (int)((size - ACCESS_CACHE_HDRSIZE) / recSize);
+    if (*count == 0)
+	return(NULL);
+    return(xmap(NULL, size - ACCESS_CACHE_HDRSIZE, PROT_READ, MAP_SHARED, fd, ACCESS_CACHE_HDRSIZE));
+}
+
+/*
+ * freeAccessMap() - unmap the files of an access map, free its group list
+ * and empty it: the old map once the callers use the new one
+ * (ClearOldAccessMap()), or a new one that was not mapped whole.
+ *
+ * The lists start ACCESS_CACHE_HDRSIZE bytes into their maps (after the
+ * header): xunmap() goes back to the page start, so the header and the
+ * records are unmapped together.
+ */
+static void
+freeAccessMap(AccessMap *m)
+{
+    if (m->VServerList != NULL)
+	xunmap(m->VServerList, m->VServerCount * sizeof(Vserver));
+    if (m->GroupMap != NULL) {
+	GroupDef *gp;
+
+	/*
+	 * Every node and group name of the old lists, not only the first
+	 * node: each reload leaked the rest (D-103).  gr_Name points into
+	 * the map itself.
+	 */
+	while ((gp = m->GroupsList) != NULL) {
+	    GroupList *gl;
+
+	    m->GroupsList = gp->gr_Next;
+	    while ((gl = gp->gr_Groups) != NULL) {
+		gp->gr_Groups = gl->next;
+		zfreeStr(&DnsMemPool, &gl->group);
+		zfree(&DnsMemPool, gl, sizeof(GroupList));
+	    }
+	    zfree(&DnsMemPool, gp, sizeof(GroupDef));
+	}
+	xunmap(m->GroupMap, m->GroupMapSize);
+    }
+    if (m->AuthList != NULL)
+	xunmap(m->AuthList, m->AuthCount * sizeof(AuthDef));
+    if (m->ReaderList != NULL)
+	xunmap(m->ReaderList, m->ReaderCount * sizeof(ReaderDef));
+    if (m->AccessList != NULL)
+	xunmap(m->AccessList, m->AccessCount * sizeof(AccessDef));
+    bzero(m, sizeof(*m));
+}
+
+/*
  * ReadAccessCache(): mmap the various access cache files into memory
  *   and set the pointers in the accessmap structure. This will be
  *   used to set the pointers for each thread.
@@ -4879,95 +4945,109 @@ ReadAccessCache(void) {
     }
 
     /*
-     * Preserve the old accessmap for later munmap
-     * We do this in case there is a race condition that removes the
-     * map too early.  (????)
+     * Map the files into a new map, and put it in the place of the one in
+     * use only when every file is mapped: a map that failed (ENOMEM, too
+     * many maps) left a list NULL next to its count, which was read as
+     * records, and without cache.groupdef every client had no groups; with
+     * the stamp taken, that stayed until the next install.  On a failure
+     * the process keeps the map it has (without one, every client is
+     * refused), the stamp is not taken, and the next call tries again.  A
+     * file without records (no access lines) maps nothing.  Logged once
+     * per process and set (Cache_MapFailedStamp).
      */
-    memcpy(&oldaccessmap, &accessmap, sizeof(accessmap));
-    oldaccessmap.VServerList = accessmap.VServerList;
-    oldaccessmap.GroupsList = accessmap.GroupsList;
-    oldaccessmap.AuthList = accessmap.AuthList;
-    oldaccessmap.ReaderList = accessmap.ReaderList;
-    oldaccessmap.GroupMap = accessmap.GroupMap;
-    oldaccessmap.GroupMapSize = accessmap.GroupMapSize;
-    oldaccessmap.AccessList = accessmap.AccessList;
+    {
+	AccessMap nm;
+	const char *bad = NULL;
+	int e = 0;
 
-    accessmap.VServerList = NULL;
-    accessmap.VServerCount = 0;
-    accessmap.GroupsList = NULL;
-    accessmap.GroupCount = 0;
-    accessmap.GroupMap = NULL;
-    accessmap.AuthList = NULL;
-    accessmap.AuthCount = 0;
-    accessmap.ReaderList = NULL;
-    accessmap.ReaderCount = 0;
-    accessmap.AccessList = NULL;
-    accessmap.AccessCount = 0;
+	bzero(&nm, sizeof(nm));
+	if ((nm.VServerList = mapAccessRecords(vsf, sizes[0], sizeof(Vserver), &nm.VServerCount)) == NULL &&
+		nm.VServerCount > 0)
+	    bad = DRVserverCachePat;
+	else if (sizes[1] > ACCESS_CACHE_HDRSIZE &&
+		(nm.GroupMap = xmap(NULL, sizes[1], PROT_READ, MAP_SHARED, grf, 0)) == NULL)
+	    bad = DRGroupCachePat;	/* mapped whole: its strings follow the header */
+	else if ((nm.AuthList = mapAccessRecords(auf, sizes[2], sizeof(AuthDef), &nm.AuthCount)) == NULL &&
+		nm.AuthCount > 0)
+	    bad = DRAuthCachePat;
+	else if ((nm.ReaderList = mapAccessRecords(rdf, sizes[3], sizeof(ReaderDef), &nm.ReaderCount)) == NULL &&
+		nm.ReaderCount > 0)
+	    bad = DRReaderCachePat;
+	else if ((nm.AccessList = mapAccessRecords(raf, sizes[4], sizeof(AccessDef), &nm.AccessCount)) == NULL &&
+		nm.AccessCount > 0)
+	    bad = DRAccessCachePat;
+	e = errno;
+	if (nm.GroupMap != NULL)
+	    nm.GroupMapSize = sizes[1];
+	close(vsf);
+	close(grf);
+	close(auf);
+	close(rdf);
+	close(raf);
 
-    /*
-     * The records start after the header (checkAccessCache() has checked
-     * it and the sizes).  The lists point into their maps at the first
-     * record; ClearOldAccessMap() unmaps them from there, which xunmap()
-     * extends to the page start, the start of the map.
-     */
-    accessmap.VServerList = xmap(NULL, sizes[0] - ACCESS_CACHE_HDRSIZE, PROT_READ, MAP_SHARED, vsf, ACCESS_CACHE_HDRSIZE);
-    accessmap.VServerCount = (sizes[0] - ACCESS_CACHE_HDRSIZE) / sizeof(Vserver);
-    close(vsf);
+	if (bad != NULL) {
+	    if (!Cache_MapFailed || !cacheStampSame(&stamp, &Cache_MapFailedStamp)) {
+		char path[PATH_MAX];
 
-    /* cache.groupdef is mapped whole (GroupMap, GroupMapSize), its strings follow the header */
-    if (sizes[1] > ACCESS_CACHE_HDRSIZE &&
-	(accessmap.GroupMap = xmap(NULL, sizes[1], PROT_READ, MAP_SHARED, grf, 0)) != NULL) {
-	char *mapptr;
-	GroupDef *gp;
-	GroupDef *pgp = NULL;
-	GroupList *gl;
-	GroupList *pgl = NULL;
-
-	accessmap.GroupMapSize = sizes[1];
-
-	mapptr = (char *)accessmap.GroupMap + ACCESS_CACHE_HDRSIZE;
-	/* the file has no terminator: its size ends the list */
-	while (mapptr < (char *)accessmap.GroupMap + sizes[1] && *mapptr) {
-	    gp = zalloc(&DnsMemPool, sizeof(GroupDef));
-	    gp->gr_Groups = NULL;
-	    gp->gr_Next = NULL;
-	    if (accessmap.GroupsList == NULL)
-		accessmap.GroupsList = gp;
-	    if (pgp)
-		pgp->gr_Next = gp;
-	    gp->gr_Name = mapptr;
-	    mapptr += strlen(gp->gr_Name) + 1;
-	    gp->gr_Count = atoi(mapptr);
-	    mapptr += strlen(mapptr) + 1;
-	    pgl = NULL;
-	    for (i=0; i < gp->gr_Count; i++) {
-		gl = zalloc(&DnsMemPool, sizeof(GroupList));
-		if (gp->gr_Groups == NULL)
-		    gp->gr_Groups = gl;
-		if (pgl)
-		    pgl->next = gl;
-		gl->group = zallocStr(&DnsMemPool, mapptr);
-		mapptr += strlen(gl->group) + 1;
-		gl->next = NULL;
-		pgl = gl;
+		/* a copy: logit() may expand the log file's name into the same buffer */
+		snprintf(path, sizeof(path), "%s", PatDbExpand(bad));
+		logit(LOG_ERR, "Unable to map access cache %s (%s), %s; tried again on the next check",
+		    path, strerror(e),
+		    (accessmap.AccessList != NULL) ? "keeping the one loaded" : "clients are refused");
+		Cache_MapFailed = 1;
+		Cache_MapFailedStamp = stamp;
 	    }
-	    pgp = gp;
-	    accessmap.GroupCount++;
+	    freeAccessMap(&nm);
+	    if (accessmap.AccessList == NULL)
+		return(-2);
+	    return(-1);
 	}
+
+	if (nm.GroupMap != NULL) {
+	    char *mapptr;
+	    GroupDef *gp;
+	    GroupDef *pgp = NULL;
+	    GroupList *gl;
+	    GroupList *pgl = NULL;
+
+	    mapptr = (char *)nm.GroupMap + ACCESS_CACHE_HDRSIZE;
+	    /* the file has no terminator: its size ends the list */
+	    while (mapptr < (char *)nm.GroupMap + nm.GroupMapSize && *mapptr) {
+		gp = zalloc(&DnsMemPool, sizeof(GroupDef));
+		gp->gr_Groups = NULL;
+		gp->gr_Next = NULL;
+		if (nm.GroupsList == NULL)
+		    nm.GroupsList = gp;
+		if (pgp)
+		    pgp->gr_Next = gp;
+		gp->gr_Name = mapptr;
+		mapptr += strlen(gp->gr_Name) + 1;
+		gp->gr_Count = atoi(mapptr);
+		mapptr += strlen(mapptr) + 1;
+		pgl = NULL;
+		for (i=0; i < gp->gr_Count; i++) {
+		    gl = zalloc(&DnsMemPool, sizeof(GroupList));
+		    if (gp->gr_Groups == NULL)
+			gp->gr_Groups = gl;
+		    if (pgl)
+			pgl->next = gl;
+		    gl->group = zallocStr(&DnsMemPool, mapptr);
+		    mapptr += strlen(gl->group) + 1;
+		    gl->next = NULL;
+		    pgl = gl;
+		}
+		pgp = gp;
+		nm.GroupCount++;
+	    }
+	}
+
+	/*
+	 * The map in use becomes the old one, unmapped by ClearOldAccessMap()
+	 * once the callers have moved their pointers to the new one.
+	 */
+	memcpy(&oldaccessmap, &accessmap, sizeof(accessmap));
+	memcpy(&accessmap, &nm, sizeof(accessmap));
     }
-    close(grf);
-
-    accessmap.AuthList = xmap(NULL, sizes[2] - ACCESS_CACHE_HDRSIZE, PROT_READ, MAP_SHARED, auf, ACCESS_CACHE_HDRSIZE);
-    accessmap.AuthCount = (sizes[2] - ACCESS_CACHE_HDRSIZE) / sizeof(AuthDef);
-    close(auf);
-
-    accessmap.ReaderList = xmap(NULL, sizes[3] - ACCESS_CACHE_HDRSIZE, PROT_READ, MAP_SHARED, rdf, ACCESS_CACHE_HDRSIZE);
-    accessmap.ReaderCount = (sizes[3] - ACCESS_CACHE_HDRSIZE) / sizeof(ReaderDef);
-    close(rdf);
-
-    accessmap.AccessList = xmap(NULL, sizes[4] - ACCESS_CACHE_HDRSIZE, PROT_READ, MAP_SHARED, raf, ACCESS_CACHE_HDRSIZE);
-    accessmap.AccessCount = (sizes[4] - ACCESS_CACHE_HDRSIZE) / sizeof(AccessDef);
-    close(raf);
 
     Cache_Stamp = stamp;
     Cache_Loaded = 1;
@@ -4981,41 +5061,7 @@ void
 ClearOldAccessMap(void) {
     if (DebugOpt)
 	printf("Clearing old accessmap\n");
-    /*
-     * The lists start ACCESS_CACHE_HDRSIZE bytes into their maps (after the
-     * header, see ReadAccessCache()): xunmap() goes back to the page start,
-     * so the header and the records are unmapped together.
-     */
-    if (oldaccessmap.VServerList != NULL)
-	xunmap(oldaccessmap.VServerList, oldaccessmap.VServerCount * sizeof(Vserver));
-    if (oldaccessmap.GroupMap != NULL) {
-	GroupDef *gp;
-
-	/*
-	 * Every node and group name of the old lists, not only the first
-	 * node: each reload leaked the rest (D-103).  gr_Name points into
-	 * the map itself.
-	 */
-	while ((gp = oldaccessmap.GroupsList) != NULL) {
-	    GroupList *gl;
-
-	    oldaccessmap.GroupsList = gp->gr_Next;
-	    while ((gl = gp->gr_Groups) != NULL) {
-		gp->gr_Groups = gl->next;
-		zfreeStr(&DnsMemPool, &gl->group);
-		zfree(&DnsMemPool, gl, sizeof(GroupList));
-	    }
-	    zfree(&DnsMemPool, gp, sizeof(GroupDef));
-	}
-	xunmap(oldaccessmap.GroupMap, oldaccessmap.GroupMapSize);
-    }
-    if (oldaccessmap.AuthList != NULL)
-	xunmap(oldaccessmap.AuthList, oldaccessmap.AuthCount * sizeof(AuthDef));
-    if (oldaccessmap.ReaderList != NULL)
-	xunmap(oldaccessmap.ReaderList, oldaccessmap.ReaderCount * sizeof(ReaderDef));
-    if (oldaccessmap.AccessList != NULL)
-	xunmap(oldaccessmap.AccessList, oldaccessmap.AccessCount * sizeof(AccessDef));
-    bzero(&oldaccessmap, sizeof(oldaccessmap));
+    freeAccessMap(&oldaccessmap);
 }
 
 /*
