@@ -117,6 +117,14 @@ typedef struct CacheStamp {
 static int Cache_Loaded = 0;
 static CacheStamp Cache_Stamp;
 
+/*
+ * The stamp of a set this process did not load because one of its files was
+ * written by another build (checkAccessCache()): the set is not looked at
+ * again, nor the refusal logged again, until an install changes the stamp.
+ */
+static int Cache_Refused = 0;
+static CacheStamp Cache_RefusedStamp;
+
 /* POSIX.1-2008 st_mtim; macOS spells it st_mtimespec */
 #if defined(__APPLE__)
 #define ST_MTIME_NSEC(st)	((long)(st)->st_mtimespec.tv_nsec)
@@ -2385,8 +2393,9 @@ void DnsTest(DnsReq *dreq, DnsRes *dres, char *fqdn, char **ary, const char *ipn
 #endif
 
 	    /*
-	     * LDAP is gone, but a cache.authdef that an older dreaderd wrote
-	     * (read when the start-up rebuild fails) may still name it: the
+	     * LDAP is gone.  A cache.authdef that an older dreaderd wrote
+	     * (with an "ldap" authdef) is no longer loaded: it has no header
+	     * (checkAccessCache()).  Should au_LDAP be set all the same, the
 	     * login is required (AuthNeeded above) and refused, as a build
 	     * without LDAP did, never let through without authentication.
 	     */
@@ -2941,16 +2950,51 @@ readerdefNumber(const char *opt, const char *val, int linecount, int *dst)
  */
 
 /*
+ * accessCacheHeader() - the header this build writes at the start of the
+ * access cache file of the given kind (ACCESS_CACHE_*, see defs.h).
+ */
+
+/* does not compile when the header is not ACCESS_CACHE_HDRSIZE bytes */
+typedef char AccessCacheHeaderFits[(sizeof(AccessCacheHeader) == ACCESS_CACHE_HDRSIZE) ? 1 : -1];
+
+static void
+accessCacheHeader(AccessCacheHeader *h, int kind)
+{
+    bzero(h, sizeof(*h));
+    memcpy(h->ah_Magic, ACCESS_CACHE_MAGIC, sizeof(h->ah_Magic));
+    h->ah_Version = ACCESS_CACHE_VERSION;
+    h->ah_HeaderSize = sizeof(*h);
+    h->ah_Kind = kind;
+    switch (kind) {
+    case ACCESS_CACHE_VSERVER:
+	h->ah_RecordSize = sizeof(Vserver);
+	break;
+    case ACCESS_CACHE_AUTH:
+	h->ah_RecordSize = sizeof(AuthDef);
+	break;
+    case ACCESS_CACHE_READER:
+	h->ah_RecordSize = sizeof(ReaderDef);
+	h->ah_PartSize = sizeof(ProxyFrom);
+	break;
+    case ACCESS_CACHE_ACCESS:
+	h->ah_RecordSize = sizeof(AccessDef);
+	break;
+    }
+}
+
+/*
  * CreateAccessCache() - create a new cache file readable only by us:
  *	cache.authdef holds the passwords from dreader.access, and the
  *	others hold access rules, so none of them may follow the umask.
  *	The .new file is renamed over the old cache, which so gets the
- *	mode too.
+ *	mode too.  It starts with the header of its kind (a failed write
+ *	shows in ferror() at the end of the install, as for the records).
  */
 
 static FILE *
-CreateAccessCache(const char *path)
+CreateAccessCache(const char *path, int kind)
 {
+    AccessCacheHeader h;
     FILE *f;
     int fd;
 
@@ -2960,6 +3004,8 @@ CreateAccessCache(const char *path)
 	close(fd);
 	return(NULL);
     }
+    accessCacheHeader(&h, kind);
+    fwrite(&h, sizeof(h), 1, f);
     return(f);
 }
 
@@ -3568,25 +3614,25 @@ InstallAccessCache(void) {
     snprintf(ranewbuf, sizeof(ranewbuf), "%s.new",
 				PatDbExpand(DRAccessCachePat));
 
-    if ((vsf = CreateAccessCache(vsnewbuf)) == NULL) {	logit(LOG_CRIT, "Unable to create %s (%s)", vsnewbuf, strerror(errno));
+    if ((vsf = CreateAccessCache(vsnewbuf, ACCESS_CACHE_VSERVER)) == NULL) {	logit(LOG_CRIT, "Unable to create %s (%s)", vsnewbuf, strerror(errno));
 	fclose(fp);
 	AccessInstallFailed();
 	return;
     }
-    if ((grf = CreateAccessCache(grnewbuf)) == NULL) {	logit(LOG_CRIT, "Unable to create %s (%s)", grnewbuf, strerror(errno));
+    if ((grf = CreateAccessCache(grnewbuf, ACCESS_CACHE_GROUPS)) == NULL) {	logit(LOG_CRIT, "Unable to create %s (%s)", grnewbuf, strerror(errno));
 	fclose(fp);
 	fclose(vsf);
 	AccessInstallFailed();
 	return;
     }
-    if ((auf = CreateAccessCache(aunewbuf)) == NULL) {	logit(LOG_CRIT, "Unable to create %s (%s)", aunewbuf, strerror(errno));
+    if ((auf = CreateAccessCache(aunewbuf, ACCESS_CACHE_AUTH)) == NULL) {	logit(LOG_CRIT, "Unable to create %s (%s)", aunewbuf, strerror(errno));
 	fclose(fp);
 	fclose(vsf);
 	fclose(grf);
 	AccessInstallFailed();
 	return;
     }
-    if ((rdf = CreateAccessCache(rdnewbuf)) == NULL) {	logit(LOG_CRIT, "Unable to create %s (%s)", rdnewbuf, strerror(errno));
+    if ((rdf = CreateAccessCache(rdnewbuf, ACCESS_CACHE_READER)) == NULL) {	logit(LOG_CRIT, "Unable to create %s (%s)", rdnewbuf, strerror(errno));
 	fclose(fp);
 	fclose(vsf);
 	fclose(grf);
@@ -3595,7 +3641,7 @@ InstallAccessCache(void) {
 	return;
     }
 
-    if ((raf = CreateAccessCache(ranewbuf)) == NULL) {	logit(LOG_CRIT, "Unable to create %s (%s)", ranewbuf, strerror(errno));
+    if ((raf = CreateAccessCache(ranewbuf, ACCESS_CACHE_ACCESS)) == NULL) {	logit(LOG_CRIT, "Unable to create %s (%s)", ranewbuf, strerror(errno));
 	fclose(fp);
 	fclose(vsf);
 	fclose(grf);
@@ -3749,7 +3795,7 @@ InstallAccessCache(void) {
 		    if (strcmp(vserver.vs_Name, "DEFAULT") == 0) {
 			long fpos;
 			fpos = ftell(vsf);
-			fseek(vsf, 0L, SEEK_SET);
+			fseek(vsf, (long)ACCESS_CACHE_HDRSIZE, SEEK_SET);	/* the DEFAULT record, after the header */
 			fwrite(&vserver, sizeof(vserver), 1, vsf);
 			fseek(vsf, fpos, SEEK_SET);
 		    } else {
@@ -3795,7 +3841,7 @@ InstallAccessCache(void) {
 		    if (strcmp(authdef.au_Name, "DEFAULT") == 0) {
 			long fpos;
 			fpos = ftell(auf);
-			fseek(auf, 0L, SEEK_SET);
+			fseek(auf, (long)ACCESS_CACHE_HDRSIZE, SEEK_SET);	/* the DEFAULT record, after the header */
 			fwrite(&authdef, sizeof(authdef), 1, auf);
 			fseek(auf, fpos, SEEK_SET);
 		    } else {
@@ -3826,7 +3872,7 @@ InstallAccessCache(void) {
 		    if (strcmp(readerdef.rd_Name, "DEFAULT") == 0) {
 			long fpos;
 			fpos = ftell(rdf);
-			fseek(rdf, 0L, SEEK_SET);
+			fseek(rdf, (long)ACCESS_CACHE_HDRSIZE, SEEK_SET);	/* the DEFAULT record, after the header */
 			fwrite(&readerdef, sizeof(readerdef), 1, rdf);
 			fseek(rdf, fpos, SEEK_SET);
 		    } else {
@@ -4599,6 +4645,59 @@ InstallAccessCache(void) {
 }
 
 /*
+ * checkAccessCache() - may the open access cache file fd of the given kind
+ * (ACCESS_CACHE_*) be read with the records of this build?  It must start
+ * with the header this build writes (accessCacheHeader()), and the rest must
+ * be whole records.  The files of an older dreaderd have no header, and their
+ * records may have another size or layout: read with ours, they give wrong
+ * flags, groups and names.  Returns 1 when the file may be used (its size in
+ * *size), 0 when not (the reason in why), -1 when it could not be read (errno).
+ */
+static int
+checkAccessCache(int fd, int kind, off_t *size, char *why, size_t whyLen)
+{
+    AccessCacheHeader want;
+    AccessCacheHeader h;
+    struct stat st;
+    ssize_t n;
+
+    accessCacheHeader(&want, kind);
+    if (fstat(fd, &st) != 0)
+	return(-1);
+    do {
+	n = pread(fd, &h, sizeof(h), 0);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0)
+	return(-1);
+    if (n < (ssize_t)sizeof(h) ||
+		memcmp(h.ah_Magic, want.ah_Magic, sizeof(h.ah_Magic)) != 0) {
+	snprintf(why, whyLen, "no header");
+	return(0);
+    }
+    if (h.ah_Version != want.ah_Version) {
+	snprintf(why, whyLen, "format %u, this build %u",
+	    (unsigned)h.ah_Version, (unsigned)want.ah_Version);
+	return(0);
+    }
+    if (memcmp(&h, &want, sizeof(h)) != 0) {
+	snprintf(why, whyLen, "kind %u, %u-byte header, %u-byte records, %u-byte parts; this build %u, %u, %u, %u",
+	    (unsigned)h.ah_Kind, (unsigned)h.ah_HeaderSize,
+	    (unsigned)h.ah_RecordSize, (unsigned)h.ah_PartSize,
+	    (unsigned)want.ah_Kind, (unsigned)want.ah_HeaderSize,
+	    (unsigned)want.ah_RecordSize, (unsigned)want.ah_PartSize);
+	return(0);
+    }
+    if (want.ah_RecordSize > 0 &&
+		(st.st_size - ACCESS_CACHE_HDRSIZE) % want.ah_RecordSize != 0) {
+	snprintf(why, whyLen, "%lld bytes, not the header and whole %u-byte records",
+	    (long long)st.st_size, (unsigned)want.ah_RecordSize);
+	return(0);
+    }
+    *size = st.st_size;
+    return(1);
+}
+
+/*
  * ReadAccessCache(): mmap the various access cache files into memory
  *   and set the pointers in the accessmap structure. This will be
  *   used to set the pointers for each thread.
@@ -4618,6 +4717,7 @@ ReadAccessCache(void) {
     int i;
     CacheStamp stamp;
     int fail;
+    off_t sizes[5] = { 0 };	/* of the five files, by ACCESS_CACHE_* - 1 */
 
     if (DebugOpt > 1)
 	printf("Checking access cache\n");
@@ -4638,6 +4738,8 @@ ReadAccessCache(void) {
 	    printf("No lock or not changed\n");
 	return(0);
     }
+    if (Cache_Refused && cacheStampSame(&stamp, &Cache_RefusedStamp))
+	return(0);	/* written by another build, logged when refused */
     /*
      * Only a completed install writes the lock file (one byte, its stamp);
      * an empty one was created by an install that has not finished, or
@@ -4719,6 +4821,64 @@ ReadAccessCache(void) {
     }
 
     /*
+     * Check the header of each file before anything of the map in use is
+     * let go.  A set with a file that another build wrote (an older one
+     * without a header: its records were read with our sizes) is not used.
+     * This matters when the rebuild after an upgrade failed (an error in
+     * dreader.access) and the files of the old dreaderd are still there:
+     * they must not give access.  The process keeps the map it has (-1);
+     * without one it has none (-2), and every client is refused, as on a
+     * first start with a refused dreader.access.  The main process builds
+     * the cache from dreader.access again on its next pass, also when the
+     * file did not change (Access_LastUpdate); if that fails as well, it
+     * stays so until dreader.access is fixed.  Logged once per process and
+     * set (Cache_RefusedStamp).
+     */
+    {
+	const char *pats[5];
+	int fds[5];
+	char why[256];
+	int r = 1;
+
+	pats[0] = DRVserverCachePat;	fds[0] = vsf;
+	pats[1] = DRGroupCachePat;	fds[1] = grf;
+	pats[2] = DRAuthCachePat;	fds[2] = auf;
+	pats[3] = DRReaderCachePat;	fds[3] = rdf;
+	pats[4] = DRAccessCachePat;	fds[4] = raf;
+	for (i = 0; i < 5; ++i) {
+	    if ((r = checkAccessCache(fds[i], i + 1, &sizes[i], why, sizeof(why))) != 1)
+		break;
+	}
+	if (r != 1) {
+	    char path[PATH_MAX];
+	    int e = errno;
+
+	    /*
+	     * A copy: logit() may expand the log file's name into the buffer
+	     * PatDbExpand() returns (PatLogExpand() shares it).
+	     */
+	    snprintf(path, sizeof(path), "%s", PatDbExpand(pats[i]));
+	    if (r < 0) {
+		/* not refused: tried again on the next call */
+		logit(LOG_CRIT, "Unable to read %s (%s)", path, strerror(e));
+	    } else {
+		logit(LOG_ERR, "access cache %s was written by another build of dreaderd (%s), not used: %s",
+		    path, why,
+		    (accessmap.AccessList != NULL) ? "keeping the one loaded" :
+			"clients are refused until it is built from dreader.access again");
+		Cache_Refused = 1;
+		Cache_RefusedStamp = stamp;
+		Access_LastUpdate = 0;
+	    }
+	    for (i = 0; i < 5; ++i)
+		close(fds[i]);
+	    if (accessmap.AccessList == NULL)
+		return(-2);
+	    return(-1);
+	}
+    }
+
+    /*
      * Preserve the old accessmap for later munmap
      * We do this in case there is a race condition that removes the
      * map too early.  (????)
@@ -4744,25 +4904,30 @@ ReadAccessCache(void) {
     accessmap.AccessList = NULL;
     accessmap.AccessCount = 0;
 
-    fstat(vsf, &st);
-    accessmap.VServerList = xmap(NULL, st.st_size, PROT_READ, MAP_SHARED, vsf, 0);
-    accessmap.VServerCount = st.st_size / sizeof(Vserver);
+    /*
+     * The records start after the header (checkAccessCache() has checked
+     * it and the sizes).  The lists point into their maps at the first
+     * record; ClearOldAccessMap() unmaps them from there, which xunmap()
+     * extends to the page start, the start of the map.
+     */
+    accessmap.VServerList = xmap(NULL, sizes[0] - ACCESS_CACHE_HDRSIZE, PROT_READ, MAP_SHARED, vsf, ACCESS_CACHE_HDRSIZE);
+    accessmap.VServerCount = (sizes[0] - ACCESS_CACHE_HDRSIZE) / sizeof(Vserver);
     close(vsf);
 
-    fstat(grf, &st);
-    if (st.st_size > 0) {
+    /* cache.groupdef is mapped whole (GroupMap, GroupMapSize), its strings follow the header */
+    if (sizes[1] > ACCESS_CACHE_HDRSIZE &&
+	(accessmap.GroupMap = xmap(NULL, sizes[1], PROT_READ, MAP_SHARED, grf, 0)) != NULL) {
 	char *mapptr;
 	GroupDef *gp;
 	GroupDef *pgp = NULL;
 	GroupList *gl;
 	GroupList *pgl = NULL;
 
-	accessmap.GroupMap = xmap(NULL, st.st_size, PROT_READ, MAP_SHARED, grf, 0);
-	accessmap.GroupMapSize = st.st_size;
+	accessmap.GroupMapSize = sizes[1];
 
-	mapptr = accessmap.GroupMap;
+	mapptr = (char *)accessmap.GroupMap + ACCESS_CACHE_HDRSIZE;
 	/* the file has no terminator: its size ends the list */
-	while (mapptr < (char *)accessmap.GroupMap + st.st_size && *mapptr) {
+	while (mapptr < (char *)accessmap.GroupMap + sizes[1] && *mapptr) {
 	    gp = zalloc(&DnsMemPool, sizeof(GroupDef));
 	    gp->gr_Groups = NULL;
 	    gp->gr_Next = NULL;
@@ -4792,19 +4957,16 @@ ReadAccessCache(void) {
     }
     close(grf);
 
-    fstat(auf, &st);
-    accessmap.AuthList = xmap(NULL, st.st_size, PROT_READ, MAP_SHARED, auf, 0);
-    accessmap.AuthCount = st.st_size / sizeof(AuthDef);
+    accessmap.AuthList = xmap(NULL, sizes[2] - ACCESS_CACHE_HDRSIZE, PROT_READ, MAP_SHARED, auf, ACCESS_CACHE_HDRSIZE);
+    accessmap.AuthCount = (sizes[2] - ACCESS_CACHE_HDRSIZE) / sizeof(AuthDef);
     close(auf);
 
-    fstat(rdf, &st);
-    accessmap.ReaderList = xmap(NULL, st.st_size, PROT_READ, MAP_SHARED, rdf, 0);
-    accessmap.ReaderCount = st.st_size / sizeof(ReaderDef);
+    accessmap.ReaderList = xmap(NULL, sizes[3] - ACCESS_CACHE_HDRSIZE, PROT_READ, MAP_SHARED, rdf, ACCESS_CACHE_HDRSIZE);
+    accessmap.ReaderCount = (sizes[3] - ACCESS_CACHE_HDRSIZE) / sizeof(ReaderDef);
     close(rdf);
 
-    fstat(raf, &st);
-    accessmap.AccessList = xmap(NULL, st.st_size, PROT_READ, MAP_SHARED, raf, 0);
-    accessmap.AccessCount = st.st_size / sizeof(AccessDef);
+    accessmap.AccessList = xmap(NULL, sizes[4] - ACCESS_CACHE_HDRSIZE, PROT_READ, MAP_SHARED, raf, ACCESS_CACHE_HDRSIZE);
+    accessmap.AccessCount = (sizes[4] - ACCESS_CACHE_HDRSIZE) / sizeof(AccessDef);
     close(raf);
 
     Cache_Stamp = stamp;
@@ -4819,6 +4981,11 @@ void
 ClearOldAccessMap(void) {
     if (DebugOpt)
 	printf("Clearing old accessmap\n");
+    /*
+     * The lists start ACCESS_CACHE_HDRSIZE bytes into their maps (after the
+     * header, see ReadAccessCache()): xunmap() goes back to the page start,
+     * so the header and the records are unmapped together.
+     */
     if (oldaccessmap.VServerList != NULL)
 	xunmap(oldaccessmap.VServerList, oldaccessmap.VServerCount * sizeof(Vserver));
     if (oldaccessmap.GroupMap != NULL) {
