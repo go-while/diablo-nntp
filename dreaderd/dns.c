@@ -2202,9 +2202,15 @@ void DnsTest(DnsReq *dreq, DnsRes *dres, char *fqdn, char **ary, const char *ipn
 		DBT key;
 		DBT data;
 		DB *db = NULL;
+		/*
+		 * ./configure's REJECT_DB, "%s/db/reject.db", is under
+		 * path_home.  A full path set by hand in lib/vendor.h (one
+		 * that starts with /) is used as it is, % and all.
+		 */
+		const char *rejectdb = (REJECT_DB[0] == '/') ?
+					REJECT_DB : PatExpand(REJECT_DB);
 
-		/* REJECT_DB is a pattern under path_db: "%s/reject.db" */
-		if((db = dbopen(PatDbExpand(REJECT_DB), O_RDONLY , 0, DB_BTREE, NULL)) != NULL) {
+		if((db = dbopen(rejectdb, O_RDONLY , 0, DB_BTREE, NULL)) != NULL) {
 		    key.data = user;
 		    key.size = strlen(user);
 

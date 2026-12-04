@@ -30,26 +30,21 @@ func writeRejectDB(t *testing.T, path string, users ...string) {
 	}
 }
 
-// TestD404RejectDbInPathDb (D-404): with REJECT_DB (./configure, option db), dreaderd reads the
-// reject database from <path_db>/reject.db: a user listed there is refused at AUTHINFO before
-// any authentication method, another user logs in. path_db is set to a directory of its own,
-// and a reject.db in path_home listing the other user is not read. Fails on main 1ba00238,
-// which read the fixed /news/db/reject.db of the main installation (absent on a test host):
-// the listed user logged in (281). Skipped when dreaderd is built without REJECT_DB.
-func TestD404RejectDbInPathDb(t *testing.T) {
+// TestD404RejectDbInPathHome (D-404): with REJECT_DB (./configure, option db), dreaderd reads the
+// reject database from <path_home>/db/reject.db, the file of the default layout (path_home /news:
+// /news/db/reject.db), under the site's own path_home: a user listed there is refused at
+// AUTHINFO before any authentication method, another user logs in. Controls, each listing the
+// other user and not read: with the default path_db (path_home), <path_db>/reject.db; with a
+// path_db of its own, <path_db>/db/reject.db. Fails on main 1ba00238, which read the fixed
+// /news/db/reject.db of the main installation (absent on a test host): the listed user logged in
+// (281). Skipped when dreaderd is built without REJECT_DB.
+func TestD404RejectDbInPathHome(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join(bin(t), "dreaderd"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Contains(b, []byte("found in reject db")) {
 		t.Skip("dreaderd is built without REJECT_DB (./configure option db, Berkeley DB with dbopen)")
-	}
-	db := t.TempDir() // path_db
-	writeRejectDB(t, filepath.Join(db, "reject.db"), "pat")
-	// NewReaderSite writes an empty dactive.kp in path_home; dgrpctl and dreaderd use the one
-	// in path_db, which gets its header at the first open as well.
-	if err := os.WriteFile(filepath.Join(db, "dactive.kp"), nil, 0o644); err != nil {
-		t.Fatal(err)
 	}
 	users := filepath.Join(t.TempDir(), "users")
 	if err := os.WriteFile(users, []byte("pat:patspass\nsam:samspass\n"), 0o600); err != nil {
@@ -68,25 +63,53 @@ readerdef userrp
 end
 access 127.0.0.1 userrp
 `
-	_, spool := spoolStore(t)
-	s := NewReaderSite(t, ReaderOptions{Spool: spool, Access: access, Config: map[string]string{"path_db": db}})
-	// path_home is not path_db: a reject.db there is not the site's
-	writeRejectDB(t, filepath.Join(s.Dir, "reject.db"), "sam")
-
 	for _, c := range []struct {
-		user, pass string
-		ok         bool
-	}{{"pat", "patspass", false}, {"sam", "samspass", true}} {
-		r := s.Reader(t)
-		r.ExpectCmd(381, "AUTHINFO USER %s", c.user)
-		code, line := r.Cmd("AUTHINFO PASS %s", c.pass)
-		if (code == 281) != c.ok {
-			t.Errorf("%s: %s, want login %v (%s/reject.db lists pat)", c.user, line, c.ok, db)
-		}
-		r.TryCmd("QUIT")
-		r.Close()
-	}
-	if log := generalLog(s); !strings.Contains(log, "User pat found in reject db, denying access") {
-		t.Errorf("no \"User pat found in reject db\" in the log:\n%s", log)
+		name  string
+		ownDb bool
+	}{{"default_path_db", false}, {"own_path_db", true}} {
+		t.Run(c.name, func(t *testing.T) {
+			conf := map[string]string{}
+			control := "" // a reject.db listing sam that is not the site's
+			if c.ownDb {
+				db := t.TempDir()
+				// NewReaderSite writes an empty dactive.kp in path_home; dgrpctl and
+				// dreaderd use the one in path_db, which gets its header at the first
+				// open as well.
+				if err := os.WriteFile(filepath.Join(db, "dactive.kp"), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				conf["path_db"] = db
+				control = filepath.Join(db, "db", "reject.db")
+			}
+			_, spool := spoolStore(t)
+			s := NewReaderSite(t, ReaderOptions{Spool: spool, Access: access, Config: conf})
+			if control == "" {
+				control = filepath.Join(s.Dir, "reject.db") // path_db is path_home
+			}
+			reject := filepath.Join(s.Dir, "db", "reject.db")
+			for _, f := range []struct{ path, user string }{{reject, "pat"}, {control, "sam"}} {
+				if err := os.MkdirAll(filepath.Dir(f.path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				writeRejectDB(t, f.path, f.user)
+			}
+
+			for _, u := range []struct {
+				user, pass string
+				ok         bool
+			}{{"pat", "patspass", false}, {"sam", "samspass", true}} {
+				r := s.Reader(t)
+				r.ExpectCmd(381, "AUTHINFO USER %s", u.user)
+				code, line := r.Cmd("AUTHINFO PASS %s", u.pass)
+				if (code == 281) != u.ok {
+					t.Errorf("%s: %s, want login %v (%s lists pat, %s lists sam)", u.user, line, u.ok, reject, control)
+				}
+				r.TryCmd("QUIT")
+				r.Close()
+			}
+			if log := generalLog(s); !strings.Contains(log, "User pat found in reject db, denying access") {
+				t.Errorf("no \"User pat found in reject db\" in the log:\n%s", log)
+			}
+		})
 	}
 }
