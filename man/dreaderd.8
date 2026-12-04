@@ -494,6 +494,8 @@ when the body has no such line or is larger than
 .BR feedermaxartsize ,
 or when no body has come after 60 seconds (this is checked about every
 30 seconds, so the feed can wait up to about 100 seconds).
+A spool server connection that has not sent the whole article by then is
+closed and opened again, so that later notices are not fetched behind it.
 A notice it fetched is logged as
 "notice \fI<Message-ID>\fP: body fetched from \fIserver\fP".
 With

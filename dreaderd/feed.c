@@ -716,8 +716,11 @@ nocemFetch(Connection *conn, const char *id)
  * fetched: it reads no command.  Called again for output, and in the pass
  * over all descriptors (every 30 seconds or so): after NOCEM_FETCH_TIMEOUT
  * seconds the request is let go as NNTerminate() lets go that of a client
- * that has gone (the spool server's answer is read to its end and thrown
- * away), the notice is dropped, and the feed goes on.
+ * that has gone, the notice is dropped, and the feed goes on.  A request
+ * still queued behind another one is sent later and its answer thrown
+ * away.  A spool server that has the request out (no answer yet, or one
+ * cut short) is closed, as the T timeout of dserver.hosts would close
+ * it: T is off by default, and every later fetch would wait behind it.
  */
 void
 NocemFetchWait(Connection *conn)
@@ -728,10 +731,28 @@ NocemFetchWait(Connection *conn)
     conn->co_State = "ncmfetch";
     FD_CLR(conn->co_Desc->d_Fd, &RFds);
     if (sreq != NULL && time(NULL) - conn->co_NcmFetchTime >= NOCEM_FETCH_TIMEOUT) {
+	Connection *sconn = sreq->sr_SConn;
 	char why[MAXMSGIDLEN + 128];
 
 	snprintf(why, sizeof(why), "notice %s dropped: no spool server sent its body within %d seconds",
 	    sreq->sr_MsgId, NOCEM_FETCH_TIMEOUT);
+	/*
+	 * sconn has the request out: it is closed in its own turn of the
+	 * main loop (NNServerTerminate() as its next function, woken
+	 * through WFds), as the T timeout closes a server, and the main
+	 * loop removes it in that turn.  Closed from here, it would stay
+	 * in the list until its turn, and a dserver.hosts pass in between
+	 * would find it there and open no new connection.
+	 * NNServerTerminate() frees the request (it has no client now)
+	 * and moves the requests queued after it; the late answer is
+	 * never read.
+	 */
+	if (sconn != NULL && sconn->co_SReq == sreq && (sconn->co_Flags & COF_INPROGRESS)) {
+	    logit(LOG_ERR, "nocem: spool server %s did not answer request %s within %d seconds, closing it",
+		sconn->co_Desc->d_Id, sreq->sr_MsgId, NOCEM_FETCH_TIMEOUT);
+	    sconn->co_Func = NNServerTerminate;
+	    FD_SET(sconn->co_Desc->d_Fd, &WFds);
+	}
 	sreq->sr_CConn = NULL;
 	conn->co_SReq = NULL;
 	conn->co_ArtMode = COM_ARTICLE;
