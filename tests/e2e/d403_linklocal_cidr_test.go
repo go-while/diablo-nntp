@@ -4,6 +4,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -126,15 +127,18 @@ access `+c.pattern+` rp
 // connection to a link-local address of the host: its hostname is in the greeting. An interface
 // entry without a prefix length is matched as a /128 by the same function, so the host's own
 // link-local address, written without its zone, matches too, and another link-local address
-// does not (the DEFAULT vserver, e2e.test, greets). The first two fail on main 1ba00238: the
-// local address did not match, so the DEFAULT vserver greeted.
+// (the host's with its last bit flipped, so it cannot be the same one) does not: the DEFAULT
+// vserver, e2e.test, greets. The first two fail on main 1ba00238: the local address did not
+// match, so the DEFAULT vserver greeted.
 func TestD403LinkLocalVserverInterface(t *testing.T) {
 	host := linkLocalHost(t)
 	ip := host[:strings.Index(host, "%")]
+	other := slices.Clone(net.ParseIP(ip).To16())
+	other[15] ^= 1
 	for _, c := range []struct {
 		name, iface, want string
 	}{{"fe80::_10", "fe80::/10", "v6.example"}, {"own_address", ip, "v6.example"},
-		{"other_address", "fe80::dead:beef", PathHost}} {
+		{"other_address", other.String(), PathHost}} {
 		t.Run(c.name, func(t *testing.T) {
 			_, g := d403Reader(t, host, `vserverdef DEFAULT
     hostname `+PathHost+`
