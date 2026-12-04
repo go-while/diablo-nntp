@@ -540,6 +540,12 @@ cidrMaskBits(const char *cidr, int max)
  * Match CIDR address - return 1 for sucess else 0
  *
  * This is really messy
+ *
+ * ip is the client's (or the local) address as getnameinfo() gives it: a
+ * link-local IPv6 address comes with its zone, "fe80::1%net0" (RFC 4007
+ * 11.2), which inet_pton() does not take.  The address is matched without
+ * its zone, so ::/0 and fe80::/10 match it.  A pattern with a zone matches
+ * nothing and is logged (once).
  */
 int
 CidrMatch(const char *cidr, const char *ip)
@@ -549,6 +555,7 @@ CidrMatch(const char *cidr, const char *ip)
     char mask[256];
     int maskbits;
     char maskst[NI_MAXHOST];
+    char ipst[NI_MAXHOST];
     char *p;
     int i;
 
@@ -566,12 +573,18 @@ CidrMatch(const char *cidr, const char *ip)
 		logit(LOG_ERR, "Invalid IPv6 mask: %s", cidr);
 	    return(0);
 	}
-	if (inet_pton(AF_INET6, ip, addr) != 1) {
+	snprintf(ipst, sizeof(ipst), "%s", ip);
+	if ((p = strchr(ipst, '%')) != NULL)	/* the zone: fe80::1%net0 */
+	    *p = '\0';
+	if (inet_pton(AF_INET6, ipst, addr) != 1) {
 	    logit(LOG_ERR, "Invalid IPv6 address: %s", ip);
 	    return(0);
 	}
 	if (inet_pton(AF_INET6, maskst, mask) != 1) {
-	    logit(LOG_ERR, "Invalid IPv6 address: %s", cidr);
+	    if (cidrBadOnce(cidr))
+		logit(LOG_ERR, "Invalid IPv6 address: %s%s", cidr,
+			strchr(maskst, '%') ?
+			" (a zone is not allowed in an address pattern)" : "");
 	    return(0);
 	}
 	
