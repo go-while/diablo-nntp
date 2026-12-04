@@ -542,10 +542,11 @@ cidrMaskBits(const char *cidr, int max)
  * This is really messy
  *
  * ip is the client's (or the local) address as getnameinfo() gives it: a
- * link-local IPv6 address comes with its zone, "fe80::1%net0" (RFC 4007
- * 11.2), which inet_pton() does not take.  The address is matched without
- * its zone, so ::/0 and fe80::/10 match it.  A pattern with a zone matches
- * nothing and is logged (once).
+ * link-local IPv6 address comes with its zone, the network interface after
+ * a '%', "fe80::1%net0" (RFC 4007 11.2), which inet_pton() does not take.
+ * The address is matched without its zone, so ::/0 and fe80::/10 match it.
+ * A pattern with a zone matches nothing and is logged (see cidrBadOnce()
+ * for how often).
  */
 int
 CidrMatch(const char *cidr, const char *ip)
