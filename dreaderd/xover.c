@@ -339,7 +339,8 @@ NNStartListOverview(Connection *conn, const char *hdr, const char *ran, const ch
 		}
 	    }
 	    if (bad || *p != 0) {
-		MBLogPrintf(conn, &conn->co_TMBuf, "501 Bad range %s\r\n", ran);
+		/* Leave room for CRLF and NUL in MBLogPrintf's 1024-byte buffer. */
+		MBLogPrintf(conn, &conn->co_TMBuf, "501 Bad range %.1007s\r\n", ran);
 		NNCommand(conn);
 		return;
 	    }
