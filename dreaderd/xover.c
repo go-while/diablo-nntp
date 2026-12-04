@@ -671,6 +671,11 @@ OutputOverview(Connection *conn, const char *res, int resLen, int artSize, int l
 {
     const char *hdr = conn->co_ListHdrs;
     int didIndex = 0;
+    int bytesMetadata = conn->co_ArtMode == COM_XHDR && strcasecmp(hdr, ":bytes") == 0;
+
+    /* D-383: HDR :bytes uses the same field as OVER Bytes. */
+    if (bytesMetadata)
+	hdr = "Bytes:";
 
     while (*hdr) {
 	int hlen;
@@ -874,9 +879,9 @@ OutputOverview(Connection *conn, const char *res, int resLen, int artSize, int l
 				if (rline[i] == ' ')
 				    continue;
 				/*
-				 * Only compress tabs if doing XOVER
+				 * Compress tabs in overview fields, including :bytes.
 				 */
-				if (conn->co_ArtMode != COM_XOVER &&
+				if (!bytesMetadata && conn->co_ArtMode != COM_XOVER &&
 				    conn->co_ArtMode != COM_XZVER &&
 							rline[i] == '\t')
 				    continue;
@@ -917,7 +922,7 @@ OutputOverview(Connection *conn, const char *res, int resLen, int artSize, int l
 	    rleft -= rlen;
 	    rline += rlen;
 	} /* while */
-	if (printHdr == 0 && (conn->co_ArtMode == COM_XOVER ||
+	if (printHdr == 0 && (bytesMetadata || conn->co_ArtMode == COM_XOVER ||
 			      conn->co_ArtMode == COM_XZVER)) {
 	    if (didIndex == 0) {
 		OutputListIndex(conn);
@@ -927,7 +932,7 @@ OutputOverview(Connection *conn, const char *res, int resLen, int artSize, int l
 		if (conn->co_ArtMode == COM_XZVER) {
 		    MZPrintf(conn, "\t%d", artSize + 1);
 		} else {
-		    MBPrintf(&conn->co_TMBuf, "\t%d", artSize + 1);
+		    MBPrintf(&conn->co_TMBuf, "%c%d", bytesMetadata ? ' ' : '\t', artSize + 1);
 		}
 	    } else {
 		if (conn->co_ArtMode == COM_XZVER) {
