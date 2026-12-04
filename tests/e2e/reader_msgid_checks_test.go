@@ -132,7 +132,7 @@ func readerArticle(t *testing.T, c *client.Conn, id string) (int, string, []stri
 // ("noid", "own", "text"), cached, and served from the cache the second time. "next": with a
 // second spool server (priority 2) that has <a>, the request goes there, the client gets <a>,
 // and it is cached. "hdr": HDR by Message-ID (the spool's "head"):
-// a 221 that names another article gives 430. Fails on main: the client got the other text
+// a 221 that names another article gives 430. Fails before #571 (at 1ba00238): the client got the other text
 // as <a>, and the reader cache kept it under <a>.
 func TestReaderSpoolReplyMsgIdMismatch(t *testing.T) {
 	for _, tc := range []struct {
@@ -262,7 +262,7 @@ func msgidLines(art []string, lines ...string) []string {
 // domain in upper case), no Message-ID ("none"), or two Message-ID headers ("two": <id>
 // then another; "same": <id> twice) are refused with 437 and 439 <id>, and no overview record
 // is written for them: GROUP e2e.test and OVER list only the articles fed as they are
-// ("plain"), with the header name in lower case ("lower") or folded ("folded"). Fails on main:
+// ("plain"), with the header name in lower case ("lower") or folded ("folded"). Fails before #571 (at 1ba00238):
 // every one but "none" was taken (235, 239), and "other" and "two" are listed in OVER under
 // the header's (the last header's) Message-ID.
 func TestReaderFeedHeaderMsgIdMismatch(t *testing.T) {
