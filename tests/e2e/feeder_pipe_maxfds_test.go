@@ -1,6 +1,10 @@
 package e2e
 
 import (
+	"bufio"
+	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +13,64 @@ import (
 
 	testkit "github.com/go-while/nntp-testkit"
 )
+
+// readCRLFLine reads one reply line, which must arrive complete, ended by CRLF, within d.
+// A line cut short by the close, by the time limit or ended by a bare LF is an error.
+func readCRLFLine(nc net.Conn, r *bufio.Reader, d time.Duration) (string, error) {
+	nc.SetReadDeadline(time.Now().Add(d))
+	defer nc.SetReadDeadline(time.Time{})
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return line, fmt.Errorf("no complete line within %v (got %q): %w", d, line, err)
+	}
+	if !strings.HasSuffix(line, "\r\n") {
+		return line, fmt.Errorf("line %q is not ended by CRLF", line)
+	}
+	return line, nil
+}
+
+// expectCloseOnly checks that the server closes the connection within d and sends
+// nothing more before it: no further byte, then EOF.
+func expectCloseOnly(nc net.Conn, r *bufio.Reader, d time.Duration) error {
+	nc.SetReadDeadline(time.Now().Add(d))
+	defer nc.SetReadDeadline(time.Time{})
+	rest, err := io.ReadAll(r)
+	if err != nil {
+		return fmt.Errorf("no close within %v (got %q before it): %w", d, rest, err)
+	}
+	if len(rest) > 0 {
+		return fmt.Errorf("%d more bytes before the close: %q", len(rest), rest)
+	}
+	return nil
+}
+
+// peerSessionQuit opens a connection from PeerIP and checks a whole session: a
+// CRLF-terminated 200 greeting, a CRLF-terminated 205 to QUIT, then the close.
+func peerSessionQuit(t *testing.T, s *Site) error {
+	nc, r := dialPeerRaw(t, s)
+	defer nc.Close()
+	line, err := readCRLFLine(nc, r, 10*time.Second)
+	if err != nil {
+		return fmt.Errorf("greeting: %w", err)
+	}
+	if !strings.HasPrefix(line, "200 ") {
+		return fmt.Errorf("greeting %q, want 200", line)
+	}
+	nc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if _, err := nc.Write([]byte("QUIT\r\n")); err != nil {
+		return fmt.Errorf("QUIT: %w", err)
+	}
+	if line, err = readCRLFLine(nc, r, 10*time.Second); err != nil {
+		return fmt.Errorf("reply to QUIT: %w", err)
+	}
+	if !strings.HasPrefix(line, "205 ") {
+		return fmt.Errorf("reply to QUIT %q, want 205", line)
+	}
+	if err := expectCloseOnly(nc, r, 10*time.Second); err != nil {
+		return fmt.Errorf("after 205: %w", err)
+	}
+	return nil
+}
 
 // pipeHighSource moves the read end of the first pipe() made after the file PIPEHIGH_ON
 // exists to descriptor PIPEHIGH_AT, and marks it (shim_mark).
@@ -95,9 +157,7 @@ func TestFeederPipeAboveMaxFdsLogged(t *testing.T) {
 		t.Errorf("\"fork failed\" logged for a pipe past MAXFDS")
 	}
 
-	c := s.Peer(t)
-	if !strings.HasPrefix(c.Greeting, "200") {
-		t.Errorf("greeting after the refused pipe: %q, want 200", c.Greeting)
+	if err := peerSessionQuit(t, s); err != nil {
+		t.Errorf("after the refused pipe: %v", err)
 	}
-	c.ExpectCmd(205, "QUIT")
 }

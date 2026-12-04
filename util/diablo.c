@@ -1195,9 +1195,10 @@ DoXClient(FILE *fp, struct sockaddr *res, char *ipst)
  *		does during the startup delay, so the client comes back
  *		later instead of seeing the connection closed without a
  *		reply.  The master must not wait for a client: the socket
- *		is made non-blocking first.  A new connection's send buffer
- *		is empty and takes the line at once; if it ever did not,
- *		the line is lost and the client only sees the close.
+ *		is made non-blocking first, and when that fails nothing is
+ *		written.  A new connection's send buffer is empty and takes
+ *		the line at once; if it ever did not, the line is lost and
+ *		the client only sees the close.
  */
 
 static void
@@ -1216,7 +1217,8 @@ NoSessionReply(int fd)
 	    DOpts.FeederHostName);
     if (n < 0 || n >= (int)sizeof(buf))
 	return;
-    fcntl(fd, F_SETFL, O_NONBLOCK);
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
+	return;
     WriteBestEffort(fd, buf, n);
 }
 

@@ -57,15 +57,15 @@ func nprocSoftLimit(t testing.TB, pid int) string {
 }
 
 // TestFeederForkFailReply (D-399): when the feeder cannot fork the session process for a
-// new connection, it answers 400 before it closes the connection, and the log names the
-// fork error, without "Maximum file descriptors exceeded". The test lowers the soft
-// RLIMIT_NPROC of the running diablo to 1 (prlimit(2)); its user already has more
-// processes and threads than that (the diablo and the test), so every fork of diablo
-// fails with EAGAIN. Root ignores the limit, so the test skips as root. Afterwards the
-// limit is restored: the master holds no more descriptors than before, and the next
-// connection gets its 200 greeting. Fails on 1ba00238: the connections were closed
-// without a reply, and each "fork failed" was followed by "Maximum file descriptors
-// exceeded".
+// new connection, it answers one CRLF-terminated 400 line and closes the connection with
+// nothing after it, and the log names the fork error, without "Maximum file descriptors
+// exceeded". The test lowers the soft RLIMIT_NPROC of the running diablo to 1
+// (prlimit(2)); its user already has more processes and threads than that (the diablo and
+// the test), so every fork of diablo fails with EAGAIN. Root ignores the limit, so the
+// test skips as root. Afterwards the limit is restored: the master holds no more
+// descriptors than before, and the next connection gets its 200 greeting and 205 to QUIT.
+// Fails on 1ba00238: the connections were closed without a reply, and each "fork failed"
+// was followed by "Maximum file descriptors exceeded".
 func TestFeederForkFailReply(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores RLIMIT_NPROC: run the tests as a non-root user")
@@ -102,19 +102,20 @@ func TestFeederForkFailReply(t *testing.T) {
 	const tries = 3
 	for i := 1; i <= tries; i++ {
 		nc, r := dialPeerRaw(t, s)
-		line, err := greetingWithin(nc, r, 10*time.Second)
-		if strings.HasPrefix(line, "200") {
+		line, err := readCRLFLine(nc, r, 10*time.Second)
+		if err == nil && strings.HasPrefix(line, "200 ") {
 			t.Skipf("connection %d was greeted under RLIMIT_NPROC 1 (%q): fork does not fail here", i, strings.TrimSpace(line))
 		}
-		if !strings.HasPrefix(line, "400 ") || !strings.Contains(line, "Try again later") {
-			t.Errorf("connection %d: %q (%v), want a 400 \"... Try again later\" before the close", i, strings.TrimSpace(line), err)
-		} else if !strings.Contains(line, PathHost+":") {
-			t.Errorf("connection %d: %q does not name the host", i, strings.TrimSpace(line))
-		}
-		if err == nil {
-			nc.SetReadDeadline(time.Now().Add(10 * time.Second))
-			if rest, err := r.ReadString('\n'); err == nil {
-				t.Errorf("connection %d: %q after the 400, want the close", i, strings.TrimSpace(rest))
+		switch {
+		case err != nil:
+			t.Errorf("connection %d: %v; want one CRLF-terminated 400 line, then the close", i, err)
+		case !strings.HasPrefix(line, "400 ") || !strings.Contains(line, "Try again later"):
+			t.Errorf("connection %d: %q, want a 400 \"... Try again later\" before the close", i, line)
+		case !strings.Contains(line, PathHost+":"):
+			t.Errorf("connection %d: %q does not name the host", i, line)
+		default:
+			if err := expectCloseOnly(nc, r, 10*time.Second); err != nil {
+				t.Errorf("connection %d: after the 400: %v", i, err)
 			}
 		}
 		nc.Close()
@@ -153,9 +154,7 @@ func TestFeederForkFailReply(t *testing.T) {
 	if !ok {
 		t.Errorf("the master has %d descriptors after the refused connections, %d before", n, before)
 	}
-	c = s.Peer(t)
-	if !strings.HasPrefix(c.Greeting, "200") {
-		t.Errorf("greeting after the limit was restored: %q, want 200", c.Greeting)
+	if err := peerSessionQuit(t, s); err != nil {
+		t.Errorf("after the limit was restored: %v", err)
 	}
-	c.ExpectCmd(205, "QUIT")
 }
