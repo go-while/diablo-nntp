@@ -209,10 +209,10 @@ static int CTECont = 0;	/* gathering a Content-Transfer-Encoding header */
 /*
  * The boundaries of the multiparts we are in, innermost on top.  A
  * closing "--boundary--" line pops its multipart (and any left open
- * inside it).  Parts are classified at any nesting depth: the stack holds
- * BND_NUM multiparts, far more than mail and news clients nest, and an
- * article with a multipart nested deeper is a binary (bndPush), so the
- * table, and the memory per article, has a fixed size.
+ * inside it).  MIME multiparts are followed through BND_NUM levels, far
+ * more than mail and news clients nest, and an article with a multipart
+ * nested deeper is classified as a binary (bndPush), so the table, and
+ * the memory per article, has a fixed size.
  */
 static char Bnd[BND_NUM][BND_MAX];
 static int BndLen[BND_NUM];
