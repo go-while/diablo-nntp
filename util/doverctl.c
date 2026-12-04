@@ -650,6 +650,198 @@ ConvertIter(const char *group, GroupHashType *dstHash, int iter, const char *ovS
 }
 
 /*
+ * ActiveRange() - the group name is in the active file now: 1, with its NB
+ * and NE in *begNo and *endNo when they are not NULL (-1 for a field the
+ * record lacks, as ScanActive() reads them); 0 when it is not there.  The
+ * file itself is asked, as dexpireover's activeHas() does, so a group that
+ * the scan of ScanActive() has not reached yet, or that -w leaves out, is
+ * found too.
+ */
+static int
+ActiveRange(const char *name, artno_t *begNo, artno_t *endNo)
+{
+    int recLen;
+    const char *rec = KPDBReadRecord(KDBActive, name, KP_LOCK, &recLen);
+
+    if (rec == NULL)
+	return(0);
+    if (begNo != NULL)
+	*begNo = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "-1"), NULL, 10);
+    if (endNo != NULL)
+	*endNo = strtoll(KPDBGetField(rec, recLen, "NE", NULL, "-1"), NULL, 10);
+    KPDBUnlock(KDBActive, rec);
+    return(1);
+}
+
+/*
+ * HierGzPair() - the group whose data file names meet those of group in the
+ * hierarchy layout method (D-325).  Plain hierarchy leaves a component of
+ * one character out of the directory (FindGroupDir()), so a group X whose
+ * last component has one character and the group X.gz have their files in
+ * one directory (e2e.x and e2e.x.gz in e2e/, x and x.gz at the top of the
+ * group home), and "d.<n>.X.gz" is the name of X's compressed data and of
+ * X.gz's plain data at once.  gz gets "<group>.gz" when that group is in
+ * the active file and its plain data names are group's compressed data
+ * names; plain gets group without its ".gz" when that group is in the
+ * active file and its compressed data names are group's plain data names;
+ * "" otherwise (hierarchy-full, crc and md5 never give two groups one
+ * name).  The directory part of a data name is the same for every block,
+ * so the names of block 0 are compared.
+ */
+static void
+HierGzPair(const char *group, GroupHashType *method, char *gz, size_t gzSize,
+						char *plain, size_t plainSize)
+{
+    size_t len = strlen(group);
+    char mine[PATH_MAX];
+    char name[PATH_MAX];
+    char z[PATH_MAX];
+    int n;
+
+    gz[0] = 0;
+    plain[0] = 0;
+    if (method->gh_type != HASHGRP_HIER)
+	return;
+    n = snprintf(mine, sizeof(mine), "%s", GFName(group, GRPFTYPE_DATA, 0, 1, 0, method));
+    if (n < 0 || (size_t)n + 3 >= sizeof(mine))
+	return;
+    /* group is X: X.gz's plain data name is "<X's plain data name>.gz" */
+    n = snprintf(name, sizeof(name), "%s.gz", group);
+    if (n > 0 && (size_t)n < gzSize &&
+	snprintf(z, sizeof(z), "%s.gz", mine) < (int)sizeof(z) &&
+	strcmp(GFName(name, GRPFTYPE_DATA, 0, 1, 0, method), z) == 0 &&
+	ActiveRange(name, NULL, NULL))
+	snprintf(gz, gzSize, "%s", name);
+    /* group is X.gz: its plain data name is "<X's plain data name>.gz" */
+    if (len > 3 && strcmp(group + len - 3, ".gz") == 0 && len - 3 < plainSize) {
+	snprintf(name, sizeof(name), "%.*s", (int)(len - 3), group);
+	n = snprintf(z, sizeof(z), "%s.gz", GFName(name, GRPFTYPE_DATA, 0, 1, 0, method));
+	if (n > 0 && (size_t)n < sizeof(z) && strcmp(z, mine) == 0 &&
+	    ActiveRange(name, NULL, NULL))
+	    snprintf(plain, plainSize, "%s", name);
+    }
+}
+
+/*
+ * PairGzClaimed() - D-407: whether path, the plain data file of the block
+ * artBase of the group "<x>.gz" in the hierarchy layout method (a pair of
+ * HierGzPair()), can also be the compressed data of that block of the group
+ * x.  dreaderd's MakeOverHFile() opens "<x's plain data name>.gz" as x's
+ * compressed data when x has no plain data file of the block, so it can
+ * when x is in the active file and has an over file in this layout,
+ * artBase is the base of a block of x (x's articles per data file, from
+ * its over file's header; any base up to x's NE when the header cannot be
+ * read) within x's range NB..NE, x has no plain data file of the block, and
+ * path holds gzip data: its first two bytes are the gzip magic 0x1f 0x8b,
+ * with which the article headers that dreaderd writes into a plain data
+ * file never begin.  Such a file may be x's compressed block (made by a
+ * dexpireover -z from before D-318, or moved there by a convert into plain
+ * hierarchy) as well as x.gz's data, and whose it is cannot be told.
+ * 1 when so; 2 when so but path cannot be read (it may hold gzip data);
+ * 0 otherwise.  Called in the group home.
+ */
+static int
+PairGzClaimed(const char *x, GroupHashType *method, artno_t artBase, const char *path)
+{
+    char ov[PATH_MAX];
+    unsigned char magic[2];
+    struct stat st;
+    OverHead oh;
+    artno_t begNo;
+    artno_t endNo;
+    artno_t mask = -1;
+    ssize_t n;
+    int fd;
+    int r;
+
+    if (stat(GFName(x, GRPFTYPE_DATA, artBase, 1, 0, method), &st) == 0)
+	return(0);			/* dreaderd reads x's plain data file */
+    if (!ActiveRange(x, &begNo, &endNo) || begNo > endNo)
+	return(0);
+    if (snprintf(ov, sizeof(ov), "%s", GFName(x, GRPFTYPE_OVER, 0, 1, 0, method)) >= (int)sizeof(ov))
+	return(0);
+    /* no over file: x has nothing to read, and convert skips it */
+    if (stat(ov, &st) != 0 && (errno == ENOENT || errno == ENOTDIR))
+	return(0);
+    if ((r = ReadOverHead(ov, &oh, NULL, 0)) == 0 || r == -4)
+	mask = OverHeadDataEntries(&oh) - 1;	/* -4: all zero, OD_HARTS */
+    if (mask >= 0) {
+	if ((artBase & mask) != 0 || artBase < (begNo & ~mask) || artBase > (endNo & ~mask))
+	    return(0);
+    } else if (artBase > endNo) {
+	return(0);
+    }
+    if ((fd = open(path, O_RDONLY)) < 0)
+	return(2);
+    n = read(fd, magic, sizeof(magic));
+    close(fd);
+    if (n < 0)
+	return(2);
+    return(n == 2 && magic[0] == 0x1f && magic[1] == 0x8b);
+}
+
+/*
+ * ConvertPairClaimed() - D-407: before anything of group moves out of the
+ * hierarchy source layout srcHash, each block of its range begNo..endNo
+ * whose file is also a file of the other group of a pair (HierGzPair():
+ * gzPair, whose plain data is at group's compressed data names, or
+ * plainPair, whose compressed data names are group's plain data names) is
+ * looked at with PairGzClaimed(): when the file can be both groups' data,
+ * 1, with the reason in msg and what to do in hint; neither group of the
+ * pair is converted then, in either order of the active file, as both ask
+ * the same of x and its files.  0 when no block is so.
+ */
+static int
+ConvertPairClaimed(const char *group, GroupHashType *srcHash, const char *gzPair,
+			const char *plainPair, artno_t begNo, artno_t endNo,
+			int dataEntriesMask, char *msg, size_t msgSize,
+			char *hint, size_t hintSize)
+{
+    artno_t artBase;
+
+    if (begNo > endNo)
+	return(0);
+    for (artBase = begNo & ~dataEntriesMask; ; artBase += dataEntriesMask + 1) {
+	char src[PATH_MAX];
+	char srcGz[PATH_MAX];
+	char xPlain[PATH_MAX];
+	struct stat st;
+	const char *x = NULL;
+	const char *xgz = NULL;
+	const char *path = NULL;
+	int r = 0;
+
+	if (snprintf(src, sizeof(src), "%s", GFName(group, GRPFTYPE_DATA, artBase, 1, 0, srcHash)) >= (int)sizeof(src) ||
+	    snprintf(srcGz, sizeof(srcGz), "%s.gz", src) >= (int)sizeof(srcGz))
+	    return(0);			/* ConvertHash() refuses the long name */
+	if (gzPair[0] && stat(srcGz, &st) == 0 &&
+	    (r = PairGzClaimed(group, srcHash, artBase, srcGz)) != 0) {
+	    x = group;
+	    xgz = gzPair;
+	    path = srcGz;
+	} else if (plainPair[0] && stat(src, &st) == 0 &&
+	    (r = PairGzClaimed(plainPair, srcHash, artBase, src)) != 0) {
+	    x = plainPair;
+	    xgz = group;
+	    path = src;
+	}
+	if (x != NULL) {
+	    snprintf(xPlain, sizeof(xPlain), "%s", GFName(x, GRPFTYPE_DATA, artBase, 1, 0, srcHash));
+	    snprintf(msg, msgSize, "%s is the plain data file of the group %s and the compressed data of %s, which has no plain data file %s for that block (D-325), and it %s: whose it is cannot be told",
+				path, xgz, x, xPlain,
+				(r == 2) ? "cannot be read" : "holds gzip data");
+	    snprintf(hint, hintSize, "if it is the compressed data of %s, decompress it to %s and remove it, then run convert again",
+				x, xPlain);
+	    return(1);
+	}
+	/* no base past the block of endNo is computed: it may be above LL_MAX */
+	if (artBase >= (endNo & ~dataEntriesMask))
+	    break;
+    }
+    return(0);
+}
+
+/*
  * ConvertDataTaken() - the check of the data file names of group in the new
  * layout before any of its files moves (D-317): 1 and the first name that
  * holds another file in taken, 0 when none does, -1 when a name is too long.
@@ -677,12 +869,15 @@ ConvertIter(const char *group, GroupHashType *dstHash, int iter, const char *ovS
  * run stopped between the two renames of MoveGroupBlock() (#537 r1 F6), or,
  * with the new .gz name taken too, both copies of a -m run stopped between
  * its two unlinks; at a name a file moves onto, a copy of a -m run stopped
- * before it removed the source (#537 check L4).
+ * before it removed the source (#537 check L4).  gzOther: the .gz names of
+ * the group's blocks in the old layout are the plain data files of another
+ * group (HierGzPair(), D-407), not the group's compressed data, as
+ * ConvertHash() leaves them.
  */
 static int
 ConvertDataTaken(const char *group, GroupHashType *srcHash, GroupHashType *dstHash,
 			int iter, int newIter, artno_t begNo, artno_t endNo,
-			int dataEntriesMask, char *taken, size_t takenSize,
+			int dataEntriesMask, int gzOther, char *taken, size_t takenSize,
 			char *hint, size_t hintSize)
 {
     artno_t artBase;
@@ -707,7 +902,7 @@ ConvertDataTaken(const char *group, GroupHashType *srcHash, GroupHashType *dstHa
 	    return(-1);
 	/* the group's files are looked for as ConvertHash() moves them */
 	hasPlain = (stat(src, &st) == 0);
-	hasGz = (stat(srcGz, &st) == 0);
+	hasGz = (!gzOther && stat(srcGz, &st) == 0);
 	if (hasPlain || hasGz) {
 	    if (hasPlain ? !ConvertDestFree(src, dst) : !ConvertAltFree(src, dst))
 		name = dst;
@@ -747,6 +942,9 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
     char taken[PATH_MAX];
     char other[PATH_MAX];
     char hint[4 * PATH_MAX + 256];
+    char msg[4 * PATH_MAX + 256];
+    char gzPair[PATH_MAX];
+    char plainPair[PATH_MAX];
     char why[256];
     const char *tooLong;
     int rh;
@@ -880,6 +1078,28 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	printf("Converting %s -> %s\n", path1, path2);
     /* the entry count is the old file's, read before it moves */
     dataEntriesMask = OverHeadDataEntries(&oh) - 1;
+    /*
+     * D-407: with plain hierarchy as the source, the compressed data names
+     * of a group X whose last component has one character are the plain
+     * data files of the group X.gz, when that group exists (HierGzPair(),
+     * D-325).  Such a file is X.gz's: it moves with X.gz as its plain data,
+     * and not with X as X's compressed data, which took X.gz's data away
+     * when the active file listed X first.  When it can be the data of
+     * both (X has no plain data file of the block, and it holds gzip data),
+     * neither group is converted (ConvertPairClaimed()), in either order.
+     */
+    HierGzPair(group, srcHash, gzPair, sizeof(gzPair), plainPair, sizeof(plainPair));
+    if ((gzPair[0] || plainPair[0]) &&
+	ConvertPairClaimed(group, srcHash, gzPair, plainPair, begNo, endNo,
+			dataEntriesMask, msg, sizeof(msg), hint, sizeof(hint))) {
+	printf("Cannot convert %s: %s, nothing moved\n", group, msg);
+	printf("  %s\n", hint);
+	++Failures;
+	return;
+    }
+    if (gzPair[0] && VerboseOpt)
+	printf("%s: its .gz data file names are the plain data files of the group %s (D-325), not moved as %s's\n",
+							group, gzPair, group);
     taken[0] = 0;
     if (dstHash->gh_type != HASHGRP_HIER) {
 	newIter = ConvertIter(group, dstHash, iter, path1, path2, sizeof(path2),
@@ -917,7 +1137,8 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 								path2, path1);
     } else {
 	int r = ConvertDataTaken(group, srcHash, dstHash, srcIter, newIter, begNo, endNo,
-					dataEntriesMask, other, sizeof(other), hint, sizeof(hint));
+					dataEntriesMask, gzPair[0] != 0, other, sizeof(other),
+					hint, sizeof(hint));
 
 	if (r < 0) {
 	    printf("Path too long for data file of %s\n", group);
@@ -965,8 +1186,9 @@ ConvertHash(const char *group, GroupHashType *srcHash, GroupHashType *dstHash, i
 	 */
 	hasPlain = (stat(path1, &st) == 0);
 	bad = (!hasPlain && errno != ENOENT && errno != ENOTDIR) ? path1 : NULL;
-	hasGz = (bad == NULL && stat(srcGz, &st) == 0);
-	if (bad == NULL && !hasGz && errno != ENOENT && errno != ENOTDIR)
+	/* the .gz name is another group's plain data file (gzPair, D-407) */
+	hasGz = (bad == NULL && !gzPair[0] && stat(srcGz, &st) == 0);
+	if (bad == NULL && !gzPair[0] && !hasGz && errno != ENOENT && errno != ENOTDIR)
 	    bad = srcGz;
 	if (bad != NULL) {
 	    printf("Cannot convert %s: cannot stat the data file %s (%s), it and the over file %s not moved: fix the error and run convert again\n",
