@@ -997,6 +997,26 @@ typedef struct IPList {
 extern IPList *IPHash;
 
 /*
+ * What DistributionAdd() (lib/subs.c) keeps between the lines of a folded
+ * Distribution: header and the pieces of a line longer than the input
+ * buffer, while it builds diablo's own copy of the list (D-392)
+ */
+typedef struct DistScan {
+    int ds_n;		/* bytes in the list */
+    int ds_seg;		/* where the name after the last comma in it starts */
+    int ds_ws;		/* spaces and TABs after the last byte written */
+    int ds_full;	/* cut (or a NUL): nothing more is added */
+    int ds_fold;	/* a fold: a comma may go before the next name */
+    int ds_prev;	/* the last byte not space or TAB, -1 at a line's start */
+    int ds_runTab;	/* the white space after ds_prev holds a TAB */
+    int ds_pend;	/* a TAB the syntax allows only as trailing white space */
+} DistScan;
+
+#define DIST_LINE	0	/* the value of the Distribution: line */
+#define DIST_FOLD	1	/* a continuation line */
+#define DIST_PIECE	2	/* a further piece of the same line */
+
+/*
  * MISC
  */
 

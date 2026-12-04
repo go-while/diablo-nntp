@@ -17,8 +17,7 @@ Prototype const char *PatSubst(char *buf, size_t size, const char *pat, const ch
 Prototype void diablo_strlcpy(char *d, const char *s, int ssize, int dsize);
 Prototype void NormalizeNewsgroups(char *ng);
 Prototype int NewsgroupsSpaceInName(const char *ng);
-Prototype int DistributionBadTab(const char *v, int len);
-Prototype void NormalizeDistribution(char *d, int dsize, const char *s, int ssize);
+Prototype int DistributionAdd(DistScan *ds, char *d, int dsize, const char *s, int n, int how);
 Prototype void diablo_strlcpynl(char *d, const char *s, int ssize, int dsize);
 Prototype void diablo_strlcpynl2(char *d, int trimwsafter, const char *s, int ssize, int dsize);
 Prototype const char *PatExpand(const char *pat);
@@ -136,122 +135,144 @@ NewsgroupsSpaceInName(const char *ng)
 }
 
 /*
- * DistributionBadTab() - 1 if a Distribution: value has a TAB where RFC 5536
- * 3.2.4 allows no white space:
- *
- *	dist-list = *WSP dist-name *( [FWS] "," [FWS] dist-name ) *WSP
- *
- * White space may stand at either end of the list and next to a comma, and
- * "MUST be accepted" there.  A TAB in a run of spaces and TABs with a list
- * character on both sides ("wor<TAB>ld", or two names with no comma between
- * them) is not allowed, and neither is one next to a CR inside the line: a
- * bare CR is not FWS, and the copy of the value (diablo_strlcpynl()) drops
- * it, so the TAB would get other neighbours there.  A TAB followed by
- * nothing but white space, CR and LF is trailing white space: the copy
- * trims it.  v is the value after the colon, with its line end (CR LF or
- * LF, if any), len its length.
- *
- * Every TAB of a run of spaces and TABs gets the same answer, so the value
- * is read one run at a time, and the look for what follows a run (e) only
- * moves forward: one linear pass over v.
+ * distPut() - write c, a byte of the list that is not white space, to d
+ * for DistributionAdd(), with the white space before it that is kept.
+ * Returns -1 when it does not fit: the list is cut, and full.
  */
-int
-DistributionBadTab(const char *v, int len)
+static int
+distPut(DistScan *ds, char *d, int dsize, int c)
 {
-    int i = 0;
-    int e = 0;	/* past the white space, CR and LF after the last run */
-
-    while (i < len) {
-	int a = i;
-	int b;
-	int tab = 0;
-
-	if (v[i] != ' ' && v[i] != '\t') {
-	    ++i;
-	    continue;
-	}
-	/* the run [a, b) of spaces and TABs */
-	while (i < len && (v[i] == ' ' || v[i] == '\t')) {
-	    if (v[i] == '\t')
-		tab = 1;
-	    ++i;
-	}
-	b = i;
-	if (tab == 0)
-	    continue;
+    /* white space at the start, before or after a comma is dropped */
+    if (ds->ds_n == 0 || c == ',' || d[ds->ds_n-1] == ',')
+	ds->ds_ws = 0;
+    if (ds->ds_n + ds->ds_ws + 1 > dsize - 1) {
 	/*
-	 * only white space, CR and LF follow: the copy drops CR and LF and
-	 * trims the white space at the end, so this TAB and every one after
-	 * it is trailing white space
+	 * full: in the middle of a name (or at the start of one after a
+	 * comma), go back to before that comma, unless it is the first
+	 * name; before a comma or after white space d ends with a name
 	 */
-	if (e < b)
-	    e = b;
-	while (e < len && (v[e] == '\r' || v[e] == '\n' ||
-					v[e] == ' ' || v[e] == '\t'))
-	    ++e;
-	if (e == len)
-	    return(0);
-	if ((a > 0 && v[a-1] == '\r') || v[b] == '\r')
-	    return(1);
-	if (a == 0 || v[a-1] == ',' || v[b] == ',')
-	    continue;
-	return(1);
+	if (c != ',' && ds->ds_ws == 0 && ds->ds_seg > 1)
+	    ds->ds_n = ds->ds_seg - 1;
+	ds->ds_full = 1;
+	return(-1);
     }
+    for (; ds->ds_ws > 0; --ds->ds_ws)
+	d[ds->ds_n++] = ' ';
+    d[ds->ds_n++] = c;
+    if (c == ',')
+	ds->ds_seg = ds->ds_n;
     return(0);
 }
 
 /*
- * NormalizeDistribution() - make diablo's own copy of a Distribution: value,
- * for feed matching and the TAB-separated SOUT line, from the whole value s
- * (ssize bytes, or up to a NUL) into d (dsize bytes with its NUL).  CR and LF
- * are dropped, as diablo_strlcpynl() drops them.  The spaces and TABs at
- * either end and next to a comma are dropped, so "world ,<TAB>local" becomes
- * "world,local" (RFC 5536 3.2.4); any other run of them, between two names
- * with no comma, which the syntax does not allow, becomes as many spaces
- * (feed matching stops there, as before).  White space that is dropped takes
- * no room in d.  The article keeps its own bytes (RFC 5537 3.6).
+ * DistributionAdd() - read n bytes at s of a Distribution: header into
+ * diablo's own copy of its list, d (dsize bytes with its NUL), for feed
+ * matching and the TAB-separated SOUT line, and check where its TABs are.
+ * how is DIST_LINE for the value of the Distribution: line (after the
+ * colon), DIST_FOLD for a continuation line of the header, and DIST_PIECE
+ * for a further piece of either when the line is longer than the input
+ * buffer; ds keeps what is needed from one call to the next.  Each byte is
+ * looked at once, in the same way wherever a piece ends.  Returns 1 if the
+ * bytes hold a TAB where the syntax allows none.  RFC 5536 3.2.4:
+ *
+ *	dist-list = *WSP dist-name *( [FWS] "," [FWS] dist-name ) *WSP
+ *
+ * The copy: CR and LF are dropped, as diablo_strlcpynl() drops them.  The
+ * spaces and TABs at either end and next to a comma are dropped, so
+ * "world ,<TAB>local" becomes "world,local"; any other run of them, between
+ * two names with no comma, which the syntax does not allow, becomes as many
+ * spaces (feed matching stops there, as before).  White space that is
+ * dropped takes no room in d.  FWS includes a fold, so the list may go on
+ * over continuation lines (D-392): each one adds its names, with a comma
+ * before them, as the fold may stand for one (Newsgroups:, D-208), unless
+ * the list ends with a comma or the line begins with one.  A NUL byte ends
+ * the copy.  The article keeps its own bytes (RFC 5537 3.6).
  *
  * A list longer than dsize - 1 bytes is cut before the first name that does
  * not fit whole, and the comma before that name goes too, so d ends with a
- * whole name.  A first name that does not fit alone keeps its first
- * dsize - 1 bytes.  One pass over s.
+ * whole name, and nothing after the cut is added, from any line.  A first
+ * name that does not fit alone keeps its first dsize - 1 bytes.
+ *
+ * The TABs: white space may stand at either end of the list and next to a
+ * comma, and "MUST be accepted" there; a continuation line begins with the
+ * white space of its fold, which counts as the start of the list.  A TAB in
+ * a run of spaces and TABs with a list character on both sides ("wor<TAB>ld",
+ * or two names with no comma between them) is not allowed, and neither is
+ * one next to a CR inside the line: a bare CR is not FWS, and the copy drops
+ * it, so the TAB would get other neighbours there.  A TAB followed by nothing
+ * but white space, CR and LF to the end of its line is trailing white space:
+ * the copy drops it.  Every TAB of a run gets the same answer, so a run is
+ * decided when it ends, and one that is allowed only as trailing white space
+ * is held (ds_pend) until a byte of the list follows it.
  */
-void
-NormalizeDistribution(char *d, int dsize, const char *s, int ssize)
+int
+DistributionAdd(DistScan *ds, char *d, int dsize, const char *s, int n, int how)
 {
-    int n = 0;		/* bytes in d */
-    int seg = 0;	/* where the name after the last comma in d starts */
-    int ws = 0;		/* spaces and TABs after the last byte written */
+    int bad = 0;
+    int i;
 
-    if (dsize <= 0)
-	return;
-    for (; ssize > 0 && *s; ++s, --ssize) {
-	if (*s == '\r' || *s == '\n')
-	    continue;
-	if (*s == ' ' || *s == '\t') {
-	    ++ws;
-	    continue;
-	}
-	/* white space at the start, before or after a comma is dropped */
-	if (n == 0 || *s == ',' || d[n-1] == ',')
-	    ws = 0;
-	if (n + ws + 1 > dsize - 1) {
-	    /*
-	     * full: in the middle of a name (or at the start of one after a
-	     * comma), go back to before that comma, unless it is the first
-	     * name; before a comma or after white space d ends with a name
-	     */
-	    if (*s != ',' && ws == 0 && seg > 1)
-		n = seg - 1;
-	    break;
-	}
-	for (; ws > 0; --ws)
-	    d[n++] = ' ';
-	d[n++] = *s;
-	if (*s == ',')
-	    seg = n;
+    if (how == DIST_LINE) {
+	ds->ds_n = 0;
+	ds->ds_seg = 0;
+	ds->ds_ws = 0;
+	ds->ds_full = 0;
+	ds->ds_fold = 0;
     }
-    d[n] = 0;
+    if (how != DIST_PIECE) {
+	/* a line of its own: the TABs of its runs are checked from its start */
+	ds->ds_prev = -1;
+	ds->ds_runTab = 0;
+	ds->ds_pend = 0;
+    }
+    if (how == DIST_FOLD)
+	ds->ds_fold = 1;
+
+    for (i = 0; i < n; ++i) {
+	int c = (unsigned char)s[i];
+
+	/* the TABs */
+	if (c == ' ' || c == '\t') {
+	    if (c == '\t')
+		ds->ds_runTab = 1;
+	} else {
+	    /* c ends the run of spaces and TABs before it, if any */
+	    if (ds->ds_runTab && (ds->ds_prev == '\r' || c == '\r' ||
+			(ds->ds_prev != -1 && ds->ds_prev != ',' && c != ',')))
+		ds->ds_pend = 1;
+	    ds->ds_runTab = 0;
+	    if (ds->ds_pend && c != '\r' && c != '\n')
+		bad = 1;
+	    ds->ds_prev = c;
+	}
+
+	/* the copy */
+	if (ds->ds_full || c == '\r' || c == '\n')
+	    continue;
+	if (c == ' ' || c == '\t') {
+	    /*
+	     * at most dsize: white space that long never fits, and a run
+	     * over many pieces must not wrap the count
+	     */
+	    if (ds->ds_ws < dsize)
+		++ds->ds_ws;
+	    continue;
+	}
+	if (c == 0) {
+	    ds->ds_full = 1;
+	    continue;
+	}
+	/* the first byte after a fold: a comma joins its name to the list */
+	if (ds->ds_fold) {
+	    ds->ds_fold = 0;
+	    if (c != ',' && ds->ds_n > 0 && d[ds->ds_n-1] != ',' &&
+					distPut(ds, d, dsize, ',') < 0)
+		continue;
+	}
+	(void)distPut(ds, d, dsize, c);
+    }
+    if (dsize > 0)
+	d[ds->ds_n] = 0;
+    return(bad);
 }
 
 void 
