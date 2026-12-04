@@ -725,18 +725,26 @@ HierGzPair(const char *group, GroupHashType *method, char *gz, size_t gzSize,
 /*
  * GzMagic() - the file path begins with the gzip magic bytes 0x1f 0x8b: 1;
  * with other bytes, or it is shorter than two bytes: 0; -1 when it cannot
- * be read.  The article headers that dreaderd writes into a plain data file
- * never begin with them.
+ * be read, or is no regular file.  The article headers that dreaderd writes
+ * into a plain data file never begin with them.  The file is opened first
+ * and then looked at (fstat()), so what is read is what was checked; with
+ * O_NONBLOCK a FIFO at the name does not hold the open (it has no effect on
+ * reading a regular file).
  */
 static int
 GzMagic(const char *path)
 {
     unsigned char magic[2];
+    struct stat st;
     ssize_t n;
     int fd;
 
-    if ((fd = open(path, O_RDONLY)) < 0)
+    if ((fd = open(path, O_RDONLY | O_NONBLOCK)) < 0)
 	return(-1);
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+	close(fd);
+	return(-1);
+    }
     n = read(fd, magic, sizeof(magic));
     close(fd);
     if (n < 0)
@@ -746,7 +754,10 @@ GzMagic(const char *path)
 
 /*
  * SameBytes() - the regular files a and b have the same contents: 1; else,
- * also when one of them cannot be read, 0.
+ * also when one of them cannot be read or is no regular file, 0.  Both are
+ * opened first and then looked at (fstat()), so the files compared are the
+ * ones checked (a stat() by name before the open() could look at another
+ * file than the one opened); O_NONBLOCK as in GzMagic().
  */
 static int
 SameBytes(const char *a, const char *b)
@@ -759,13 +770,16 @@ SameBytes(const char *a, const char *b)
     int fb;
     int same = 0;
 
-    if (stat(a, &sa) != 0 || stat(b, &sb) != 0 || !S_ISREG(sa.st_mode) ||
-	!S_ISREG(sb.st_mode) || sa.st_size != sb.st_size)
+    if ((fa = open(a, O_RDONLY | O_NONBLOCK)) < 0)
 	return(0);
-    if ((fa = open(a, O_RDONLY)) < 0)
-	return(0);
-    if ((fb = open(b, O_RDONLY)) < 0) {
+    if ((fb = open(b, O_RDONLY | O_NONBLOCK)) < 0) {
 	close(fa);
+	return(0);
+    }
+    if (fstat(fa, &sa) != 0 || fstat(fb, &sb) != 0 || !S_ISREG(sa.st_mode) ||
+	!S_ISREG(sb.st_mode) || sa.st_size != sb.st_size) {
+	close(fa);
+	close(fb);
 	return(0);
     }
     for (;;) {
