@@ -854,7 +854,9 @@ with `CGO_ENABLED=0 go test -c` and copied to a machine without Go.
 `.github/workflows/ci-matrix.yml` does the same across a broad matrix on
 GitHub's runners (Ubuntu x64 and arm64, a libcanlock-less build, eight distro
 containers, FreeBSD, and best effort illumos and NetBSD; OpenBSD is built but
-not tested, see ISSUES.md D-171).
+not tested, see ISSUES.md D-171). That full matrix runs once a day on main, on
+a manual run, and on a pull request labelled `full-ci`; other pull requests and
+pushes to main run only the hosted ubuntu-24.04 job.
 
 ### One distro container, locally
 
