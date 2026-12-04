@@ -24,7 +24,11 @@ doverctl \- Perform functions on the overview directory and file structure
 .SH DESCRIPTION
 .IR DOverCtl
 will perform function on the overview directory and file structure as
-used by dreaderd. The functions it performs are:
+used by dreaderd.
+The over file (a group's overview index), the data files (its overview
+lines) and the iteration number (ITER) are described in
+diablo-files(5), OVERVIEW FILES.
+The functions it performs are:
 .PP
 .B clean
 .PP
@@ -112,8 +116,9 @@ such a file (see below).
 When the destination is crc or md5 and a group's over file name in the
 new layout is already taken (by a group with the same hash, or by another
 file), the group gets the next free iteration, as dreaderd gives it: its
-files are moved to the names of that iteration, its ITER in
-\fIdactive.kp\fR is raised, and doverctl prints the change.
+files are moved to the names of that iteration, its iteration number
+(ITER in \fIdactive.kp\fR, see diablo-files(5)) is raised, and doverctl
+prints the change.
 A file at that name whose header names the group itself (a copy left by
 a
 .B convert \-m
@@ -150,7 +155,7 @@ characters) is not converted to hierarchy or hierarchy-full: nothing of
 it is moved, and doverctl exits 1.
 With a crc or md5 source, when the header names another group with the
 same hash (the group was never fed, or a second run looks for it under
-an ITER that the first run raised), doverctl goes up to the next
+an iteration number that the first run raised), doverctl goes up to the next
 iteration, as dreaderd does, and converts the over file that names the
 group (one without a name, of version 1, is taken as the group's); a
 group with no such file has nothing to convert and is skipped.
@@ -166,13 +171,17 @@ interrupted, or
 limited the conversion to some groups, says so and exits 1: the files
 of the other groups are still in the old layout, and clean would remove
 them.
-A group without an over file at its ITER but with one that names it a
-few iterations higher (left by a dreaderd killed before it wrote the
-ITER, behind a colliding group that an earlier, stopped run moved), or
-with a file there whose header cannot tell whose it is, is
-not converted: doverctl names the file, exits 1 and skips the clean; if
-the file is the group's, set the group's ITER to that iteration in the
-active file, else move the file away, and run convert again.
+A group without an over file at its iteration number but with one that
+names it a few iterations higher (left by a dreaderd killed before it
+wrote the iteration number, behind a colliding group that an earlier,
+stopped run moved), or with a file there whose header cannot tell whose
+it is, is not converted: doverctl names the file, exits 1 and skips the
+clean; if the file is the group's, set the group's iteration number to
+the six digits that doverctl prints, with
+dkp \-w \fIactivefile\fR \fIgroup\fR ITER=\fInnnnnn\fR
+on the same active file that doverctl used (the one given with \-f,
+or else path_reader_dactive; see diablo-files(5)),
+else move the file away, and run convert again.
 The currently supported hash methods are:
 .PP
 .B crc
