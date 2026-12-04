@@ -122,17 +122,26 @@ access `+c.pattern+` rp
 	}
 }
 
-// TestD403LinkLocalVserverInterface: a vserverdef with "interface fe80::/10" is the vserver of
-// a connection to a link-local address of the host: its hostname is in the greeting. Fails on
-// main 1ba00238: the local address did not match, so the DEFAULT vserver (e2e.test) greeted.
+// TestD403LinkLocalVserverInterface: a vserverdef with "interface fe80::/10" is the vserver of a
+// connection to a link-local address of the host: its hostname is in the greeting. An interface
+// entry without a prefix length is matched as a /128 by the same function, so the host's own
+// link-local address, written without its zone, matches too, and another link-local address
+// does not (the DEFAULT vserver, e2e.test, greets). The first two fail on main 1ba00238: the
+// local address did not match, so the DEFAULT vserver greeted.
 func TestD403LinkLocalVserverInterface(t *testing.T) {
 	host := linkLocalHost(t)
-	_, g := d403Reader(t, host, `vserverdef DEFAULT
+	ip := host[:strings.Index(host, "%")]
+	for _, c := range []struct {
+		name, iface, want string
+	}{{"fe80::_10", "fe80::/10", "v6.example"}, {"own_address", ip, "v6.example"},
+		{"other_address", "fe80::dead:beef", PathHost}} {
+		t.Run(c.name, func(t *testing.T) {
+			_, g := d403Reader(t, host, `vserverdef DEFAULT
     hostname `+PathHost+`
 end
 vserverdef linklocal
     hostname v6.example
-    interface fe80::/10
+    interface `+c.iface+`
 end
 readerdef rp
     read yes
@@ -140,8 +149,10 @@ readerdef rp
 end
 access * rp
 `)
-	if want := "200 v6.example "; !strings.HasPrefix(g, want) {
-		t.Errorf("connection to %s: greeting %q, want it to start with %q (the vserver of interface fe80::/10)", host, g, want)
+			if want := "200 " + c.want + " "; !strings.HasPrefix(g, want) {
+				t.Errorf("interface %s, connection to %s: greeting %q, want it to start with %q", c.iface, host, g, want)
+			}
+		})
 	}
 }
 
