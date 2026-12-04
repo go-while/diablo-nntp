@@ -417,6 +417,11 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-415](#d-415-with-useproxied-a-malformed-client-address-becomes-255255255255) | Low | With `useproxied` a malformed client address becomes 255.255.255.255 | open |
 | [D-416](#d-416-an-executed-cancel-withdraws-the-overview-entry-only-and-the-article-can-still-be-retrieved-by-message-id) | Low | An executed cancel withdraws the overview entry only; the article can still be retrieved by Message-ID | open |
 | [D-417](#d-417-a-build-without-libcanlock-logs-a-correct-cancel-key-as-not-matching) | Low | A build without libcanlock logs a correct Cancel-Key as not matching | open |
+| [D-418](#d-418-the-disk-full-back-off-ignores-write-failures-on-an-already-open-spool-file) | Medium | The disk-full back-off ignores write failures on an already open spool file | open |
+| [D-419](#d-419-edquot-when-a-spool-file-is-created-ends-the-session-without-a-reply) | Low | EDQUOT when a spool file is created ends the session without a reply | open |
+| [D-420](#d-420-a-date-in-the-future-is-accepted-up-to-the-whole-feedermaxacceptage-window) | Low | A Date in the future is accepted up to the whole `feedermaxacceptage` window | open |
+| [D-421](#d-421-a-localspool-whereis-reply-past-the-end-of-the-file-gives-480-instead-of-the-nntp-fallback) | Low | A `localspool` whereis reply past the end of the file gives 480 instead of the NNTP fallback | open |
+| [D-422](#d-422-a-whereis-length-over-int_max-is-taken-as-int) | Low | A whereis length over INT_MAX is taken as `int` | open |
 
 Feature requests are at the end: [F-01 Cancel-Lock](#f-01-cancel-lock-rfc-8315), [F-02 configure script](#f-02-configure-script-for-the-build-options), [F-03 refeed a whole spool](#f-03-refeed-a-whole-spool-to-another-server), [F-04 NoCeM notices](#f-04-nocem-notices), [F-05 init scripts](#f-05-init-scripts-and-adm-script-replacements), [F-06 Perl authentication](#f-06-perl-authentication-for-dreaderd), [F-07 POST as an injecting agent](#f-07-dreaderd-post-as-an-rfc-55365537-injecting-agent), [F-08 smaller overview](#f-08-smaller-overview-overview-fields-only-one-copy-per-article).
 
@@ -2434,6 +2439,26 @@ Plan: say in README.READER that a cancel withdraws the article from the reader's
 ### D-417 A build without libcanlock logs a correct Cancel-Key as not matching
 `dreaderd/control.c` (`:819`; lines at main 44a374d3): in a build without libcanlock, when a cancel's Cancel-Key is checked against its target's Cancel-Lock, a correct key is logged as `refused, Cancel-Key does not match`. Observed on a SmartOS test zone (a build without libcanlock) at f62b41aa. The message points the administrator at the key instead of the build. Main only: Cancel-Lock checking is newer than the 6-CUR-20261024-BWH release.
 Plan: in a build without libcanlock, when a check is attempted, log that Cancel-Lock checks are not available in this build (and keep the decision as it is), with a check in the existing no-libcanlock CI job.
+
+### D-418 The disk-full back-off ignores write failures on an already open spool file
+`util/diablo.c` (lines at f62b41aa: `:4383-4397` against `:4362`; the `FileWriteError` reject is at `:4431-4432` at main 8a90d420): the back-off of `changes/diskfull-backoff.md` (after 10 articles in a row whose spool file could not be stored, the session answers 400) counts only failures to create a spool file. A write that fails on a spool file that is already open is answered `431 FileWriteError` and does not count. Observed on a SmartOS test zone at f62b41aa with a 512 MB spool dataset and `compresslvl 6`: after 16 554 stored articles, 80 `431 FileWriteError` replies in a row, each after a 1-second sleep, and never a 400 or back-off. The back-off is newer than the 6-CUR-20261024-BWH release. Who: any feeder whose spool fills up. Effect: the peer keeps offering articles that cannot be stored, one per second.
+Plan: count write failures on the open spool file toward the same back-off, as changes/diskfull-backoff.md describes; e2e test with a spool that fills up after a few articles: the session backs off with 400.
+
+### D-419 EDQUOT when a spool file is created ends the session without a reply
+`util/diablo.c` (`:5716-5719`; lines at main 8a90d420): when a spool article file cannot be created, the feeder retries for `ENOSPC`, `EIO`, `EMFILE` and `ENFILE`, but `EDQUOT` (a quota exceeded) is not in that list, so the session takes the path for a missing spool directory and exits with no reply. Observed on a SmartOS test zone at f62b41aa. The 6-CUR-20261024-BWH release has no EDQUOT handling either. Who: feeders on a file system with quotas.
+Plan: treat `EDQUOT` like `ENOSPC` (the 431/400 back-off), with an e2e test where the platform can set a quota for the test tree, or a check by reading where it cannot.
+
+### D-420 A Date in the future is accepted up to the whole feedermaxacceptage window
+`util/diablo.c` (`:4005-4016`; lines at main 8a90d420): the feeder's age check refuses a Date more than `feedermaxacceptage` in either direction, so with `feedermaxacceptage 30d` an article dated 29 days ahead is accepted. RFC 5537 section 3.6 (the steps of a relaying agent) says to reject an article whose Date is more than 24 hours in the future, and an Injection-Date, when present, is the one to check; the feeder reads only Date. Read in the code, not run. Who: any peer.
+Plan: a separate, small limit for a Date in the future (24 hours, as RFC 5537 3.6 says) and the Injection-Date used when present, with e2e tests for both; D-396 (control messages use `feedermaxacceptage`) then follows the same rule.
+
+### D-421 A localspool whereis reply past the end of the file gives 480 instead of the NNTP fallback
+`dreaderd/spool.c` (`:314-330` at f62b41aa): with `localspool=` and a groups list, a whereis reply whose offset is past the end of the spool file, or whose offset or size is over INT_MAX, is answered `480` to the reader instead of falling back to an ARTICLE request to the spool server, as other invalid whereis replies already do. Observed on a SmartOS test zone at f62b41aa; no bytes from outside the file reached a client. The whereis reply comes from the configured spool server. Who: readers of a site using `localspool`.
+Plan: take these replies as invalid too and fall back to the NNTP request, with an e2e test using a fake spool server's whereis reply.
+
+### D-422 A whereis length over INT_MAX is taken as int
+`dreaderd/dfa.c` (`NewDFA()`, `:51`; lines at main 8a90d420) takes the offset and size of a whereis reply as `int`. Observed on a SmartOS test zone at f62b41aa: a whereis length of 2^32+N was answered 220 and the reply to the reader never ended; no data from outside the file was served. The whereis reply comes from the configured spool server. Related: D-421.
+Plan: reject a whereis offset or length that is over the file's size or over INT_MAX before it is used, and fall back as for D-421; e2e test with such a reply from a fake spool server.
 
 ## Feature requests
 
