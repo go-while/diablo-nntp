@@ -125,10 +125,16 @@ func TestReaderPartialLineBuffers(t *testing.T) {
 	time.Sleep(hold)
 	close(stop)
 	<-done
-	if v, ok := treeRSS(pid); ok {
-		peak = max(peak, v)
-		n++
+	// the held-line sample, taken after the last byte was sent and while the line is
+	// still pending: it must succeed, so the growth from the whole line is measured even
+	// when the sampler's samples were all taken early in the send
+	held, ok := treeRSS(pid)
+	if !ok {
+		t.Fatalf("ps gave no resident size of dreaderd (pid %d) after the whole %d-byte line was sent and held: the growth was not measured",
+			pid, lineLen)
 	}
+	peak = max(peak, held)
+	n++
 	growth := peak - before
 	t.Logf("%d bytes in one-byte writes in %v, held %v: dreaderd resident size %d KB before, peak %d KB (%d samples), growth %d KB (%.1f bytes per byte sent)",
 		lineLen, sent.Round(time.Millisecond), hold, before, peak, n, growth, float64(growth)*1024/lineLen)
