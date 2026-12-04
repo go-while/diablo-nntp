@@ -61,6 +61,35 @@ accHeaderLine(ServReq *sreq, const char *buf, int len)
     sreq->sr_AccHdr[sreq->sr_AccLen++] = '\n';
 }
 
+/*
+ * spoolReplyNamesOther() - D-401: whether the status line buf of a 220 or
+ *			    221 names another article than msgid.  The
+ *			    status line names the article it is for (RFC 3977
+ *			    6.2.1.2: "220 n message-id"; a Diablo spool server
+ *			    answers "220 0 article <id>"): the first word after
+ *			    the code that starts with '<' is taken for its
+ *			    Message-ID and compared with msgid octet by octet
+ *			    (RFC 3977 3.6).  A status line with no such word
+ *			    names no article and is taken as before.
+ */
+static int
+spoolReplyNamesOther(const char *buf, const char *msgid)
+{
+    const char *p = buf + 3;	/* NntpCode() checked the three digits */
+    size_t n;
+
+    for (;;) {
+	while (*p == ' ' || *p == '\t')
+	    ++p;
+	if (*p == '\0' || *p == '\r' || *p == '\n')
+	    return(0);
+	n = strcspn(p, " \t\r\n");
+	if (*p == '<')
+	    return(n != strlen(msgid) || memcmp(p, msgid, n) != 0);
+	p += n;
+    }
+}
+
 void
 NNSpoolCommand1(Connection *conn)
 {
@@ -412,6 +441,16 @@ NNSpoolResponse1(Connection *conn)
     if ((len = MBReadLine(&conn->co_RMBuf, &buf)) > 0) {
 	conn->co_ServerByteCount += len;
 	code = NntpCode(buf);
+	/*
+	 * D-401: a 220 or 221 for another article is not taken.  It goes
+	 * the way of an unexpected reply below: logged, nothing of it sent
+	 * to the client or cached, the request goes to the next spool
+	 * server or is answered as not found, and the connection is closed
+	 * (the article text after the status line is not read).
+	 */
+	if ((code == 220 || code == 221) &&
+		spoolReplyNamesOther(buf, sreq->sr_MsgId))
+	    code = -1;
 	if (sreq->sr_HeadOnly && code == 221) {
 	    if (sreq->sr_CConn)
 		MBFree(&sreq->sr_CConn->co_ArtBuf);
