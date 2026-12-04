@@ -60,6 +60,7 @@ func TestReaderPartialLineBuffers(t *testing.T) {
 		limitKB = 4 * 1024
 		sendFor = 8 * time.Second // pace: lineLen bytes over about this long
 		hold    = 1500 * time.Millisecond
+		minN    = 4 // samples needed while the line is pending (about 38 at 250 ms)
 	)
 	_, spool := spoolStore(t)
 	s := NewReaderSite(t, ReaderOptions{Spool: spool})
@@ -74,7 +75,10 @@ func TestReaderPartialLineBuffers(t *testing.T) {
 		tc.SetNoDelay(true) // Go's default; each one-byte write is its own segment
 	}
 	time.Sleep(300 * time.Millisecond)
-	before, _ := treeRSS(pid)
+	before, ok := treeRSS(pid)
+	if !ok {
+		t.Fatalf("ps gave the resident size of dreaderd (pid %d) at the start, but not for the baseline sample", pid)
+	}
 
 	// sample the resident size while the line comes in and is held; keep the largest
 	var (
@@ -128,6 +132,10 @@ func TestReaderPartialLineBuffers(t *testing.T) {
 	growth := peak - before
 	t.Logf("%d bytes in one-byte writes in %v, held %v: dreaderd resident size %d KB before, peak %d KB (%d samples), growth %d KB (%.1f bytes per byte sent)",
 		lineLen, sent.Round(time.Millisecond), hold, before, peak, n, growth, float64(growth)*1024/lineLen)
+	if n < minN {
+		t.Fatalf("only %d resident-size samples of dreaderd (pid %d) succeeded while the line was pending, want at least %d: the growth was not measured",
+			n, pid, minN)
+	}
 	if growth > limitKB {
 		t.Errorf("a pending %d-byte line sent one byte per write grew dreaderd by %d KB, want under %d KB (about one 4 KB buffer per read)",
 			lineLen, growth, limitKB)
