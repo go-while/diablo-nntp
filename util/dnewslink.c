@@ -1368,11 +1368,12 @@ main(int ac, char **av)
 				keepOld = 1;
 			    }
 			} else {
-			    /* buf may be one of the pending streams: count it once */
-			    int inStream = !bufInval && StreamHolds(msgId);
-
-			    WouldHaveRefiled += RefilePendingStreams(NULL);
-			    if (!bufInval && !inStream)
+			    /*
+			     * The pending and retry entries are counted at
+			     * the end of the pass, once each; buf only when
+			     * it is none of them.
+			     */
+			    if (!bufInval && !StreamHolds(msgId))
 				++WouldHaveRefiled;
 			}
 			break; /* break out of for(EVER) */
@@ -1592,7 +1593,11 @@ main(int ac, char **av)
 		 */
 		int unread;
 
-		if (StreamPend)
+		/*
+		 * Entries kept for a retry after a reconnect count too: a
+		 * stop between two retries leaves them with StreamPend 0.
+		 */
+		if (StreamPend || StreamRetry)
 		    WouldHaveRefiled += RefilePendingStreams(NULL);
 		while (deferbegin < deferend) {
 		    ++WouldHaveRefiled;
