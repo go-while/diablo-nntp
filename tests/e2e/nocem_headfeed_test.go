@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	testkit "github.com/go-while/nntp-testkit"
 	"github.com/go-while/nntp-testkit/client"
@@ -32,18 +33,26 @@ func headFeedReader(tb testing.TB, s *Site, st *fakeserver.Store, group string, 
 	p := s.dialFrom(tb, PeerIP)
 	p.ExpectCmd(250, "MODE HEADFEED")
 	for _, a := range arts {
-		head, body := splitArticle(a)
-		id := headerValue(head, "Message-ID")
-		if spool {
-			st.AddArticle(group, fakeserver.Article{MessageID: id, Headers: head, Body: body})
-		}
-		size := len(strings.Join(a, "\r\n")) + 2
-		lines := append(slices.Clone(head), fmt.Sprintf("Bytes: %d %d", size, len(body)), "")
-		p.ExpectCmd(335, "IHAVE %s", id)
-		p.MustSend(client.Stuff(lines))
-		p.ExpectStatus(235, "IHAVE "+id)
+		headFeedArticle(tb, p, st, group, spool, a)
 	}
 	p.ExpectCmd(205, "QUIT")
+}
+
+// headFeedArticle feeds one article header-only over p, a feed connection after MODE HEADFEED,
+// as headFeedReader does (IHAVE, the header with its Bytes: line, 235); with spool set the
+// whole article is first put in the spool st under group.
+func headFeedArticle(tb testing.TB, p *client.Conn, st *fakeserver.Store, group string, spool bool, a []string) {
+	tb.Helper()
+	head, body := splitArticle(a)
+	id := headerValue(head, "Message-ID")
+	if spool {
+		st.AddArticle(group, fakeserver.Article{MessageID: id, Headers: head, Body: body})
+	}
+	size := len(strings.Join(a, "\r\n")) + 2
+	lines := append(slices.Clone(head), fmt.Sprintf("Bytes: %d %d", size, len(body)), "")
+	p.ExpectCmd(335, "IHAVE %s", id)
+	p.MustSend(client.Stuff(lines))
+	p.ExpectStatus(235, "IHAVE "+id)
 }
 
 // nocemReaderSite starts a reader (e2e.test, e2e.other) with readernocem on and config, the
@@ -245,6 +254,106 @@ func TestNocemReaderFetch(t *testing.T) {
 			t.Errorf("general log has a \"body fetched\" line")
 		}
 	})
+}
+
+// TestNocemReaderFetchSpoolStalls: D-373, review of #553. readernocem and readernocemfetch on,
+// one spool server in dserver.hosts and no T flag (no timeout for its answers, the default).
+// The spool server takes the ARTICLE request for the body of a first notice fed header-only
+// and never answers it, but keeps the connection open; it answers everything else. Expected:
+// after the 60-second limit the notice is dropped ("notice <id> dropped: no spool server sent
+// its body within 60 seconds"), dreaderd closes that connection ("did not answer request <id>
+// within 60 seconds, closing it") and opens a new one, and a second notice fed then on the same
+// feed connection is fetched, queued and acted on (the article it lists is no longer listed).
+// The first notice is asked for once and not queued: the article it lists stays. Takes 70 to
+// 130 s (the limit is checked in the 30-second pass). Fails on d7e038b6: the connection stays
+// open with the first request on it, and the second notice's fetch waits behind it until that
+// notice is dropped too.
+func TestNocemReaderFetchSpoolStalls(t *testing.T) {
+	nocemDefaultGpgv(t)
+	k := newNocemKeys(t)
+	id1, id2 := msgID(t), msgID(t)
+	notice1, nid1 := noticeLines(nocemArticle(k.clearsign(t, nocemIssuer, nocemText(nocemFields{id: "e2e-stall-1"}, id1+" e2e.test"))))
+	notice2, nid2 := noticeLines(nocemArticle(k.clearsign(t, nocemIssuer, nocemText(nocemFields{id: "e2e-stall-2"}, id2+" e2e.test"))))
+
+	// ARTICLE for the first notice gets no reply at all, and the store handler reads on
+	st := fakeserver.NewStore()
+	st.AddGroup("e2e.test", "e2e test group")
+	spool := fakeserver.New(t, fakeserver.Options{Store: st,
+		Faults: fakeserver.Faults{OverrideLine: map[string][]string{"ARTICLE " + nid1: {}}}})
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, Config: map[string]string{"readernocem": "on", "readernocemfetch": "on"}})
+	if err := os.Symlink(s.Bin, filepath.Join(s.Dir, "dbin")); err != nil {
+		t.Fatal(err)
+	}
+	k.install(t, s, nocemCtl)
+	feedReader(t, s, st, "e2e.test", newArticle(id1, "e2e.test", "spam 1", "body"), newArticle(id2, "e2e.test", "spam 2", "body"))
+	c := s.Reader(t)
+	t.Cleanup(func() { c.Cmd("QUIT") })
+	waitCount(t, c, "e2e.test", 2)
+
+	p := s.dialFrom(t, PeerIP)
+	p.ExpectCmd(250, "MODE HEADFEED")
+	headFeedArticle(t, p, st, "news.lists.filters", true, notice1)
+	testkit.WaitFor(t, testkit.Deadline(), "the spool server asked for "+nid1, func() bool {
+		return spoolAsked(spool, nid1)
+	})
+	accepted, closed := spool.Accepted(), spool.Closed()
+	start := time.Now()
+	drop1 := "notice " + nid1 + " dropped: no spool server sent its body within 60 seconds"
+	testkit.WaitFor(t, 150*time.Second, "the drop of "+nid1, func() bool {
+		return strings.Contains(generalLog(s), drop1)
+	})
+	t.Logf("%s dropped %v after the request", nid1, time.Since(start).Round(time.Second))
+
+	// the connection with the request is closed, and a new one opened
+	if !testkit.Poll(45*time.Second, func() bool { return spool.Closed() > closed && spool.Accepted() > accepted }) {
+		t.Errorf("45 s after the drop the spool server's connections are %d accepted, %d closed (%d, %d when %s was asked for): the connection with that request was not closed and opened again",
+			spool.Accepted(), spool.Closed(), accepted, closed, nid1)
+	}
+
+	headFeedArticle(t, p, st, "news.lists.filters", true, notice2)
+	drop2 := "notice " + nid2 + " dropped"
+	start = time.Now()
+	testkit.Poll(150*time.Second, func() bool {
+		if strings.Contains(generalLog(s), drop2) {
+			return true
+		}
+		got, _ := readerIds(t, c, "e2e.test")
+		return !hasString(got, id2)
+	})
+	logNotice(t, s, nid1)
+	logNotice(t, s, nid2)
+	if got, _ := readerIds(t, c, "e2e.test"); hasString(got, id2) {
+		t.Fatalf("%s is still listed %v after the second notice %s was fed (dropped: %v)",
+			id2, time.Since(start).Round(time.Second), nid2, strings.Contains(generalLog(s), drop2))
+	}
+	testkit.WaitFor(t, testkit.Deadline(), "the queue empty", func() bool {
+		names, _ := queueFiles(t, s, "reader")
+		return len(names) == 0 && strings.Contains(generalLog(s), ": run done, 1 notices, 0 left")
+	})
+	g := generalLog(s)
+	if !strings.Contains(g, "notice "+nid2+": body fetched from") {
+		t.Errorf("general log has no \"body fetched\" line for %s", nid2)
+	}
+	if want := "did not answer request " + nid1 + " within 60 seconds, closing it"; strings.Count(g, want) != 1 {
+		t.Errorf("general log has %q %d times, want once", want, strings.Count(g, want))
+	}
+	if n := strings.Count(g, "notice "+nid1+" dropped"); n != 1 {
+		t.Errorf("general log has %d drops of %s, want one", n, nid1)
+	}
+	asked := 0
+	for _, l := range spool.Lines() {
+		if strings.EqualFold(l, "article "+nid1) {
+			asked++
+		}
+	}
+	if asked != 1 {
+		t.Errorf("the spool server was asked for %s %d times, want once", nid1, asked)
+	}
+	if got, _ := readerIds(t, c, "e2e.test"); !hasString(got, id1) {
+		t.Errorf("%s is no longer listed: the dropped notice %s was acted on", id1, nid1)
+	}
+	p.ExpectCmd(205, "QUIT")
+	noZombies(t, s)
 }
 
 // TestNocemReaderFromDiablo: the two setups of dreaderd(8) for notices on a header-only feed,
