@@ -168,6 +168,7 @@ static int HeaderMsgIdIs(const char *map, size_t n, const char *msgid);
 static int CancelSlot(NcmOver *ov, artno_t artNo, hash_t hv);
 static void FeederActions(Notice *n, NcmStats *st);
 static int SpoolRemove(char **ids, int nids, int *handed, int *status);
+static int WaitChild(pid_t pid, int *wstatus);
 static const char *FindGpgv(void);
 static char *xstrdup(const char *s);
 static void *xrealloc(void *p, size_t n);
@@ -1602,8 +1603,8 @@ FeederActions(Notice *n, NcmStats *st)
  *		   input; its output goes to dnocem's.  Returns 0 if it
  *		   exited 0.  *handed is set to the number of Message-IDs
  *		   written to its input (0 if it was not started), *status
- *		   to its exit status (-1 if it was not started or did not
- *		   exit).
+ *		   to its exit status (-1 if it was not started, did not
+ *		   exit, or its status could not be had: a failure too).
  */
 static int
 SpoolRemove(char **ids, int nids, int *handed, int *status)
@@ -1658,8 +1659,12 @@ SpoolRemove(char **ids, int nids, int *handed, int *status)
 	signal(SIGPIPE, osig);
 	*handed = i;
     }
-    while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR)
-	;
+    if (WaitChild(pid, &wstatus) < 0) {
+	ncmLog(LOG_ERR, "%s -s: cannot get its exit status: %s", DcancelPath,
+	    strerror(errno));
+	ExitCode = 1;
+	return(-1);
+    }
     if (WIFEXITED(wstatus))
 	*status = WEXITSTATUS(wstatus);
     if (*status != 0) {
@@ -1668,6 +1673,28 @@ SpoolRemove(char **ids, int nids, int *handed, int *status)
 	return(-1);
     }
     return(0);
+}
+
+/*
+ * WaitChild() - wait for the child pid to end, again after EINTR.
+ *		 Returns 0 with its wait status in *wstatus, or -1 with
+ *		 errno set when the status cannot be had (for example
+ *		 ECHILD when dnocem runs with SIGCHLD ignored, which an
+ *		 exec keeps: the system then reaps the child and keeps no
+ *		 status).  *wstatus is not to be used then.
+ */
+static int
+WaitChild(pid_t pid, int *wstatus)
+{
+    pid_t r;
+
+    while ((r = waitpid(pid, wstatus, 0)) < 0 && errno == EINTR)
+	;
+    if (r == pid)
+	return(0);
+    if (r >= 0)
+	errno = ECHILD;
+    return(-1);
 }
 
 static int
