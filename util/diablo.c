@@ -3232,6 +3232,8 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	int haveApproved = 0;
 	int ngFolded = 0;	/* the header line before was Newsgroups: or its continuation (D-208) */
 	int xrefFolded = 0;	/* xrefdata takes the rest of Xref: (a piece of its line or a continuation line) */
+	int distFolded = 0;	/* the header line before was Distribution: or its continuation (D-392) */
+	DistScan distScan;	/* what DistributionAdd() keeps from line to line */
 	int xrefLen = 0;	/* strlen(xrefdata) */
 	int bytes;
 	int compressedSize = -1;
@@ -3493,6 +3495,10 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 			    xrefAdd(xrefdata, &xrefLen, sizeof(xrefdata),
 							p, bytes, 0) < 0)
 			xrefFolded = 0;
+		    /* the rest of a Distribution: line or its continuation */
+		    if (distFolded && DistributionAdd(&distScan, dist,
+				sizeof(dist), p, bytes, DIST_PIECE))
+			artError |= LAERR_DISTTAB;
 		    bwrite(buffer, p, bytes);
 		    /* the rest of a Newsgroups: line, or of its continuation */
 		    if (ngPiece)
@@ -3514,7 +3520,9 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		/*
 		 * A line that begins with white space continues the header
 		 * before it.  When that is Newsgroups:, its names are part
-		 * of the list (D-208), and when that is Xref:, its entries
+		 * of the list (D-208), when that is Distribution:, they are
+		 * part of its list (RFC 5536 3.2.4 allows FWS, a fold, around
+		 * the commas; D-392), and when that is Xref:, its entries
 		 * are part of the value that syncs NX.  The line itself is
 		 * written thru: it matches none of the headers below.
 		 */
@@ -3527,9 +3535,13 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 			    xrefAdd(xrefdata, &xrefLen, sizeof(xrefdata),
 							p, bytes, 1) < 0)
 			xrefFolded = 0;
+		    if (distFolded && DistributionAdd(&distScan, dist,
+				sizeof(dist), p, bytes, DIST_FOLD))
+			artError |= LAERR_DISTTAB;
 		} else {
 		    ngFolded = 0;
 		    xrefFolded = 0;
+		    distFolded = 0;
 		}
 
 		hch = tolower((unsigned char)*p);
@@ -3734,11 +3746,16 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		     * room in dist.  A TAB anywhere else ("wor<TAB>ld", or
 		     * next to a CR inside the line, which the copy drops)
 		     * still drops the article, as a TAB in Path: or
-		     * Newsgroups: does.
+		     * Newsgroups: does.  That white space may be FWS, a
+		     * fold: the names on the continuation lines are added
+		     * above, and their TABs checked the same way (D-392),
+		     * as are those of the further pieces of a line longer
+		     * than the input buffer.
 		     */
-		    if (DistributionBadTab(p + 13, bytes - 13))
+		    distFolded = 1;
+		    if (DistributionAdd(&distScan, dist, sizeof(dist),
+					p + 13, bytes - 13, DIST_LINE))
 			artError |= LAERR_DISTTAB;
-		    NormalizeDistribution(dist, sizeof(dist), p + 13, bytes - 13);
 		    /* write thru */
 		} else if (hch == 'n' && bytes >= 11 &&
 			   strncasecmp(p, "Newsgroups:", 11) == 0) {
