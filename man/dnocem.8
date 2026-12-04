@@ -128,7 +128,12 @@ lines before the block or after the signature never count.  An article with
 a NUL byte, or larger than
 .B feedermaxartsize
 of diablo.config (256 MB when that is 0), is refused; CR LF line ends are
-taken as LF.
+taken as LF.  dnocem ignores spaces, tabs and CRs at the end of each line of
+the signed text and of the armor lines, so it reads the text the signature
+check verified: OpenPGP ignores trailing spaces and tabs (RFC 4880 section
+7.1), and
+.IR gpgv (1)
+also drops a CR left at the end of such a line.
 .PP
 The body, from
 .B "@@BEGIN NCM BODY"
@@ -138,7 +143,8 @@ to
 the groups, separated by blanks or commas.  A line that starts with a blank
 adds groups to the Message-ID before it, and a line that starts with
 .B #
-is a comment.  A Message-ID must be one word that starts with
+is a comment.  A line with a Message-ID and no group is skipped, and so are
+the continuation lines after it.  A Message-ID must be one word that starts with
 .B <
 and ends with
 .BR > ,
