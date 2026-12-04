@@ -161,7 +161,14 @@ and X.gz has no article in that block (beside X's plain data file of the
 block, if X has one).
 Such a file that neither group reads (no gzip data, in a block where
 X.gz has no article) is not moved: doverctl names it, and it stays in
-the old directory; check it before removing the old directories.
+the old directory; check it before removing the old directories or
+running
+.BR clean ,
+which
+.B convert
+with
+.B clean
+then skips.
 When the block is in the article ranges of both groups, X has no plain
 data file of it and the file holds gzip data, it can be the data of
 either, and neither group is moved, whichever the active file lists
@@ -197,7 +204,8 @@ converts the rest.
 with
 .B clean
 skips the clean when a group was not converted, the run was
-interrupted, or
+interrupted, the conversion left a file that no group reads in the old
+layout (see above), or
 .B \-w
 limited the conversion to some groups, says so and exits 1: the files
 of the other groups are still in the old layout, and clean would remove
