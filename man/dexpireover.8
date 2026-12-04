@@ -54,6 +54,9 @@ dexpireover \- Diablo program to expire overview files for diablo reader side
 .B \-y
 ]
 [
+.B \-z
+]
+[
 .B \-C diablo.config
 ]
 [
@@ -263,6 +266,11 @@ Part of \-a.
 .PP
 Compress overview data files with gzip, as the Z option in dexpire.ctl
 allows.
+Requires a build with zlib and at least one action option:
+\fB\-a\fP, \fB\-e\fP, \fB\-o\fP, \fB\-O\fP, \fB\-R\fP, \fB\-s\fP,
+or \fB\-y\fP.
+An explicit zero argument to \fB\-O\fP or \fB\-y\fP does not count.
+With zlib, \fB\-z\fP alone prints usage and does not compress anything.
 With readergrouphash hierarchy or hierarchy-full, a data file of
 a group X stays plain when its compressed name is also the data file name
 of a group X.gz, whether or not that group exists, by name or through a
