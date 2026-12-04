@@ -134,7 +134,8 @@
 /*
  * Set a path to a Berkeley DB that includes a list of users that
  * should be rejected before auth methods are consulted.  Needs the same
- * library as DB_ENABLED; ./configure defines it as "/news/db/reject.db".
+ * library as DB_ENABLED; ./configure defines it as "%s/reject.db", where
+ * %s is path_db of diablo.config (the file is <path_db>/reject.db).
  */
 
 #undef	REJECT_DB

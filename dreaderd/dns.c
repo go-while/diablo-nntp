@@ -2203,7 +2203,8 @@ void DnsTest(DnsReq *dreq, DnsRes *dres, char *fqdn, char **ary, const char *ipn
 		DBT data;
 		DB *db = NULL;
 
-		if((db = dbopen(REJECT_DB, O_RDONLY , 0, DB_BTREE, NULL)) != NULL) {
+		/* REJECT_DB is a pattern under path_db: "%s/reject.db" */
+		if((db = dbopen(PatDbExpand(REJECT_DB), O_RDONLY , 0, DB_BTREE, NULL)) != NULL) {
 		    key.data = user;
 		    key.size = strlen(user);
 
