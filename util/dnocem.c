@@ -66,7 +66,7 @@ typedef struct NcmPair {
 
 typedef struct NcmLine {
     const char	*nl_Ptr;	/* the line, dash-escaping undone	*/
-    size_t	nl_Len;
+    size_t	nl_Len;		/* without trailing white space (trimLen()) */
 } NcmLine;
 
 typedef struct Notice {
@@ -643,11 +643,17 @@ nextLine(const char *buf, size_t len, size_t *pos, const char **line, size_t *ll
     return(1);
 }
 
-/* length of the line without trailing spaces and tabs */
+/*
+ * length of the line without its trailing white space: spaces, tabs and
+ * CRs, which gpgv ignores at the end of each line of a clear-signed
+ * block (OpenPGP cleartext signatures, RFC 4880 section 7.1; GnuPG drops
+ * CRs too).  ReadInput() took the CR of each CR LF line end; a CR still
+ * at the end of a line stood before that one.
+ */
 static size_t
 trimLen(const char *l, size_t len)
 {
-    while (len > 0 && (l[len - 1] == ' ' || l[len - 1] == '\t'))
+    while (len > 0 && (l[len - 1] == ' ' || l[len - 1] == '\t' || l[len - 1] == '\r'))
 	--len;
     return(len);
 }
@@ -683,7 +689,9 @@ linePrefix(const char *l, size_t len, const char *what)
  *	The pseudo headers and the Message-IDs come only from the text of
  *	the one clear-signed block of the body (between the armor headers
  *	after BEGIN PGP SIGNED MESSAGE and BEGIN PGP SIGNATURE), with the
- *	dash-escaping ("- ") undone: the text gpgv verifies.  An article
+ *	dash-escaping ("- ") undone and each line without its trailing
+ *	white space (trimLen()): the text gpgv verifies.  The armor lines
+ *	are read without it too, as gpgv reads them.  An article
  *	with more than one BEGIN PGP SIGNED MESSAGE line is refused.  So is
  *	a block whose armor headers are not all "Hash:" (GnuPG honours a
  *	"NotDashEscaped:" header, which would make its text differ from
@@ -804,7 +812,8 @@ ParseNotice(char *buf, size_t len, Notice *n, char *why, size_t whysz)
 	if (n->n_NLines % 256 == 0)
 	    n->n_Lines = xrealloc(n->n_Lines, (n->n_NLines + 256) * sizeof(NcmLine));
 	n->n_Lines[n->n_NLines].nl_Ptr = l;
-	n->n_Lines[n->n_NLines].nl_Len = ll;
+	/* as gpgv reads it: "<id> \r" is "<id>", a line without a group */
+	n->n_Lines[n->n_NLines].nl_Len = trimLen(l, ll);
 	++n->n_NLines;
     }
     for (;;) {
