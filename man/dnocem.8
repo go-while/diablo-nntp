@@ -141,7 +141,8 @@ to
 the groups, separated by blanks or commas.  A line that starts with a blank
 adds groups to the Message-ID before it, and a line that starts with
 .B #
-is a comment.  A Message-ID must be one word that starts with
+is a comment.  A line with a Message-ID and no group is skipped, and so are
+the continuation lines after it.  A Message-ID must be one word that starts with
 .B <
 and ends with
 .BR > ,

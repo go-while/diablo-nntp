@@ -5,7 +5,8 @@ package e2e
 // section 7.1; GnuPG drops CRs too). A notice whose lines get such white space at their ends
 // after signing still verifies, and dnocem reads the lines that were signed: "<id> \r" is a
 // Message-ID without a group (skipped), "<id> group\r" names group, "Action: hide \r" is Action
-// hide. The notices are made as in nocem_test.go.
+// hide. A continuation line after a Message-ID line without a group adds no groups to an
+// earlier Message-ID. The notices are made as in nocem_test.go.
 
 import (
 	"fmt"
@@ -101,10 +102,13 @@ func TestDnocemTrailingWhiteSpaceFeeder(t *testing.T) {
 //     hide \r" and "Notice-ID: e2e-crs\r": e is hidden;
 //   - every line: " \r" after each line from BEGIN PGP SIGNED MESSAGE to BEGIN PGP SIGNATURE
 //     but the Hash: armor header (the armor lines, the blank line after the armor header, the
-//     NCM markers, the pseudo headers and the id line): f is hidden.
+//     NCM markers, the pseudo headers and the id line): f is hidden;
+//   - continuation after a line without a group: "<g> e2e.nothere", "<h>", then "\te2e.test": the
+//     continuation line adds no group to g (the line before it names no group), so g, which is
+//     in e2e.test only, stays, and so does h.
 func TestDnocemTrailingWhiteSpaceReader(t *testing.T) {
 	k := newNocemKeys(t)
-	const names = "abcdef"
+	const names = "abcdefgh"
 	ids := make([]string, len(names))
 	arts := make([][]string, len(names))
 	for i := range ids {
@@ -164,6 +168,9 @@ func TestDnocemTrailingWhiteSpaceReader(t *testing.T) {
 			}
 			return strings.Join(lines, "\n")
 		}, ": 1 ids, 0 skipped; reader: 1 cancelled", []int{5}, nil},
+		{"continuation after a line without a group", func(t *testing.T) string {
+			return sign(t, "e2e-cont", ids[6]+" e2e.nothere", ids[7], "\te2e.test")
+		}, ": 1 ids, 0 skipped; reader: 0 cancelled", nil, []int{6, 7}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -976,10 +976,12 @@ addGroups(Notice *n, NcmId *id, const char *p, size_t pl)
  *	As INN: "<msgid> group [group...]" (blanks or commas between the
  *	groups), a line that starts with a blank adds groups to the
  *	Message-ID before it, '#' starts a comment line, a line without a
- *	group after the Message-ID is skipped.  A Message-ID must be one
- *	token "<...>" that lib's MsgId() takes whole (no blank, no '<'
- *	inside, at most MAXMSGIDLEN); one that is not is counted as skipped,
- *	and the continuation lines after it are ignored.
+ *	group after the Message-ID is skipped.  The continuation lines after
+ *	such a line are ignored too: they add no groups to an earlier
+ *	Message-ID.  A Message-ID must be one token "<...>" that lib's
+ *	MsgId() takes whole (no blank, no '<' inside, at most MAXMSGIDLEN);
+ *	one that is not is counted as skipped, and the continuation lines
+ *	after it are ignored.
  */
 static int
 ParseIds(Notice *n, int first)
@@ -1001,8 +1003,16 @@ ParseIds(Notice *n, int first)
 	    ;
 	for (g = e; g < pl && (p[g] == ' ' || p[g] == '\t'); ++g)
 	    ;
-	if (g == e || g >= pl)
-	    continue;		/* no blank, or nothing after it */
+	if (g == e || g >= pl) {
+	    /*
+	     * no blank, or nothing after it: an empty line, or a line
+	     * without a group, which is skipped with the continuation
+	     * lines after it
+	     */
+	    if (e > 0)
+		cur = NULL;
+	    continue;
+	}
 	if (e == 0) {
 	    if (cur != NULL)
 		addGroups(n, cur, p + g, pl - g);
