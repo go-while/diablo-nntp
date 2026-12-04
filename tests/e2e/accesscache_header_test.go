@@ -278,8 +278,15 @@ var otherBuilds = []plantOtherBuild{
 }
 
 // accessCacheRefusal is the reply to a client while no access cache is loaded (an empty map:
-// no vserverdef, so no host name).
+// no vserverdef, so no host name). The main process sends it as it is (main.c), a reader
+// process with a period at the end (reader.c); which one a client meets depends on timing.
 const accessCacheRefusal = "502 : Access denied to your node"
+
+// isAccessCacheRefusal reports whether the reply g (without its line end) is
+// accessCacheRefusal, with or without one period at the end.
+func isAccessCacheRefusal(g string) bool {
+	return g == accessCacheRefusal || g == accessCacheRefusal+"."
+}
 
 // TestAccessCacheOtherBuildRefused (D-393): after an upgrade, the start-up rebuild fails (an
 // unknown option in dreader.access) and the access cache files of another build are there.
@@ -304,7 +311,7 @@ func TestAccessCacheOtherBuildRefused(t *testing.T) {
 
 			for i := 0; i < 3; i++ {
 				g := strings.TrimSpace(waitGreeting(s.Addr, 10*time.Second))
-				if g == accessCacheRefusal {
+				if isAccessCacheRefusal(g) {
 					continue
 				}
 				what := ""
@@ -314,7 +321,7 @@ func TestAccessCacheOtherBuildRefused(t *testing.T) {
 					c.Close()
 					what = fmt.Sprintf("; GROUP e2e.test without a login: %d %s", code, line)
 				}
-				t.Fatalf("client %d with the files of another build: %q%s, want %q", i, g, what, accessCacheRefusal)
+				t.Fatalf("client %d with the files of another build: %q%s, want %q (with or without a period)", i, g, what, accessCacheRefusal)
 			}
 			line := "access cache " + filepath.Join(s.Dir, file) + " was written by another build of dreaderd (" + why +
 				"), not used: clients are refused until it is built from dreader.access again"
@@ -329,8 +336,8 @@ func TestAccessCacheOtherBuildRefused(t *testing.T) {
 			if n > 3 {
 				t.Errorf("the refusal is logged %d times, want once per process (main, DNS worker, reader)", n)
 			}
-			if g := strings.TrimSpace(readerGreeting(s.Addr)); g != accessCacheRefusal {
-				t.Errorf("after the failed rebuild: %q, want %q", g, accessCacheRefusal)
+			if g := strings.TrimSpace(readerGreeting(s.Addr)); !isAccessCacheRefusal(g) {
+				t.Errorf("after the failed rebuild: %q, want %q (with or without a period)", g, accessCacheRefusal)
 			}
 
 			s.WriteFile(t, "dreader.access", good)

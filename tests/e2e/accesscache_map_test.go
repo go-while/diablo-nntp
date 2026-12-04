@@ -181,8 +181,8 @@ func TestAccessCacheMapFails(t *testing.T) {
 	t.Run("no map", func(t *testing.T) {
 		s, flag, mark := mapFaultSite(t, "cache.groupdef", true)
 		for i := 0; i < 3; i++ {
-			if g := strings.TrimSpace(waitGreeting(s.Addr, 10*time.Second)); g != accessCacheRefusal {
-				t.Fatalf("client %d while cache.groupdef cannot be mapped: %q, want %q", i, g, accessCacheRefusal)
+			if g := strings.TrimSpace(waitGreeting(s.Addr, 10*time.Second)); !isAccessCacheRefusal(g) {
+				t.Fatalf("client %d while cache.groupdef cannot be mapped: %q, want %q (with or without a period)", i, g, accessCacheRefusal)
 			}
 		}
 		prefix := "Unable to map access cache " + filepath.Join(s.Dir, "cache.groupdef") + " ("
