@@ -128,7 +128,10 @@ lines before the block or after the signature never count.  An article with
 a NUL byte, or larger than
 .B feedermaxartsize
 of diablo.config (256 MB when that is 0), is refused; CR LF line ends are
-taken as LF.
+taken as LF.  Spaces, tabs and CRs at the end of a line of the clear-signed
+block are ignored, as
+.IR gpgv (1)
+ignores them when it checks the signature.
 .PP
 The body, from
 .B "@@BEGIN NCM BODY"
