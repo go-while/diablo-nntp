@@ -17,7 +17,7 @@ func TestReaderBadRangeReplyTerminated(t *testing.T) {
 	s := NewReaderSite(t, ReaderOptions{Spool: spool})
 
 	for _, command := range []string{"OVER ", "HDR Subject ", "LISTGROUP e2e.test "} {
-		for _, n := range []int{1007, 1008, 1009} {
+		for _, n := range []int{495, 496, 497, 1007, 1008, 1009} {
 			t.Run(strings.TrimSpace(command)+"/"+strconv.Itoa(n), func(t *testing.T) {
 				conn, err := net.DialTimeout("tcp", s.Addr, 3*time.Second)
 				if err != nil {
@@ -52,8 +52,12 @@ func TestReaderBadRangeReplyTerminated(t *testing.T) {
 				if _, err := io.WriteString(conn, command+strings.Repeat("x", n)+"\r\nDATE\r\n"); err != nil {
 					t.Fatal(err)
 				}
-				expected := "501 Bad range " + strings.Repeat("x", min(n, 1007)) + "\r\n"
-				if line := read(); line != expected {
+				expected := "501 Bad range " + strings.Repeat("x", min(n, 496)) + "\r\n"
+				line := read()
+				if len(line) > 512 {
+					t.Fatalf("malformed range reply exceeds 512 octets: %d", len(line))
+				}
+				if line != expected {
 					t.Fatalf("malformed range reply: got %q, want %q", line, expected)
 				}
 				if line := read(); !strings.HasPrefix(line, "111 ") {
