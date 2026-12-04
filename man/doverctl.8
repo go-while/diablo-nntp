@@ -150,6 +150,20 @@ removed.  A later run refuses the group there, says that the file may be
 the group's own, and names what to do: move it back to its old name, or
 remove the copy, or remove the source that was copied; then run convert
 again.
+With plain hierarchy, a group X whose last name component has one
+character and the group X.gz have their files in one directory, and
+d.<n>.X.gz is the name of X's compressed data and of X.gz's plain data
+at once.
+From hierarchy, such a file moves with X.gz, as its plain data, when
+X.gz is in the active file, whichever of the two groups the active file
+lists first.
+When it can be X's compressed data too (X has no plain data file of that
+block, and the file holds gzip data), neither group is moved: doverctl
+names the file and exits 1; if the file is X's, decompress it to X's
+plain data file name, remove it, and run convert again.
+Into hierarchy, a compressed data file of X and a plain data file of
+X.gz of the same block cannot both be moved: the group moved second is
+refused, and doverctl says how to keep X's data of that block plain.
 A group whose name is longer than the hierarchy layouts allow (229
 characters) is not converted to hierarchy or hierarchy-full: nothing of
 it is moved, and doverctl exits 1.
