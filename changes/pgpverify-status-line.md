@@ -1,0 +1,1 @@
+- `pgpverify` now reads each verifier status line as one bounded record. Signer names longer than the former 1024-byte read buffer are preserved, while an overlong or malformed status line causes verification to fail closed.

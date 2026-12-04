@@ -115,7 +115,15 @@ func TestPgpverify(t *testing.T) {
 // not establish whether a real gpgv can emit a UID this long.
 func TestPgpverifyStatusLineBoundaries(t *testing.T) {
 	const keyID = "0123456789ABCDEF"
-	for _, n := range []int{989, 990, 991} {
+	for _, tc := range []struct {
+		uidLen int
+		code   int
+	}{
+		{989, 0}, {990, 0}, {991, 0},
+		{4061, 0}, // 4095 status bytes, the last line the parser accepts
+		{4062, 3}, // over the bounded line limit: fail closed
+	} {
+		n := tc.uidLen
 		t.Run(fmt.Sprintf("uid-%d", n), func(t *testing.T) {
 			uid := strings.Repeat("a", n)
 			verifier := filepath.Join(t.TempDir(), "status-verifier")
@@ -126,11 +134,21 @@ func TestPgpverifyStatusLineBoundaries(t *testing.T) {
 			cmd := exec.Command(filepath.Join(bin(t), "pgpverify"), verifier)
 			cmd.Stdin = bytes.NewReader(pgpGoodArt)
 			out, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("pgpverify: %v, output %q", err, out)
-			}
-			if string(out) != uid+"\n" {
-				t.Errorf("signer length %d, want %d (output %q)", len(bytes.TrimSpace(out)), n, out)
+			if tc.code == 0 {
+				if err != nil {
+					t.Fatalf("pgpverify: %v, output %q", err, out)
+				}
+				if string(out) != uid+"\n" {
+					t.Errorf("signer length %d, want %d (output %q)", len(bytes.TrimSpace(out)), n, out)
+				}
+			} else {
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) || exitErr.ExitCode() != tc.code {
+					t.Fatalf("pgpverify error %v, want exit status %d (output %q)", err, tc.code, out)
+				}
+				if len(out) != 0 {
+					t.Errorf("pgpverify output %q, want none", out)
+				}
 			}
 		})
 	}
