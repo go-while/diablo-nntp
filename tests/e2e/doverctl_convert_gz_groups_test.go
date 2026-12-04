@@ -224,7 +224,7 @@ func gzgGzip(b []byte) []byte {
 //     X.gz's old plain data (no gzip), X keeps its plain file: exit 0, both converted, the file stays
 //     in the old layout, unchanged, and is named: "<d.0.X.gz>: not moved, it stays in the old
 //     layout: neither <X> nor <X.gz> reads it (<X.gz> has no article in that block) (D-325); check
-//     it before you remove the old directories". **Fails** on 23cc79f7: no such line.
+//     it before you remove the old directories or run clean". **Fails** on 23cc79f7: no such line.
 func TestDoverctlConvertHierGzGroups(t *testing.T) {
 	for _, tc := range []struct {
 		layout, setup string
@@ -326,7 +326,7 @@ func TestDoverctlConvertHierGzGroups(t *testing.T) {
 						t.Errorf("line %q printed %v", moved, said)
 					}
 					stays := s0 + ": not moved, it stays in the old layout: neither " + x + " nor " + xgz + " reads it (" + xgz +
-						" has no article in that block) (D-325); check it before you remove the old directories\n"
+						" has no article in that block) (D-325); check it before you remove the old directories or run clean\n"
 					if said := strings.Contains(out, stays); said != (tc.setup == "stale_old") {
 						t.Errorf("line %q printed %v", stays, said)
 					}
@@ -767,6 +767,180 @@ func TestDoverctlConvertHierGzGroupsHint(t *testing.T) {
 				checkFile("after the second run", shared+".gz", gzgGzip(gzData))
 			default:
 				checkFile("after the second run", shared, gzData)
+			}
+		})
+	}
+}
+
+// TestDoverctlConvertHierGzGroupsClean (D-407, #568 r3): `doverctl convert hierarchy crc clean`
+// with a file that the conversion leaves in the old layout and names (neither X nor X.gz reads
+// it). The old hierarchy directory of ab.x and ab.x.gz is "ab", a name of a crc bucket, so the
+// clean of the same command entered it and removed the file it had just told the admin to check.
+//
+// Input: a reader site with e2e.test, ab.x and ab.x.gz (plain hierarchy: ab.x and ab.x.gz in ab/),
+// 12 articles crossposted, ab.x.gz's first article number set to 8 and its data file of base 4
+// removed, ab/d.0.ab.x.gz left as ab.x.gz's old plain data (articles of no group now), ab.x with
+// its plain data file of base 0; the active file in both orders; `doverctl convert hierarchy crc
+// clean` with the default verbosity. Expected: "ab/d.0.ab.x.gz: not moved, it stays in the old
+// layout: ..." and "Clean skipped: the conversion left 1 file(s) in the old layout that no group
+// reads, named above, and clean could remove them; check them, then run clean", exit 1, the file
+// still holds its bytes; after readergrouphash crc and a restart OVER 1-12 of e2e.test and ab.x
+// and 8-12 of ab.x.gz as before. **Fails** on d19f9909: the clean removes ab/d.0.ab.x.gz, exit 0.
+func TestDoverctlConvertHierGzGroupsClean(t *testing.T) {
+	for _, xFirst := range []bool{true, false} {
+		name := "gz_first"
+		order := []string{"e2e.test", "ab.x.gz", "ab.x"}
+		if xFirst {
+			name, order = "x_first", []string{"e2e.test", "ab.x", "ab.x.gz"}
+		}
+		t.Run(name, func(t *testing.T) {
+			want := map[string]string{"e2e.test": "e2e/o.0.e2e.test", "ab.x": "ab/o.0.ab.x", "ab.x.gz": "ab/o.0.ab.x.gz"}
+			h := newHfxSiteOf(t, "hierarchy", "*:x30:e4\n", []string{"e2e.test", "ab.x", "ab.x.gz"}, want)
+			left := h.dataOf("ab.x", 0) + ".gz"
+			if left != h.dataOf("ab.x.gz", 0) {
+				t.Fatalf("test setup: %s is not the data file %s of ab.x.gz", h.rel(left), h.rel(h.dataOf("ab.x.gz", 0)))
+			}
+			h.s.Run(t, "dgrpctl", "adjust", "ab.x.gz", "NB", "=8")
+			if err := os.Remove(h.dataOf("ab.x.gz", 4)); err != nil {
+				t.Fatal(err)
+			}
+			snap := hfxSnapshot(t, []string{left})
+			gzgSetOrder(t, h.s, order)
+
+			out, err := h.s.TryRun("doverctl", "convert", "hierarchy", "crc", "clean")
+			if err == nil {
+				t.Errorf("doverctl convert hierarchy crc clean exits 0")
+			}
+			for _, l := range []string{
+				"ab/d.0.ab.x.gz: not moved, it stays in the old layout: neither ab.x nor ab.x.gz reads it (ab.x.gz has no article in that block) (D-325); check it before you remove the old directories or run clean\n",
+				"Clean skipped: the conversion left 1 file(s) in the old layout that no group reads, named above, and clean could remove them; check them, then run clean\n",
+			} {
+				if !strings.Contains(out, l) {
+					t.Errorf("no line %q", l)
+				}
+			}
+			h.checkKept(t, "after convert and clean", snap)
+			if t.Failed() {
+				t.Logf("doverctl convert hierarchy crc clean:\n%s", out)
+			}
+			gzgSwitch(t, h)
+			h.checkOver(t, "after the conversion", "e2e.test", 1)
+			h.checkOver(t, "after the conversion", "ab.x", 1)
+			gzgOverPart(t, h, "after the conversion", "ab.x.gz", 8, 8, hfxArts)
+		})
+	}
+}
+
+// TestDoverctlConvertHierGzGroupsIter (D-408, #568 r3): the hint for a copy of X's compressed file
+// at X.gz's new name compares it with X's old file of the iteration that the conversion would
+// find. It took X's ITER from the active file, so with X's files at another iteration a copy was
+// called "no copy of <name of ITER>".
+//
+// Input: a crc site, e2e.x with ITER=000001 in the active file but its over file and compressed
+// data file of base 0 at the crc names of iteration 0 (no over file at iteration 1: the conversion
+// skips it), e2e/d.0.e2e.x.gz a copy of that compressed file, e2e.x.gz with a plain data file;
+// `doverctl -v convert crc hierarchy`, both orders. Expected: exit 1, e2e.x.gz refused with "...
+// which is not converted yet (D-325); whose it is could not be established, as the old files of
+// e2e.x are not shown to be at its iteration number 1: do not remove it and do not decompress it
+// here; ...", no "no copy of"; then ITER set to 000000 (the iteration of its files): e2e.x refused
+// with "keep the block plain: ..." and e2e.x.gz with "... is a copy of <crc>.gz (the same bytes)
+// ...", and after doing both a third run converts both. **Fails** on d19f9909: "... and it is no
+// copy of <crc>.1.gz: ...".
+func TestDoverctlConvertHierGzGroupsIter(t *testing.T) {
+	for _, xFirst := range []bool{true, false} {
+		name := "gz_first"
+		order := []string{"e2e.x.gz", "e2e.x"}
+		if xFirst {
+			name, order = "x_first", []string{"e2e.x", "e2e.x.gz"}
+		}
+		t.Run(name, func(t *testing.T) {
+			s, home := overSite(t, nil)
+			for _, g := range order {
+				hierGroupRange(t, s, g, "1", "10")
+			}
+			at := func(rel string) string { return filepath.Join(home, rel) }
+			xData := []byte("data of e2e.x\x00")
+			gzData := []byte("data of e2e.x.gz\x00")
+			shared := "e2e/d.0.e2e.x.gz"
+			crc := map[string]string{}
+			for _, g := range order {
+				dir, hash := groupFiles(t, s, g)
+				if err := os.MkdirAll(at(dir), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				writeOver(t, at(filepath.Join(dir, "over.0."+hash)), overHead(g))
+				crc[g] = filepath.Join(dir, "data.0."+hash)
+			}
+			cx, cg := crc["e2e.x"], crc["e2e.x.gz"]
+			if err := os.MkdirAll(at("e2e"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeOver(t, at(cx+".gz"), gzgGzip(xData))
+			writeOver(t, at(shared), gzgGzip(xData))
+			writeOver(t, at(cg), gzData)
+			db := filepath.Join(s.Dir, "dactive.kp")
+			// a write that changes a record's size moves it to the end: put the order back
+			reorder := func() {
+				t.Helper()
+				_, fields := gzgActive(t, s)
+				for _, g := range order {
+					s.Run(t, "dkp", "-w", db, g, "NB=0"+fields[g]["NB"])
+				}
+				got, _ := gzgActive(t, s)
+				if i, j := slices.Index(got, order[0]), slices.Index(got, order[1]); i < 0 || j < 0 || i > j {
+					t.Fatalf("dactive.kp order %q, want %q in that order", got, order)
+				}
+			}
+			s.Run(t, "dkp", "-w", db, "e2e.x", "ITER=000001")
+			reorder()
+			convert := func() string {
+				out, _ := s.TryRun("doverctl", "-v", "convert", "crc", "hierarchy")
+				return out
+			}
+
+			out := convert()
+			want := "Cannot convert e2e.x.gz: another file is at " + shared + ", not replaced, nothing moved\n  " + shared +
+				" is gzip data, and in plain hierarchy it is also the compressed data name of the group e2e.x, which is not converted yet (D-325); whose it is could not be established, as the old files of e2e.x are not shown to be at its iteration number 1: do not remove it and do not decompress it here; compare it with the data of e2e.x of this block in the old layout, and move it out of the group home once you know it is not needed, then run convert again\n"
+			if !strings.Contains(out, want) || strings.Contains(out, "no copy of") {
+				t.Errorf("first run: no %q, or a \"no copy of\" line", want)
+			}
+			if b, err := os.ReadFile(at(shared)); err != nil || !bytes.Equal(b, gzgGzip(xData)) {
+				t.Errorf("first run: %s gone or changed: %v", shared, err)
+			}
+			if t.Failed() {
+				t.Logf("first doverctl -v convert crc hierarchy:\n%s", out)
+			}
+
+			// the iteration of e2e.x's files: now the copy is shown, and one way is given
+			s.Run(t, "dkp", "-w", db, "e2e.x", "ITER=000000")
+			reorder()
+			out = convert()
+			for _, w := range []string{
+				"Cannot convert e2e.x: its data block " + cx + ".gz is compressed, and in plain hierarchy its compressed data name " + shared +
+					" is the plain data file name of the group e2e.x.gz (D-325), nothing moved\n  keep the block plain: decompress " + cx + ".gz to " + cx + " and remove " + cx + ".gz, then run convert again\n",
+				"Cannot convert e2e.x.gz: another file is at " + shared + ", not replaced, nothing moved\n  " + shared + " is a copy of " + cx +
+					".gz (the same bytes), the compressed data of the group e2e.x, which is still at its old name, left by a convert -m stopped before it removed it (D-325): keep " + cx + ".gz, move the copy out of the group home, and run convert again; e2e.x itself is converted once that block is plain, as its own message says\n",
+			} {
+				if !strings.Contains(out, w) {
+					t.Errorf("second run: no %q", w)
+				}
+			}
+			if t.Failed() {
+				t.Logf("second doverctl -v convert crc hierarchy:\n%s", out)
+			}
+			writeOver(t, at(cx), xData)
+			os.Remove(at(cx + ".gz"))
+			if err := os.Rename(at(shared), filepath.Join(s.Dir, "kept")); err != nil {
+				t.Fatal(err)
+			}
+			out, err := s.TryRun("doverctl", "-v", "convert", "crc", "hierarchy")
+			if err != nil || !strings.Contains(out, "Converted e2e.x\n") || !strings.Contains(out, "Converted e2e.x.gz\n") {
+				t.Errorf("third run: %v\n%s", err, out)
+			}
+			for f, w := range map[string][]byte{"e2e/d.0.e2e.x": xData, shared: gzData} {
+				if b, err := os.ReadFile(at(f)); err != nil || !bytes.Equal(b, w) {
+					t.Errorf("after the third run: %s: %v, %q, want %q", f, err, b, w)
+				}
 			}
 		})
 	}
