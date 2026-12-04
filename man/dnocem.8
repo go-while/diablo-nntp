@@ -128,10 +128,12 @@ lines before the block or after the signature never count.  An article with
 a NUL byte, or larger than
 .B feedermaxartsize
 of diablo.config (256 MB when that is 0), is refused; CR LF line ends are
-taken as LF.  Spaces, tabs and CRs at the end of a line of the clear-signed
-block are ignored, as
+taken as LF.  dnocem ignores spaces, tabs and CRs at the end of each line of
+the signed text and of the armor lines, so it reads the text the signature
+check verified: OpenPGP ignores trailing spaces and tabs (RFC 4880 section
+7.1), and
 .IR gpgv (1)
-ignores them when it checks the signature.
+also drops a CR left at the end of such a line.
 .PP
 The body, from
 .B "@@BEGIN NCM BODY"
