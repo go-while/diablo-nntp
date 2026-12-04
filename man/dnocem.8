@@ -115,13 +115,28 @@ makes the notice malformed.
 .IR gpgv (1)
 reports a good signature
 .RB ( GOODSIG )
-whose user id holds the Issuer's address as a whole address (ignoring case:
-.B <nocem@example.org>
-holds
+whose user id has the Issuer's address as its address (ignoring case), and
+no bad, unverifiable, expired or revoked signature, and it exits 0.
+The address of a user id is the text inside its
+.BR < ... >
+(a user id written as
+.BR "Name (Comment) <address>" ),
+else the whole user id without the blanks around it.  A user id with more
+than one
+.B <
+or
+.BR > ,
+or whose address is empty or has a blank, a control character or DEL in
+it, has no address.  So
+.B "Name <nocem@example.org>"
+and
+.B nocem@example.org
+have the address
 .BR nocem@example.org ,
-.B xnocem@example.org
-does not), and no bad, unverifiable, expired or revoked signature, and it
-exits 0.
+.B "Name (nocem@example.org) <other@example.net>"
+and
+.B "Name <xnocem@example.org>"
+do not.
 .PP
 Only the signed text is read for the pseudo headers and the Message-IDs:
 lines before the block or after the signature never count.  An article with
