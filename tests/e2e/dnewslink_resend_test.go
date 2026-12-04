@@ -211,13 +211,17 @@ func TestDnewslinkTakethis431RejectedBytes(t *testing.T) {
 	}
 	stats := s.Run(t, "dfeedinfo", "-o", "-r", "out")
 	t.Logf("statistics: %s", strings.TrimSpace(stats))
-	var rej, rejbytes int
-	for _, field := range strings.Fields(stats) {
-		fmt.Sscanf(field, "rej=%d", &rej)
-		fmt.Sscanf(field, "rejbytes=%d", &rejbytes)
+	var rec string // the record of the label: "OUTFEED out ... rej=N ... rejbytes=N"
+	for _, l := range strings.Split(stats, "\n") {
+		if f := strings.Fields(l); len(f) >= 2 && f[0] == "OUTFEED" && f[1] == "out" {
+			rec = l
+		}
 	}
-	if rej != 0 || rejbytes != 0 {
-		t.Errorf("a second 431 counted as a reject: want rej=0 rejbytes=0, got rej=%d rejbytes=%d: %s", rej, rejbytes, stats)
+	if rec == "" {
+		t.Fatalf("dfeedinfo has no OUTFEED record for the label out: %s", stats)
+	}
+	if !hasDnewslinkStatsField(rec, "rej=0") || !hasDnewslinkStatsField(rec, "rejbytes=0") {
+		t.Errorf("a second 431 counted as a reject: want rej=0 and rejbytes=0 in %q", rec)
 	}
 	feed := rcuFeedlog(s)
 	if !strings.Contains(feed, " kept") || strings.Contains(feed, " rejected") {
