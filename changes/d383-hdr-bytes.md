@@ -1,0 +1,1 @@
+- `dreaderd`: `HDR :bytes` and `XHDR :bytes` now give the same article size as `OVER` for articles found in overview. When a message-id lookup has no matching overview in the selected group, the existing 503 reply for unavailable metadata is unchanged (D-383).
