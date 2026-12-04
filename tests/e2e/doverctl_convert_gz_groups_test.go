@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -116,19 +117,23 @@ func gzgConvert(t *testing.T, h *hfxSite, ok bool) string {
 }
 
 // gzgCrcFiles checks that every file below the group home is a crc over or data file (in a
-// directory of two hex digits, no .gz name: no group of these tests has a compressed block) and
-// that there are want of them.
-func gzgCrcFiles(t *testing.T, h *hfxSite, want int) {
+// directory of two hex digits) and that there are want of them, gz of them with a .gz name (a
+// compressed data block).
+func gzgCrcFiles(t *testing.T, h *hfxSite, want, gz int) {
 	t.Helper()
-	re := regexp.MustCompile(`^[0-9a-f]{2}/(over|data)\.[0-9]+\.[0-9a-f]{8}\.[0-9a-f]{8}(\.[0-9]+)?$`)
+	re := regexp.MustCompile(`^[0-9a-f]{2}/(over|data)\.[0-9]+\.[0-9a-f]{8}\.[0-9a-f]{8}(\.[0-9]+)?(\.gz)?$`)
 	files := filesBelow(t, h.home)
+	n := 0
 	for _, f := range files {
 		if !re.MatchString(f) {
 			t.Errorf("after the conversion: %s is no crc over or data file", f)
 		}
+		if strings.HasSuffix(f, ".gz") {
+			n++
+		}
 	}
-	if len(files) != want {
-		t.Errorf("after the conversion: %d files below the group home, want %d: %q", len(files), want, files)
+	if len(files) != want || n != gz {
+		t.Errorf("after the conversion: %d files below the group home, %d .gz, want %d and %d: %q", len(files), n, want, gz, files)
 	}
 }
 
@@ -139,12 +144,12 @@ func gzgSwitch(t *testing.T, h *hfxSite) {
 	restartReader(t, h.s)
 }
 
-// gzgOverPart checks GROUP g ("211 12 1 12") and that OVER first-last gives the lines of those
+// gzgOverPart checks GROUP g ("211 <n> <nb> 12") and that OVER first-last gives the lines of those
 // articles from before the conversion.
-func gzgOverPart(t *testing.T, h *hfxSite, when, g string, first, last int) {
+func gzgOverPart(t *testing.T, h *hfxSite, when, g string, nb, first, last int) {
 	t.Helper()
 	line, over := h.overAfter(t, g, first, last)
-	if want := fmt.Sprintf("211 %d 1 %d ", hfxArts, hfxArts); !strings.HasPrefix(line, want) {
+	if want := fmt.Sprintf("211 %d %d %d ", hfxArts-nb+1, nb, hfxArts); !strings.HasPrefix(line, want) {
 		t.Errorf("%s: GROUP %s: %q, want %q", when, g, line, want)
 		return
 	}
@@ -155,36 +160,54 @@ func gzgOverPart(t *testing.T, h *hfxSite, when, g string, first, last int) {
 
 // gzgLine is what doverctl -v prints for a group X whose .gz data file names are those of X.gz.
 func gzgLine(x string) string {
-	return x + ": its .gz data file names are the plain data files of the group " + gzgPairs[x] +
-		" (D-325), not moved as " + x + "'s\n"
+	return x + ": its .gz data file names are the plain data files of the group " + gzgPairs[x] + " (D-325)\n"
+}
+
+// gzgGzip is b compressed with gzip.
+func gzgGzip(b []byte) []byte {
+	var z bytes.Buffer
+	w := gzip.NewWriter(&z)
+	w.Write(b)
+	w.Close()
+	return z.Bytes()
 }
 
 // TestDoverctlConvertHierGzGroups (D-407): `doverctl convert hierarchy crc` with the groups X and
 // X.gz of a pair (e2e.x and e2e.x.gz, x and x.gz) moves "d.<n>.X.gz" with X.gz as its plain data,
-// never with X, in either order of the active file.
+// and with X as its compressed data only when X alone reads it, judged from both groups' ranges, so
+// that the result does not depend on the order of the active file.
 //
 // Input: newGzgSite (12 articles crossposted to e2e.test, e2e.x, e2e.x.gz, x and x.gz, data files
 // of the bases 0, 4, 8, 12 for each), the records of dactive.kp put in the order of the subtest
 // (x_first: e2e.x before e2e.x.gz and x before x.gz; gz_first: the other way), then `doverctl -v
 // convert <layout> crc`, readergrouphash set to crc and dreaderd started. Subtests:
 //   - hierarchy/x_first, hierarchy/gz_first: exit 0, "Converted <group>" for all five, the -v line
-//     "<X>: its .gz data file names are the plain data files of the group <X.gz> (D-325), not
-//     moved as <X>'s" for e2e.x and x; below the group home only the 25 crc files (5 per group, no
-//     .gz name); GROUP "211 12 1 12" and OVER 1-12 of every group as before. **Fails** on main
-//     44a374d3 with x_first: e2e.x and x move the four "d.<n>.X.gz" files as their compressed data
-//     (data.<n>.<hash>.gz in crc), OVER 1-12 of e2e.x.gz and x.gz is empty; gz_first passes there.
+//     "<X>: its .gz data file names are the plain data files of the group <X.gz> (D-325)" for e2e.x
+//     and x; below the group home only the 25 crc files (5 per group, no .gz name); GROUP "211 12 1
+//     12" and OVER 1-12 of every group as before. **Fails** on main 44a374d3 with x_first: e2e.x and
+//     x move the four "d.<n>.X.gz" files as their compressed data (data.<n>.<hash>.gz in crc), OVER
+//     1-12 of e2e.x.gz and x.gz differs; gz_first fails there only for the -v line.
 //   - hierarchy-full/x_first (control: X.gz in X/, the names never meet): the same, without the
 //     D-325 line. Passes on main too.
 //   - hierarchy/gzip_block/{x_first,gz_first}: X's plain data file of base 4 replaced by its gzip at
-//     "d.4.X.gz" (X.gz's plain data name; as a dexpireover -z from before D-318 left it, X.gz has
-//     lost that block): the file can be X's compressed data and X.gz's plain data. Expected: exit 1,
-//     for each of the four pair groups "Cannot convert <group>: <d.4.X.gz> is the plain data file
-//     of the group <X.gz> and the compressed data of <X>, which has no plain data file <d.4.X> for
-//     that block (D-325), and it holds gzip data: whose it is cannot be told, nothing moved" with
-//     the hint to decompress it, "Converted e2e.test", the files of the pair groups unchanged; after
-//     doing what the hint says (decompress to d.4.X, remove d.4.X.gz) a second run exits 0 and
-//     converts them, and after the switch OVER 1-12 of e2e.test, e2e.x and x is as before, OVER 1-3
-//     and 8-12 of e2e.x.gz and x.gz too. **Fails** on main: no refusal, the gzip moves with X.
+//     "d.4.X.gz" (X.gz's plain data name, in the range of both; as a dexpireover -z from before D-318
+//     left it, X.gz has lost that block): the file can be X's compressed data and X.gz's plain data.
+//     Expected: exit 1, for each of the four pair groups "Cannot convert <group>: <d.4.X.gz> is the
+//     plain data file of the group <X.gz> and the compressed data of <X> for a block of the articles
+//     of both, <X> has no plain data file <d.4.X> for it (D-325), and the file holds gzip data: whose
+//     it is cannot be told, nothing moved" with the hint to decompress it, "Converted e2e.test", the
+//     files of the pair groups unchanged; after doing what the hint says (decompress to d.4.X, remove
+//     d.4.X.gz) a second run exits 0 and converts them, and after the switch OVER 1-12 of e2e.test,
+//     e2e.x and x is as before, OVER 1-3 and 8-12 of e2e.x.gz and x.gz too. **Fails** on main: no
+//     refusal, the gzip moves with X.
+//   - hierarchy/gzip_old/{x_first,gz_first} (go-while's #568 review, F3): X.gz's first article
+//     number set to 8 (NB=8, its block 4 removed), X's plain data file of base 0 replaced by its gzip
+//     at "d.0.X.gz": a block of X's range only, so X alone reads it. Expected: exit 0, no refusal,
+//     all five converted, "-v" "<d.0.X.gz>: compressed data of <X>, in no block of the articles of
+//     <X.gz> (D-325), moved with <X>", 21 crc files with 2 .gz (X's block 0); after the switch OVER
+//     1-12 of e2e.x and x as before (block 0 read from the gzip), GROUP "211 5 8 12" and OVER 8-12 of
+//     e2e.x.gz and x.gz. **Fails** on #568 at 85d6ec27 (each group's own range: X refused, X.gz
+//     converted) and on main with x_first (X moves X.gz's blocks 8 and 12 as its .gz).
 //   - hierarchy/no_plain/{x_first,gz_first}: X's plain data file of base 4 removed, "d.4.X.gz" is
 //     X.gz's plain data (no gzip): no refusal, exit 0, 23 crc files, OVER 1-12 of e2e.x.gz and x.gz
 //     as before, OVER 1-3 and 8-12 of e2e.x and x. **Fails** on main with x_first (X moves X.gz's
@@ -200,6 +223,8 @@ func TestDoverctlConvertHierGzGroups(t *testing.T) {
 		{"hierarchy-full", "", true},
 		{"hierarchy", "gzip_block", true},
 		{"hierarchy", "gzip_block", false},
+		{"hierarchy", "gzip_old", true},
+		{"hierarchy", "gzip_old", false},
 		{"hierarchy", "no_plain", true},
 		{"hierarchy", "no_plain", false},
 	} {
@@ -214,37 +239,44 @@ func TestDoverctlConvertHierGzGroups(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			h := newGzgSite(t, tc.layout)
-			gzgSetOrder(t, h.s, gzgOrder(tc.xFirst))
 			files := 5 * len(gzgGroups)
-			plain := map[string][]byte{} // X -> its data file of base 4 (gzip_block, no_plain)
+			base := 4 // the block of X that the setup changes
+			if tc.setup == "gzip_old" {
+				base = 0
+			}
+			plain := map[string][]byte{} // X -> its plain data file of that block
 			for x, xgz := range gzgPairs {
 				if tc.setup == "" {
 					continue
 				}
-				p := h.dataOf(x, 4)
-				if tc.layout != "hierarchy" || p+".gz" != h.dataOf(xgz, 4) {
-					t.Fatalf("test setup: %s.gz is not the data file %s of %s", h.rel(p), h.rel(h.dataOf(xgz, 4)), xgz)
+				p := h.dataOf(x, base)
+				if tc.layout != "hierarchy" || p+".gz" != h.dataOf(xgz, base) {
+					t.Fatalf("test setup: %s.gz is not the data file %s of %s", h.rel(p), h.rel(h.dataOf(xgz, base)), xgz)
 				}
 				b, err := os.ReadFile(p)
 				if err != nil {
 					t.Fatal(err)
 				}
 				plain[x] = b
-				if tc.setup == "gzip_block" {
-					var z bytes.Buffer
-					w := gzip.NewWriter(&z)
-					w.Write(b)
-					w.Close()
-					writeOver(t, p+".gz", z.Bytes())
+				if tc.setup == "gzip_block" || tc.setup == "gzip_old" {
+					writeOver(t, p+".gz", gzgGzip(b))
 				}
 				if err := os.Remove(p); err != nil {
 					t.Fatal(err)
 				}
 				files--
+				if tc.setup == "gzip_old" {
+					// X.gz keeps the articles 8-12: its block 4 is gone, its block 0 is X's gzip
+					h.s.Run(t, "dgrpctl", "adjust", xgz, "NB", "=8")
+					if err := os.Remove(h.dataOf(xgz, 4)); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
+			gzgSetOrder(t, h.s, gzgOrder(tc.xFirst))
 
 			switch tc.setup {
-			case "", "no_plain":
+			case "", "no_plain", "gzip_old":
 				out := gzgConvert(t, h, true)
 				if strings.Contains(out, "Cannot") {
 					t.Errorf("doverctl reports a failure")
@@ -254,21 +286,34 @@ func TestDoverctlConvertHierGzGroups(t *testing.T) {
 						t.Errorf("no \"Converted %s\"", g)
 					}
 				}
-				for x := range gzgPairs {
+				for x, xgz := range gzgPairs {
 					if said := strings.Contains(out, gzgLine(x)); said != (tc.layout == "hierarchy") {
 						t.Errorf("D-325 line for %s printed %v, want %v", x, said, !said)
 					}
+					moved := h.rel(h.dataOf(x, 0)+".gz") + ": compressed data of " + x + ", in no block of the articles of " + xgz + " (D-325), moved with " + x + "\n"
+					if said := strings.Contains(out, moved); said != (tc.setup == "gzip_old") {
+						t.Errorf("line %q printed %v", moved, said)
+					}
 				}
-				gzgCrcFiles(t, h, files)
+				gz := 0
+				if tc.setup == "gzip_old" {
+					// e2e.test 5; X its over file and blocks 0 (.gz), 4, 8, 12; X.gz 8 and 12
+					files, gz = 5+8*len(gzgPairs), len(gzgPairs)
+				}
+				gzgCrcFiles(t, h, files, gz)
 				if t.Failed() {
 					t.Logf("doverctl -v convert %s crc:\n%s", tc.layout, out)
 				}
 				gzgSwitch(t, h)
 				for _, g := range h.groups {
-					if _, ok := plain[g]; ok {
-						gzgOverPart(t, h, "after the conversion", g, 1, 3)
-						gzgOverPart(t, h, "after the conversion", g, 8, hfxArts)
-					} else {
+					_, isX := plain[g]
+					switch {
+					case tc.setup == "no_plain" && isX:
+						gzgOverPart(t, h, "after the conversion", g, 1, 1, 3)
+						gzgOverPart(t, h, "after the conversion", g, 1, 8, hfxArts)
+					case tc.setup == "gzip_old" && strings.HasSuffix(g, ".gz"):
+						gzgOverPart(t, h, "after the conversion", g, 8, 8, hfxArts)
+					default:
 						h.checkOver(t, "after the conversion", g, 1)
 					}
 				}
@@ -284,7 +329,6 @@ func TestDoverctlConvertHierGzGroups(t *testing.T) {
 							}
 						}
 					}
-					pairFiles = append(pairFiles, h.dataOf(x, 4)+".gz")
 				}
 				snap := hfxSnapshot(t, pairFiles)
 
@@ -294,8 +338,8 @@ func TestDoverctlConvertHierGzGroups(t *testing.T) {
 					p := h.rel(h.dataOf(x, 4))
 					for _, g := range []string{x, xgz} {
 						want := "Cannot convert " + g + ": " + z + " is the plain data file of the group " + xgz +
-							" and the compressed data of " + x + ", which has no plain data file " + p +
-							" for that block (D-325), and it holds gzip data: whose it is cannot be told, nothing moved\n" +
+							" and the compressed data of " + x + " for a block of the articles of both, " + x +
+							" has no plain data file " + p + " for it (D-325), and the file holds gzip data: whose it is cannot be told, nothing moved\n" +
 							"  if it is the compressed data of " + x + ", decompress it to " + p +
 							" and remove it, then run convert again\n"
 						if !strings.Contains(out, want) {
@@ -329,15 +373,15 @@ func TestDoverctlConvertHierGzGroups(t *testing.T) {
 						}
 					}
 				}
-				gzgCrcFiles(t, h, 5*len(gzgGroups)-len(gzgPairs))
+				gzgCrcFiles(t, h, 5*len(gzgGroups)-len(gzgPairs), 0)
 				if t.Failed() {
 					t.Logf("second doverctl -v convert %s crc:\n%s", tc.layout, out)
 				}
 				gzgSwitch(t, h)
 				for _, g := range h.groups {
 					if strings.HasSuffix(g, ".gz") {
-						gzgOverPart(t, h, "after the conversion", g, 1, 3)
-						gzgOverPart(t, h, "after the conversion", g, 8, hfxArts)
+						gzgOverPart(t, h, "after the conversion", g, 1, 1, 3)
+						gzgOverPart(t, h, "after the conversion", g, 1, 8, hfxArts)
 					} else {
 						h.checkOver(t, "after the conversion", g, 1)
 					}
@@ -348,48 +392,74 @@ func TestDoverctlConvertHierGzGroups(t *testing.T) {
 }
 
 // TestDoverctlConvertHierGzGroupsHint (D-408): `doverctl convert crc hierarchy` with e2e.x and
-// e2e.x.gz, whose data of base 0 meet at e2e/d.0.e2e.x.gz in plain hierarchy (D-325) when e2e.x's
-// block is compressed: the group the active file lists second is refused, as any group whose new
-// name is taken, and the hint named the file a copy left by a stopped `convert -m` and said to
-// remove it, which would remove the other group's data. When e2e.x's block is plain, its .gz name
-// is only e2e.x.gz's plain data file, as always in that layout: no refusal.
+// e2e.x.gz, whose names of base 0 meet in plain hierarchy: e2e/d.0.e2e.x.gz is e2e.x's compressed
+// data name and e2e.x.gz's plain data file (D-325). A compressed block of e2e.x cannot be moved
+// there, so e2e.x is refused, in either order, also with -n; before, the group listed second was
+// refused, and the hint called the file at that name a copy left by a stopped `convert -m` to
+// remove, which would remove the other group's data. When e2e.x's block is plain, its .gz name is
+// only e2e.x.gz's plain data file, as always in that layout: no refusal. A file already at
+// e2e.x.gz's new name gets a hint that says only what is shown (go-while's #568 review, F1, F2).
 //
 // Input: a crc site, e2e.x and e2e.x.gz (range 1..10) in the order of the subtest, each with its
-// over file; e2e.x with data.0.<hash>.gz (gzip of "data of e2e.x"), or with data.0.<hash> in the
-// plain_ cases, e2e.x.gz with data.0.<hash> ("data of e2e.x.gz"); `doverctl -v convert crc
-// hierarchy`. Expected:
-//   - x_first: exit 1, e2e.x converted, "Cannot convert e2e.x.gz: another file is at
-//     e2e/d.0.e2e.x.gz, not replaced, nothing moved" and "  e2e/d.0.e2e.x.gz is also the name of
-//     the compressed data of the group e2e.x in plain hierarchy (D-325): it may be that group's
-//     data, do not remove it; if it is, decompress it to e2e/d.0.e2e.x and remove it, then run
-//     convert again".
-//   - gz_first: exit 1, e2e.x.gz converted, "Cannot convert e2e.x: another file is at
-//     e2e/d.0.e2e.x.gz, ..." and "  e2e/d.0.e2e.x.gz is also the name of the plain data file of
-//     the group e2e.x.gz in plain hierarchy (D-325): it may be that group's data, do not remove it;
-//     decompress <crc .gz> to <crc plain> and remove it, then run convert again".
-//     In both, no "remove the copy" or "move it back", e2e/d.0.e2e.x.gz holds the data of the
-//     group converted, and after doing what the hint says a second run exits 0 and converts the
-//     other group: e2e/d.0.e2e.x and e2e/d.0.e2e.x.gz hold the data of e2e.x and e2e.x.gz.
-//   - plain_x_first, plain_gz_first: exit 0, both converted, e2e/d.0.e2e.x and e2e/d.0.e2e.x.gz
-//     hold their data.
-//
-// **Fails** on main 44a374d3: x_first and gz_first with the hint "e2e/d.0.e2e.x.gz may be a copy
-// of <old name> left by a convert -m stopped before it removed it: then remove the copy and run
-// convert again" (gz_first: the second run is also refused, "another file is at
-// e2e/d.0.e2e.x.gz", no hint); plain_gz_first with "Cannot convert e2e.x: another file is at
-// e2e/d.0.e2e.x.gz" and exit 1 (the .gz name of e2e.x's plain block, checked as a name nothing may
-// be at). plain_x_first passes there too.
+// over file; e2e.x.gz with data.0.<hash> ("data of e2e.x.gz", or as the case says), e2e.x with
+// data.0.<hash> ("data of e2e.x") or as the case says; `doverctl -v convert crc hierarchy`. Cases,
+// each in both orders:
+//   - gz_block: e2e.x has only data.0.<hash>.gz (gzip of its data). `-n` first: exit 1 with the
+//     refusal below and nothing moved; then for real: exit 1, e2e.x.gz converted, "Cannot convert
+//     e2e.x: its data block <crc>.gz is compressed, and in plain hierarchy its compressed data name
+//     e2e/d.0.e2e.x.gz is the plain data file name of the group e2e.x.gz (D-325), nothing moved" and
+//     "  keep the block plain: decompress <crc>.gz to <crc> and remove <crc>.gz, then run convert
+//     again"; after doing so a second run converts e2e.x. **Fails** on main 44a374d3: `-n` exits 0
+//     (nothing reserves the name), the real run refuses the group listed second with "may be a copy
+//     of ... remove the copy"; on 85d6ec27 x_first moves e2e.x's .gz to e2e/d.0.e2e.x.gz.
+//   - dual: e2e.x has data.0.<hash> and data.0.<hash>.gz holding other data: e2e.x refused, the hint
+//     "the block has two files, <crc> and <crc>.gz, both of e2e.x, and dreaderd reads <crc>: they
+//     may differ, so compare them (...); then move <crc>.gz out of the group home (keep it if they
+//     differ) and run convert again", no "decompress"; e2e.x's files unchanged; after moving the
+//     .gz away a second run converts e2e.x with its plain data. **Fails** on 85d6ec27 with x_first:
+//     e2e.x moves both, and e2e.x.gz's hint says to decompress onto e2e/d.0.e2e.x.
+//   - plain: both plain: exit 0, both converted. **Fails** on main with gz_first: "Cannot convert
+//     e2e.x: another file is at e2e/d.0.e2e.x.gz".
+//   - copy: e2e/d.0.e2e.x.gz already holds a copy of e2e.x.gz's data.0.<hash> (a convert -m stopped
+//     before it removed the source), e2e.x plain: e2e.x converted, e2e.x.gz refused with "  e2e/d.0.
+//     e2e.x.gz is a copy of <crc> (the same bytes), left by a convert -m stopped before it removed
+//     <crc>: remove the copy e2e/d.0.e2e.x.gz and run convert again"; after that a second run
+//     converts it. **Fails** on main (gz_first: e2e.x refused too) and on 85d6ec27 (the hint says it
+//     may be e2e.x's data and to decompress it).
+//   - foreign: e2e/d.0.e2e.x.gz holds other text: e2e.x.gz refused with "... is no gzip data and not
+//     a copy of the group's own data file, ...: whose it is cannot be told; do not remove it, and
+//     move it out of the group home once you know whose it is, ..."; the file unchanged.
+//   - x_gzip_left: e2e/d.0.e2e.x.gz holds gzip data (e2e.x's compressed copy left by an earlier
+//     run), e2e.x plain: e2e.x converted; e2e.x.gz refused; x_first (e2e/d.0.e2e.x is there by then):
+//     "... which has the plain data file e2e/d.0.e2e.x of this block, read by dreaderd for it (D-325):
+//     do not remove it, and do not decompress it onto e2e/d.0.e2e.x, ..."; gz_first: "... if e2e.x has
+//     no plain data file of this block in the old layout either, decompress it to e2e/d.0.e2e.x ...";
+//     e2e/d.0.e2e.x keeps e2e.x's data. **Fails** on 85d6ec27: "if it is, decompress it to
+//     e2e/d.0.e2e.x" also where that file is there.
+//   - gz_copied: e2e.x.gz's block is compressed (data.0.<hash>.gz only), and a convert -m stopped
+//     between its two unlinks left e2e/d.0.e2e.x.gz (the plain file) and e2e/d.0.e2e.x.gz.gz (a copy
+//     of the .gz): e2e.x.gz refused with "... are the group's own block (e2e/d.0.e2e.x.gz.gz has the
+//     bytes of <crc>.gz), copied by a convert -m stopped before it removed <crc>.gz: remove <crc>.gz
+//     and run convert again"; after that a second run converts it.
+//   - renamed: e2e.x.gz's block has both files, and a convert stopped between its two renames left
+//     the plain file at e2e/d.0.e2e.x.gz: e2e.x.gz refused with "... is no gzip data, so not the
+//     compressed data of the group e2e.x (D-325): it may be the group's own plain data file, ...; if
+//     it is, move it back to <crc> and run convert again"; after that a second run converts it.
 func TestDoverctlConvertHierGzGroupsHint(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		xFirst, plain bool
-	}{
-		{"x_first", true, false},
-		{"gz_first", false, false},
-		{"plain_x_first", true, true},
-		{"plain_gz_first", false, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	type hintCase struct {
+		name   string
+		xFirst bool
+	}
+	var cases []hintCase
+	for _, n := range []string{"gz_block", "dual", "plain", "copy", "foreign", "x_gzip_left", "gz_copied", "renamed"} {
+		cases = append(cases, hintCase{n, true}, hintCase{n, false})
+	}
+	for _, tc := range cases {
+		name := tc.name + "/gz_first"
+		if tc.xFirst {
+			name = tc.name + "/x_first"
+		}
+		t.Run(name, func(t *testing.T) {
 			s, home := overSite(t, nil)
 			order := []string{"e2e.x", "e2e.x.gz"}
 			if !tc.xFirst {
@@ -400,10 +470,6 @@ func TestDoverctlConvertHierGzGroupsHint(t *testing.T) {
 			}
 			xData := []byte("data of e2e.x\x00")
 			gzData := []byte("data of e2e.x.gz\x00")
-			var z bytes.Buffer
-			w := gzip.NewWriter(&z)
-			w.Write(xData)
-			w.Close()
 			crc := map[string]string{} // group -> <dir>/data.0.<hash>
 			for _, g := range order {
 				dir, hash := groupFiles(t, s, g)
@@ -413,24 +479,54 @@ func TestDoverctlConvertHierGzGroupsHint(t *testing.T) {
 				writeOver(t, filepath.Join(home, dir, "over.0."+hash), overHead(g))
 				crc[g] = filepath.Join(dir, "data.0."+hash)
 			}
-			if tc.plain {
-				writeOver(t, filepath.Join(home, crc["e2e.x"]), xData)
-			} else {
-				writeOver(t, filepath.Join(home, crc["e2e.x"]+".gz"), z.Bytes())
+			at := func(rel string) string { return filepath.Join(home, rel) }
+			cx, cg := crc["e2e.x"], crc["e2e.x.gz"]
+			shared := "e2e/d.0.e2e.x.gz" // e2e.x's compressed and e2e.x.gz's plain data name
+			xPlain := "e2e/d.0.e2e.x"
+			if err := os.MkdirAll(at("e2e"), 0o755); err != nil {
+				t.Fatal(err)
 			}
-			writeOver(t, filepath.Join(home, crc["e2e.x.gz"]), gzData)
-			shared := filepath.Join(home, "e2e", "d.0.e2e.x.gz")
-			checkData := func(when string) {
+			switch tc.name {
+			case "gz_block":
+				writeOver(t, at(cx+".gz"), gzgGzip(xData))
+			case "dual":
+				writeOver(t, at(cx), xData)
+				writeOver(t, at(cx+".gz"), gzgGzip([]byte("older data of e2e.x\x00")))
+			default:
+				writeOver(t, at(cx), xData)
+			}
+			switch tc.name {
+			case "gz_copied":
+				writeOver(t, at(cg+".gz"), gzgGzip(gzData))
+				writeOver(t, at(shared), gzData)
+				writeOver(t, at(shared+".gz"), gzgGzip(gzData))
+			case "renamed":
+				writeOver(t, at(cg+".gz"), gzgGzip(gzData))
+				writeOver(t, at(shared), gzData)
+			default:
+				writeOver(t, at(cg), gzData)
+			}
+			switch tc.name {
+			case "copy":
+				writeOver(t, at(shared), gzData)
+			case "foreign":
+				writeOver(t, at(shared), []byte("not overview data\n"))
+			case "x_gzip_left":
+				writeOver(t, at(shared), gzgGzip([]byte("older data of e2e.x\x00")))
+			}
+			before := treeSnapshot(t, home)
+			convert := func(args ...string) (string, error) {
+				return s.TryRun("doverctl", append(append([]string{"-v"}, args...), "convert", "crc", "hierarchy")...)
+			}
+			checkFile := func(when, rel string, want []byte) {
 				t.Helper()
-				for f, want := range map[string][]byte{"d.0.e2e.x": xData, "d.0.e2e.x.gz": gzData} {
-					if b, err := os.ReadFile(filepath.Join(home, "e2e", f)); err != nil || !bytes.Equal(b, want) {
-						t.Errorf("e2e/%s %s: %v, %q, want %q", f, when, err, b, want)
-					}
+				if b, err := os.ReadFile(at(rel)); err != nil || !bytes.Equal(b, want) {
+					t.Errorf("%s: %s: %v, %q, want %q", when, rel, err, b, want)
 				}
 			}
 
-			out, err := s.TryRun("doverctl", "-v", "convert", "crc", "hierarchy")
-			if tc.plain {
+			if tc.name == "plain" {
+				out, err := convert()
 				if err != nil || strings.Contains(out, "Cannot") {
 					t.Errorf("doverctl -v convert crc hierarchy: %v", err)
 				}
@@ -439,26 +535,66 @@ func TestDoverctlConvertHierGzGroupsHint(t *testing.T) {
 						t.Errorf("%s not converted", g)
 					}
 				}
-				checkData("after the conversion")
+				checkFile("after the conversion", xPlain, xData)
+				checkFile("after the conversion", shared, gzData)
 				if t.Failed() {
 					t.Logf("doverctl -v convert crc hierarchy:\n%s", out)
 				}
 				return
 			}
+
+			// the refusal: the group, its message and hint, the group converted
+			var refused, msg, hint string
+			switch tc.name {
+			case "gz_block", "dual":
+				refused = "e2e.x"
+				msg = "its data block " + cx + ".gz is compressed, and in plain hierarchy its compressed data name " + shared + " is the plain data file name of the group e2e.x.gz (D-325)"
+				hint = "keep the block plain: decompress " + cx + ".gz to " + cx + " and remove " + cx + ".gz, then run convert again"
+				if tc.name == "dual" {
+					hint = "the block has two files, " + cx + " and " + cx + ".gz, both of e2e.x, and dreaderd reads " + cx +
+						": they may differ, so compare them (gzip -dc " + cx + ".gz | cmp - " + cx + "); then move " + cx +
+						".gz out of the group home (keep it if they differ) and run convert again"
+				}
+			default:
+				refused = "e2e.x.gz"
+				msg = "another file is at " + shared + ", not replaced"
+				switch {
+				case tc.name == "copy":
+					hint = shared + " is a copy of " + cg + " (the same bytes), left by a convert -m stopped before it removed " + cg + ": remove the copy " + shared + " and run convert again"
+				case tc.name == "foreign":
+					hint = shared + " is no gzip data and not a copy of the group's own data file, and in plain hierarchy it is also the compressed data name of the group e2e.x (D-325): whose it is cannot be told; do not remove it, and move it out of the group home once you know whose it is, then run convert again"
+				case tc.name == "x_gzip_left" && tc.xFirst:
+					hint = shared + " is gzip data, and in plain hierarchy it is also the compressed data name of the group e2e.x, which has the plain data file " + xPlain + " of this block, read by dreaderd for it (D-325): do not remove it, and do not decompress it onto " + xPlain + ", as the two may differ; compare them and move it out of the group home once you know it is not needed, then run convert again"
+				case tc.name == "x_gzip_left":
+					hint = shared + " is gzip data, and in plain hierarchy it is also the compressed data name of the group e2e.x (D-325): it may be that group's data, do not remove it; if e2e.x has no plain data file of this block in the old layout either, decompress it to " + xPlain + " and remove it, else compare the two and move it out of the group home once you know it is not needed; then run convert again"
+				case tc.name == "gz_copied":
+					hint = shared + " and " + shared + ".gz are the group's own block (" + shared + ".gz has the bytes of " + cg + ".gz), copied by a convert -m stopped before it removed " + cg + ".gz: remove " + cg + ".gz and run convert again"
+				case tc.name == "renamed":
+					hint = shared + " is no gzip data, so not the compressed data of the group e2e.x (D-325): it may be the group's own plain data file, left there by a convert stopped between the moves of the plain and the .gz file of the block; if it is, move it back to " + cg + " and run convert again"
+				}
+			}
+			moved := map[string]string{"e2e.x": "e2e.x.gz", "e2e.x.gz": "e2e.x"}[refused]
+			want := "Cannot convert " + refused + ": " + msg + ", nothing moved\n  " + hint + "\n"
+
+			if tc.name == "gz_block" {
+				// -n refuses the same group: nothing reserves the names of the group checked first
+				out, err := convert("-n")
+				if err == nil || !strings.Contains(out, want) {
+					t.Errorf("doverctl -n: %v, refusal %q printed: %v\n%s", err, want, strings.Contains(out, want), out)
+				}
+				after := treeSnapshot(t, home)
+				if !maps.Equal(before, after) {
+					t.Errorf("doverctl -n changed the tree")
+				}
+			}
+			out, err := convert()
 			if err == nil {
 				t.Errorf("doverctl -v convert crc hierarchy exits 0")
 			}
-			refused, moved, have := "e2e.x.gz", "e2e.x", z.Bytes()
-			hint := "  e2e/d.0.e2e.x.gz is also the name of the compressed data of the group e2e.x in plain hierarchy (D-325): it may be that group's data, do not remove it; if it is, decompress it to e2e/d.0.e2e.x and remove it, then run convert again\n"
-			if !tc.xFirst {
-				refused, moved, have = "e2e.x", "e2e.x.gz", gzData
-				hint = "  e2e/d.0.e2e.x.gz is also the name of the plain data file of the group e2e.x.gz in plain hierarchy (D-325): it may be that group's data, do not remove it; decompress " +
-					crc["e2e.x"] + ".gz to " + crc["e2e.x"] + " and remove it, then run convert again\n"
+			if !strings.Contains(out, want) {
+				t.Errorf("no refusal %q", want)
 			}
-			if !strings.Contains(out, "Cannot convert "+refused+": another file is at e2e/d.0.e2e.x.gz, not replaced, nothing moved\n"+hint) {
-				t.Errorf("no refusal of %s with the hint %q", refused, hint)
-			}
-			for _, bad := range []string{"remove the copy", "move it back", "Converted " + refused + "\n"} {
+			for _, bad := range []string{"remove the copy and", "Converted " + refused + "\n"} {
 				if strings.Contains(out, bad) {
 					t.Errorf("doverctl prints %q", bad)
 				}
@@ -466,30 +602,59 @@ func TestDoverctlConvertHierGzGroupsHint(t *testing.T) {
 			if !strings.Contains(out, "Converted "+moved+"\n") {
 				t.Errorf("%s not converted", moved)
 			}
-			if b, err := os.ReadFile(shared); err != nil || !bytes.Equal(b, have) {
-				t.Errorf("e2e/d.0.e2e.x.gz after the refusal: %v, the data of %s: %v", err, moved, bytes.Equal(b, have))
+			// the refused group's files, and what was at e2e.x.gz's new names, unchanged
+			after := treeSnapshot(t, home)
+			keep := []string{cx, cx + ".gz"}
+			if refused == "e2e.x.gz" {
+				keep = []string{cg, cg + ".gz", shared, shared + ".gz"}
+			}
+			for _, rel := range keep {
+				if b, ok := before["/"+rel]; ok {
+					if a, ok := after["/"+rel]; !ok || a != b {
+						t.Errorf("after the refusal: %s gone or changed", rel)
+					}
+				}
+			}
+			if refused == "e2e.x.gz" {
+				checkFile("after the refusal", xPlain, xData)
+			} else {
+				checkFile("after the refusal", shared, gzData)
 			}
 			if t.Failed() {
 				t.Logf("doverctl -v convert crc hierarchy:\n%s", out)
 			}
 
-			// what the hint says: e2e.x's block decompressed, at its plain name
-			if tc.xFirst {
-				writeOver(t, filepath.Join(home, "e2e", "d.0.e2e.x"), xData)
-				if err := os.Remove(shared); err != nil {
+			// what the hint says, then a second run
+			switch tc.name {
+			case "gz_block":
+				writeOver(t, at(cx), xData)
+				os.Remove(at(cx + ".gz"))
+			case "dual":
+				if err := os.Rename(at(cx+".gz"), filepath.Join(s.Dir, "kept.gz")); err != nil {
 					t.Fatal(err)
 				}
-			} else {
-				writeOver(t, filepath.Join(home, crc["e2e.x"]), xData)
-				if err := os.Remove(filepath.Join(home, crc["e2e.x"]+".gz")); err != nil {
+			case "copy":
+				os.Remove(at(shared))
+			case "gz_copied":
+				os.Remove(at(cg + ".gz"))
+			case "renamed":
+				if err := os.Rename(at(shared), at(cg)); err != nil {
+					t.Fatal(err)
+				}
+			default: // foreign, x_gzip_left: the admin moves the file out
+				if err := os.Rename(at(shared), filepath.Join(s.Dir, "kept")); err != nil {
 					t.Fatal(err)
 				}
 			}
-			out, err = s.TryRun("doverctl", "-v", "convert", "crc", "hierarchy")
+			out, err = convert()
 			if err != nil || !strings.Contains(out, "Converted "+refused+"\n") {
 				t.Errorf("second run: %v, %s converted: %v\n%s", err, refused, strings.Contains(out, "Converted "+refused+"\n"), out)
 			}
-			checkData("after the second run")
+			checkFile("after the second run", xPlain, xData)
+			checkFile("after the second run", shared, gzData)
+			if tc.name == "gz_copied" || tc.name == "renamed" {
+				checkFile("after the second run", shared+".gz", gzgGzip(gzData))
+			}
 		})
 	}
 }
