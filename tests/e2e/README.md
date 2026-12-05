@@ -888,14 +888,15 @@ pushes to main run only the hosted ubuntu-24.04 job.
 the programs with AddressSanitizer, `E2E_SANITIZE=undefined` with
 UndefinedBehaviorSanitizer. Run it in a fresh copy of the tree: the objects do
 not depend on the flags, so the script checks afterwards that `dbin/diablo`
-carries the sanitizer (and stops a plain build over an instrumented one).
+and `dbin/dreaderd` carry the sanitizers asked for and no others (a plain
+build over an instrumented tree stops too).
 With `undefined`, `-fno-wrapv` comes last: `./configure` adds Perl's compiler
 options, and Perl's `-fwrapv` would make gcc drop the signed overflow check.
 Before the build, a probe with a signed overflow and a heap overflow, built
 with the Makefile's `CPPFLAGS` and `-fwrapv` ahead of the sanitizer flags, must
 leave its reports in a file, as the tests collect them: a compiler without the
-runtime (gcc on musl) stops the build there, and so does gcc with
-`address,undefined`, whose UBSan then writes to stderr, which the detached
+runtime (gcc on musl) stops the build there, and so does gcc (13 and 14
+seen) with `address,undefined`, whose UBSan then writes to stderr, which the detached
 daemons do not have; build `address` and `undefined` one after the other.
 
 A good build leaves the file `e2e-sanitize` at the top of the tree (the

@@ -434,7 +434,7 @@ PROBE
         if ! cat "$probe"/r.* 2>/dev/null | grep -q "$want"; then
             hint=
             case ,$san, in *,address,*undefined,*|*,undefined,*address,*)
-                hint=" With both in one build gcc's UBSan writes to stderr: build them separately (E2E_SANITIZE=address, then undefined)." ;;
+                hint=" With both in one build gcc's UBSan writes to stderr (seen with gcc 13 and 14): build them separately (E2E_SANITIZE=address, then undefined)." ;;
             esac
             echo "build-on-host: E2E_SANITIZE: the $s report of a probe built by $sancc with $sanflags did not reach its log file.$hint The probe printed:" >&2
             head -10 "$probe/out" >&2
@@ -461,19 +461,24 @@ if [ $status -ne 0 ]; then
     grep -m 20 -E 'error:|Error [0-9]' build.log || tail -20 build.log
     exit 1
 fi
-# The programs must carry the sanitizer when asked for, and only then: in a tree built
-# before with other flags make keeps the old objects.  Then the marker: the sanitizer
-# list, the compiler and the sanitizer flags (TestSanitizeCatches uses all three).
-if [ -n "$san" ]; then
-    for s in $(echo "$san" | tr ',' ' '); do
+# The programs must carry the sanitizers asked for and no others: in a tree built before
+# with other flags make keeps the old objects.  diablo and dreaderd stand for the rest.
+# Then the marker: the sanitizer list, the compiler and the sanitizer flags
+# (TestSanitizeCatches uses all three).
+for prog in dbin/diablo dbin/dreaderd; do
+    [ -f "$prog" ] || continue
+    for s in address undefined; do
         case $s in address) sym=__asan_init ;; *) sym=__ubsan_handle_ ;; esac
-        if ! grep -q "$sym" dbin/diablo; then
-            echo "build-on-host: E2E_SANITIZE: dbin/diablo has no $sym: its objects were not rebuilt with $sanflags; build in a fresh copy of the tree" >&2
+        case ,$san, in *,$s,*) want=1 ;; *) want=0 ;; esac
+        if grep -q "$sym" "$prog"; then has=1; else has=0; fi
+        if [ "$want" = 1 ] && [ "$has" = 0 ]; then
+            echo "build-on-host: E2E_SANITIZE: $prog has no $sym: its objects were not rebuilt with $sanflags; build in a fresh copy of the tree" >&2
+            exit 1
+        fi
+        if [ "$want" = 0 ] && [ "$has" = 1 ]; then
+            echo "build-on-host: $prog carries $s sanitizer code from an earlier build (E2E_SANITIZE=${san:-none} now); build in a fresh copy of the tree" >&2
             exit 1
         fi
     done
-    printf '%s\n%s\n%s\n' "$san" "$sancc" "$sanflags" > e2e-sanitize
-elif [ -f dbin/diablo ] && grep -q -e __asan_init -e __ubsan_handle_ dbin/diablo; then
-    echo "build-on-host: dbin/diablo carries sanitizer code from an earlier E2E_SANITIZE build; build in a fresh copy of the tree" >&2
-    exit 1
-fi
+done
+[ -z "$san" ] || printf '%s\n%s\n%s\n' "$san" "$sancc" "$sanflags" > e2e-sanitize
