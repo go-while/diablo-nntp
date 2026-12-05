@@ -40,6 +40,18 @@ func runSanitized(m *testing.M) int {
 // sanitizer build; it holds the sanitizer list.
 const sanitizeMarker = "e2e-sanitize"
 
+// sanitizedBuild reports whether DIABLO_BIN is a sanitizer build. Resident sizes say
+// little there: ASan keeps freed memory in quarantine instead of reusing it, so a test
+// that wants the resident size flat skips that check.
+func sanitizedBuild() bool {
+	bin := os.Getenv(EnvBin)
+	if bin == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(bin, "..", sanitizeMarker))
+	return err == nil
+}
+
 // sanitizeRun is the report directory of a run against a sanitizer build.
 type sanitizeRun struct {
 	dir  string // the reports: asan.<pid>, ubsan.<pid>

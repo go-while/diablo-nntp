@@ -40,6 +40,9 @@ func descendantRSS(pid int) (max int) {
 // command allocated a new decompression state, about 22 KB each, and never freed it.
 func TestFeederModeCompressRepeated(t *testing.T) {
 	skipWithoutZlib(t)
+	if sanitizedBuild() {
+		t.Skip("sanitizer build: freed memory stays in quarantine, the resident size says nothing")
+	}
 	s := NewSite(t, SiteOptions{})
 	p := s.Peer(t)
 	p.ExpectCmd(207, "MODE COMPRESS")

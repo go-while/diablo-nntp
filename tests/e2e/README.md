@@ -897,7 +897,9 @@ stderr at the start), prints the reports at the end and fails when there is
 one, even if every test passed. The directory is removed when it stays empty.
 Leak reports are off (`detect_leaks=0`); options already set in the
 environment are added after these and win. The programs run slower, so a test
-that measures time can fail where the plain build passes.
+that measures time can fail where the plain build passes. ASan keeps freed
+memory in quarantine instead of reusing it, so the checks that want a resident
+size to stay flat are skipped on such a build (`sanitizedBuild`).
 
 ### One distro container, locally
 

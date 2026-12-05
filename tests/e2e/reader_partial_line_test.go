@@ -62,6 +62,9 @@ func TestReaderPartialLineBuffers(t *testing.T) {
 		hold    = 1500 * time.Millisecond
 		minN    = 4 // samples needed while the line is pending (about 38 at 250 ms)
 	)
+	if sanitizedBuild() {
+		t.Skip("sanitizer build: freed memory stays in quarantine, the resident size says nothing")
+	}
 	_, spool := spoolStore(t)
 	s := NewReaderSite(t, ReaderOptions{Spool: spool})
 	pid := s.Proc.Pid()
