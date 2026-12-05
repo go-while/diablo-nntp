@@ -139,3 +139,49 @@ func (r *sanitizeRun) report(w io.Writer) int {
 	}
 	return len(names)
 }
+
+// TestSanitizeReport checks report on its own (no sanitizer build needed): an empty
+// directory counts nothing and is removed; empty files are skipped; each other file is
+// counted and printed, and the directory is kept.
+func TestSanitizeReport(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "san")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := &sanitizeRun{dir: dir, list: "address,undefined"}
+	var out strings.Builder
+	if n := r.report(&out); n != 0 || out.Len() != 0 {
+		t.Fatalf("empty directory: %d reports, output %q", n, out.String())
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("empty directory not removed: %v", err)
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"asan.101":  "==101==ERROR: AddressSanitizer: heap-buffer-overflow\n",
+		"ubsan.202": "lib/x.c:7:3: runtime error: signed integer overflow\n",
+		"ubsan.303": "",
+	}
+	for n, c := range files {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out.Reset()
+	if n := r.report(&out); n != 2 {
+		t.Fatalf("got %d reports, want 2:\n%s", n, out.String())
+	}
+	for _, want := range []string{"=== asan.101", "heap-buffer-overflow", "=== ubsan.202", "signed integer overflow", dir} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "ubsan.303") {
+		t.Errorf("empty file printed:\n%s", out.String())
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Errorf("directory with reports not kept: %v", err)
+	}
+}
