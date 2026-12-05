@@ -895,6 +895,10 @@ test binary sends every report of the programs it starts to a directory of its
 own (`ASAN_OPTIONS` and `UBSAN_OPTIONS` `log_path`, under `TMPDIR`, named on
 stderr at the start), prints the reports at the end and fails when there is
 one, even if every test passed. The directory is removed when it stays empty.
+`TestSanitizeCatches` checks that path: it builds a small C program with a heap
+overflow and a signed overflow with the build's compiler and sanitizers (both
+named in `e2e-sanitize`), runs it like the daemons, and wants its reports in
+the directory (then removes them).
 Leak reports are off (`detect_leaks=0`); options already set in the
 environment are added after these and win. The programs run slower, so a test
 that measures time can fail where the plain build passes. ASan keeps freed

@@ -14,6 +14,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -29,6 +30,7 @@ func runSanitized(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, "e2e:", err)
 		return 2
 	}
+	sanRun = san
 	code := m.Run()
 	if san != nil && san.report(os.Stderr) > 0 && code == 0 {
 		code = 1
@@ -37,8 +39,11 @@ func runSanitized(m *testing.M) int {
 }
 
 // sanitizeMarker is the file at the top of the tree that build-on-host writes for a
-// sanitizer build; it holds the sanitizer list.
+// sanitizer build: the sanitizer list on the first line, the compiler on the second.
 const sanitizeMarker = "e2e-sanitize"
+
+// sanRun is this run's report directory, nil when DIABLO_BIN is no sanitizer build.
+var sanRun *sanitizeRun
 
 // sanitizedBuild reports whether DIABLO_BIN is a sanitizer build. Resident sizes say
 // little there: ASan keeps freed memory in quarantine instead of reusing it, so a test
@@ -56,6 +61,7 @@ func sanitizedBuild() bool {
 type sanitizeRun struct {
 	dir  string // the reports: asan.<pid>, ubsan.<pid>
 	list string // the sanitizers, from the marker
+	cc   string // the compiler of the build, from the marker
 }
 
 // sanitizeSetup returns nil when DIABLO_BIN is unset or is no sanitizer build. Else it
@@ -101,7 +107,11 @@ func sanitizeSetup() (*sanitizeRun, error) {
 	// injection tests preload shims (preloadShim) ahead of the ASan runtime.
 	set("ASAN_OPTIONS", "log_path="+filepath.Join(dir, "asan")+":detect_leaks=0:verify_asan_link_order=0")
 	set("UBSAN_OPTIONS", "log_path="+filepath.Join(dir, "ubsan")+":print_stacktrace=1:halt_on_error=0")
-	r := &sanitizeRun{dir: dir, list: strings.TrimSpace(string(b))}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	r := &sanitizeRun{dir: dir, list: strings.TrimSpace(lines[0])}
+	if len(lines) > 1 {
+		r.cc = strings.TrimSpace(lines[1])
+	}
 	fmt.Fprintf(os.Stderr, "e2e: sanitizer build (%s): reports go to %s\n", r.list, dir)
 	return r, nil
 }
@@ -195,5 +205,70 @@ func TestSanitizeReport(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); err != nil {
 		t.Errorf("directory with reports not kept: %v", err)
+	}
+}
+
+// TestSanitizeCatches checks the report path end to end on a sanitizer build: a small C
+// program, built with the build's compiler and sanitizers and started the way the tests
+// start the daemons (the environment passed on), must leave its reports in this run's
+// directory. Its own reports are removed afterwards, so that they do not fail the run.
+func TestSanitizeCatches(t *testing.T) {
+	if sanRun == nil {
+		t.Skip("DIABLO_BIN is no sanitizer build")
+	}
+	if sanRun.cc == "" {
+		t.Fatalf("the marker names no compiler (a build from before the compiler was recorded?)")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "catch.c")
+	// argc is 1: the index and the sum are not constants, so the compiler keeps both faults
+	prog := `#include <limits.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+	volatile int i = INT_MAX;
+	char *p = malloc(8);
+	volatile char c;
+	(void)argv;
+	i += argc;		/* UBSan: signed integer overflow */
+	c = p[7 + argc];	/* ASan: heap-buffer-overflow, one past the end */
+	(void)c;
+	free(p);
+	return i == 0;
+}
+`
+	if err := os.WriteFile(src, []byte(prog), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, "catch")
+	cc := exec.Command(sanRun.cc, "-g", "-O0", "-fsanitize="+sanRun.list, "-fno-omit-frame-pointer", src, "-o", exe)
+	if out, err := cc.CombinedOutput(); err != nil {
+		t.Fatalf("%s: %v\n%s", strings.Join(cc.Args, " "), err, out)
+	}
+	cmd := exec.Command(exe)
+	cmd.Env = os.Environ()
+	out, err := cmd.CombinedOutput()
+	if cmd.ProcessState == nil {
+		t.Fatalf("%s did not run: %v", exe, err)
+	}
+	pid := cmd.ProcessState.Pid()
+	t.Logf("%s: %v, output %q", exe, err, out)
+	var want []string
+	for _, s := range strings.Split(sanRun.list, ",") {
+		switch s {
+		case "address":
+			want = append(want, "asan")
+		case "undefined", "integer":
+			want = append(want, "ubsan")
+		}
+	}
+	for _, w := range want {
+		f := filepath.Join(sanRun.dir, fmt.Sprintf("%s.%d", w, pid))
+		b, err := os.ReadFile(f)
+		if err != nil || len(b) == 0 {
+			t.Errorf("no %s report of pid %d in %s (%v): the reports of the daemons would be lost too", w, pid, sanRun.dir, err)
+			continue
+		}
+		t.Logf("%s:\n%s", f, b)
+		_ = os.Remove(f)
 	}
 }

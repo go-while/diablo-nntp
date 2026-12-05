@@ -416,4 +416,5 @@ if [ $status -ne 0 ]; then
     grep -m 20 -E 'error:|Error [0-9]' build.log || tail -20 build.log
     exit 1
 fi
-[ -z "$san" ] || echo "$san" > e2e-sanitize
+# The marker: the sanitizer list, then the compiler (TestSanitizeCatches uses both).
+[ -z "$san" ] || printf '%s\n%s\n' "$san" "$sancc" > e2e-sanitize
