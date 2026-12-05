@@ -17,7 +17,7 @@
 ##  is kept as sendmail.real; throw-away VMs only; see ci/fake-sendmail).  With
 ##  E2E_NO_CANLOCK=1 Cancel-Lock (CANLOCK_ENABLED) is built out even if
 ##  libcanlock is installed, to test the build without it.  With
-##  E2E_SANITIZE=address,undefined (or 1 for that pair) the programs are built
+##  E2E_SANITIZE=address (or 1), undefined or integer the programs are built
 ##  with the compiler's sanitizers, and the e2e run then fails on any report
 ##  (see "Sanitizer builds" in tests/e2e/README.md).
 
@@ -357,7 +357,7 @@ if [ "${E2E_NO_CANLOCK:-}" != 1 ] && grep -q '^#undef[[:space:]]*CANLOCK_ENABLED
 fi
 
 # E2E_SANITIZE=LIST: build with the compiler's sanitizers.  LIST is a comma list of
-# address, undefined and integer (integer is clang only), or 1 for address,undefined.
+# address, undefined and integer (integer is clang only), or 1 for address.
 # The flags go in through the environment: the Makefile takes CFLAGS from it in place
 # of its default (so the default's warnings are repeated here) and adds to LDFLAGS.
 # The file e2e-sanitize at the top of the tree, written after a good build, tells the
@@ -366,7 +366,7 @@ fi
 rm -f e2e-sanitize
 san=${E2E_SANITIZE:-}
 if [ -n "$san" ]; then
-    [ "$san" != 1 ] || san=address,undefined
+    [ "$san" != 1 ] || san=address
     case $san in
     *[!a-z,]*|,*|*,|*,,*)
         echo "build-on-host: E2E_SANITIZE=$E2E_SANITIZE: not a comma list of address, undefined, integer" >&2
@@ -386,17 +386,48 @@ if [ -n "$san" ]; then
         exit 1
     fi
     sanflags="-fsanitize=$san -fno-omit-frame-pointer"
-    # Build and run an empty program first: a compiler without the sanitizer
-    # runtime (gcc on musl, integer with gcc) or a kernel the runtime cannot
-    # map its shadow memory on fails here with its own message, not in the tests.
+    # Build and run a probe first, with a signed overflow and then a heap overflow, the
+    # report path set as the e2e run sets it.  A compiler without the sanitizer runtime
+    # (gcc on musl, integer with gcc), a kernel the runtime cannot map its shadow memory
+    # on, or a runtime whose reports miss the log file stops here with its own message.
+    # The last happens with gcc and address,undefined: its UBSan then writes to stderr,
+    # which the detached daemons do not have; build address and undefined separately.
     probe=$(mktemp -d "${TMPDIR:-/tmp}/e2e-san.XXXXXX")
-    printf 'int main(void) { return 0; }\n' > "$probe/p.c"
-    if ! $sancc $sanflags "$probe/p.c" -o "$probe/p" > "$probe/log" 2>&1 || ! "$probe/p" >> "$probe/log" 2>&1; then
-        echo "build-on-host: E2E_SANITIZE: $sancc cannot build or run a program with $sanflags here:" >&2
+    cat > "$probe/p.c" <<'PROBE'
+#include <limits.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+    volatile int i = INT_MAX;
+    char *p = malloc(8);
+    volatile char c;
+    (void)argv;
+    i += argc;          /* signed overflow, for undefined and integer */
+    c = p[7 + argc];    /* heap overflow, for address */
+    (void)c;
+    free(p);
+    return i == 0;
+}
+PROBE
+    if ! $sancc -g -O0 $sanflags "$probe/p.c" -o "$probe/p" > "$probe/log" 2>&1; then
+        echo "build-on-host: E2E_SANITIZE: $sancc cannot build a program with $sanflags here:" >&2
         head -10 "$probe/log" >&2
         rm -rf "$probe"
         exit 1
     fi
+    ASAN_OPTIONS="log_path=$probe/r:detect_leaks=0" UBSAN_OPTIONS="log_path=$probe/r:halt_on_error=0" \
+        "$probe/p" > "$probe/out" 2>&1 || true
+    for s in $(echo "$san" | tr ',' ' '); do
+        case $s in
+        address) want='ERROR: AddressSanitizer' ;;
+        *) want='runtime error:' ;;
+        esac
+        if ! cat "$probe"/r.* 2>/dev/null | grep -q "$want"; then
+            echo "build-on-host: E2E_SANITIZE: the $s report of a probe built by $sancc with $sanflags did not reach its log file; build the sanitizers separately (E2E_SANITIZE=address, then undefined). The probe printed:" >&2
+            head -10 "$probe/out" >&2
+            rm -rf "$probe"
+            exit 1
+        fi
+    done
     rm -rf "$probe"
     CFLAGS="-O1 -g -Wall -Wstrict-prototypes -fno-common $sanflags"
     LDFLAGS=$sanflags

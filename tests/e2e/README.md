@@ -884,12 +884,16 @@ pushes to main run only the hosted ubuntu-24.04 job.
 
 ### Sanitizer builds
 
-`E2E_SANITIZE=address,undefined tests/e2e/ci/build-on-host` (or
-`E2E_SANITIZE=1` for that pair; `integer` is a third choice, clang only) builds
-the programs with AddressSanitizer and UndefinedBehaviorSanitizer, from a fresh
-copy of the tree. It first builds and runs an empty program with the same
-flags, so a compiler without the runtime (gcc on musl) stops the build with the
-compiler's message. A good build leaves the file `e2e-sanitize` at the top of
+`E2E_SANITIZE=address tests/e2e/ci/build-on-host` (or `E2E_SANITIZE=1`;
+`undefined` and, with clang, `integer` are the other choices, also as a comma
+list) builds the programs with AddressSanitizer or UndefinedBehaviorSanitizer,
+from a fresh copy of the tree. It first builds and runs a probe with a signed
+overflow and a heap overflow, its reports sent to a file as the tests send
+them: a compiler without the runtime (gcc on musl) stops the build with the
+compiler's message, and so does a combination whose reports miss the file. gcc
+with `address,undefined` is one: its UBSan then writes to stderr, which the
+detached daemons do not have, so build `address` and `undefined` one after the
+other. A good build leaves the file `e2e-sanitize` at the top of
 the tree. Run the tests as usual: when that file is next to `DIABLO_BIN`, the
 test binary sends every report of the programs it starts to a directory of its
 own (`ASAN_OPTIONS` and `UBSAN_OPTIONS` `log_path`, under `TMPDIR`, named on
