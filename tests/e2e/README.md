@@ -882,6 +882,23 @@ not tested, see ISSUES.md D-171). That full matrix runs once a day on main, on
 a manual run, and on a pull request labelled `full-ci`; other pull requests and
 pushes to main run only the hosted ubuntu-24.04 job.
 
+### Sanitizer builds
+
+`E2E_SANITIZE=address,undefined tests/e2e/ci/build-on-host` (or
+`E2E_SANITIZE=1` for that pair; `integer` is a third choice, clang only) builds
+the programs with AddressSanitizer and UndefinedBehaviorSanitizer, from a fresh
+copy of the tree. It first builds and runs an empty program with the same
+flags, so a compiler without the runtime (gcc on musl) stops the build with the
+compiler's message. A good build leaves the file `e2e-sanitize` at the top of
+the tree. Run the tests as usual: when that file is next to `DIABLO_BIN`, the
+test binary sends every report of the programs it starts to a directory of its
+own (`ASAN_OPTIONS` and `UBSAN_OPTIONS` `log_path`, under `TMPDIR`, named on
+stderr at the start), prints the reports at the end and fails when there is
+one, even if every test passed. The directory is removed when it stays empty.
+Leak reports are off (`detect_leaks=0`); options already set in the
+environment are added after these and win. The programs run slower, so a test
+that measures time can fail where the plain build passes.
+
 ### One distro container, locally
 
 `ci/run-container` runs the suite in a single Linux distro container with the

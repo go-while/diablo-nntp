@@ -16,7 +16,10 @@
 ##  where no sendmail exists (on FreeBSD and NetBSD in place of the base one, which
 ##  is kept as sendmail.real; throw-away VMs only; see ci/fake-sendmail).  With
 ##  E2E_NO_CANLOCK=1 Cancel-Lock (CANLOCK_ENABLED) is built out even if
-##  libcanlock is installed, to test the build without it.
+##  libcanlock is installed, to test the build without it.  With
+##  E2E_SANITIZE=address,undefined (or 1 for that pair) the programs are built
+##  with the compiler's sanitizers, and the e2e run then fails on any report
+##  (see "Sanitizer builds" in tests/e2e/README.md).
 
 set -eu
 
@@ -353,6 +356,54 @@ if [ "${E2E_NO_CANLOCK:-}" != 1 ] && grep -q '^#undef[[:space:]]*CANLOCK_ENABLED
     echo "build-on-host: WARNING: libcanlock is missing: CANLOCK_ENABLED is off, so the Cancel-Lock tests skip and, with the default readercanlock require-auth, this build refuses every cancel (install libcanlock-dev to test the feature)"
 fi
 
+# E2E_SANITIZE=LIST: build with the compiler's sanitizers.  LIST is a comma list of
+# address, undefined and integer (integer is clang only), or 1 for address,undefined.
+# The flags go in through the environment: the Makefile takes CFLAGS from it in place
+# of its default (so the default's warnings are repeated here) and adds to LDFLAGS.
+# The file e2e-sanitize at the top of the tree, written after a good build, tells the
+# e2e run to collect the reports (tests/e2e/sanitize_test.go).  Use a fresh copy of
+# the tree: the objects do not depend on the flags, so make would keep old ones.
+rm -f e2e-sanitize
+san=${E2E_SANITIZE:-}
+if [ -n "$san" ]; then
+    [ "$san" != 1 ] || san=address,undefined
+    case $san in
+    *[!a-z,]*|,*|*,|*,,*)
+        echo "build-on-host: E2E_SANITIZE=$E2E_SANITIZE: not a comma list of address, undefined, integer" >&2
+        exit 1 ;;
+    esac
+    for s in $(echo "$san" | tr ',' ' '); do
+        case $s in
+        address|undefined|integer) ;;
+        *) echo "build-on-host: E2E_SANITIZE=$E2E_SANITIZE: unknown sanitizer '$s' (address, undefined, integer)" >&2
+           exit 1 ;;
+        esac
+    done
+    # The compiler the Makefile uses (gcc; clang on FreeBSD; CC= from MAKEARGS).
+    sancc=$(printf 'include Makefile\ne2e-print-cc:\n\t@echo $(CC)\n' | $MAKE -s $MAKEARGS -f - e2e-print-cc 2>/dev/null) || sancc=
+    if [ -z "$sancc" ]; then
+        echo "build-on-host: E2E_SANITIZE: cannot tell the compiler from the Makefile" >&2
+        exit 1
+    fi
+    sanflags="-fsanitize=$san -fno-omit-frame-pointer"
+    # Build and run an empty program first: a compiler without the sanitizer
+    # runtime (gcc on musl, integer with gcc) or a kernel the runtime cannot
+    # map its shadow memory on fails here with its own message, not in the tests.
+    probe=$(mktemp -d "${TMPDIR:-/tmp}/e2e-san.XXXXXX")
+    printf 'int main(void) { return 0; }\n' > "$probe/p.c"
+    if ! $sancc $sanflags "$probe/p.c" -o "$probe/p" > "$probe/log" 2>&1 || ! "$probe/p" >> "$probe/log" 2>&1; then
+        echo "build-on-host: E2E_SANITIZE: $sancc cannot build or run a program with $sanflags here:" >&2
+        head -10 "$probe/log" >&2
+        rm -rf "$probe"
+        exit 1
+    fi
+    rm -rf "$probe"
+    CFLAGS="-O1 -g -Wall -Wstrict-prototypes -fno-common $sanflags"
+    LDFLAGS=$sanflags
+    export CFLAGS LDFLAGS
+    echo "build-on-host: sanitizers: $san ($sancc $sanflags)"
+fi
+
 # Shared build.  -k: one program that fails to build doesn't stop the others.
 jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || getconf NPROCESSORS_ONLN 2>/dev/null || echo 1)
 echo "cc: $($CCBIN --version 2>/dev/null | head -1)"
@@ -365,3 +416,4 @@ if [ $status -ne 0 ]; then
     grep -m 20 -E 'error:|Error [0-9]' build.log || tail -20 build.log
     exit 1
 fi
+[ -z "$san" ] || echo "$san" > e2e-sanitize
