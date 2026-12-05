@@ -59,7 +59,7 @@ func sanitizedBuild() bool {
 
 // sanitizeRun is the report directory of a run against a sanitizer build.
 type sanitizeRun struct {
-	dir  string // the reports: asan.<pid>, ubsan.<pid>
+	dir  string // the reports: san.<pid>
 	list string // the sanitizers, from the marker
 	cc   string // the compiler of the build, from the marker
 }
@@ -102,11 +102,15 @@ func sanitizeSetup() (*sanitizeRun, error) {
 		}
 		os.Setenv(name, ours)
 	}
-	// detect_leaks=0: LeakSanitizer reports what a short-lived program does not free
-	// before it exits, which is not a bug here. verify_asan_link_order=0: the fault
-	// injection tests preload shims (preloadShim) ahead of the ASan runtime.
-	set("ASAN_OPTIONS", "log_path="+filepath.Join(dir, "asan")+":detect_leaks=0:verify_asan_link_order=0")
-	set("UBSAN_OPTIONS", "log_path="+filepath.Join(dir, "ubsan")+":print_stacktrace=1:halt_on_error=0")
+	// One log_path for both: in a build with both runtimes they share the setting, and
+	// with two different paths gcc's build sent the ASan report to the UBSan file and the
+	// UBSan report to stderr. The reports are san.<pid>. detect_leaks=0: LeakSanitizer
+	// reports what a short-lived program does not free before it exits, which is not a
+	// bug here. verify_asan_link_order=0: the fault injection tests preload shims
+	// (preloadShim) ahead of the ASan runtime.
+	logPath := "log_path=" + filepath.Join(dir, "san")
+	set("ASAN_OPTIONS", logPath+":detect_leaks=0:verify_asan_link_order=0")
+	set("UBSAN_OPTIONS", logPath+":print_stacktrace=1:halt_on_error=0")
 	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
 	r := &sanitizeRun{dir: dir, list: strings.TrimSpace(lines[0])}
 	if len(lines) > 1 {
@@ -252,23 +256,42 @@ int main(int argc, char **argv) {
 	}
 	pid := cmd.ProcessState.Pid()
 	t.Logf("%s: %v, output %q", exe, err, out)
+	// what each sanitizer writes at the start of its report
 	var want []string
 	for _, s := range strings.Split(sanRun.list, ",") {
 		switch s {
 		case "address":
-			want = append(want, "asan")
+			want = append(want, "ERROR: AddressSanitizer: heap-buffer-overflow")
 		case "undefined", "integer":
-			want = append(want, "ubsan")
+			want = append(want, "runtime error: signed integer overflow")
 		}
 	}
-	for _, w := range want {
-		f := filepath.Join(sanRun.dir, fmt.Sprintf("%s.%d", w, pid))
-		b, err := os.ReadFile(f)
-		if err != nil || len(b) == 0 {
-			t.Errorf("no %s report of pid %d in %s (%v): the reports of the daemons would be lost too", w, pid, sanRun.dir, err)
-			continue
+	// the reports of this pid, whatever the runtime named the file: <prefix>.<pid>
+	var got strings.Builder
+	ents, err := os.ReadDir(sanRun.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suffix := fmt.Sprintf(".%d", pid)
+	var mine []string
+	for _, e := range ents {
+		if strings.HasSuffix(e.Name(), suffix) {
+			f := filepath.Join(sanRun.dir, e.Name())
+			b, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got.Write(b)
+			mine = append(mine, f)
 		}
-		t.Logf("%s:\n%s", f, b)
+	}
+	t.Logf("reports of pid %d: %v\n%s", pid, mine, got.String())
+	for _, w := range want {
+		if !strings.Contains(got.String(), w) {
+			t.Errorf("no %q in the reports of pid %d in %s: the reports of the daemons would be lost too", w, pid, sanRun.dir)
+		}
+	}
+	for _, f := range mine {
 		_ = os.Remove(f)
 	}
 }
