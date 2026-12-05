@@ -39,29 +39,39 @@ func runSanitized(m *testing.M) int {
 }
 
 // sanitizeMarker is the file at the top of the tree that build-on-host writes for a
-// sanitizer build: the sanitizer list on the first line, the compiler on the second.
+// sanitizer build: the sanitizer list, the compiler and the sanitizer flags, one a line.
 const sanitizeMarker = "e2e-sanitize"
 
 // sanRun is this run's report directory, nil when DIABLO_BIN is no sanitizer build.
 var sanRun *sanitizeRun
 
-// sanitizedBuild reports whether DIABLO_BIN is a sanitizer build. Resident sizes say
-// little there: ASan keeps freed memory in quarantine instead of reusing it, so a test
-// that wants the resident size flat skips that check.
-func sanitizedBuild() bool {
+// asanBuild reports whether DIABLO_BIN is an AddressSanitizer build. Resident sizes say
+// little there: ASan keeps freed memory in quarantine instead of reusing it, so a check
+// that wants the resident size flat is left out (the rest of its test still runs).
+func asanBuild() bool {
 	bin := os.Getenv(EnvBin)
 	if bin == "" {
 		return false
 	}
-	_, err := os.Stat(filepath.Join(bin, "..", sanitizeMarker))
-	return err == nil
+	b, err := os.ReadFile(filepath.Join(bin, "..", sanitizeMarker))
+	if err != nil {
+		return false
+	}
+	first, _, _ := strings.Cut(string(b), "\n")
+	for _, s := range strings.Split(strings.TrimSpace(first), ",") {
+		if s == "address" {
+			return true
+		}
+	}
+	return false
 }
 
 // sanitizeRun is the report directory of a run against a sanitizer build.
 type sanitizeRun struct {
-	dir  string // the reports: san.<pid>
-	list string // the sanitizers, from the marker
-	cc   string // the compiler of the build, from the marker
+	dir   string   // the reports: san.<pid>
+	list  string   // the sanitizers, from the marker
+	cc    string   // the compiler of the build, from the marker
+	flags []string // the build's sanitizer flags, from the marker
 }
 
 // sanitizeSetup returns nil when DIABLO_BIN is unset or is no sanitizer build. Else it
@@ -115,6 +125,9 @@ func sanitizeSetup() (*sanitizeRun, error) {
 	r := &sanitizeRun{dir: dir, list: strings.TrimSpace(lines[0])}
 	if len(lines) > 1 {
 		r.cc = strings.TrimSpace(lines[1])
+	}
+	if len(lines) > 2 {
+		r.flags = strings.Fields(lines[2])
 	}
 	fmt.Fprintf(os.Stderr, "e2e: sanitizer build (%s): reports go to %s\n", r.list, dir)
 	return r, nil
@@ -213,15 +226,17 @@ func TestSanitizeReport(t *testing.T) {
 }
 
 // TestSanitizeCatches checks the report path end to end on a sanitizer build: a small C
-// program, built with the build's compiler and sanitizers and started the way the tests
-// start the daemons (the environment passed on), must leave its reports in this run's
-// directory. Its own reports are removed afterwards, so that they do not fail the run.
+// program, built with the build's compiler and sanitizer flags and started the way the
+// tests start the daemons (the environment passed on), must leave its reports in this
+// run's directory. -fwrapv comes before the build's flags, as Perl's compiler options do
+// in a build with Perl: with it gcc drops the signed overflow check unless the flags undo
+// it. Its own reports are removed afterwards, so that they do not fail the run.
 func TestSanitizeCatches(t *testing.T) {
 	if sanRun == nil {
 		t.Skip("DIABLO_BIN is no sanitizer build")
 	}
-	if sanRun.cc == "" {
-		t.Fatalf("the marker names no compiler (a build from before the compiler was recorded?)")
+	if sanRun.cc == "" || len(sanRun.flags) == 0 {
+		t.Fatalf("the marker names no compiler or flags (a build from before they were recorded?)")
 	}
 	dir := t.TempDir()
 	src := filepath.Join(dir, "catch.c")
@@ -244,7 +259,8 @@ int main(int argc, char **argv) {
 		t.Fatal(err)
 	}
 	exe := filepath.Join(dir, "catch")
-	cc := exec.Command(sanRun.cc, "-g", "-O0", "-fsanitize="+sanRun.list, "-fno-omit-frame-pointer", src, "-o", exe)
+	args := append([]string{"-g", "-O0", "-fwrapv"}, sanRun.flags...)
+	cc := exec.Command(sanRun.cc, append(args, src, "-o", exe)...)
 	if out, err := cc.CombinedOutput(); err != nil {
 		t.Fatalf("%s: %v\n%s", strings.Join(cc.Args, " "), err, out)
 	}
@@ -262,7 +278,7 @@ int main(int argc, char **argv) {
 		switch s {
 		case "address":
 			want = append(want, "ERROR: AddressSanitizer: heap-buffer-overflow")
-		case "undefined", "integer":
+		case "undefined":
 			want = append(want, "runtime error: signed integer overflow")
 		}
 	}

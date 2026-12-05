@@ -884,30 +884,38 @@ pushes to main run only the hosted ubuntu-24.04 job.
 
 ### Sanitizer builds
 
-`E2E_SANITIZE=address tests/e2e/ci/build-on-host` (or `E2E_SANITIZE=1`;
-`undefined` and, with clang, `integer` are the other choices, also as a comma
-list) builds the programs with AddressSanitizer or UndefinedBehaviorSanitizer,
-from a fresh copy of the tree. It first builds and runs a probe with a signed
-overflow and a heap overflow, its reports sent to a file as the tests send
-them: a compiler without the runtime (gcc on musl) stops the build with the
-compiler's message, and so does a combination whose reports miss the file. gcc
-with `address,undefined` is one: its UBSan then writes to stderr, which the
-detached daemons do not have, so build `address` and `undefined` one after the
-other. A good build leaves the file `e2e-sanitize` at the top of
-the tree. Run the tests as usual: when that file is next to `DIABLO_BIN`, the
-test binary sends every report of the programs it starts to a directory of its
-own (`ASAN_OPTIONS` and `UBSAN_OPTIONS` `log_path`, under `TMPDIR`, named on
-stderr at the start), prints the reports at the end and fails when there is
-one, even if every test passed. The directory is removed when it stays empty.
-`TestSanitizeCatches` checks that path: it builds a small C program with a heap
-overflow and a signed overflow with the build's compiler and sanitizers (both
-named in `e2e-sanitize`), runs it like the daemons, and wants its reports in
-the directory (then removes them).
+`E2E_SANITIZE=address tests/e2e/ci/build-on-host` (or `E2E_SANITIZE=1`) builds
+the programs with AddressSanitizer, `E2E_SANITIZE=undefined` with
+UndefinedBehaviorSanitizer. Run it in a fresh copy of the tree: the objects do
+not depend on the flags, so the script checks afterwards that `dbin/diablo`
+carries the sanitizer (and stops a plain build over an instrumented one).
+With `undefined`, `-fno-wrapv` comes last: `./configure` adds Perl's compiler
+options, and Perl's `-fwrapv` would make gcc drop the signed overflow check.
+Before the build, a probe with a signed overflow and a heap overflow, built
+with the Makefile's `CPPFLAGS` and `-fwrapv` ahead of the sanitizer flags, must
+leave its reports in a file, as the tests collect them: a compiler without the
+runtime (gcc on musl) stops the build there, and so does gcc with
+`address,undefined`, whose UBSan then writes to stderr, which the detached
+daemons do not have; build `address` and `undefined` one after the other.
+
+A good build leaves the file `e2e-sanitize` at the top of the tree (the
+sanitizers, the compiler and the flags). Run the tests as usual: when that
+file is next to `DIABLO_BIN`, the test binary sends every report of the
+programs it starts to a directory of its own (`ASAN_OPTIONS` and
+`UBSAN_OPTIONS` `log_path`, under `TMPDIR`, named on stderr at the start),
+prints the reports at the end and fails when there is one, even if every test
+passed. The directory is removed when it stays empty. `TestSanitizeCatches`
+checks that path on every such run: it builds the probe's faults with the
+build's compiler and flags (after `-fwrapv`), runs it like the daemons, and
+wants its reports in the directory (then removes them).
+
 Leak reports are off (`detect_leaks=0`); options already set in the
 environment are added after these and win. The programs run slower, so a test
 that measures time can fail where the plain build passes. ASan keeps freed
-memory in quarantine instead of reusing it, so the checks that want a resident
-size to stay flat are skipped on such a build (`sanitizedBuild`).
+memory in quarantine instead of reusing it, so on an `address` build the checks
+that want a resident size to stay flat are left out (`asanBuild`); the rest of
+those tests runs. ASan sees overflows between allocations, not inside one of
+Diablo's own memory pools (`lib/zalloc.c`).
 
 ### One distro container, locally
 

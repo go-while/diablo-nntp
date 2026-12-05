@@ -62,9 +62,6 @@ func TestReaderPartialLineBuffers(t *testing.T) {
 		hold    = 1500 * time.Millisecond
 		minN    = 4 // samples needed while the line is pending (about 38 at 250 ms)
 	)
-	if sanitizedBuild() {
-		t.Skip("sanitizer build: freed memory stays in quarantine, the resident size says nothing")
-	}
 	_, spool := spoolStore(t)
 	s := NewReaderSite(t, ReaderOptions{Spool: spool})
 	pid := s.Proc.Pid()
@@ -145,7 +142,7 @@ func TestReaderPartialLineBuffers(t *testing.T) {
 		t.Fatalf("only %d resident-size samples of dreaderd (pid %d) succeeded while the line was pending, want at least %d: the growth was not measured",
 			n, pid, minN)
 	}
-	if growth > limitKB {
+	if growth > limitKB && !asanBuild() { // ASan quarantine: see asanBuild
 		t.Errorf("a pending %d-byte line sent one byte per write grew dreaderd by %d KB, want under %d KB (about one 4 KB buffer per read)",
 			lineLen, growth, limitKB)
 	}

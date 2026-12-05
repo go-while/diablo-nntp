@@ -112,7 +112,7 @@ func TestFeederAgeRefusalReleasesArticle(t *testing.T) {
 			}
 			// a copy of the article per refusal would be 300 x 256 KiB = 75 MiB; a
 			// sanitizer build keeps freed memory in quarantine, so its size says nothing
-			if r1-r0 > 16*1024 && !sanitizedBuild() {
+			if r1-r0 > 16*1024 && !asanBuild() {
 				t.Errorf("%d refused requests grew the diablo child's resident memory by %d KiB, want it flat",
 					3*n, r1-r0)
 			}
