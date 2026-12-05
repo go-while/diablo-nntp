@@ -887,9 +887,11 @@ pushes to main run only the hosted ubuntu-24.04 job.
 `E2E_SANITIZE=address tests/e2e/ci/build-on-host` (or `E2E_SANITIZE=1`) builds
 the programs with AddressSanitizer, `E2E_SANITIZE=undefined` with
 UndefinedBehaviorSanitizer. Run it in a fresh copy of the tree: the objects do
-not depend on the flags, so the script checks afterwards that `dbin/diablo`
-and `dbin/dreaderd` carry the sanitizers asked for and no others (a plain
-build over an instrumented tree stops too).
+not depend on the flags, so the script checks afterwards that the main objects
+of diablo and dreaderd refer to the sanitizers asked for and to no others (a
+plain build over an instrumented tree stops too). It looks at the objects, not
+the programs: clang links its ASan runtime, which includes the UBSan handlers,
+into every program.
 With `undefined`, `-fno-wrapv` comes last: `./configure` adds Perl's compiler
 options, and Perl's `-fwrapv` would make gcc drop the signed overflow check.
 Before the build, a probe with a signed overflow and a heap overflow, built

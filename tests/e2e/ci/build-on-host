@@ -461,22 +461,26 @@ if [ $status -ne 0 ]; then
     grep -m 20 -E 'error:|Error [0-9]' build.log || tail -20 build.log
     exit 1
 fi
-# The programs must carry the sanitizers asked for and no others: in a tree built before
-# with other flags make keeps the old objects.  diablo and dreaderd stand for the rest.
-# Then the marker: the sanitizer list, the compiler and the sanitizer flags
-# (TestSanitizeCatches uses all three).
-for prog in dbin/diablo dbin/dreaderd; do
-    [ -f "$prog" ] || continue
+# The objects must carry the sanitizers asked for and no others: in a tree built before
+# with other flags make keeps the old objects.  Objects, not the linked programs: an
+# instrumented object refers to the runtime's __asan_*/__ubsan_handle_* functions, a
+# plain one does not, and an object never contains a runtime itself, while clang links
+# its static ASan runtime, which includes the UBSan handlers, into every program.  The
+# main objects of diablo and dreaderd stand for the rest.  Then the marker: the
+# sanitizer list, the compiler and the sanitizer flags (TestSanitizeCatches uses all
+# three).
+for obj in obj/util_diablo.o obj/dr_main.o; do
+    [ -f "$obj" ] || continue
     for s in address undefined; do
-        case $s in address) sym=__asan_init ;; *) sym=__ubsan_handle_ ;; esac
+        case $s in address) sym=__asan_ ;; *) sym=__ubsan_handle_ ;; esac
         case ,$san, in *,$s,*) want=1 ;; *) want=0 ;; esac
-        if grep -q "$sym" "$prog"; then has=1; else has=0; fi
+        if grep -q "$sym" "$obj"; then has=1; else has=0; fi
         if [ "$want" = 1 ] && [ "$has" = 0 ]; then
-            echo "build-on-host: E2E_SANITIZE: $prog has no $sym: its objects were not rebuilt with $sanflags; build in a fresh copy of the tree" >&2
+            echo "build-on-host: E2E_SANITIZE: $obj has no $sym references: it was not rebuilt with $sanflags; build in a fresh copy of the tree" >&2
             exit 1
         fi
         if [ "$want" = 0 ] && [ "$has" = 1 ]; then
-            echo "build-on-host: $prog carries $s sanitizer code from an earlier build (E2E_SANITIZE=${san:-none} now); build in a fresh copy of the tree" >&2
+            echo "build-on-host: $obj has $s sanitizer references from an earlier build (E2E_SANITIZE=${san:-none} now); build in a fresh copy of the tree" >&2
             exit 1
         fi
     done
