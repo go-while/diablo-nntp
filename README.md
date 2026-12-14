@@ -4,7 +4,7 @@ Diablo 6 supports building with GNU Make on Linux, Debian GNU/Hurd, FreeBSD, and
 
 This build system replaces the requirement for Matt Dillon's `xmake`.
 
-**Current tested build identifier:** `6-CUR-20261024-BWH` (`VERS=6`, `SUBREV=CUR-20261024-BWH`). This denotes the selected build version, not confirmation of a published Git release or tag.
+**Current tested build identifier:** `7.0-REL` (`VERS=7.0`, `SUBREV=REL`). The release is tagged `7.0-REL` in Git when it is published.
 
 ## Supported Platforms
 
@@ -182,13 +182,13 @@ Both build systems read the shared `build-version.mk` file, replacing the previo
 For the current build, configure the file as:
 
 ```makefile
-VERS ?= 6
-SUBREV ?= CUR-20261024-BWH
+VERS ?= 7.0
+SUBREV ?= REL
 ```
 
-These values produce the version identifier **`6-CUR-20261024-BWH`**. The same definitions are used by GNU `Makefile` and FreeBSD `BSDmakefile`.
+These values produce the version identifier **`7.0-REL`**. The same definitions are used by GNU `Makefile` and FreeBSD `BSDmakefile`.
 
-`-BWH` is a site suffix and stays only on `6-CUR-20261024-BWH`. Later release identifiers have none. The identifier is `VERS`, a hyphen, then `SUBREV`: the next release, **`7.0-REL`**, sets `VERS ?= 7.0` and `SUBREV ?= REL` in `build-version.mk` when it is cut. A site that wants its own mark in the reported version adds it at build time with a `SUBREV` override, as shown below.
+`-BWH` is a site suffix and stays only on `6-CUR-20261024-BWH`. Later release identifiers have none. The identifier is `VERS`, a hyphen, then `SUBREV`: this release, **`7.0-REL`**, sets `VERS ?= 7.0` and `SUBREV ?= REL` in `build-version.mk`. A site that wants its own mark in the reported version adds it at build time with a `SUBREV` override, as shown below.
 
 To override the version without editing the file:
 

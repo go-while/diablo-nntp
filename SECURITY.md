@@ -4,7 +4,7 @@
 
 Diablo 6 is developed on the `main` branch of
 [jrehmer/diablo-nntp](https://github.com/jrehmer/diablo-nntp). Security fixes go
-into `main` and the next build identifier (currently `6-CUR-20261024-BWH`, see
+into `main` and the next build identifier (currently `7.0-REL`, see
 [CHANGELOG.md](CHANGELOG.md)).
 
 | Version | Security support |
