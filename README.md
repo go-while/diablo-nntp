@@ -194,17 +194,17 @@ To override the version without editing the file:
 
 ```sh
 # GNU Make (SmartOS, OmniOS, Linux, or optional FreeBSD GNU Make)
-gmake VERS=6 SUBREV=CUR-20261024-BWH -j4
+gmake VERS=7.0 SUBREV=REL-MYSITE -j4
 
 # Native FreeBSD BSD Make
-make VERS=6 SUBREV=CUR-20261024-BWH -j4
+make VERS=7.0 SUBREV=REL-MYSITE -j4
 ```
 
 On Linux, substitute `make` for `gmake` where appropriate. Editing `build-version.mk` causes object files to rebuild because both Makefiles declare it as a prerequisite. **When changing `VERS` or `SUBREV` only via command-line overrides, perform a clean build first**, since a variable-value change alone does not trigger recompilation:
 
 ```sh
 gmake clean
-gmake VERS=6 SUBREV=CUR-20261024-BWH -j4
+gmake VERS=7.0 SUBREV=REL-MYSITE -j4
 ```
 
 The shared configuration and selected version have been reported to compile cleanly. Version tagging and release publication are separate steps.
