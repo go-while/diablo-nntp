@@ -413,7 +413,7 @@ parseDir(char *path) {
 			/*
 			 * By length, as dreaderd does: ZFS gives an empty file
 			 * a block, and a small one may have only one 512-byte
-			 * block, which counts as 1 KB, not 0.
+			 * block, which counts as 1 KiB, not 0.
 			 */
 			if (st.st_size) {
 				addFile(name, (st.st_blocks+1)/2, st.st_atime, st.st_mtime);
