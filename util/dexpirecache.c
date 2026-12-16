@@ -410,9 +410,13 @@ parseDir(char *path) {
 		} else if (S_ISLNK(st.st_mode)) {
 			addSLink(name, st.st_ctime);
 		} else if (S_ISREG(st.st_mode)) {
-			/* by length: ZFS gives an empty file a block */
+			/*
+			 * By length, as dreaderd does: ZFS gives an empty file
+			 * a block, and a small one may have only one 512-byte
+			 * block, which counts as 1 KB, not 0.
+			 */
 			if (st.st_size) {
-				addFile(name, st.st_blocks/2, st.st_atime, st.st_mtime);
+				addFile(name, (st.st_blocks+1)/2, st.st_atime, st.st_mtime);
 			} else {
 				if (strncmp(name+(strlen(name)-4),".tmp",4)) {
 					addSLink(name, st.st_ctime);
