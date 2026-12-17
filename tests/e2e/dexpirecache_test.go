@@ -476,9 +476,10 @@ func TestDexpirecacheReport(t *testing.T) {
 // file with content however few blocks it has (D-451). On ZFS a small, compressible article
 // has one block: before, it counted as 0 KiB, a pre-cache file, so -f removed every file it
 // reached and -t unlinked it; rounded up per file, each counted 1 KiB and -f stopped after
-// half the target. The target here is reached exactly by the four oldest of six articles,
-// whatever the block counts are, so on file systems with even counts (ext4) it passes before
-// the fix too.
+// half the target. The target here is reached exactly by the four oldest articles (it is
+// taken from their block counts; the case is skipped when that sum is odd), so on file systems
+// with even counts (ext4) it passes before the fix too. With 20 articles the list of candidates
+// is cut to save memory (cleanTree()) before any is removed.
 func TestDexpirecacheBlocks(t *testing.T) {
 	so := preloadShim(t, "statfszero", statfsZeroSource)
 	for _, tc := range []struct {
@@ -487,6 +488,7 @@ func TestDexpirecacheBlocks(t *testing.T) {
 		truncate bool // -t, with a target that takes them all
 	}{
 		{"stop", 6, false},
+		{"many", 20, false},
 		{"truncate", 1, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -502,23 +504,19 @@ func TestDexpirecacheBlocks(t *testing.T) {
 				if err := os.WriteFile(p, []byte(strings.Repeat("article line\r\n", 600)), 0o644); err != nil {
 					t.Fatal(err)
 				}
-				f, err := os.Open(p)
-				if err == nil {
-					err = f.Sync()
-					f.Close()
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
 				old := time.Now().Add(-time.Duration(tc.n-i) * time.Hour)
 				if err := os.Chtimes(p, old, old); err != nil {
 					t.Fatal(err)
 				}
+				files = append(files, p)
+			}
+			// ZFS updates st_blocks when the data is written out, not at fsync()
+			syscall.Sync()
+			for _, p := range files {
 				st, err := os.Lstat(p)
 				if err != nil {
 					t.Fatal(err)
 				}
-				files = append(files, p)
 				blocks = append(blocks, st.Sys().(*syscall.Stat_t).Blocks)
 			}
 			kib := "1000"
@@ -581,14 +579,10 @@ func TestDexpirecacheBlocksTruncate(t *testing.T) {
 	}
 	blocksOf := func(p string) int64 {
 		t.Helper()
-		f, err := os.Open(p)
-		if err == nil {
-			err = f.Sync()
-			f.Close()
-		}
-		st, serr := os.Lstat(p)
-		if err != nil || serr != nil {
-			t.Fatal(err, serr)
+		syscall.Sync() // ZFS updates st_blocks when the data is written out
+		st, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
 		}
 		return st.Sys().(*syscall.Stat_t).Blocks
 	}
