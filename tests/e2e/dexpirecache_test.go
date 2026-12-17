@@ -471,6 +471,46 @@ func TestDexpirecacheReport(t *testing.T) {
 	}
 }
 
+// dexpirecacheBlocks returns st_blocks of the files once the file system has written them out.
+// ZFS reports a block for a file it has not written out yet (about 5 s by default; neither
+// fsync() nor sync() wait for it there), so an 8 KiB file that does not compress, written next
+// to them (in dir) after them, is watched until it reports at least 16 blocks.
+func dexpirecacheBlocks(t *testing.T, dir string, files []string) []int64 {
+	t.Helper()
+	sentinel := filepath.Join(dir, "sentinel")
+	seed := uint32(7)
+	b := make([]byte, 8192)
+	for i := range b {
+		seed ^= seed << 13
+		seed ^= seed >> 17
+		seed ^= seed << 5
+		b[i] = byte(seed)
+	}
+	if err := os.WriteFile(sentinel, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(sentinel)
+	blocks := func(p string) int64 {
+		st, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Sys().(*syscall.Stat_t).Blocks
+	}
+	syscall.Sync()
+	for deadline := time.Now().Add(30 * time.Second); blocks(sentinel) < 16; {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s still has %d blocks after 30 s", sentinel, blocks(sentinel))
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	var out []int64
+	for _, p := range files {
+		out = append(out, blocks(p))
+	}
+	return out
+}
+
 // TestDexpirecacheBlocks: -f counts the space of cache files in the 512-byte blocks the file
 // system reports (st_blocks), summed, not rounded to KiB per file, and -t truncates a cache
 // file with content however few blocks it has (D-451). On ZFS a small, compressible article
@@ -510,15 +550,7 @@ func TestDexpirecacheBlocks(t *testing.T) {
 				}
 				files = append(files, p)
 			}
-			// ZFS updates st_blocks when the data is written out, not at fsync()
-			syscall.Sync()
-			for _, p := range files {
-				st, err := os.Lstat(p)
-				if err != nil {
-					t.Fatal(err)
-				}
-				blocks = append(blocks, st.Sys().(*syscall.Stat_t).Blocks)
-			}
+			blocks = dexpirecacheBlocks(t, filepath.Join(s.Dir, "spool"), files)
 			kib := "1000"
 			if !tc.truncate {
 				// the four oldest free exactly the target: 2*target = their blocks
@@ -577,23 +609,13 @@ func TestDexpirecacheBlocksTruncate(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(cache, "00"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	blocksOf := func(p string) int64 {
-		t.Helper()
-		syscall.Sync() // ZFS updates st_blocks when the data is written out
-		st, err := os.Lstat(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return st.Sys().(*syscall.Stat_t).Blocks
-	}
 	// an empty file on the same file system, outside the cache
 	probe := filepath.Join(s.Dir, "spool", "empty")
 	if err := os.WriteFile(probe, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	empty := blocksOf(probe)
 
-	// two small, compressible articles, then two of 8 KiB that do not compress
+	// two small articles, then two of 8 KiB that do not compress
 	noise := func(n int, seed uint32) []byte {
 		b := make([]byte, n)
 		for i := range b {
@@ -622,8 +644,10 @@ func TestDexpirecacheBlocksTruncate(t *testing.T) {
 			t.Fatal(err)
 		}
 		files = append(files, p)
-		blocks = append(blocks, blocksOf(p))
 	}
+	blocks = dexpirecacheBlocks(t, filepath.Join(s.Dir, "spool"), append(files, probe))
+	empty := blocks[len(files)]
+	blocks = blocks[:len(files)]
 	// -f 1: 2 blocks to free, oldest first, each article giving back its blocks less
 	// what an empty file keeps
 	var truncated int
