@@ -441,7 +441,7 @@ parseDir(char *path) {
 				if (strncmp(name+(strlen(name)-4),".tmp",4)) {
 					addSLink(name, st.st_ctime);
 				} else {
-					addFile(name, 0, 0, st.st_ctime, st.st_ctime);
+					addFile(name, st.st_blocks, 0, st.st_ctime, st.st_ctime);
 				}
 			}
 		}
