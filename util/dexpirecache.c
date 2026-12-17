@@ -81,22 +81,26 @@ freedBlocks(long size, int content)
 }
 
 /*
- * Unlink a *.tmp only when dreaderd does not hold it: CreateCache() keeps
- * it locked from creation through the rename in CommitCache().  The name
- * must still be the file locked, as dreaderd checks it too.
+ * A *.tmp is an empty marker of the lazy cache or a file a reader is
+ * writing, which CreateCache() keeps locked until CommitCache() renames
+ * it.  Unlink it only when its lock can be had at once and the name is
+ * still the file locked, as dreaderd checks it too.  Returns the blocks
+ * of the file unlinked (the name may hold a newer one than the scan
+ * saw), or -1.
  */
-static int
+static long long
 unlinkTmp(char *name)
 {
 	struct stat st, st2;
-	int fd, r = -1;
+	long long r = -1;
+	int fd;
 
 	if ((fd = open(name, O_RDWR)) < 0)
 		return -1;
 	if (hflock(fd, 0, XLOCK_EX|XLOCK_NB) == 0 && fstat(fd, &st) == 0 &&
 	    stat(name, &st2) == 0 && st.st_dev == st2.st_dev &&
-	    st.st_ino == st2.st_ino)
-		r = unlink(name);
+	    st.st_ino == st2.st_ino && unlink(name) == 0)
+		r = st.st_blocks;
 	close(fd);
 	return r;
 }
@@ -112,9 +116,8 @@ removeFiles(struct FileQueue *node, long long val) {
 
 		/* only what was truncated or unlinked counts */
 		if (!node->content) {
-			if (unlinkTmp(node->name) < 0)
+			if ((freed = unlinkTmp(node->name)) < 0)
 				return removeFiles(node->h, val);
-			freed = node->size;
 		} else if (trnct && truncate(node->name,0) == 0)
 			freed = freedBlocks(node->size, 1);
 		else if (unlink(node->name) == 0)
@@ -469,7 +472,7 @@ parseDir(char *path) {
 			 * as st_blocks gives it, not rounded to KiB per file.
 			 * A *.tmp file is one dreaderd may still be writing: it
 			 * is unlinked, never truncated (-t), and only when
-			 * dreaderd does not hold it (unlinkTmp()).
+			 * no reader holds it (unlinkTmp()).
 			 */
 			if (!strncmp(name+(strlen(name)-4),".tmp",4)) {
 				addFile(name, st.st_blocks, 0, st.st_ctime, st.st_ctime);

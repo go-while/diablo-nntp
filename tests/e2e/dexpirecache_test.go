@@ -573,73 +573,147 @@ func TestDexpirecacheBlocksTruncate(t *testing.T) {
 	}
 }
 
-// TestDexpirecacheTmpLocked (D-451): a *.tmp is a cache file dreaderd is still writing, and
-// CreateCache() holds a lock on it until it is renamed. dexpirecache now leaves such a file
-// alone and unlinks only a *.tmp nobody holds; and a *.tmp no longer counts when the
-// candidates are pruned, so one left alone cannot stand in for the cache files. Before, a held
-// *.tmp was unlinked as well.
+// TestDexpirecacheTmpLocked (D-451): a *.tmp is an empty marker of the lazy cache or a cache
+// file a reader is still writing, which CreateCache() holds locked until it is renamed.
+// dexpirecache now leaves a held *.tmp alone and unlinks only one nobody holds, counting the
+// blocks of the file it unlinked; and a *.tmp no longer counts when the candidates are
+// pruned, so one left alone cannot stand in for the cache files. Before, a held *.tmp was
+// unlinked as well.
 //
-// The test holds the lock dreaderd takes on live.tmp (8 KiB); dead.tmp (empty) is not held.
-// The cache file a0 is made newer than both (the program's clock runs two hours ahead), and
-// -f 1 with no free space asks for less than live.tmp's blocks: counted, live.tmp would push
-// a0 out of the candidates.
+// live.tmp has 8 KiB, dead.tmp none; the cache file a0 is made newer than both (the
+// program's clock runs two hours ahead), and -f 1 with no free space asks for less than
+// live.tmp's blocks.
+//   - held: the test holds the lock dreaderd takes on live.tmp: it is kept, dead.tmp and a0
+//     go. Counted in pruning, live.tmp would push a0 out of the candidates.
+//   - replaced: just before dexpirecache opens live.tmp, a preloaded library renames it to
+//     live (a reader's commit) and leaves an empty live.tmp in its place (another reader's
+//     marker): live is kept, live.tmp, dead.tmp and a0 go. Counted with the size the scan
+//     saw, the empty file would have stopped -f before a0.
 func TestDexpirecacheTmpLocked(t *testing.T) {
-	so := preloadShim(t, "statfstime", statfsZeroSource+withMark(timeShiftSource))
-	s := NewSite(t, SiteOptions{NoStart: true})
-	dir := filepath.Join(s.Dir, "spool", "cache", "00")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	live, dead, a0 := filepath.Join(dir, "live.tmp"), filepath.Join(dir, "dead.tmp"), filepath.Join(dir, "a0")
-	for _, f := range []struct {
-		p    string
-		body []byte
-	}{{live, randBytes(8192, 3)}, {dead, nil}, {a0, []byte(strings.Repeat("article line\r\n", 600))}} {
-		if err := os.WriteFile(f.p, f.body, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	later := time.Now().Add(time.Hour)
-	if err := os.Chtimes(a0, later, later); err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("st_blocks a0, dead.tmp, live.tmp: %v", dexpirecacheBlocks(t, []string{a0, dead, live}))
+	so := preloadShim(t, "statfstmp", statfsZeroSource+withMark(timeShiftSource)+tmpSwapSource)
+	for _, tc := range []struct {
+		name       string
+		held       bool
+		kept, gone []string
+	}{
+		{"held", true, []string{"live.tmp"}, []string{"dead.tmp", "a0"}},
+		{"replaced", false, []string{"live"}, []string{"live.tmp", "dead.tmp", "a0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewSite(t, SiteOptions{NoStart: true})
+			dir := filepath.Join(s.Dir, "spool", "cache", "00")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			live, dead, a0 := filepath.Join(dir, "live.tmp"), filepath.Join(dir, "dead.tmp"), filepath.Join(dir, "a0")
+			for _, f := range []struct {
+				p    string
+				body []byte
+			}{{live, randBytes(8192, 3)}, {dead, nil}, {a0, []byte(strings.Repeat("article line\r\n", 600))}} {
+				if err := os.WriteFile(f.p, f.body, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			later := time.Now().Add(time.Hour)
+			if err := os.Chtimes(a0, later, later); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("st_blocks a0, dead.tmp, live.tmp: %v", dexpirecacheBlocks(t, []string{a0, dead, live}))
 
-	f, err := os.OpenFile(live, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	lk := syscall.Flock_t{Type: syscall.F_WRLCK, Whence: 0, Start: 0, Len: 4} // as hflock()
-	if err := syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &lk); err != nil {
-		t.Fatal(err)
-	}
-
-	tmp := t.TempDir()
-	shift, mark := filepath.Join(tmp, "shift"), filepath.Join(tmp, "statfs")
-	if err := os.WriteFile(shift, []byte("7200\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	base := s.Env
-	s.Env = append(slices.Clone(base), lockFaultEnv(so), "STATFSZERO_MARK="+mark, "STATFSZERO_BAVAIL=0", "TIMESHIFT_FILE="+shift)
-	args := []string{"-d", filepath.Dir(dir), "-v", "-f", "1"}
-	out, err := s.TryRun("dexpirecache", args...)
-	s.Env = base
-	if b, rerr := os.ReadFile(mark); rerr != nil || len(b) == 0 {
-		t.Fatalf("the shim was never asked (%v):\n%s", rerr, out)
-	}
-	if err != nil {
-		t.Errorf("dexpirecache %s: %v", strings.Join(args, " "), err)
-	}
-	for _, c := range []struct {
-		p    string
-		kept bool
-	}{{live, true}, {dead, false}, {a0, false}} {
-		if _, err := os.Lstat(c.p); (err == nil) != c.kept {
-			t.Errorf("%s kept: %v, want %v", filepath.Base(c.p), err == nil, c.kept)
-		}
-	}
-	if t.Failed() {
-		t.Logf("dexpirecache %s:\n%s", strings.Join(args, " "), out)
+			tmp := t.TempDir()
+			shift, mark := filepath.Join(tmp, "shift"), filepath.Join(tmp, "statfs")
+			if err := os.WriteFile(shift, []byte("7200\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			env := []string{lockFaultEnv(so), "STATFSZERO_MARK=" + mark, "STATFSZERO_BAVAIL=0", "TIMESHIFT_FILE=" + shift}
+			if tc.held {
+				f, err := os.OpenFile(live, os.O_RDWR, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				lk := syscall.Flock_t{Type: syscall.F_WRLCK, Whence: 0, Start: 0, Len: 4} // as hflock()
+				if err := syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &lk); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				env = append(env, "TMPSWAP_SUFFIX=/00/live.tmp")
+			}
+			base := s.Env
+			s.Env = append(slices.Clone(base), env...)
+			args := []string{"-d", filepath.Dir(dir), "-v", "-f", "1"}
+			out, err := s.TryRun("dexpirecache", args...)
+			s.Env = base
+			if b, rerr := os.ReadFile(mark); rerr != nil || len(b) == 0 {
+				t.Fatalf("the shim was never asked (%v):\n%s", rerr, out)
+			}
+			if err != nil {
+				t.Errorf("dexpirecache %s: %v", strings.Join(args, " "), err)
+			}
+			for _, n := range tc.kept {
+				if _, err := os.Lstat(filepath.Join(dir, n)); err != nil {
+					t.Errorf("%s: %v, want it kept", n, err)
+				}
+			}
+			for _, n := range tc.gone {
+				if _, err := os.Lstat(filepath.Join(dir, n)); err == nil {
+					t.Errorf("%s kept, want it removed", n)
+				}
+			}
+			if t.Failed() {
+				t.Logf("dexpirecache %s:\n%s", strings.Join(args, " "), out)
+			}
+		})
 	}
 }
+
+// tmpSwapSource: the first open() of a path ending in TMPSWAP_SUFFIX (a *.tmp) first renames
+// the file to the name without ".tmp", as a reader's CommitCache() does, and creates an empty
+// file in its place, as another reader's CreateCache() does in the lazy cache.
+const tmpSwapSource = `
+static int
+swap_open(const char *sym, const char *path, int flags, va_list ap)
+{
+    static int swapped;
+    int (*real)(const char *, int, ...) = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, sym);
+    const char *w = getenv("TMPSWAP_SUFFIX");
+    size_t n = strlen(path), m = w != NULL ? strlen(w) : 0;
+    mode_t mode = (flags & O_CREAT) ? (mode_t)va_arg(ap, int) : 0;
+    char p[4096];
+    int fd;
+
+    if (!swapped && m > 4 && n >= m && strcmp(path + n - m, w) == 0) {
+	swapped = 1;
+	snprintf(p, sizeof(p), "%.*s", (int)(n - 4), path);
+	if (rename(path, p) == 0 && (fd = real(path, O_WRONLY | O_CREAT | O_EXCL, 0644)) >= 0)
+	    close(fd);
+    }
+    return real(path, flags, mode);
+}
+
+int
+open(const char *path, int flags, ...)
+{
+    va_list ap;
+    int r;
+
+    va_start(ap, flags);
+    r = swap_open("open", path, flags, ap);
+    va_end(ap);
+    return r;
+}
+
+#ifdef __linux__	/* glibc with _FILE_OFFSET_BITS=64 */
+int
+open64(const char *path, int flags, ...)
+{
+    va_list ap;
+    int r;
+
+    va_start(ap, flags);
+    r = swap_open("open64", path, flags, ap);
+    va_end(ap);
+    return r;
+}
+#endif
+`
