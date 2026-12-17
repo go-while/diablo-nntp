@@ -506,9 +506,9 @@ func dexpirecacheBlocks(t *testing.T, files []string) []int64 {
 // TestDexpirecacheBlocksTruncate (D-451): with -t, -f counts a truncated cache file as the
 // blocks it had less those an empty file keeps (ZFS: one, ext4: none). Before, its blocks
 // rounded down to KiB were counted, so on ZFS -f stopped too early. The target is the oldest
-// article's credit rounded up to KiB, so a credit one block off (a missing probe) truncates
-// one article more or fewer: on ZFS the two oldest, where an empty file has no block the
-// oldest only.
+// article's credit rounded up to KiB, so on the layouts tested (ZFS, where an empty file keeps
+// one block, and tmpfs, where it keeps none) a credit one block off (a missing probe)
+// truncates one article more or fewer: on ZFS the two oldest, on tmpfs the oldest only.
 func TestDexpirecacheBlocksTruncate(t *testing.T) {
 	so := preloadShim(t, "statfszero", statfsZeroSource)
 	s := NewSite(t, SiteOptions{NoStart: true})
@@ -566,6 +566,77 @@ func TestDexpirecacheBlocksTruncate(t *testing.T) {
 		}
 		if st, err := os.Lstat(p); err != nil || st.Size() != want {
 			t.Errorf("%s: %v, want it kept at length %d", filepath.Base(p), err, want)
+		}
+	}
+	if t.Failed() {
+		t.Logf("dexpirecache %s:\n%s", strings.Join(args, " "), out)
+	}
+}
+
+// TestDexpirecacheTmpLocked (D-451): a *.tmp is a cache file dreaderd is still writing, and
+// CreateCache() holds a lock on it until it is renamed. dexpirecache now leaves such a file
+// alone and unlinks only a *.tmp nobody holds; and a *.tmp no longer counts when the
+// candidates are pruned, so one left alone cannot stand in for the cache files. Before, a held
+// *.tmp was unlinked as well.
+//
+// The test holds the lock dreaderd takes on live.tmp (8 KiB); dead.tmp (empty) is not held.
+// The cache file a0 is made newer than both (the program's clock runs two hours ahead), and
+// -f 1 with no free space asks for less than live.tmp's blocks: counted, live.tmp would push
+// a0 out of the candidates.
+func TestDexpirecacheTmpLocked(t *testing.T) {
+	so := preloadShim(t, "statfstime", statfsZeroSource+withMark(timeShiftSource))
+	s := NewSite(t, SiteOptions{NoStart: true})
+	dir := filepath.Join(s.Dir, "spool", "cache", "00")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	live, dead, a0 := filepath.Join(dir, "live.tmp"), filepath.Join(dir, "dead.tmp"), filepath.Join(dir, "a0")
+	for _, f := range []struct {
+		p    string
+		body []byte
+	}{{live, randBytes(8192, 3)}, {dead, nil}, {a0, []byte(strings.Repeat("article line\r\n", 600))}} {
+		if err := os.WriteFile(f.p, f.body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(a0, later, later); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("st_blocks a0, dead.tmp, live.tmp: %v", dexpirecacheBlocks(t, []string{a0, dead, live}))
+
+	f, err := os.OpenFile(live, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	lk := syscall.Flock_t{Type: syscall.F_WRLCK, Whence: 0, Start: 0, Len: 4} // as hflock()
+	if err := syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &lk); err != nil {
+		t.Fatal(err)
+	}
+
+	tmp := t.TempDir()
+	shift, mark := filepath.Join(tmp, "shift"), filepath.Join(tmp, "statfs")
+	if err := os.WriteFile(shift, []byte("7200\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	base := s.Env
+	s.Env = append(slices.Clone(base), lockFaultEnv(so), "STATFSZERO_MARK="+mark, "STATFSZERO_BAVAIL=0", "TIMESHIFT_FILE="+shift)
+	args := []string{"-d", filepath.Dir(dir), "-v", "-f", "1"}
+	out, err := s.TryRun("dexpirecache", args...)
+	s.Env = base
+	if b, rerr := os.ReadFile(mark); rerr != nil || len(b) == 0 {
+		t.Fatalf("the shim was never asked (%v):\n%s", rerr, out)
+	}
+	if err != nil {
+		t.Errorf("dexpirecache %s: %v", strings.Join(args, " "), err)
+	}
+	for _, c := range []struct {
+		p    string
+		kept bool
+	}{{live, true}, {dead, false}, {a0, false}} {
+		if _, err := os.Lstat(c.p); (err == nil) != c.kept {
+			t.Errorf("%s kept: %v, want %v", filepath.Base(c.p), err == nil, c.kept)
 		}
 	}
 	if t.Failed() {

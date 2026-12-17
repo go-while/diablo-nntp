@@ -31,7 +31,10 @@ holding
 has less free space than
 .BR \-f ,
 it removes cache files, least recently used first (by access time),
-until enough space is free.  When it has fewer free inodes than
+until enough space is free.  A *.tmp file, of any length, is a
+pre-cache file dreaderd is still writing: it is removed (never
+truncated), and only when no dreaderd process holds it.
+When it has fewer free inodes than
 .BR \-i ,
 it removes empty cache files (other than *.tmp) and symbolic links,
 oldest first (by ctime), as many as inodes are missing.  Otherwise it
@@ -52,7 +55,7 @@ so such an article can be cached again after two days.
 .PP
 At the end it prints how many cache files it found and removed, split
 into files read again after they were cached, files never read again,
-and empty pre-cache files, how many empty files and symbolic links it
+and pre-cache files (*.tmp), how many empty files and symbolic links it
 removed, and, when it removed a cache file with content, the age of the
 oldest and newest one removed.  Run it from cron, for example every hour.
 .SH OPTIONS
@@ -76,7 +79,8 @@ is not applied and a message says so, while
 still is.
 .TP
 .B \-t
-Truncate cache files to zero length instead of removing them.
+Truncate cache files to zero length instead of removing them
+(*.tmp files are still removed).
 .TP
 .B \-v
 Be verbose.

@@ -64,16 +64,41 @@ time_t fileEnd;
  * The blocks removing a file gives back.  A cache file -t truncates gives
  * back all it had less those an empty file keeps (ZFS: one, ext4: none;
  * probed in main()), as st_blocks shows the change only once ZFS has
- * written it out.  Used alike when adding, pruning and removing.
+ * written it out.  A *.tmp counts none: removeFiles() skips one dreaderd
+ * still holds, so it must not stand in for a cache file when the
+ * candidates are pruned.  Used alike when adding and pruning.
  */
 long long emptyblocks = 1;
 
 static long long
 freedBlocks(long size, int content)
 {
-	if (!trnct || !content)
+	if (!content)
+		return 0;
+	if (!trnct)
 		return size;
 	return (size > emptyblocks) ? size - emptyblocks : 0;
+}
+
+/*
+ * Unlink a *.tmp only when dreaderd does not hold it: CreateCache() keeps
+ * it locked from creation through the rename in CommitCache().  The name
+ * must still be the file locked, as dreaderd checks it too.
+ */
+static int
+unlinkTmp(char *name)
+{
+	struct stat st, st2;
+	int fd, r = -1;
+
+	if ((fd = open(name, O_RDWR)) < 0)
+		return -1;
+	if (hflock(fd, 0, XLOCK_EX|XLOCK_NB) == 0 && fstat(fd, &st) == 0 &&
+	    stat(name, &st2) == 0 && st.st_dev == st2.st_dev &&
+	    st.st_ino == st2.st_ino)
+		r = unlink(name);
+	close(fd);
+	return r;
 }
 
 long long
@@ -86,7 +111,11 @@ removeFiles(struct FileQueue *node, long long val) {
 		long long freed = 0;
 
 		/* only what was truncated or unlinked counts */
-		if (trnct && node->content && truncate(node->name,0) == 0)
+		if (!node->content) {
+			if (unlinkTmp(node->name) < 0)
+				return removeFiles(node->h, val);
+			freed = node->size;
+		} else if (trnct && truncate(node->name,0) == 0)
 			freed = freedBlocks(node->size, 1);
 		else if (unlink(node->name) == 0)
 			freed = node->size;
@@ -439,7 +468,8 @@ parseDir(char *path) {
 			 * a block.  The space is counted in 512-byte blocks,
 			 * as st_blocks gives it, not rounded to KiB per file.
 			 * A *.tmp file is one dreaderd may still be writing: it
-			 * is unlinked, never truncated (-t).
+			 * is unlinked, never truncated (-t), and only when
+			 * dreaderd does not hold it (unlinkTmp()).
 			 */
 			if (!strncmp(name+(strlen(name)-4),".tmp",4)) {
 				addFile(name, st.st_blocks, 0, st.st_ctime, st.st_ctime);
