@@ -73,9 +73,7 @@ long long emptyblocks = 1;
 static long long
 freedBlocks(long size, int content)
 {
-	if (!content)
-		return 0;
-	if (!trnct)
+	if (!trnct || !content)
 		return size;
 	return (size > emptyblocks) ? size - emptyblocks : 0;
 }
