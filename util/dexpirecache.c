@@ -90,6 +90,8 @@ removeFiles(struct FileQueue *node, long long val) {
 			freed = freedBlocks(node->size, 1);
 		else if (unlink(node->name) == 0)
 			freed = node->size;
+		else
+			return removeFiles(node->h, val);
 		cleaned++;
 		if(node->content) {
 			if (node->atime==node->mtime) {
@@ -436,15 +438,15 @@ parseDir(char *path) {
 			 * By length, as dreaderd does: ZFS gives an empty file
 			 * a block.  The space is counted in 512-byte blocks,
 			 * as st_blocks gives it, not rounded to KiB per file.
+			 * A *.tmp file is one dreaderd may still be writing: it
+			 * is unlinked, never truncated (-t).
 			 */
-			if (st.st_size) {
+			if (!strncmp(name+(strlen(name)-4),".tmp",4)) {
+				addFile(name, st.st_blocks, 0, st.st_ctime, st.st_ctime);
+			} else if (st.st_size) {
 				addFile(name, st.st_blocks, 1, st.st_atime, st.st_mtime);
 			} else {
-				if (strncmp(name+(strlen(name)-4),".tmp",4)) {
-					addSLink(name, st.st_ctime);
-				} else {
-					addFile(name, st.st_blocks, 0, st.st_ctime, st.st_ctime);
-				}
+				addSLink(name, st.st_ctime);
 			}
 		}
 	}

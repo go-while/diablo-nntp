@@ -504,10 +504,11 @@ func dexpirecacheBlocks(t *testing.T, files []string) []int64 {
 }
 
 // TestDexpirecacheBlocksTruncate (D-451): with -t, -f counts a truncated cache file as the
-// blocks it had less those an empty file keeps (ZFS: one, ext4: none). Before, the full size
-// was counted, so on ZFS -f stopped one block per truncated article too early. The articles
-// expected to be truncated are worked out from the block counts of the articles and of an
-// empty file next to them (on ext4 only the oldest).
+// blocks it had less those an empty file keeps (ZFS: one, ext4: none). Before, its blocks
+// rounded down to KiB were counted, so on ZFS -f stopped too early. The target is the oldest
+// article's credit rounded up to KiB, so a credit one block off (a missing probe) truncates
+// one article more or fewer: on ZFS the two oldest, where an empty file has no block the
+// oldest only.
 func TestDexpirecacheBlocksTruncate(t *testing.T) {
 	so := preloadShim(t, "statfszero", statfsZeroSource)
 	s := NewSite(t, SiteOptions{NoStart: true})
@@ -535,20 +536,21 @@ func TestDexpirecacheBlocksTruncate(t *testing.T) {
 	}
 	blocks := dexpirecacheBlocks(t, append([]string{empty}, files...))
 	keep, blocks := blocks[0], blocks[1:]
-	// -f 1: 2 blocks to free, oldest first, each article counted less what the empty file keeps
+	kib := max((blocks[0]-keep+1)/2, 1)
+	// oldest first, each article counted less what the empty file keeps
 	truncated, freed := 0, int64(0)
-	for ; freed < 2 && truncated < len(files); truncated++ {
+	for ; freed < 2*kib && truncated < len(files); truncated++ {
 		freed += max(blocks[truncated]-keep, 0)
 	}
-	if freed < 2 || truncated == len(files) {
+	if freed < 2*kib || truncated == len(files) {
 		t.Skipf("block counts %v give no stopping point", blocks)
 	}
-	t.Logf("st_blocks %v, empty file %d: the %d oldest truncated", blocks, keep, truncated)
+	t.Logf("st_blocks %v, empty file %d, -f %d: the %d oldest truncated", blocks, keep, kib, truncated)
 
 	mark := filepath.Join(t.TempDir(), "statfs")
 	base := s.Env
 	s.Env = append(slices.Clone(base), lockFaultEnv(so), "STATFSZERO_MARK="+mark, "STATFSZERO_BAVAIL=0")
-	args := []string{"-d", cache, "-v", "-f", "1", "-t"}
+	args := []string{"-d", cache, "-v", "-f", strconv.FormatInt(kib, 10), "-t"}
 	out, err := s.TryRun("dexpirecache", args...)
 	s.Env = base
 	if b, rerr := os.ReadFile(mark); rerr != nil || len(b) == 0 {
