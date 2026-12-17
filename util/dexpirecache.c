@@ -34,7 +34,8 @@
 #endif
 
 char *basepath=NULL;
-int freeblocks=0, freeinodes=0, treeblocks=0;
+int freeblocks=0, freeinodes=0;
+long long needblocks=0, treeblocks=0;	/* in 512-byte blocks, as st_blocks */
 time_t oldest,oldestremoved,newestremoved=0, now=0;
 int unread=0,reread=0,unreadremoved=0,readremoved=0,filled=0,lazy=0,lazyremoved=0,cleaned=0;
 int linksremoved=0;	/* empty files and links unlinked (-i, two days old) */
@@ -43,7 +44,8 @@ int verbose=0, trnct=0;
 struct FileQueue {
 	struct FileQueue *h,*l;
 	char *name;
-	long size;
+	long size;	/* allocated 512-byte blocks */
+	int content;	/* a cache file with data, not a pre-cache file */
 	time_t atime;
 	time_t mtime;
 } FileQueue;
@@ -58,21 +60,21 @@ struct InodeQueue *inodeHeap=NULL;	/* the -i entries kept, see addSLink() */
 long inodeLen=0, inodeCap=0;
 time_t fileEnd;
 
-int
-removeFiles(struct FileQueue *node, int val) {
+long long
+removeFiles(struct FileQueue *node, long long val) {
 	if (!node) return val;
 
 	val = removeFiles(node->l, val);
 
-	if (val<freeblocks) {
-		if (trnct && node->size) {
+	if (val<needblocks) {
+		if (trnct && node->content) {
 			if (truncate(node->name,0) < 0)
 				unlink(node->name);
 		} else {
 			unlink(node->name);
 		}
 		cleaned++;
-		if(node->size) {
+		if(node->content) {
 			if (node->atime==node->mtime) {
 				unreadremoved++;
 			} else {
@@ -123,7 +125,7 @@ dropTree (struct FileQueue **pnode) {
 }
 
 int
-cleanTree (struct FileQueue **pnode, int *val) {
+cleanTree (struct FileQueue **pnode, long long *val) {
 	struct FileQueue *node = *pnode;
 	int hd=0, ld=0;
 
@@ -131,7 +133,7 @@ cleanTree (struct FileQueue **pnode, int *val) {
 	
 	ld = cleanTree(&node->l, val);
 
-	if (*val>freeblocks) {
+	if (*val>needblocks) {
 		/* I am out */
 		if (node->atime < fileEnd) {
 			fileEnd = node->atime;
@@ -146,7 +148,7 @@ cleanTree (struct FileQueue **pnode, int *val) {
 
 	/* I am in */
 	*val += node->size;
-	if (*val>freeblocks) {
+	if (*val>needblocks) {
 		/* high tree is out */
 		dropTree(&node->h);
 		hd = 0;
@@ -173,7 +175,7 @@ cleanTree (struct FileQueue **pnode, int *val) {
 }
 
 int
-statTree(struct FileQueue *node, int *size, int *el) {
+statTree(struct FileQueue *node, long long *size, int *el) {
 	int hd, ld;
 
 	if (!node) return 0;
@@ -188,14 +190,14 @@ statTree(struct FileQueue *node, int *size, int *el) {
 }
 
 void
-addFile(char *name, long size, time_t atime, time_t mtime) {
+addFile(char *name, long size, int content, time_t atime, time_t mtime) {
 	struct FileQueue *ftmp;
 	int s;
 
 	/* to manage lazy cache */
 	if (atime < mtime) atime = mtime;
 
-	if (size) {
+	if (content) {
 		filled++;
 		if (atime==mtime) {
 			unread++;
@@ -231,6 +233,7 @@ addFile(char *name, long size, time_t atime, time_t mtime) {
 	ftmp->name = (char*) malloc(s);
 	memcpy(ftmp->name, name, s);
 	ftmp->size = size;
+	ftmp->content = content;
 	ftmp->atime = atime;
 	ftmp->mtime = mtime;
 	ftmp->h = NULL;
@@ -259,18 +262,20 @@ addFile(char *name, long size, time_t atime, time_t mtime) {
 			}
 		}
 	}
-	if (treeblocks>2*freeblocks) {
+	if (treeblocks>2*needblocks) {
 		treeblocks = 0;
 		if(verbose>1) {
-			int size=0, el=0, depth;
+			long long size=0;
+			int el=0, depth;
 			depth = statTree(fileBeg, &size, &el);
-			printf("\nResize  : %i elements %i octets (%i/%i#%i)\n", el, size, filled, lazy, depth);
+			printf("\nResize  : %i elements %lld blocks (%i/%i#%i)\n", el, size, filled, lazy, depth);
 		}
 		cleanTree(&fileBeg, &treeblocks);
 		if(verbose>1) {
-			int size=0, el=0, depth;
+			long long size=0;
+			int el=0, depth;
 			depth = statTree(fileBeg, &size, &el);
-			printf("Resized : %i elements %i octets (%is#%i)\n", el, size, (int)fileEnd, depth);
+			printf("Resized : %i elements %lld blocks (%is#%i)\n", el, size, (int)fileEnd, depth);
 		}
 	}
 }
@@ -412,16 +417,16 @@ parseDir(char *path) {
 		} else if (S_ISREG(st.st_mode)) {
 			/*
 			 * By length, as dreaderd does: ZFS gives an empty file
-			 * a block, and a small one may have only one 512-byte
-			 * block, which counts as 1 KiB, not 0.
+			 * a block.  The space is counted in 512-byte blocks,
+			 * as st_blocks gives it, not rounded to KiB per file.
 			 */
 			if (st.st_size) {
-				addFile(name, (st.st_blocks+1)/2, st.st_atime, st.st_mtime);
+				addFile(name, st.st_blocks, 1, st.st_atime, st.st_mtime);
 			} else {
 				if (strncmp(name+(strlen(name)-4),".tmp",4)) {
 					addSLink(name, st.st_ctime);
 				} else {
-					addFile(name, 0, st.st_ctime, st.st_ctime);
+					addFile(name, 0, 0, st.st_ctime, st.st_ctime);
 				}
 			}
 		}
@@ -491,6 +496,7 @@ main(int ac, char **av)
 		} else {
 			freeblocks = 0;
 		}
+		needblocks = 2LL * freeblocks;	/* KiB to 512-byte blocks */
 		/*
 		 * A file system that has no fixed number of inodes (btrfs)
 		 * reports f_files and f_ffree as 0: its free inodes are

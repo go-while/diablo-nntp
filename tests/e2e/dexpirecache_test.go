@@ -470,3 +470,98 @@ func TestDexpirecacheReport(t *testing.T) {
 		})
 	}
 }
+
+// TestDexpirecacheBlocks: -f counts the space of cache files in the 512-byte blocks the file
+// system reports (st_blocks), summed, not rounded to KiB per file, and -t truncates a cache
+// file with content however few blocks it has (D-451). On ZFS a small, compressible article
+// has one block: before, it counted as 0 KiB, a pre-cache file, so -f removed every file it
+// reached and -t unlinked it; rounded up per file, each counted 1 KiB and -f stopped after
+// half the target. The target here is reached exactly by the four oldest of six articles,
+// whatever the block counts are, so on file systems with even counts (ext4) it passes before
+// the fix too.
+func TestDexpirecacheBlocks(t *testing.T) {
+	so := preloadShim(t, "statfszero", statfsZeroSource)
+	for _, tc := range []struct {
+		name     string
+		n        int  // articles, oldest first
+		truncate bool // -t, with a target that takes them all
+	}{
+		{"stop", 6, false},
+		{"truncate", 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewSite(t, SiteOptions{NoStart: true})
+			cache := filepath.Join(s.Dir, "spool", "cache")
+			if err := os.MkdirAll(filepath.Join(cache, "00"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var files []string
+			var blocks []int64
+			for i := 0; i < tc.n; i++ {
+				p := filepath.Join(cache, "00", fmt.Sprintf("a%d", i))
+				if err := os.WriteFile(p, []byte(strings.Repeat("article line\r\n", 600)), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				f, err := os.Open(p)
+				if err == nil {
+					err = f.Sync()
+					f.Close()
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				old := time.Now().Add(-time.Duration(tc.n-i) * time.Hour)
+				if err := os.Chtimes(p, old, old); err != nil {
+					t.Fatal(err)
+				}
+				st, err := os.Lstat(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				files = append(files, p)
+				blocks = append(blocks, st.Sys().(*syscall.Stat_t).Blocks)
+			}
+			kib := "1000"
+			if !tc.truncate {
+				// the four oldest free exactly the target: 2*target = their blocks
+				four := blocks[0] + blocks[1] + blocks[2] + blocks[3]
+				if four%2 != 0 || blocks[3] == 0 {
+					t.Skipf("block counts %v give no exact target", blocks)
+				}
+				kib = strconv.FormatInt(four/2, 10)
+			}
+			t.Logf("st_blocks %v, -f %s", blocks, kib)
+
+			mark := filepath.Join(t.TempDir(), "statfs")
+			base := s.Env
+			s.Env = append(slices.Clone(base), lockFaultEnv(so), "STATFSZERO_MARK="+mark, "STATFSZERO_BAVAIL=0")
+			args := []string{"-d", cache, "-v", "-f", kib}
+			if tc.truncate {
+				args = append(args, "-t")
+			}
+			out, err := s.TryRun("dexpirecache", args...)
+			s.Env = base
+			if b, rerr := os.ReadFile(mark); rerr != nil || len(b) == 0 {
+				t.Fatalf("the shim was never asked (%v):\n%s", rerr, out)
+			}
+			if err != nil {
+				t.Errorf("dexpirecache %s: %v", strings.Join(args, " "), err)
+			}
+			if !strings.Contains(out, fmt.Sprintf("* %7d cache files found\n", tc.n)) {
+				t.Errorf("not all %d articles counted as cache files", tc.n)
+			}
+			for i, p := range files {
+				st, err := os.Lstat(p)
+				switch {
+				case tc.truncate && (err != nil || st.Size() != 0):
+					t.Errorf("%s: want it kept at length 0 (-t), got %v %v", filepath.Base(p), st, err)
+				case !tc.truncate && (err != nil) != (i < 4):
+					t.Errorf("%s removed: %v, want %v", filepath.Base(p), err != nil, i < 4)
+				}
+			}
+			if t.Failed() {
+				t.Logf("dexpirecache %s:\n%s", strings.Join(args, " "), out)
+			}
+		})
+	}
+}
