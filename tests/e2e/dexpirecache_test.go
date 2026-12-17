@@ -474,7 +474,8 @@ func TestDexpirecacheReport(t *testing.T) {
 // dexpirecacheBlocks returns st_blocks of the files once the file system has written them out.
 // ZFS reports a block for a file it has not written out yet (about 5 s by default; neither
 // fsync() nor sync() wait for it there), so an 8 KiB file that does not compress, written next
-// to them (in dir) after them, is watched until it reports at least 16 blocks.
+// to them (in dir) after them, is watched until it reports at least 16 blocks, and then the
+// files until two readings half a second apart are the same.
 func dexpirecacheBlocks(t *testing.T, dir string, files []string) []int64 {
 	t.Helper()
 	sentinel := filepath.Join(dir, "sentinel")
@@ -504,19 +505,33 @@ func dexpirecacheBlocks(t *testing.T, dir string, files []string) []int64 {
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	var out []int64
-	for _, p := range files {
-		out = append(out, blocks(p))
+	read := func() []int64 {
+		var out []int64
+		for _, p := range files {
+			out = append(out, blocks(p))
+		}
+		return out
 	}
-	return out
+	out := read()
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		time.Sleep(500 * time.Millisecond)
+		next := read()
+		if slices.Equal(out, next) {
+			return out
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("block counts still change after 30 s: %v, %v", out, next)
+		}
+		out = next
+	}
 }
 
 // TestDexpirecacheBlocks: -f counts the space of cache files in the 512-byte blocks the file
 // system reports (st_blocks), summed, not rounded to KiB per file, and -t truncates a cache
-// file with content however few blocks it has (D-451). On ZFS a small, compressible article
+// file with content however few blocks it has (D-451). On ZFS an article not yet written out
 // has one block: before, it counted as 0 KiB, a pre-cache file, so -f removed every file it
 // reached and -t unlinked it; rounded up per file, each counted 1 KiB and -f stopped after
-// half the target. The target here is reached exactly by the four oldest articles (it is
+// half the target. The test reads the block counts once the files are written out. The target here is reached exactly by the four oldest articles (it is
 // taken from their block counts; the case is skipped when that sum is odd), so on file systems
 // with even counts (ext4) it passes before the fix too. With 20 articles the list of candidates
 // is cut to save memory (cleanTree()) before any is removed.
@@ -596,22 +611,17 @@ func TestDexpirecacheBlocks(t *testing.T) {
 	}
 }
 
-// TestDexpirecacheBlocksTruncate: with -t, -f counts only the blocks a truncated cache file
-// gave back. On ZFS an empty file keeps a block, so truncating a one-block article frees
-// nothing, and -f must go on to a newer article to reach its target; before, the full
-// size of each truncated file was counted, and -f stopped with nothing freed. The articles
-// to be truncated are worked out from the block counts of the files and of an empty file on
-// this file system, so on ext4 (an empty file has no block) only the oldest is truncated.
+// TestDexpirecacheBlocksTruncate: with -t, -f counts a truncated cache file as one block less
+// than it had: on ZFS the empty file keeps a block (and st_blocks shows the change only once
+// ZFS has written it out). Before, the full size was counted, so -f stopped one block per
+// truncated article too early (on ZFS two two-block articles count as 4 blocks but free 2).
+// The articles to be truncated are worked out from the block counts by that rule, so the
+// test runs on other file systems too (on ext4 only the oldest is truncated).
 func TestDexpirecacheBlocksTruncate(t *testing.T) {
 	so := preloadShim(t, "statfszero", statfsZeroSource)
 	s := NewSite(t, SiteOptions{NoStart: true})
 	cache := filepath.Join(s.Dir, "spool", "cache")
 	if err := os.MkdirAll(filepath.Join(cache, "00"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// an empty file on the same file system, outside the cache
-	probe := filepath.Join(s.Dir, "spool", "empty")
-	if err := os.WriteFile(probe, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -645,23 +655,20 @@ func TestDexpirecacheBlocksTruncate(t *testing.T) {
 		}
 		files = append(files, p)
 	}
-	blocks = dexpirecacheBlocks(t, filepath.Join(s.Dir, "spool"), append(files, probe))
-	empty := blocks[len(files)]
-	blocks = blocks[:len(files)]
-	// -f 1: 2 blocks to free, oldest first, each article giving back its blocks less
-	// what an empty file keeps
+	blocks = dexpirecacheBlocks(t, filepath.Join(s.Dir, "spool"), files)
+	// -f 1: 2 blocks to free, oldest first, each article counted one block less
 	var truncated int
 	var freed int64
 	for freed < 2 && truncated < len(files) {
-		if b := blocks[truncated] - empty; b > 0 {
+		if b := blocks[truncated] - 1; b > 0 {
 			freed += b
 		}
 		truncated++
 	}
 	if freed < 2 || truncated == len(files) {
-		t.Skipf("block counts %v (empty file %d) give no stopping point", blocks, empty)
+		t.Skipf("block counts %v give no stopping point", blocks)
 	}
-	t.Logf("st_blocks %v, empty file %d: the %d oldest truncated", blocks, empty, truncated)
+	t.Logf("st_blocks %v: the %d oldest truncated", blocks, truncated)
 
 	mark := filepath.Join(t.TempDir(), "statfs")
 	base := s.Env

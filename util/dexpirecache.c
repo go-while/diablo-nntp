@@ -60,6 +60,17 @@ struct InodeQueue *inodeHeap=NULL;	/* the -i entries kept, see addSLink() */
 long inodeLen=0, inodeCap=0;
 time_t fileEnd;
 
+/*
+ * The blocks a cache file gives back when -t truncates it: on ZFS the empty
+ * file keeps one, and st_blocks shows the change only once ZFS has written
+ * it out, so one block less than before, whatever the file system.
+ */
+static long long
+truncFreed(struct FileQueue *node)
+{
+	return (node->size > 1) ? node->size - 1 : 0;
+}
+
 long long
 removeFiles(struct FileQueue *node, long long val) {
 	if (!node) return val;
@@ -70,14 +81,10 @@ removeFiles(struct FileQueue *node, long long val) {
 		long long freed = node->size;
 
 		if (trnct && node->content) {
-			struct stat st;
-
-			if (truncate(node->name,0) < 0) {
+			if (truncate(node->name,0) < 0)
 				unlink(node->name);
-			} else if (lstat(node->name, &st) == 0) {
-				/* an empty file keeps a block on ZFS */
-				freed = (st.st_blocks < freed) ? freed - st.st_blocks : 0;
-			}
+			else
+				freed = truncFreed(node);
 		} else {
 			unlink(node->name);
 		}
@@ -154,14 +161,8 @@ cleanTree (struct FileQueue **pnode, long long *val) {
 		return ld;
 	}
 
-	/*
-	 * I am in.  With -t a cache file is truncated, and on ZFS the empty
-	 * file keeps a block: count one less, so that enough are kept.
-	 */
-	if (trnct && node->content && node->size > 0)
-		*val += node->size - 1;
-	else
-		*val += node->size;
+	/* I am in */
+	*val += (trnct && node->content) ? truncFreed(node) : node->size;
 	if (*val>needblocks) {
 		/* high tree is out */
 		dropTree(&node->h);
