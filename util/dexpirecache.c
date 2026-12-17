@@ -61,14 +61,16 @@ long inodeLen=0, inodeCap=0;
 time_t fileEnd;
 
 /*
- * The blocks a cache file gives back when -t truncates it: on ZFS the empty
- * file keeps one, and st_blocks shows the change only once ZFS has written
- * it out, so one block less than before, whatever the file system.
+ * The blocks a cache file gives back when -t truncates it: all it had less
+ * those an empty file keeps (ZFS: one, ext4: none; probed in main()), as
+ * st_blocks shows the change only once ZFS has written it out.
  */
+long long emptyblocks = 1;
+
 static long long
 truncFreed(struct FileQueue *node)
 {
-	return (node->size > 1) ? node->size - 1 : 0;
+	return (node->size > emptyblocks) ? node->size - emptyblocks : 0;
 }
 
 long long
@@ -512,6 +514,20 @@ main(int ac, char **av)
 			freeblocks = 0;
 		}
 		needblocks = 2LL * freeblocks;	/* KiB to 512-byte blocks */
+		if (trnct && freeblocks) {
+			/* the blocks an empty file keeps here (else 1) */
+			char probe[64];
+			struct stat st;
+			int fd;
+
+			snprintf(probe, sizeof(probe), ".dexpirecache.%d", (int)getpid());
+			if ((fd = open(probe, O_WRONLY|O_CREAT|O_EXCL, 0600)) >= 0) {
+				if (fstat(fd, &st) == 0)
+					emptyblocks = st.st_blocks;
+				close(fd);
+				unlink(probe);
+			}
+		}
 		/*
 		 * A file system that has no fixed number of inodes (btrfs)
 		 * reports f_files and f_ffree as 0: its free inodes are
