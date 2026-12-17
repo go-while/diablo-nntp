@@ -61,16 +61,19 @@ long inodeLen=0, inodeCap=0;
 time_t fileEnd;
 
 /*
- * The blocks a cache file gives back when -t truncates it: all it had less
- * those an empty file keeps (ZFS: one, ext4: none; probed in main()), as
- * st_blocks shows the change only once ZFS has written it out.
+ * The blocks removing a file gives back.  A cache file -t truncates gives
+ * back all it had less those an empty file keeps (ZFS: one, ext4: none;
+ * probed in main()), as st_blocks shows the change only once ZFS has
+ * written it out.  Used alike when adding, pruning and removing.
  */
 long long emptyblocks = 1;
 
 static long long
-truncFreed(struct FileQueue *node)
+freedBlocks(long size, int content)
 {
-	return (node->size > emptyblocks) ? node->size - emptyblocks : 0;
+	if (!trnct || !content)
+		return size;
+	return (size > emptyblocks) ? size - emptyblocks : 0;
 }
 
 long long
@@ -80,16 +83,13 @@ removeFiles(struct FileQueue *node, long long val) {
 	val = removeFiles(node->l, val);
 
 	if (val<needblocks) {
-		long long freed = node->size;
+		long long freed = 0;
 
-		if (trnct && node->content) {
-			if (truncate(node->name,0) < 0)
-				unlink(node->name);
-			else
-				freed = truncFreed(node);
-		} else {
-			unlink(node->name);
-		}
+		/* only what was truncated or unlinked counts */
+		if (trnct && node->content && truncate(node->name,0) == 0)
+			freed = freedBlocks(node->size, 1);
+		else if (unlink(node->name) == 0)
+			freed = node->size;
 		cleaned++;
 		if(node->content) {
 			if (node->atime==node->mtime) {
@@ -164,7 +164,7 @@ cleanTree (struct FileQueue **pnode, long long *val) {
 	}
 
 	/* I am in */
-	*val += (trnct && node->content) ? truncFreed(node) : node->size;
+	*val += freedBlocks(node->size, node->content);
 	if (*val>needblocks) {
 		/* high tree is out */
 		dropTree(&node->h);
@@ -229,7 +229,7 @@ addFile(char *name, long size, int content, time_t atime, time_t mtime) {
 	if (!freeblocks || (atime > fileEnd))
 		return;
 
-	treeblocks += size;
+	treeblocks += freedBlocks(size, content);
 	s = strlen(name)+1;
 
 	if (!fileFree) {
