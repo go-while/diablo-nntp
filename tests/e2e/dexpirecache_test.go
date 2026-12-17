@@ -669,7 +669,8 @@ func TestDexpirecacheTmpLocked(t *testing.T) {
 
 // tmpSwapSource: the first open() of a path ending in TMPSWAP_SUFFIX (a *.tmp) first renames
 // the file to the name without ".tmp", as a reader's CommitCache() does, and creates an empty
-// file in its place, as another reader's CreateCache() does in the lazy cache.
+// file in its place, as another reader's CreateCache() does in the lazy cache. If either step
+// fails, the program aborts, so the test fails.
 const tmpSwapSource = `
 static int
 swap_open(const char *sym, const char *path, int flags, va_list ap)
@@ -685,8 +686,10 @@ swap_open(const char *sym, const char *path, int flags, va_list ap)
     if (!swapped && m > 4 && n >= m && strcmp(path + n - m, w) == 0) {
 	swapped = 1;
 	snprintf(p, sizeof(p), "%.*s", (int)(n - 4), path);
-	if (rename(path, p) == 0 && (fd = real(path, O_WRONLY | O_CREAT | O_EXCL, 0644)) >= 0)
-	    close(fd);
+	/* a swap half done would let the case pass for the wrong reason */
+	if (rename(path, p) != 0 || (fd = real(path, O_WRONLY | O_CREAT | O_EXCL, 0644)) < 0)
+	    abort();
+	close(fd);
     }
     return real(path, flags, mode);
 }
