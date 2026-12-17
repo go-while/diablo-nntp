@@ -67,9 +67,17 @@ removeFiles(struct FileQueue *node, long long val) {
 	val = removeFiles(node->l, val);
 
 	if (val<needblocks) {
+		long long freed = node->size;
+
 		if (trnct && node->content) {
-			if (truncate(node->name,0) < 0)
+			struct stat st;
+
+			if (truncate(node->name,0) < 0) {
 				unlink(node->name);
+			} else if (lstat(node->name, &st) == 0) {
+				/* an empty file keeps a block on ZFS */
+				freed = (st.st_blocks < freed) ? freed - st.st_blocks : 0;
+			}
 		} else {
 			unlink(node->name);
 		}
@@ -85,7 +93,7 @@ removeFiles(struct FileQueue *node, long long val) {
 		} else {
 			lazyremoved++;
 		}
-	 	return removeFiles(node->h, val+node->size);
+	 	return removeFiles(node->h, val+freed);
 	} else {
 		return val;
 	}
@@ -146,8 +154,14 @@ cleanTree (struct FileQueue **pnode, long long *val) {
 		return ld;
 	}
 
-	/* I am in */
-	*val += node->size;
+	/*
+	 * I am in.  With -t a cache file is truncated, and on ZFS the empty
+	 * file keeps a block: count one less, so that enough are kept.
+	 */
+	if (trnct && node->content && node->size > 0)
+		*val += node->size - 1;
+	else
+		*val += node->size;
 	if (*val>needblocks) {
 		/* high tree is out */
 		dropTree(&node->h);

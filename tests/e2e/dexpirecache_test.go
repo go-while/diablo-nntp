@@ -565,3 +565,114 @@ func TestDexpirecacheBlocks(t *testing.T) {
 		})
 	}
 }
+
+// TestDexpirecacheBlocksTruncate: with -t, -f counts only the blocks a truncated cache file
+// gave back. On ZFS an empty file keeps a block, so truncating a one-block article frees
+// nothing, and -f must go on to a newer article to reach its target; before, the full
+// size of each truncated file was counted, and -f stopped with nothing freed. The articles
+// to be truncated are worked out from the block counts of the files and of an empty file on
+// this file system, so on ext4 (an empty file has no block) only the oldest is truncated.
+func TestDexpirecacheBlocksTruncate(t *testing.T) {
+	so := preloadShim(t, "statfszero", statfsZeroSource)
+	s := NewSite(t, SiteOptions{NoStart: true})
+	cache := filepath.Join(s.Dir, "spool", "cache")
+	if err := os.MkdirAll(filepath.Join(cache, "00"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	blocksOf := func(p string) int64 {
+		t.Helper()
+		f, err := os.Open(p)
+		if err == nil {
+			err = f.Sync()
+			f.Close()
+		}
+		st, serr := os.Lstat(p)
+		if err != nil || serr != nil {
+			t.Fatal(err, serr)
+		}
+		return st.Sys().(*syscall.Stat_t).Blocks
+	}
+	// an empty file on the same file system, outside the cache
+	probe := filepath.Join(s.Dir, "spool", "empty")
+	if err := os.WriteFile(probe, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	empty := blocksOf(probe)
+
+	// two small, compressible articles, then two of 8 KiB that do not compress
+	noise := func(n int, seed uint32) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			seed ^= seed << 13
+			seed ^= seed >> 17
+			seed ^= seed << 5
+			b[i] = byte(seed)
+		}
+		return b
+	}
+	bodies := [][]byte{
+		[]byte(strings.Repeat("article line\r\n", 600)),
+		[]byte(strings.Repeat("article line\r\n", 600)),
+		noise(8192, 1),
+		noise(8192, 2),
+	}
+	var files []string
+	var blocks []int64
+	for i, body := range bodies {
+		p := filepath.Join(cache, "00", fmt.Sprintf("a%d", i))
+		if err := os.WriteFile(p, body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-time.Duration(len(bodies)-i) * time.Hour)
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, p)
+		blocks = append(blocks, blocksOf(p))
+	}
+	// -f 1: 2 blocks to free, oldest first, each article giving back its blocks less
+	// what an empty file keeps
+	var truncated int
+	var freed int64
+	for freed < 2 && truncated < len(files) {
+		if b := blocks[truncated] - empty; b > 0 {
+			freed += b
+		}
+		truncated++
+	}
+	if freed < 2 || truncated == len(files) {
+		t.Skipf("block counts %v (empty file %d) give no stopping point", blocks, empty)
+	}
+	t.Logf("st_blocks %v, empty file %d: the %d oldest truncated", blocks, empty, truncated)
+
+	mark := filepath.Join(t.TempDir(), "statfs")
+	base := s.Env
+	s.Env = append(slices.Clone(base), lockFaultEnv(so), "STATFSZERO_MARK="+mark, "STATFSZERO_BAVAIL=0")
+	args := []string{"-d", cache, "-v", "-f", "1", "-t"}
+	out, err := s.TryRun("dexpirecache", args...)
+	s.Env = base
+	if b, rerr := os.ReadFile(mark); rerr != nil || len(b) == 0 {
+		t.Fatalf("the shim was never asked (%v):\n%s", rerr, out)
+	}
+	if err != nil {
+		t.Errorf("dexpirecache %s: %v", strings.Join(args, " "), err)
+	}
+	for i, p := range files {
+		st, err := os.Lstat(p)
+		if err != nil {
+			t.Errorf("%s: gone (%v), want it kept (-t)", filepath.Base(p), err)
+			continue
+		}
+		if want := int64(len(bodies[i])); i < truncated {
+			want = 0
+			if st.Size() != want {
+				t.Errorf("%s: length %d, want %d (truncated)", filepath.Base(p), st.Size(), want)
+			}
+		} else if st.Size() != want {
+			t.Errorf("%s: length %d, want %d (not reached)", filepath.Base(p), st.Size(), want)
+		}
+	}
+	if t.Failed() {
+		t.Logf("dexpirecache %s:\n%s", strings.Join(args, " "), out)
+	}
+}
