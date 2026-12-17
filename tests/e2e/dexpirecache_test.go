@@ -581,8 +581,8 @@ func TestDexpirecacheBlocksTruncate(t *testing.T) {
 // unlinked as well.
 //
 // live.tmp has 8 KiB, dead.tmp none; the cache file a0 is made newer than both (the
-// program's clock runs two hours ahead), and -f 1 with no free space asks for less than
-// live.tmp's blocks.
+// program's clock runs two hours ahead), and -f 4 (8 blocks) with no free space asks for more
+// than the empty files have and less than live.tmp's blocks.
 //   - held: the test holds the lock dreaderd takes on live.tmp: it is kept, dead.tmp and a0
 //     go. Counted in pruning, live.tmp would push a0 out of the candidates.
 //   - replaced: just before dexpirecache opens live.tmp, a preloaded library renames it to
@@ -641,7 +641,7 @@ func TestDexpirecacheTmpLocked(t *testing.T) {
 			}
 			base := s.Env
 			s.Env = append(slices.Clone(base), env...)
-			args := []string{"-d", filepath.Dir(dir), "-v", "-f", "1"}
+			args := []string{"-d", filepath.Dir(dir), "-v", "-f", "4"}
 			out, err := s.TryRun("dexpirecache", args...)
 			s.Env = base
 			if b, rerr := os.ReadFile(mark); rerr != nil || len(b) == 0 {
