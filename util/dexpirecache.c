@@ -34,7 +34,8 @@
 #endif
 
 char *basepath=NULL;
-int freeblocks=0, freeinodes=0, treeblocks=0;
+int freeblocks=0, freeinodes=0;
+long long needblocks=0, treeblocks=0;	/* in 512-byte blocks, as st_blocks */
 time_t oldest,oldestremoved,newestremoved=0, now=0;
 int unread=0,reread=0,unreadremoved=0,readremoved=0,filled=0,lazy=0,lazyremoved=0,cleaned=0;
 int linksremoved=0;	/* empty files and links unlinked (-i, two days old) */
@@ -43,7 +44,8 @@ int verbose=0, trnct=0;
 struct FileQueue {
 	struct FileQueue *h,*l;
 	char *name;
-	long size;
+	long size;	/* allocated 512-byte blocks */
+	int content;	/* a cache file with data, not a pre-cache file */
 	time_t atime;
 	time_t mtime;
 } FileQueue;
@@ -58,21 +60,72 @@ struct InodeQueue *inodeHeap=NULL;	/* the -i entries kept, see addSLink() */
 long inodeLen=0, inodeCap=0;
 time_t fileEnd;
 
-int
-removeFiles(struct FileQueue *node, int val) {
+/*
+ * The blocks removing a file gives back.  A cache file -t truncates gives
+ * back all it had less those an empty file keeps (ZFS: one, ext4: none;
+ * probed in main()), as st_blocks shows the change only once ZFS has
+ * written it out.  A *.tmp counts none: removeFiles() skips one dreaderd
+ * still holds, so it must not stand in for a cache file when the
+ * candidates are pruned.  Used alike when adding and pruning.
+ */
+long long emptyblocks = 1;
+
+static long long
+freedBlocks(long size, int content)
+{
+	if (!content)
+		return 0;
+	if (!trnct)
+		return size;
+	return (size > emptyblocks) ? size - emptyblocks : 0;
+}
+
+/*
+ * A *.tmp is an empty marker of the lazy cache or a file a reader is
+ * writing, which CreateCache() keeps locked until CommitCache() renames
+ * it.  Unlink it only when its lock can be had at once and the name is
+ * still the file locked, as dreaderd checks it too.  Returns the blocks
+ * of the file unlinked (the name may hold a newer one than the scan
+ * saw), or -1.
+ */
+static long long
+unlinkTmp(char *name)
+{
+	struct stat st, st2;
+	long long r = -1;
+	int fd;
+
+	if ((fd = open(name, O_RDWR)) < 0)
+		return -1;
+	if (hflock(fd, 0, XLOCK_EX|XLOCK_NB) == 0 && fstat(fd, &st) == 0 &&
+	    stat(name, &st2) == 0 && st.st_dev == st2.st_dev &&
+	    st.st_ino == st2.st_ino && unlink(name) == 0)
+		r = st.st_blocks;
+	close(fd);
+	return r;
+}
+
+long long
+removeFiles(struct FileQueue *node, long long val) {
 	if (!node) return val;
 
 	val = removeFiles(node->l, val);
 
-	if (val<freeblocks) {
-		if (trnct && node->size) {
-			if (truncate(node->name,0) < 0)
-				unlink(node->name);
-		} else {
-			unlink(node->name);
-		}
+	if (val<needblocks) {
+		long long freed = 0;
+
+		/* only what was truncated or unlinked counts */
+		if (!node->content) {
+			if ((freed = unlinkTmp(node->name)) < 0)
+				return removeFiles(node->h, val);
+		} else if (trnct && truncate(node->name,0) == 0)
+			freed = freedBlocks(node->size, 1);
+		else if (unlink(node->name) == 0)
+			freed = node->size;
+		else
+			return removeFiles(node->h, val);
 		cleaned++;
-		if(node->size) {
+		if(node->content) {
 			if (node->atime==node->mtime) {
 				unreadremoved++;
 			} else {
@@ -83,7 +136,7 @@ removeFiles(struct FileQueue *node, int val) {
 		} else {
 			lazyremoved++;
 		}
-	 	return removeFiles(node->h, val+node->size);
+	 	return removeFiles(node->h, val+freed);
 	} else {
 		return val;
 	}
@@ -123,7 +176,7 @@ dropTree (struct FileQueue **pnode) {
 }
 
 int
-cleanTree (struct FileQueue **pnode, int *val) {
+cleanTree (struct FileQueue **pnode, long long *val) {
 	struct FileQueue *node = *pnode;
 	int hd=0, ld=0;
 
@@ -131,7 +184,7 @@ cleanTree (struct FileQueue **pnode, int *val) {
 	
 	ld = cleanTree(&node->l, val);
 
-	if (*val>freeblocks) {
+	if (*val>needblocks) {
 		/* I am out */
 		if (node->atime < fileEnd) {
 			fileEnd = node->atime;
@@ -145,8 +198,8 @@ cleanTree (struct FileQueue **pnode, int *val) {
 	}
 
 	/* I am in */
-	*val += node->size;
-	if (*val>freeblocks) {
+	*val += freedBlocks(node->size, node->content);
+	if (*val>needblocks) {
 		/* high tree is out */
 		dropTree(&node->h);
 		hd = 0;
@@ -173,7 +226,7 @@ cleanTree (struct FileQueue **pnode, int *val) {
 }
 
 int
-statTree(struct FileQueue *node, int *size, int *el) {
+statTree(struct FileQueue *node, long long *size, int *el) {
 	int hd, ld;
 
 	if (!node) return 0;
@@ -188,14 +241,14 @@ statTree(struct FileQueue *node, int *size, int *el) {
 }
 
 void
-addFile(char *name, long size, time_t atime, time_t mtime) {
+addFile(char *name, long size, int content, time_t atime, time_t mtime) {
 	struct FileQueue *ftmp;
 	int s;
 
 	/* to manage lazy cache */
 	if (atime < mtime) atime = mtime;
 
-	if (size) {
+	if (content) {
 		filled++;
 		if (atime==mtime) {
 			unread++;
@@ -210,7 +263,7 @@ addFile(char *name, long size, time_t atime, time_t mtime) {
 	if (!freeblocks || (atime > fileEnd))
 		return;
 
-	treeblocks += size;
+	treeblocks += freedBlocks(size, content);
 	s = strlen(name)+1;
 
 	if (!fileFree) {
@@ -231,6 +284,7 @@ addFile(char *name, long size, time_t atime, time_t mtime) {
 	ftmp->name = (char*) malloc(s);
 	memcpy(ftmp->name, name, s);
 	ftmp->size = size;
+	ftmp->content = content;
 	ftmp->atime = atime;
 	ftmp->mtime = mtime;
 	ftmp->h = NULL;
@@ -259,18 +313,20 @@ addFile(char *name, long size, time_t atime, time_t mtime) {
 			}
 		}
 	}
-	if (treeblocks>2*freeblocks) {
+	if (treeblocks>2*needblocks) {
 		treeblocks = 0;
 		if(verbose>1) {
-			int size=0, el=0, depth;
+			long long size=0;
+			int el=0, depth;
 			depth = statTree(fileBeg, &size, &el);
-			printf("\nResize  : %i elements %i octets (%i/%i#%i)\n", el, size, filled, lazy, depth);
+			printf("\nResize  : %i elements %lld blocks (%i/%i#%i)\n", el, size, filled, lazy, depth);
 		}
 		cleanTree(&fileBeg, &treeblocks);
 		if(verbose>1) {
-			int size=0, el=0, depth;
+			long long size=0;
+			int el=0, depth;
 			depth = statTree(fileBeg, &size, &el);
-			printf("Resized : %i elements %i octets (%is#%i)\n", el, size, (int)fileEnd, depth);
+			printf("Resized : %i elements %lld blocks (%is#%i)\n", el, size, (int)fileEnd, depth);
 		}
 	}
 }
@@ -410,14 +466,20 @@ parseDir(char *path) {
 		} else if (S_ISLNK(st.st_mode)) {
 			addSLink(name, st.st_ctime);
 		} else if (S_ISREG(st.st_mode)) {
-			if (st.st_blocks) {
-				addFile(name, st.st_blocks/2, st.st_atime, st.st_mtime);
+			/*
+			 * By length, as dreaderd does: ZFS gives an empty file
+			 * a block.  The space is counted in 512-byte blocks,
+			 * as st_blocks gives it, not rounded to KiB per file.
+			 * A *.tmp file is one dreaderd may still be writing: it
+			 * is unlinked, never truncated (-t), and only when
+			 * no reader holds it (unlinkTmp()).
+			 */
+			if (!strncmp(name+(strlen(name)-4),".tmp",4)) {
+				addFile(name, st.st_blocks, 0, st.st_ctime, st.st_ctime);
+			} else if (st.st_size) {
+				addFile(name, st.st_blocks, 1, st.st_atime, st.st_mtime);
 			} else {
-				if (strncmp(name+(strlen(name)-4),".tmp",4)) {
-					addSLink(name, st.st_ctime);
-				} else {
-					addFile(name, 0, st.st_ctime, st.st_ctime);
-				}
+				addSLink(name, st.st_ctime);
 			}
 		}
 	}
@@ -485,6 +547,21 @@ main(int ac, char **av)
 			freeblocks -= fb;
 		} else {
 			freeblocks = 0;
+		}
+		needblocks = 2LL * freeblocks;	/* KiB to 512-byte blocks */
+		if (trnct && freeblocks) {
+			/* the blocks an empty file keeps here (else 1) */
+			char probe[64];
+			struct stat st;
+			int fd;
+
+			snprintf(probe, sizeof(probe), ".dexpirecache.%d", (int)getpid());
+			if ((fd = open(probe, O_WRONLY|O_CREAT|O_EXCL, 0600)) >= 0) {
+				if (fstat(fd, &st) == 0)
+					emptyblocks = st.st_blocks;
+				close(fd);
+				unlink(probe);
+			}
 		}
 		/*
 		 * A file system that has no fixed number of inodes (btrfs)
