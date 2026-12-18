@@ -470,3 +470,253 @@ func TestDexpirecacheReport(t *testing.T) {
 		})
 	}
 }
+
+// dexpirecacheBlocks returns st_blocks of the files once ZFS has written them out: until
+// then it reports one block per file (about 5 s; fsync() and sync() do not wait for it). The
+// last file, 8 KiB that do not compress, is watched until it shows 16 blocks, then all of
+// them until two readings half a second apart agree.
+func dexpirecacheBlocks(t *testing.T, files []string) []int64 {
+	t.Helper()
+	read := func() []int64 {
+		var out []int64
+		for _, p := range files {
+			st, err := os.Lstat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, st.Sys().(*syscall.Stat_t).Blocks)
+		}
+		return out
+	}
+	syscall.Sync()
+	deadline := time.Now().Add(30 * time.Second)
+	for out := read(); ; {
+		time.Sleep(500 * time.Millisecond)
+		next := read()
+		if next[len(next)-1] >= 16 && slices.Equal(out, next) {
+			return out
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("block counts not settled after 30 s: %v, %v", out, next)
+		}
+		out = next
+	}
+}
+
+// TestDexpirecacheBlocksTruncate (D-451): with -t, -f counts a truncated cache file as the
+// blocks it had less those an empty file keeps (ZFS: one, ext4: none). Before, its blocks
+// rounded down to KiB were counted, so on ZFS -f stopped too early. The target is the oldest
+// article's credit rounded up to KiB, so on the layouts tested (ZFS, where an empty file keeps
+// one block, and tmpfs, where it keeps none) a credit one block off (a missing probe)
+// truncates one article more or fewer: on ZFS the two oldest, on tmpfs the oldest only.
+func TestDexpirecacheBlocksTruncate(t *testing.T) {
+	so := preloadShim(t, "statfszero", statfsZeroSource)
+	s := NewSite(t, SiteOptions{NoStart: true})
+	cache := filepath.Join(s.Dir, "spool", "cache")
+	if err := os.MkdirAll(filepath.Join(cache, "00"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	small := []byte(strings.Repeat("article line\r\n", 600))
+	bodies := [][]byte{small, small, randBytes(8192, 1), randBytes(8192, 2)}
+	empty := filepath.Join(s.Dir, "spool", "empty")
+	if err := os.WriteFile(empty, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var files []string
+	for i, body := range bodies {
+		p := filepath.Join(cache, "00", fmt.Sprintf("a%d", i))
+		if err := os.WriteFile(p, body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-time.Duration(len(bodies)-i) * time.Hour)
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, p)
+	}
+	blocks := dexpirecacheBlocks(t, append([]string{empty}, files...))
+	keep, blocks := blocks[0], blocks[1:]
+	kib := max((blocks[0]-keep+1)/2, 1)
+	// oldest first, each article counted less what the empty file keeps
+	truncated, freed := 0, int64(0)
+	for ; freed < 2*kib && truncated < len(files); truncated++ {
+		freed += max(blocks[truncated]-keep, 0)
+	}
+	if freed < 2*kib || truncated == len(files) {
+		t.Skipf("block counts %v give no stopping point", blocks)
+	}
+	t.Logf("st_blocks %v, empty file %d, -f %d: the %d oldest truncated", blocks, keep, kib, truncated)
+
+	mark := filepath.Join(t.TempDir(), "statfs")
+	base := s.Env
+	s.Env = append(slices.Clone(base), lockFaultEnv(so), "STATFSZERO_MARK="+mark, "STATFSZERO_BAVAIL=0")
+	args := []string{"-d", cache, "-v", "-f", strconv.FormatInt(kib, 10), "-t"}
+	out, err := s.TryRun("dexpirecache", args...)
+	s.Env = base
+	if b, rerr := os.ReadFile(mark); rerr != nil || len(b) == 0 {
+		t.Fatalf("the shim was never asked (%v):\n%s", rerr, out)
+	}
+	if err != nil {
+		t.Errorf("dexpirecache %s: %v", strings.Join(args, " "), err)
+	}
+	for i, p := range files {
+		want := int64(len(bodies[i]))
+		if i < truncated {
+			want = 0
+		}
+		if st, err := os.Lstat(p); err != nil || st.Size() != want {
+			t.Errorf("%s: %v, want it kept at length %d", filepath.Base(p), err, want)
+		}
+	}
+	if t.Failed() {
+		t.Logf("dexpirecache %s:\n%s", strings.Join(args, " "), out)
+	}
+}
+
+// TestDexpirecacheTmpLocked (D-451): a *.tmp is an empty marker of the lazy cache or a cache
+// file a reader is still writing, which CreateCache() holds locked until it is renamed.
+// dexpirecache now leaves a held *.tmp alone and unlinks only one nobody holds, counting the
+// blocks of the file it unlinked; and a *.tmp no longer counts when the candidates are
+// pruned, so one left alone cannot stand in for the cache files. Before, a held *.tmp was
+// unlinked as well.
+//
+// live.tmp has 8 KiB, dead.tmp none; the cache file a0 is made newer than both (the
+// program's clock runs two hours ahead), and -f 4 (8 blocks) with no free space asks for more
+// than the empty files have and less than live.tmp's blocks.
+//   - held: the test holds the lock dreaderd takes on live.tmp: it is kept, dead.tmp and a0
+//     go. Counted in pruning, live.tmp would push a0 out of the candidates.
+//   - replaced: just before dexpirecache opens live.tmp, a preloaded library renames it to
+//     live (a reader's commit) and leaves an empty live.tmp in its place (another reader's
+//     marker): live is kept, live.tmp, dead.tmp and a0 go. Counted with the size the scan
+//     saw, the empty file would have stopped -f before a0.
+func TestDexpirecacheTmpLocked(t *testing.T) {
+	so := preloadShim(t, "statfstmp", statfsZeroSource+withMark(timeShiftSource)+tmpSwapSource)
+	for _, tc := range []struct {
+		name       string
+		held       bool
+		kept, gone []string
+	}{
+		{"held", true, []string{"live.tmp"}, []string{"dead.tmp", "a0"}},
+		{"replaced", false, []string{"live"}, []string{"live.tmp", "dead.tmp", "a0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewSite(t, SiteOptions{NoStart: true})
+			dir := filepath.Join(s.Dir, "spool", "cache", "00")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			live, dead, a0 := filepath.Join(dir, "live.tmp"), filepath.Join(dir, "dead.tmp"), filepath.Join(dir, "a0")
+			for _, f := range []struct {
+				p    string
+				body []byte
+			}{{live, randBytes(8192, 3)}, {dead, nil}, {a0, []byte(strings.Repeat("article line\r\n", 600))}} {
+				if err := os.WriteFile(f.p, f.body, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			later := time.Now().Add(time.Hour)
+			if err := os.Chtimes(a0, later, later); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("st_blocks a0, dead.tmp, live.tmp: %v", dexpirecacheBlocks(t, []string{a0, dead, live}))
+
+			tmp := t.TempDir()
+			shift, mark := filepath.Join(tmp, "shift"), filepath.Join(tmp, "statfs")
+			if err := os.WriteFile(shift, []byte("7200\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			env := []string{lockFaultEnv(so), "STATFSZERO_MARK=" + mark, "STATFSZERO_BAVAIL=0", "TIMESHIFT_FILE=" + shift}
+			if tc.held {
+				f, err := os.OpenFile(live, os.O_RDWR, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				lk := syscall.Flock_t{Type: syscall.F_WRLCK, Whence: 0, Start: 0, Len: 4} // as hflock()
+				if err := syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &lk); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				env = append(env, "TMPSWAP_SUFFIX=/00/live.tmp")
+			}
+			base := s.Env
+			s.Env = append(slices.Clone(base), env...)
+			args := []string{"-d", filepath.Dir(dir), "-v", "-f", "4"}
+			out, err := s.TryRun("dexpirecache", args...)
+			s.Env = base
+			if b, rerr := os.ReadFile(mark); rerr != nil || len(b) == 0 {
+				t.Fatalf("the shim was never asked (%v):\n%s", rerr, out)
+			}
+			if err != nil {
+				t.Errorf("dexpirecache %s: %v", strings.Join(args, " "), err)
+			}
+			for _, n := range tc.kept {
+				if _, err := os.Lstat(filepath.Join(dir, n)); err != nil {
+					t.Errorf("%s: %v, want it kept", n, err)
+				}
+			}
+			for _, n := range tc.gone {
+				if _, err := os.Lstat(filepath.Join(dir, n)); err == nil {
+					t.Errorf("%s kept, want it removed", n)
+				}
+			}
+			if t.Failed() {
+				t.Logf("dexpirecache %s:\n%s", strings.Join(args, " "), out)
+			}
+		})
+	}
+}
+
+// tmpSwapSource: the first open() of a path ending in TMPSWAP_SUFFIX (a *.tmp) first renames
+// the file to the name without ".tmp", as a reader's CommitCache() does, and creates an empty
+// file in its place, as another reader's CreateCache() does in the lazy cache. If either step
+// fails, the program aborts, so the test fails.
+const tmpSwapSource = `
+static int
+swap_open(const char *sym, const char *path, int flags, va_list ap)
+{
+    static int swapped;
+    int (*real)(const char *, int, ...) = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, sym);
+    const char *w = getenv("TMPSWAP_SUFFIX");
+    size_t n = strlen(path), m = w != NULL ? strlen(w) : 0;
+    mode_t mode = (flags & O_CREAT) ? (mode_t)va_arg(ap, int) : 0;
+    char p[4096];
+    int fd;
+
+    if (!swapped && m > 4 && n >= m && strcmp(path + n - m, w) == 0) {
+	swapped = 1;
+	snprintf(p, sizeof(p), "%.*s", (int)(n - 4), path);
+	/* a swap half done would let the case pass for the wrong reason */
+	if (rename(path, p) != 0 || (fd = real(path, O_WRONLY | O_CREAT | O_EXCL, 0644)) < 0)
+	    abort();
+	close(fd);
+    }
+    return real(path, flags, mode);
+}
+
+int
+open(const char *path, int flags, ...)
+{
+    va_list ap;
+    int r;
+
+    va_start(ap, flags);
+    r = swap_open("open", path, flags, ap);
+    va_end(ap);
+    return r;
+}
+
+#ifdef __linux__	/* glibc with _FILE_OFFSET_BITS=64 */
+int
+open64(const char *path, int flags, ...)
+{
+    va_list ap;
+    int r;
+
+    va_start(ap, flags);
+    r = swap_open("open64", path, flags, ap);
+    va_end(ap);
+    return r;
+}
+#endif
+`
