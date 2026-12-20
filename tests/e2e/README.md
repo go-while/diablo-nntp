@@ -1003,7 +1003,7 @@ changes. From the repository root with GNU Make, run
 ./configure
 CPPFLAGS="-DDIABLO_BENCH_RELAY" make
 cd tests/e2e
-unset DIABLO_BENCH_PORT DIABLO_BENCH_OV_PORT DIABLO_BENCH_ARTICLE_4M
+unset DIABLO_BENCH_PORT DIABLO_BENCH_OV_PORT DIABLO_BENCH_ARTICLE_4M DIABLO_BENCH_DIRECT_256K
 DIABLO_BIN="$PWD/../../dbin" E2E_BENCH_RELAY=1 go test -count=1 -v \
   -run '^(TestBenchRelay|TestBenchRelayOverview|TestTransitWireBuffer|TestTransitWireLimit)$' .
 ```
@@ -1023,6 +1023,11 @@ to `1` for a reusable 4 MiB article buffer. The input buffer stays at
 1 MiB. To vary input size instead, keep `DIABLO_BENCH_ARTICLE_4M=1`
 and compare `feederbuffersize 1m` with `feederbuffersize 256k`. Only
 these two sizes are accepted with this switch on an active relay.
+
+To isolate direct read size, keep `feederbuffersize 1m` and
+`DIABLO_BENCH_ARTICLE_4M=1`. Set `DIABLO_BENCH_DIRECT_256K=1` to cap
+each direct body read plus its partial line at 256 KiB. Leave it unset
+for every other run. The cap does not affect ordinary input refills.
 
 Each incoming session sends one article at a time over its own persistent
 `MODE STREAM` connection to the loopback sink. A slow sink stalls

@@ -39,6 +39,7 @@ static int BenchFd = -1;	/* opened by the feeder child, one per session */
 static int BenchOvPort;
 static int BenchOvFd = -1;
 static int BenchArticle4M;
+static int BenchDirectLimit;
 #endif
 
 #if NEED_TERMIOS
@@ -854,6 +855,14 @@ DiabloServer(int lfd)
 	    exit(1);
 	}
 	BenchArticle4M = 1;
+    }
+    if (getenv("DIABLO_BENCH_DIRECT_256K") != NULL) {
+	if (!BenchArticle4M || strcmp(getenv("DIABLO_BENCH_DIRECT_256K"), "1") ||
+		DOpts.FeederBufferSize != 1024 * 1024) {
+	    logit(LOG_ERR, "DIABLO_BENCH_DIRECT_256K=1 requires DIABLO_BENCH_ARTICLE_4M=1 and feederbuffersize 1m");
+	    exit(1);
+	}
+	BenchDirectLimit = 256 * 1024;
     }
 #endif
     if (listen(lfd, 10) < 0) {
@@ -3394,6 +3403,10 @@ ReadWireBody(Buffer *bi, Buffer *buffer, int *size, int *lines)
 	    room = DOpts.FeederMaxArtSize - *size;
 	if (room > bi->bu_DataMax)
 	    room = bi->bu_DataMax;
+#ifdef DIABLO_BENCH_RELAY
+	if (BenchDirectLimit && room > BenchDirectLimit)
+	    room = BenchDirectLimit;	/* includes the partial line */
+#endif
 	if (room - tail < 64 * 1024 || tail > 1024 ||
 		memchr(src, '\n', tail) != NULL)
 	    break;
