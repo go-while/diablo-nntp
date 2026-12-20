@@ -46,6 +46,7 @@ sharing: they contain system/process names and test-site log contents.
 | test | programs | what it checks |
 |---|---|---|
 | `TestPeerIHAVE` | diablo | IHAVE from the peer (127.0.0.2) is accepted (335, 235); a second offer gets 435 |
+| `TestTransitWireBuffer` | diablo, dicmd | Pipelined large, small, duplicate, oversized and empty wire articles on one connection. Checks replies, body bytes and queue line counts with type detection off. |
 | `TestFeederRepliesWithoutDelayedACK` | diablo | Linux: two pipelined MODE STREAM replies reach a peer with quick ACKs disabled without waiting for its delayed-ACK timer; fails before TCP_NODELAY is enabled on accepted feeder sockets |
 | `TestStrangerRefused` | diablo | a host that no `dnewsfeeds` label lists gets `502 ... Transfer permission denied` |
 | `TestDicmdConfig` | diablo, dicmd | `dicmd config maxconnect 17` is applied and reported; `path_dumphist` is rejected (startup only) |
