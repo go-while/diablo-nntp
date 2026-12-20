@@ -2,13 +2,16 @@
 
 from contextlib import closing
 from pathlib import Path
+import hashlib
+import os
+import select
 import socket
 import sqlite3
 import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "util"))
-from doverstore import SCHEMA, check_destination, store_article, stored_message_id
+from doverstore import SCHEMA, check_destination, stored_message_id
 
 
 def initialize(db):
@@ -18,6 +21,7 @@ def initialize(db):
     db.execute("PRAGMA foreign_keys=ON")
     db.executescript(SCHEMA)
     # This fixture requires a new Message-ID per input. Fail on any replay.
+    db.execute("DROP INDEX article_by_message_id")
     db.execute("CREATE UNIQUE INDEX fixture_ids ON article(message_id)")
 
 
@@ -54,7 +58,8 @@ def insert(db, mid, header):
         slots.append((group, gid, number))
     xref = b" ".join(group + b":" + str(n).encode() for group, _, n in slots)
     payload = b"\r\n".join(kept + [b"Xref: read.invalid " + xref, b""])
-    article = store_article(db, payload)
+    article = db.execute("INSERT INTO article(digest,message_id,header) VALUES(?,?,?)",
+                         (hashlib.sha256(payload).digest(), mid, payload)).lastrowid
     received = int(time.time())
     for _, gid, number in slots:
         db.execute("INSERT INTO membership VALUES(?,?,?,?,?,?)",
@@ -70,29 +75,50 @@ def serve(conn, db):
             if stream.readline(256).lower() != command + b"\r\n":
                 raise ValueError("unexpected mode")
             conn.sendall(answer + b" ok\r\n")
+        batch = int(os.getenv("OV_BATCH", "12"))
+        if not 1 <= batch <= 16:
+            raise ValueError("batch must fit the link streaming window")
+        buf = bytearray()
+        delimiter = b"\r\n.\r\n"
         while True:
-            command = stream.readline(1024)
-            if not command:
-                return
-            if command.lower() == b"quit\r\n":
+            pending = []
+            with db:
+                while len(pending) < batch:
+                    if buf[:6].lower() == b"quit\r\n":
+                        break
+                    end = buf.find(delimiter)
+                    if end < 0:
+                        if len(buf) > 1048576:
+                            raise ValueError("oversized header")
+                        # Never wait for more bytes with a transaction open.
+                        if pending and not select.select([conn], [], [], 0)[0]:
+                            break
+                        data = stream.read1(65536)
+                        if not data:
+                            if buf:
+                                raise ValueError("incomplete frame")
+                            break
+                        buf.extend(data)
+                        continue
+                    frame = bytes(buf[:end])
+                    del buf[:end + len(delimiter)]
+                    command, _, header = frame.partition(b"\r\n")
+                    verb, _, mid = command.partition(b" ")
+                    if (verb.lower() != b"takethis" or not mid or len(command) > 1024 or
+                            end > 1048576 or not header.endswith(b"\r\n") or
+                            b"\r\n\r\n" in header):
+                        raise ValueError("expected header-only TAKETHIS")
+                    insert(db, mid, header[:-2].replace(b"\r\n..", b"\r\n."))
+                    pending.append(b"239 " + mid + b"\r\n")
+            if pending:
+                conn.sendall(b"".join(pending))
+            elif buf.lower() == b"quit\r\n":
                 conn.sendall(b"205 closing\r\n")
                 return
-            verb, _, mid = command.removesuffix(b"\r\n").partition(b" ")
-            if verb.lower() != b"takethis" or not mid:
-                raise ValueError("expected TAKETHIS")
-            header = bytearray()
-            while True:
-                line = stream.readline(65536)
-                if line == b"\r\n":
-                    break
-                if not line.endswith(b"\r\n") or len(header) + len(line) > 1048576:
-                    raise ValueError("incomplete or oversized header")
-                header.extend(line[1:] if line.startswith(b"..") else line)
-            if stream.readline(4) != b".\r\n":
-                raise ValueError("expected header only")
-            with db:
-                insert(db, mid, bytes(header[:-2]))
-            conn.sendall(b"239 " + mid + b"\r\n")
+            elif not buf:
+                return
+            else:
+                raise ValueError("trailing data after QUIT")
 
 
 def main(path, fd):

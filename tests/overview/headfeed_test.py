@@ -2,7 +2,10 @@
 
 from contextlib import closing
 from pathlib import Path
+import socket
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -53,6 +56,39 @@ class HeadfeedTest(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT name,high FROM newsgroup").fetchall(),
                          [(b"a.test", 1)])
         self.assertEqual(self.db.execute("SELECT count(*) FROM membership").fetchone(), (1,))
+
+    def test_reply_after_commit_with_fragmented_next_frame(self):
+        path = self.path.with_name("wire.sqlite")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            fd = listener.fileno()
+            proc = subprocess.Popen([sys.executable, Path(__file__).with_name("headfeed.py"),
+                                     path, str(fd)], pass_fds=(fd,))
+            self.addCleanup(proc.wait, 5)
+            self.addCleanup(proc.kill)
+            with socket.create_connection(listener.getsockname(), 5) as conn, conn.makefile("rb") as f:
+                self.assertEqual(f.readline(), b"200 fixture\r\n")
+                conn.sendall(b"MODE STREAM\r\nMODE HEADFEED\r\n")
+                self.assertEqual(f.readline(), b"203 ok\r\n")
+                self.assertEqual(f.readline(), b"250 ok\r\n")
+
+                def frame(mid):
+                    return b"TAKETHIS " + mid + b"\r\n" + header(mid, b"a.test,b.test") + b"\r\n\r\n.\r\n"
+
+                ids = [f"<{n}@fixture.invalid>".encode() for n in range(25)]
+                conn.sendall(frame(ids[0]) + frame(ids[1])[:-1])
+                self.assertEqual(f.readline(), b"239 " + ids[0] + b"\r\n")
+                with closing(sqlite3.connect(path, isolation_level=None)) as reader:
+                    self.assertEqual(reader.execute("SELECT high FROM newsgroup").fetchall(),
+                                     [(1,), (1,)])
+                    conn.sendall(b"\n" + b"".join(map(frame, ids[2:])) + b"QUIT\r\n")
+                    for mid in ids[1:]:
+                        self.assertEqual(f.readline(), b"239 " + mid + b"\r\n")
+                    self.assertEqual(f.readline(), b"205 closing\r\n")
+                    for group in (1, 2):
+                        self.assertEqual([r[5] for r in sqlite_rows(reader, group, 1, 25)], ids)
+            self.assertEqual(proc.wait(5), 0)
 
     def test_incomplete_metadata_aborts_batch(self):
         first, second = b"<1@fixture.invalid>", b"<2@fixture.invalid>"
