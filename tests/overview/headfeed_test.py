@@ -1,0 +1,67 @@
+"""Transactional and reader checks for the disposable headfeed fixture."""
+
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from headfeed import initialize, insert
+from doverstore import sqlite_rows
+
+
+def header(mid, groups, sizes=b"789 11"):
+    return (b"Message-ID: " + mid + b"\r\nNewsgroups: " + groups +
+            b"\r\nBytes: 123\r\nXref: old.invalid stale.test:12\r\nBytes: " + sizes)
+
+
+class HeadfeedTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.path = Path(scratch.name) / "fixture.sqlite"
+        self.db = sqlite3.connect(self.path)
+        self.addCleanup(self.db.close)
+        initialize(self.db)
+
+    def test_final_bytes_and_reader_visibility(self):
+        first, second = b"<1@fixture.invalid>", b"<2@fixture.invalid>"
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as reader:
+            with self.db:
+                insert(self.db, first, header(first, b"a.test,b.test"))
+                self.assertIsNone(reader.execute("SELECT id FROM article").fetchone())
+            with self.db:
+                insert(self.db, second, header(second, b"b.test", b"888 0"))
+            self.assertEqual(reader.execute("SELECT low,high,first FROM newsgroup ORDER BY id").fetchall(),
+                             [(1, 1, 1), (1, 2, 1)])
+            a = list(sqlite_rows(reader, 1, 1, 2))
+            b = list(sqlite_rows(reader, 2, 1, 2))
+            self.assertEqual(a, b[:1])
+            self.assertEqual([(n, size, lines, mid) for n, _, size, lines, _, mid, _ in b],
+                             [(1, 789, 11, first), (2, 888, 0, second)])
+            self.assertTrue(a[0][4].endswith(b"Xref: read.invalid a.test:1 b.test:1\r\n"))
+            self.assertTrue(b[1][4].endswith(b"Xref: read.invalid b.test:2\r\n"))
+            self.assertNotIn(b"stale.test", a[0][4])
+            self.assertNotIn(b"Bytes:", a[0][4])
+
+    def test_replay_rolls_back_crosspost(self):
+        mid = b"<1@fixture.invalid>"
+        with self.db:
+            insert(self.db, mid, header(mid, b"a.test"))
+        with self.assertRaises(sqlite3.IntegrityError), self.db:
+            insert(self.db, mid, header(mid, b"a.test,b.test"))
+        self.assertEqual(self.db.execute("SELECT name,high FROM newsgroup").fetchall(),
+                         [(b"a.test", 1)])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM membership").fetchone(), (1,))
+
+    def test_incomplete_metadata_aborts_batch(self):
+        first, second = b"<1@fixture.invalid>", b"<2@fixture.invalid>"
+        with self.assertRaises(ValueError), self.db:
+            insert(self.db, first, header(first, b"a.test"))
+            insert(self.db, second, header(second, b"b.test", b"999"))
+        for table in ("newsgroup", "article", "membership"):
+            self.assertEqual(self.db.execute("SELECT count(*) FROM " + table).fetchone(), (0,))
+
+
+if __name__ == "__main__":
+    unittest.main()
