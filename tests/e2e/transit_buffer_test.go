@@ -94,7 +94,7 @@ func TestTransitWireBuffer(t *testing.T) {
 	for i, a := range arts {
 		o := accepted[i]
 		_, body, ok := strings.Cut(string(a.raw), "\r\n\r\n")
-		if !ok || !a.complete || a.cmd != "TAKETHIS "+o.id || body+".\r\n" != client.Stuff(o.body) {
+		if !ok || !a.complete || a.cmd != "takethis "+o.id || body+".\r\n" != client.Stuff(o.body) {
 			t.Errorf("outbound article %d (%s) differs from its input", i, a.cmd)
 		}
 	}
