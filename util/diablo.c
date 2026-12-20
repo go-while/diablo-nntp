@@ -3286,20 +3286,15 @@ SendArticle(const char *data, int fsize, FILE *fo, int doHead, int doBody)
 #define	LAERR_BADDATE		0x2000000
 
 /*
- * After a CRLF, consume complete wire body lines already in the input
- * buffer. Leave a bare LF, partial line, terminator or size-limit crossing
- * to the normal loop. No refill here: the caller still owns the preceding
- * line and can write it and these bytes together.
+ * After a CRLF, count complete wire body lines. Leave a bare LF,
+ * partial line or terminator to the normal loop.
  */
 static int
-WireBodySpan(Buffer *bi, int left, int *lines)
+WireBodySpan(const char *start, int bytes, int *lines)
 {
-    const char *start = bi->bu_Data + bi->bu_Beg;
     const char *p = start;
-    const char *end = bi->bu_Data + bi->bu_End;
+    const char *end = start + bytes;
 
-    if (left < end - p)
-	end = p + left;
     while (p < end) {
 	const char *nl = memchr(p, '\n', end - p);
 
@@ -3309,9 +3304,46 @@ WireBodySpan(Buffer *bi, int left, int *lines)
 	++*lines;
 	p = nl + 1;
     }
-    bi->bu_Beg += p - start;
-    bi->bu_NLScan = bi->bu_Beg;
     return(p - start);
+}
+
+/*
+ * If bgets would need a refill, read into the article's free space.
+ * Only complete wire lines advance bu_End. Limit each read so even a
+ * terminator followed by pipelined commands fits back in the input buffer.
+ */
+static int
+ReadWireBody(Buffer *bi, Buffer *buffer, int *size, int *lines)
+{
+    while (bi->bu_CBuf == NULL) {
+	int tail = bi->bu_End - bi->bu_Beg;
+	int room = buffer->bu_DataMax - buffer->bu_End - 1;
+	char *dst = buffer->bu_Data + buffer->bu_End;
+	const char *src = bi->bu_Data + bi->bu_Beg;
+	int n, span;
+
+	if (room > DOpts.FeederMaxArtSize - *size)
+	    room = DOpts.FeederMaxArtSize - *size;
+	if (room > bi->bu_DataMax)
+	    room = bi->bu_DataMax;
+	if (room - tail < 64 * 1024 || tail > 1024 ||
+		memchr(src, '\n', tail) != NULL)
+	    break;
+
+	memcpy(dst, src, tail);
+	errno = 0;
+	n = read(bi->bu_Fd, dst + tail, room - tail);
+	if (n <= 0)
+	    return(-1);	/* as for either bgets failure in LoadArticle */
+
+	span = WireBodySpan(dst, tail + n, lines);
+	buffer->bu_End += span;
+	*size += span;
+	bi->bu_Beg = bi->bu_NLScan = 0;
+	bi->bu_End = tail + n - span;
+	memcpy(bi->bu_Data, dst + span, bi->bu_End);
+    }
+    return(0);
 }
 
 int
@@ -4048,11 +4080,19 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 			!headerOnly && !DOpts.FeederArtTypes && BodyFilterFd == -1 &&
 			!delay_counter_max && !DOpts.RejectArtsWithNul &&
 			!DOpts.RejectArtsWithBareCR && DOpts.FeederMaxArtSize > 0) {
-		    int span = WireBodySpan(bi, DOpts.FeederMaxArtSize - size,
-								&artLines);
+		    int avail = bi->bu_End - bi->bu_Beg;
+		    int span;
 
-		    bytes += span;
+		    if (avail > DOpts.FeederMaxArtSize - size)
+			avail = DOpts.FeederMaxArtSize - size;
+		    span = WireBodySpan(bi->bu_Data + bi->bu_Beg, avail, &artLines);
+		    bi->bu_Beg += span;
+		    bi->bu_NLScan = bi->bu_Beg;
 		    size += span;
+		    bwrite(buffer, p, bytes + span);
+		    if (ReadWireBody(bi, buffer, &size, &artLines) < 0)
+			break;
+		    continue;
 		}
 		bwrite(buffer, p, bytes);
 	    }
