@@ -47,6 +47,7 @@ sharing: they contain system/process names and test-site log contents.
 |---|---|---|
 | `TestPeerIHAVE` | diablo | IHAVE from the peer (127.0.0.2) is accepted (335, 235); a second offer gets 435 |
 | `TestBenchRelay` | diablo | Opt-in only. Compile with `-DDIABLO_BENCH_RELAY` and set `E2E_BENCH_RELAY=1` for this test. Checks sink acknowledgement order, dot-stuffing, stream reuse, expired history, duplicate and rejection handling, wrong IDs and lost replies. |
+| `TestBenchRelayOverview` | diablo | Same opt-in. Compares the header feed with the delivered article, including measured sizes and lines. Checks empty bodies, reuse, partial delivery, wrong IDs and acknowledgement order. |
 | `TestTransitWireBuffer` | diablo, dicmd, dnewslink | Pipelined large, small, duplicate, oversized and empty wire articles on one connection. Checks replies, body bytes and queue line counts with type detection off. |
 | `TestTransitWireLimit` | diablo, dicmd | Check the article size limit at one byte below, exactly on and one byte over the boundary, with a split terminator and a pipelined next article. |
 | `TestFeederRepliesWithoutDelayedACK` | diablo | Linux: two pipelined MODE STREAM replies reach a peer with quick ACKs disabled without waiting for its delayed-ACK timer; fails before TCP_NODELAY is enabled on accepted feeder sockets |
@@ -1002,30 +1003,42 @@ changes. From the repository root with GNU Make, run
 ./configure
 CPPFLAGS="-DDIABLO_BENCH_RELAY" make
 cd tests/e2e
-unset DIABLO_BENCH_PORT
+unset DIABLO_BENCH_PORT DIABLO_BENCH_OV_PORT
 DIABLO_BIN="$PWD/../../dbin" E2E_BENCH_RELAY=1 go test -count=1 -v \
-  -run '^(TestBenchRelay|TestTransitWireBuffer|TestTransitWireLimit)$' .
+  -run '^(TestBenchRelay|TestBenchRelayOverview|TestTransitWireBuffer|TestTransitWireLimit)$' .
 ```
 
-`TestBenchRelay` sets `DIABLO_BENCH_PORT` only for its feeder. Without it
-the feeder follows the normal storage path. For a separate benchmark, set
-it to the sink's port (1024–65535) and bind the feeder to a different
+The relay tests set the ports only for their own feeders. With both
+variables unset the feeder follows the normal storage path. For a separate
+benchmark, set `DIABLO_BENCH_PORT` to the full article sink's port
+(1024–65535) and bind the feeder to a different
 port on `127.0.0.1`. Use `wireformat on`, a positive `feedermaxartsize`,
 `feedernocem off` and full CRLF articles. The throughput fixture also
-uses `feederarttypes off`.
+uses `feederarttypes off`. With `feederbuffersize 4m` each active relay
+session can reuse a 4 MiB article buffer in addition to its input buffer.
 
 Each incoming session sends one article at a time over its own persistent
-`MODE STREAM` connection to the single loopback sink. A slow sink stalls
+`MODE STREAM` connection to the loopback sink. A slow sink stalls
 that session. The relay bypasses outgoing feed policy and keeps no article
 spool or queue for durable retries or refeeding. Use unique Message-IDs
 across concurrent offers. Two sessions can both pass the history lookup
 before either records delivery.
 
-A matching sink `439` rejects the transfer. The feeder replies `239` only
-after a matching sink `239` and a successful history write marking the
-article expired. An unknown sink outcome or a history write failure
-closes the sender's connection without a
-TAKETHIS reply. If delivery precedes a lost sink reply, crash or failed
+For overview, also set `DIABLO_BENCH_OV_PORT` to a third distinct port
+(1024–65535). After the full article sink returns a matching `239`, the
+feeder sends the same wire headers to a second persistent loopback
+connection (`MODE STREAM`, then `MODE HEADFEED`). It appends
+`Bytes: <size> <lines>`, a blank line and the dot terminator. Size counts
+the full delivered article including the separator, dot-stuffing and
+terminator. The line count covers only the body. Use ordinary fixture articles,
+as this header feed never forwards a control message body.
+
+A matching full article sink `439` rejects the transfer and skips overview.
+The feeder replies `239` only after all configured sinks return a matching
+`239` and a successful history write marks the article expired. An unknown
+sink outcome, any overview failure or a history write failure closes the
+sender's connection without a TAKETHIS reply. A failed overview transfer
+cannot undo body delivery. If delivery precedes a lost reply, crash or failed
 history update, a retry can deliver twice. If the sender misses its reply
 after the history update, a retry hits the duplicate check while the entry
 remains in history.

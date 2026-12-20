@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -124,6 +125,108 @@ func TestBenchRelay(t *testing.T) {
 			t.Fatalf("%s: expected close without a reply, got %q (%v)", failure, lines, err)
 		}
 		sink = nil
+		p = s.Peer(t)
+		p.ExpectCmd(203, "MODE STREAM")
+		p.ExpectCmd(238, "CHECK %s", id)
+	}
+	p.ExpectCmd(205, "QUIT")
+}
+
+// TestBenchRelayOverview compares the headfeed with what reached the body
+// sink, including the rewritten Path and dot-stuffed payload size.
+func TestBenchRelayOverview(t *testing.T) {
+	if os.Getenv("E2E_BENCH_RELAY") != "1" {
+		t.Skip("set E2E_BENCH_RELAY=1 for the loopback relay build")
+	}
+	full, head := listenFree(t), listenFree(t)
+	s := NewSite(t, SiteOptions{
+		Config: map[string]string{"wireformat": "on", "feederarttypes": "off", "feederbuffersize": "4m"},
+		Env: []string{
+			fmt.Sprintf("DIABLO_BENCH_PORT=%d", full.Addr().(*net.TCPAddr).Port),
+			fmt.Sprintf("DIABLO_BENCH_OV_PORT=%d", head.Addr().(*net.TCPAddr).Port),
+		},
+	})
+	expect := func(c *client.Conn, want string) {
+		t.Helper()
+		if got, err := c.ReadLine(); err != nil || got != want {
+			t.Fatalf("want %q, got %q (%v)", want, got, err)
+		}
+	}
+	accept := func(l *net.TCPListener) *client.Conn {
+		t.Helper()
+		if err := l.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		nc, err := l.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := client.New(t, nc)
+		c.MustSend("200 ready\r\n")
+		expect(c, "MODE STREAM")
+		c.MustSend("203 ok\r\n")
+		if l == head {
+			expect(c, "MODE HEADFEED")
+			c.MustSend("250 ok\r\n")
+		}
+		return c
+	}
+
+	p := s.Peer(t)
+	p.ExpectCmd(203, "MODE STREAM")
+	var sink, ov *client.Conn
+	for _, outcome := range []string{"sink-reject", "ok", "empty", "ov-reject", "wrong-id"} {
+		id := msgID(t)
+		body := []string{"binary\x80", ".", "", "..end"}
+		if outcome == "empty" {
+			body = nil
+		}
+		a := newArticle(id, "e2e.test,e2e.other", "overview")
+		a[len(a)-1] = "Bytes: 1"
+		a = append(a, "Lines: 99", "")
+		p.MustSend("TAKETHIS " + id + "\r\n" + client.Stuff(append(a, body...)))
+		if sink == nil {
+			sink = accept(full)
+		}
+		expect(sink, "TAKETHIS "+id)
+		wire := string(sink.RawUntilDot())
+		headers, payload, ok := strings.Cut(wire, "\r\n\r\n")
+		if !ok || payload != client.Stuff(body) {
+			t.Fatalf("%s: wrong full article %q", outcome, wire)
+		}
+		if outcome == "sink-reject" {
+			sink.MustSend("439 " + id + "\r\n")
+			p.ExpectStatus(439, "body rejected")
+			continue // the next overview transfer must skip this ID
+		}
+		sink.MustSend("239 " + id + "\r\n")
+		if ov == nil {
+			ov = accept(head)
+		}
+		expect(ov, "TAKETHIS "+id)
+		want := fmt.Sprintf("%s\r\nBytes: %d %d\r\n\r\n.\r\n", headers, len(wire), len(body))
+		if got := string(ov.RawUntilDot()); got != want {
+			t.Fatalf("%s: headfeed %q, want %q", outcome, got, want)
+		}
+		switch outcome {
+		case "ov-reject":
+			ov.MustSend("439 " + id + "\r\n")
+		case "wrong-id":
+			ov.MustSend("239 " + msgID(t) + "\r\n")
+		default:
+			if lines, err := p.ExpectClosed(50 * time.Millisecond); err == nil || len(lines) > 0 {
+				t.Fatalf("source answered or closed before overview reply: %q (%v)", lines, err)
+			}
+			ov.MustSend("239 " + id + "\r\n")
+			expect(p, "239 "+id)
+			p.ExpectCmd(438, "CHECK %s", id)
+			p.ExpectCmd(430, "BODY %s", id)
+			continue
+		}
+		if lines, err := p.ExpectClosed(3 * time.Second); err != nil || len(lines) > 0 {
+			t.Fatalf("%s: expected close without a reply, got %q (%v)", outcome, lines, err)
+		}
+		sink, ov = nil, nil
 		p = s.Peer(t)
 		p.ExpectCmd(203, "MODE STREAM")
 		p.ExpectCmd(238, "CHECK %s", id)
