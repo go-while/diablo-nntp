@@ -139,6 +139,13 @@ def serve_relays(listener, db, count):
     modes = ((b"mode stream", b"203"), (b"mode headfeed", b"250"))
     delimiter = b"\r\n.\r\n"
     active = {}
+    stats = os.environ.get("OV_WRITER_STATS") == "1"
+    if stats:
+        batch_hist = [0] * (count + 1)
+        commit_hist = [0] * 32
+        cpu = time.process_time_ns()
+        start = time.monotonic_ns()
+        commit_ns = txn_ns = maximum = 0
     with ExitStack() as stack:
         while count or active:
             ready, _, _ = select.select([*active] + ([listener] if count else []), [], [], 30)
@@ -186,10 +193,30 @@ def serve_relays(listener, db, count):
                     frames.append((conn, bytes(buf[:-len(delimiter)])))
                     buf.clear()
             # No socket operations while the database transaction is open.
+            if not frames:
+                continue
+            if stats:
+                begin = time.monotonic_ns()
             with db:
                 replies = [(conn, apply_frame(db, frame)) for conn, frame in frames]
+                if stats:
+                    prepared = time.monotonic_ns()
+            if stats:
+                now = time.monotonic_ns()
+                duration = now - prepared
+                commit_ns += duration
+                txn_ns += now - begin
+                maximum = max(duration, maximum)
+                batch_hist[len(frames)] += 1
+                commit_hist[min(31, (duration // 1000).bit_length())] += 1
             for conn, reply in replies:
                 conn.sendall(reply)
+    if stats:
+        print("OV_WRITER", "wall_ns", time.monotonic_ns() - start,
+              "cpu_ns", time.process_time_ns() - cpu, "txn_ns", txn_ns,
+              "commit_ns", commit_ns, "max_commit_ns", maximum,
+              "batch", batch_hist, "commit_us_log2", commit_hist,
+              file=sys.stderr, flush=True)
 
 
 def main(path, fd):

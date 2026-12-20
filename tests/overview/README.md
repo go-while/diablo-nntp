@@ -203,3 +203,12 @@ sink has already happened if the overview step fails. A retry can
 therefore duplicate delivery. This mode has no spool or retry queue.
 Both modes require unfolded Newsgroups, Bytes and Xref fields. A folded
 field of these types fails the trial instead of losing group membership.
+
+Set `OV_WRITER_STATS=1` on a synchronous fixture for one summary on
+standard error after all sessions close. The batch histogram is indexed by
+heads per transaction. Commit bucket 0 is below 1 microsecond. Bucket k
+starts at 2^(k-1) microseconds and ends before 2^k, with bucket 31
+including all larger values. The implicit commit includes any automatic
+checkpoint. The transaction total includes frame processing and commit.
+Wall and CPU totals cover the whole service including warmup and idle time.
+Use the driver's common measurement interval for throughput.
