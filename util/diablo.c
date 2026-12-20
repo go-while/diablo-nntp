@@ -4763,13 +4763,18 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	}
 
 	if (buffer != NULL) {
+	    int reuseLimit = 1024 * 1024;
+#ifdef DIABLO_BENCH_RELAY
+	    if (BenchPort)
+		reuseLimit = 4 * 1024 * 1024;
+#endif
 	    /*
 	     * close our buffered I/O without closing the underlying
 	     * descriptor (bclose() does not flush!).
 	     */
 	    bflush(buffer);
 	    if (retcode == RCOK && !zstore && !berror(buffer) &&
-		    buffer->bu_BufSize <= 1024 * 1024) {
+		    buffer->bu_BufSize <= reuseLimit) {
 		bclear(buffer);
 		bsetfd(buffer, -1);
 		ArticleBuffer = buffer;
