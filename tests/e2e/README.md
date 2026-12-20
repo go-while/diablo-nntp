@@ -993,6 +993,43 @@ not tested, see ISSUES.md D-171). That full matrix runs once a day on main, on
 a manual run, and on a pull request labelled `full-ci`; other pull requests and
 pushes to main run only the hosted ubuntu-24.04 job.
 
+### Loopback relay benchmark (test only)
+
+Use a fresh tree on a disposable test host. The build does not track flag
+changes. From the repository root with GNU Make, run
+
+```sh
+./configure
+CPPFLAGS="-DDIABLO_BENCH_RELAY" make
+cd tests/e2e
+unset DIABLO_BENCH_PORT
+DIABLO_BIN="$PWD/../../dbin" E2E_BENCH_RELAY=1 go test -count=1 -v \
+  -run '^(TestBenchRelay|TestTransitWireBuffer|TestTransitWireLimit)$' .
+```
+
+`TestBenchRelay` sets `DIABLO_BENCH_PORT` only for its feeder. Without it
+the feeder follows the normal storage path. For a separate benchmark, set
+it to the sink's port (1024–65535) and bind the feeder to a different
+port on `127.0.0.1`. Use `wireformat on`, a positive `feedermaxartsize`,
+`feedernocem off` and full CRLF articles. The throughput fixture also
+uses `feederarttypes off`.
+
+Each incoming session sends one article at a time over its own persistent
+`MODE STREAM` connection to the single loopback sink. A slow sink stalls
+that session. The relay bypasses outgoing feed policy and keeps no article
+spool or queue for durable retries or refeeding. Use unique Message-IDs
+across concurrent offers. Two sessions can both pass the history lookup
+before either records delivery.
+
+A matching sink `439` rejects the transfer. The feeder replies `239` only
+after a matching sink `239` and a successful history write marking the
+article expired. An unknown sink outcome or a history write failure
+closes the sender's connection without a
+TAKETHIS reply. If delivery precedes a lost sink reply, crash or failed
+history update, a retry can deliver twice. If the sender misses its reply
+after the history update, a retry hits the duplicate check while the entry
+remains in history.
+
 ### Sanitizer builds
 
 `E2E_SANITIZE=address tests/e2e/ci/build-on-host` (or `E2E_SANITIZE=1`) builds
