@@ -3309,8 +3309,9 @@ WireBodySpan(const char *start, int bytes, int *lines)
 
 /*
  * If bgets would need a refill, read into the article's free space.
- * Only complete wire lines advance bu_End. Limit each read so even a
- * terminator followed by pipelined commands fits back in the input buffer.
+ * Only complete wire lines advance bu_End. Keep a byte free to avoid
+ * filling the output buffer without bwrite's flush, and limit each read
+ * so a terminator and pipelined commands fit back in the input buffer.
  */
 static int
 ReadWireBody(Buffer *bi, Buffer *buffer, int *size, int *lines)
@@ -3342,6 +3343,8 @@ ReadWireBody(Buffer *bi, Buffer *buffer, int *size, int *lines)
 	bi->bu_Beg = bi->bu_NLScan = 0;
 	bi->bu_End = tail + n - span;
 	memcpy(bi->bu_Data, dst + span, bi->bu_End);
+	if (span == 0)
+	    break;	/* let bgets assemble a fragmented line */
     }
     return(0);
 }

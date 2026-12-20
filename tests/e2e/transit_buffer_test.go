@@ -99,3 +99,46 @@ func TestTransitWireBuffer(t *testing.T) {
 		}
 	}
 }
+
+// TestTransitWireLimit splits the final dot across writes. A byte over
+// the article limit must not consume any part of the next command.
+func TestTransitWireLimit(t *testing.T) {
+	s := NewSite(t, SiteOptions{Config: map[string]string{
+		"wireformat": "on", "feederarttypes": "off",
+		"feederbuffersize": "1m", "feedermaxartsize": "1m",
+	}})
+	p := s.Peer(t)
+	p.ExpectCmd(203, "MODE STREAM")
+	for _, delta := range []int{0, 1, -1} {
+		id, next := msgID(t), msgID(t)
+		header := strings.Join(newArticle(id, "e2e.test", "limit"), "\r\n") + "\r\n"
+		line := strings.Repeat("x", 126) + "\r\n"
+		body := strings.Repeat(line, 8180)
+		padding := (1 << 20) + delta - len(header) - len(body) - len("\r\n.\r\n")
+		body += strings.Repeat("z", padding) + "\r\n"
+		p.MustSend("TAKETHIS " + id + "\r\n" + header + body + ".\r")
+		p.MustSend("\nTAKETHIS " + next + "\r\n" + client.Stuff(newArticle(next, "e2e.test", "after", "ok")))
+		for _, want := range []string{id, next} {
+			code, line, err := p.ReadStatus()
+			fields := strings.Fields(line)
+			expect := 239
+			if want == id && delta > 0 {
+				expect = 439
+			}
+			if err != nil || code != expect || len(fields) < 2 || fields[1] != want || (expect == 439 && !strings.HasSuffix(line, " TooBig")) {
+				t.Fatalf("delta %d, want %d %s, got %q (%v)", delta, expect, want, line, err)
+			}
+		}
+		if delta <= 0 {
+			p.ExpectCmd(222, "BODY %s", id)
+			if got := p.RawUntilDot(); string(got) != body+".\r\n" {
+				t.Fatalf("delta %d, stored body differs (%d bytes)", delta, len(got))
+			}
+		}
+		p.ExpectCmd(222, "BODY %s", next)
+		if string(p.RawUntilDot()) != "ok\r\n.\r\n" {
+			t.Fatal("wrong body after limit")
+		}
+	}
+	p.ExpectCmd(205, "QUIT")
+}
