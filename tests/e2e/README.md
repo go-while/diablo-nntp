@@ -48,6 +48,7 @@ sharing: they contain system/process names and test-site log contents.
 | `TestPeerIHAVE` | diablo | IHAVE from the peer (127.0.0.2) is accepted (335, 235); a second offer gets 435 |
 | `TestBenchRelay` | diablo | Opt-in only. Compile with `-DDIABLO_BENCH_RELAY` and set `E2E_BENCH_RELAY=1` for this test. Checks sink acknowledgement order, dot-stuffing, stream reuse, expired history, duplicate and rejection handling, wrong IDs and lost replies. |
 | `TestBenchRelayOverview` | diablo | Same opt-in. Compares the header feed with the delivered article, including measured sizes and lines. Checks empty bodies, reuse, partial delivery, wrong IDs and acknowledgement order. |
+| `TestBenchRelaySplitBuffer` | diablo | Same opt-in. Pipelines a large body with a split terminator and a small transfer, checking the wire bytes with 256 KiB input and with 1 MiB input both with and without a direct read cap. |
 | `TestTransitWireBuffer` | diablo, dicmd, dnewslink | Pipelined large, small, duplicate, oversized and empty wire articles on one connection. Checks replies, body bytes and queue line counts with type detection off. |
 | `TestTransitWireLimit` | diablo, dicmd | Check the article size limit at one byte below, exactly on and one byte over the boundary, with a split terminator and a pipelined next article. |
 | `TestFeederRepliesWithoutDelayedACK` | diablo | Linux: two pipelined MODE STREAM replies reach a peer with quick ACKs disabled without waiting for its delayed-ACK timer; fails before TCP_NODELAY is enabled on accepted feeder sockets |
@@ -1005,7 +1006,7 @@ CPPFLAGS="-DDIABLO_BENCH_RELAY" make
 cd tests/e2e
 unset DIABLO_BENCH_PORT DIABLO_BENCH_OV_PORT DIABLO_BENCH_ARTICLE_4M DIABLO_BENCH_DIRECT_256K
 DIABLO_BIN="$PWD/../../dbin" E2E_BENCH_RELAY=1 go test -count=1 -v \
-  -run '^(TestBenchRelay|TestBenchRelayOverview|TestTransitWireBuffer|TestTransitWireLimit)$' .
+  -run '^(TestBenchRelay|TestBenchRelayOverview|TestBenchRelaySplitBuffer|TestTransitWireBuffer|TestTransitWireLimit)$' .
 ```
 
 The relay tests set the ports only for their own feeders. With these

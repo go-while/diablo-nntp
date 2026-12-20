@@ -233,3 +233,81 @@ func TestBenchRelayOverview(t *testing.T) {
 	}
 	p.ExpectCmd(205, "QUIT")
 }
+
+// TestBenchRelaySplitBuffer keeps the article allocation fixed. The first
+// body spans both input sizes. Split its final dot and pipeline the next
+// transfer to check that no suffix is lost between direct reads and bgets.
+func TestBenchRelaySplitBuffer(t *testing.T) {
+	if os.Getenv("E2E_BENCH_RELAY") != "1" {
+		t.Skip("set E2E_BENCH_RELAY=1 for the loopback relay build")
+	}
+	large := make([]string, 12000)
+	for i := range large {
+		large[i] = fmt.Sprintf(".%05d", i) + strings.Repeat("\x80", 117+i%7)
+	}
+	for _, tc := range []struct {
+		name, input string
+		capRead     bool
+	}{
+		{"1m", "1m", false},
+		{"256k", "256k", false},
+		{"1m-capped", "1m", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := listenFree(t)
+			env := []string{
+				fmt.Sprintf("DIABLO_BENCH_PORT=%d", l.Addr().(*net.TCPAddr).Port),
+				"DIABLO_BENCH_ARTICLE_4M=1",
+			}
+			if tc.capRead {
+				env = append(env, "DIABLO_BENCH_DIRECT_256K=1")
+			}
+			s := NewSite(t, SiteOptions{
+				Env: env,
+				Config: map[string]string{
+					"wireformat": "on", "feederarttypes": "off",
+					"feederbuffersize": tc.input, "feedermaxartsize": "2m",
+				},
+			})
+			p := s.Peer(t)
+			p.ExpectCmd(203, "MODE STREAM")
+			ids := []string{msgID(t), msgID(t)}
+			bodies := [][]string{large, {"after", ".", "", "..last"}}
+			offer := func(i int) string {
+				a := newArticle(ids[i], "e2e.test", "split", bodies[i]...)
+				return "TAKETHIS " + ids[i] + "\r\n" + client.Stuff(a)
+			}
+			first := offer(0)
+			p.MustSend(first[:len(first)-1])
+			p.MustSend("\n" + offer(1))
+
+			if err := l.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			nc, err := l.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			sink := client.New(t, nc)
+			sink.MustSend("200 ready\r\n")
+			if got, err := sink.ReadLine(); err != nil || got != "MODE STREAM" {
+				t.Fatalf("sink expected MODE STREAM, got %q (%v)", got, err)
+			}
+			sink.MustSend("203 ok\r\n")
+			for i, id := range ids {
+				if got, err := sink.ReadLine(); err != nil || got != "TAKETHIS "+id {
+					t.Fatalf("sink expected TAKETHIS %s, got %q (%v)", id, got, err)
+				}
+				headers, got, ok := strings.Cut(string(sink.RawUntilDot()), "\r\n\r\n")
+				if !ok || !strings.Contains(headers, "Message-ID: "+id) || got != client.Stuff(bodies[i]) {
+					t.Fatalf("transfer %d has wrong headers or body (received %d body bytes)", i, len(got))
+				}
+				sink.MustSend("239 " + id + "\r\n")
+				if got, err := p.ReadLine(); err != nil || got != "239 "+id {
+					t.Fatalf("source expected 239 %s, got %q (%v)", id, got, err)
+				}
+			}
+			p.ExpectCmd(205, "QUIT")
+		})
+	}
+}
