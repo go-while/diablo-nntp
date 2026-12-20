@@ -190,3 +190,16 @@ crossposts, rollback, and a fragmented next transfer. In performance runs
 verify every expected group and Message-ID pair and count body bytes once
 after both full-body delivery and the final overview commit. Connecting
 this sink does not change the feeder's normal inbound acknowledgement.
+
+For the opt-in pure relay build only, set `OV_RELAYS` on this fixture
+to the exact number of input sessions (1 to 16). Point the feeder's
+`DIABLO_BENCH_OV_PORT` at its listener, distinct from the body sink.
+Each session must use STREAM and HEADFEED with one outstanding head.
+The writer commits the complete heads ready together, up to one per
+connection, independently of `OV_BATCH`. It never waits for a partial
+frame in a transaction. The relay waits for the matching 239 before
+recording history and acknowledging its source. Delivery to the body
+sink has already happened if the overview step fails. A retry can
+therefore duplicate delivery. This mode has no spool or retry queue.
+Both modes require unfolded Newsgroups, Bytes and Xref fields. A folded
+field of these types fails the trial instead of losing group membership.
