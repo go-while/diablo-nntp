@@ -4913,6 +4913,10 @@ cdcheck(const char *path)
     return(SPOOL_OK);
 }
 
+/* DumpArticle finishes with one article before the next cdmap, even
+ * when streaming.  Keep room for the spool's trailing NUL too. */
+static char ArticleBuf[1024 * 1024 + 1];
+
 /*
  * cdmap() - map an article; NULL if it cannot be read (SpoolFault says why).
  */
@@ -5060,20 +5064,43 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile, int
 		return(NULL);
 	    }
 	}
-	ptr = xmap(NULL, *psize + *multiArtFile, PROT_READ, MAP_SHARED, mc->mc_Fd, off);
-	if (ptr == NULL) {
-	    cdfault(SPOOL_ERR, errno);
-	    return(ptr);
-	}
-	if (HeaderOnlyFeed==0) {
-	    if (DOpts.FeederPreloadArt)
-		xadvise(ptr, *psize, XADV_WILLNEED);
-	    else
-		xadvise(ptr, *psize, XADV_SEQUENTIAL);
+	if (*multiArtFile && !HeaderOnlyFeed && *psize > 0 &&
+		(size_t)*psize < sizeof(ArticleBuf)) {
+	    size_t done = 0, need = (size_t)*psize + 1;
+
+	    ptr = ArticleBuf;
+	    while (done < need) {
+		ssize_t n = pread(mc->mc_Fd, ptr + done, need - done, off + (off_t)done);
+
+		if (n < 0) {
+		    if (errno == EINTR && !TermFlag)
+			continue;
+		    cdfault(SPOOL_ERR, errno);
+		    return(NULL);
+		}
+		if (n == 0) {
+		    logit(LOG_CRIT, "article batch truncated: %s @ %lld,%d", path, (long long)off, *psize);
+		    cdfault(SPOOL_BAD, 0);
+		    return(NULL);
+		}
+		done += n;
+	    }
+	} else {
+	    ptr = xmap(NULL, *psize + *multiArtFile, PROT_READ, MAP_SHARED, mc->mc_Fd, off);
+	    if (ptr == NULL) {
+		cdfault(SPOOL_ERR, errno);
+		return(ptr);
+	    }
+	    if (HeaderOnlyFeed==0) {
+		if (DOpts.FeederPreloadArt)
+		    xadvise(ptr, *psize, XADV_WILLNEED);
+		else
+		    xadvise(ptr, *psize, XADV_SEQUENTIAL);
+	    }
 	}
 	if (*multiArtFile && ptr[*psize] != 0) {
 	    logit(LOG_CRIT, "article batch corrupted: %s @ %lld,%d", path, (long long)off, *psize);
-	    xunmap(ptr, *psize + *multiArtFile);
+	    cdunmap(ptr, *psize, *multiArtFile, 0);
 	    cdfault(SPOOL_BAD, 0);
 	    ptr = NULL;
 	}
@@ -5084,6 +5111,8 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile, int
 void
 cdunmap(char *ptr, int bytes, int multiArtFile, int compressed)
 {
+    if (ptr == ArticleBuf)
+	return;
     if (compressed)
 	free(ptr);
     else
