@@ -36,6 +36,8 @@
 #include <sys/uio.h>
 static int BenchPort;
 static int BenchFd = -1;	/* opened by the feeder child, one per session */
+static int BenchOvPort;
+static int BenchOvFd = -1;
 #endif
 
 #if NEED_TERMIOS
@@ -815,6 +817,7 @@ DiabloServer(int lfd)
 #ifdef DIABLO_BENCH_RELAY
     if (getenv("DIABLO_BENCH_PORT") != NULL) {
 	const char *port = getenv("DIABLO_BENCH_PORT");
+	const char *ov = getenv("DIABLO_BENCH_OV_PORT");
 	char *end;
 	long n = strtol(port, &end, 10);
 	struct sockaddr_in local;
@@ -829,6 +832,18 @@ DiabloServer(int lfd)
 	    exit(1);
 	}
 	BenchPort = n;
+	if (ov) {
+	    n = strtol(ov, &end, 10);
+	    if (*end || n < 1024 || n > 65535 ||
+		    n == BenchPort || n == ntohs(local.sin_port)) {
+		logit(LOG_ERR, "DIABLO_BENCH_OV_PORT needs a distinct port (1024-65535)");
+		exit(1);
+	    }
+	    BenchOvPort = n;
+	}
+    } else if (getenv("DIABLO_BENCH_OV_PORT") != NULL) {
+	logit(LOG_ERR, "DIABLO_BENCH_OV_PORT requires DIABLO_BENCH_PORT");
+	exit(1);
     }
 #endif
     if (listen(lfd, 10) < 0) {
@@ -3101,6 +3116,10 @@ DoSession(int fd, int count)
 	close(BenchFd);
 	BenchFd = -1;
     }
+    if (BenchOvFd >= 0) {
+	close(BenchOvFd);
+	BenchOvFd = -1;
+    }
 #endif
     bclose(ArticleBuffer, 0);
     ArticleBuffer = NULL;
@@ -3391,13 +3410,13 @@ ReadWireBody(Buffer *bi, Buffer *buffer, int *size, int *lines)
 /* Only one outstanding command. Require one complete CRLF reply with the
  * exact Message-ID, including when a sink supplies explanatory text. */
 static int
-BenchReply(const char *msgid)
+BenchReply(int fd, const char *msgid)
 {
     char line[512];
     size_t used = 0;
 
     while (used < sizeof(line)) {
-	ssize_t n = read(BenchFd, line + used, sizeof(line) - used);
+	ssize_t n = read(fd, line + used, sizeof(line) - used);
 
 	if (n < 0 && errno == EINTR)
 	    continue;
@@ -3429,31 +3448,39 @@ BenchReply(const char *msgid)
  * wire buffer already includes the final dot. Never replay it on a broken
  * connection: the sink may have accepted it just before the failure. */
 static int
-BenchRelay(const char *msgid, Buffer *buffer)
+BenchRelay(const char *msgid, Buffer *buffer, int headerLen, int lines)
 {
     char cmd[MAXMSGIDLEN + 16];
-    struct iovec vec[2];
-    int len, code;
+    char tail[48];
+    struct iovec vec[3];
+    int headfeed = (lines >= 0);
+    int *connection = headfeed ? &BenchOvFd : &BenchFd;
+    int fd = *connection;
+    int len, code, i, count = 2;
     ssize_t n;
 
-    if (BenchFd < 0) {
+    if (fd < 0) {
 	struct sockaddr_in sink = { 0 };
 	struct timeval timeout = { 10, 0 };
 	int one = 1;
 
 	sink.sin_family = AF_INET;
 	sink.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	sink.sin_port = htons(BenchPort);
-	BenchFd = socket(AF_INET, SOCK_STREAM, 0);
-	if (BenchFd < 0)
+	sink.sin_port = htons(headfeed ? BenchOvPort : BenchPort);
+	fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0)
 	    return(RCTRYAGAIN);
-	if (setsockopt(BenchFd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
-		setsockopt(BenchFd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
-		setsockopt(BenchFd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) ||
-		connect(BenchFd, (struct sockaddr *)&sink, sizeof(sink)) ||
-		BenchReply(NULL) != 200 || WriteAll(BenchFd, "MODE STREAM\r\n", 13) ||
-		BenchReply(NULL) != 203)
+	if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) ||
+		connect(fd, (struct sockaddr *)&sink, sizeof(sink)) ||
+		BenchReply(fd, NULL) != 200 || WriteAll(fd, "MODE STREAM\r\n", 13) ||
+		BenchReply(fd, NULL) != 203)
 	    goto failed;
+	if (headfeed && (WriteAll(fd, "MODE HEADFEED\r\n", 15) ||
+		BenchReply(fd, NULL) != 250))
+	    goto failed;
+	*connection = fd;
     }
     len = snprintf(cmd, sizeof(cmd), "TAKETHIS %s\r\n", msgid);
     if (len < 0 || (size_t)len >= sizeof(cmd))
@@ -3462,24 +3489,42 @@ BenchRelay(const char *msgid, Buffer *buffer)
     vec[0].iov_len = len;
     vec[1].iov_base = bstart(buffer);
     vec[1].iov_len = bsize(buffer);
+    if (headfeed) {
+	/* As for dnewslink -H, append the measured size and body line
+	 * count after any Bytes supplied by the source. headerLen stops
+	 * before the separator, bsize includes it and the final dot. */
+	len = snprintf(tail, sizeof(tail), "Bytes: %d %d\r\n\r\n.\r\n",
+			bsize(buffer), lines);
+	if (len < 0 || (size_t)len >= sizeof(tail))
+	    goto failed;
+	vec[1].iov_len = headerLen;
+	vec[2].iov_base = tail;
+	vec[2].iov_len = len;
+	count = 3;
+    }
     do {
-	n = writev(BenchFd, vec, 2);
+	n = writev(fd, vec, count);
     } while (n < 0 && errno == EINTR);
     if (n <= 0)
 	goto failed;
-    if (n < len && WriteAll(BenchFd, cmd + n, len - n))
-	goto failed;
-    n = n > len ? n - len : 0;
-    if (WriteAll(BenchFd, bstart(buffer) + n, bsize(buffer) - n))
-	goto failed;
-    code = BenchReply(msgid);
+    for (i = 0; i < count; ++i) {
+	if ((size_t)n >= vec[i].iov_len) {
+	    n -= vec[i].iov_len;
+	} else {
+	    if (WriteAll(fd, (char *)vec[i].iov_base + n, vec[i].iov_len - n))
+		goto failed;
+	    n = 0;
+	}
+    }
+    code = BenchReply(fd, msgid);
     if (code == 239)
 	return(RCOK);
-    if (code == 439)
+    if (!headfeed && code == 439)
 	return(RCREJECT);
+    /* Even an explicit headfeed rejection leaves a delivered body. */
 failed:
-    close(BenchFd);
-    BenchFd = -1;
+    close(fd);
+    *connection = -1;
     return(RCTRYAGAIN);
 }
 #endif
@@ -4462,7 +4507,9 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	if (BenchPort) {
 	    if (retcode == RCOK && !artError && buffer != NULL) {
 		/* A bare LF can make a sink see a different terminator. */
-		retcode = (headerOnly || bareLF) ? RCREJECT : BenchRelay(msgid, buffer);
+		retcode = (headerOnly || bareLF) ? RCREJECT : BenchRelay(msgid, buffer, 0, -1);
+		if (retcode == RCOK && BenchOvPort)
+		    retcode = BenchRelay(msgid, buffer, headerLen, artLines);
 		if (retcode != RCOK) {
 		    (void)PreCommit(msgid, PC_DELCOMM);
 		    DoArtStats(STATS_REJECTED, STATS_REJ_IOERROR, size);
