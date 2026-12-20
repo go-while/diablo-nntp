@@ -38,6 +38,7 @@ static int BenchPort;
 static int BenchFd = -1;	/* opened by the feeder child, one per session */
 static int BenchOvPort;
 static int BenchOvFd = -1;
+static int BenchArticle4M;
 #endif
 
 #if NEED_TERMIOS
@@ -844,6 +845,14 @@ DiabloServer(int lfd)
     } else if (getenv("DIABLO_BENCH_OV_PORT") != NULL) {
 	logit(LOG_ERR, "DIABLO_BENCH_OV_PORT requires DIABLO_BENCH_PORT");
 	exit(1);
+    }
+    if (getenv("DIABLO_BENCH_ARTICLE_4M") != NULL) {
+	if (!BenchPort || strcmp(getenv("DIABLO_BENCH_ARTICLE_4M"), "1") ||
+		DOpts.FeederBufferSize != 1024 * 1024) {
+	    logit(LOG_ERR, "DIABLO_BENCH_ARTICLE_4M=1 requires DIABLO_BENCH_PORT and feederbuffersize 1m");
+	    exit(1);
+	}
+	BenchArticle4M = 1;
     }
 #endif
     if (listen(lfd, 10) < 0) {
@@ -3668,8 +3677,14 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	if (noWrite == 0) {
 	    buffer = ArticleBuffer;
 	    ArticleBuffer = NULL;
-	    if (buffer == NULL)
-		buffer = bopen(-1, DOpts.FeederBufferSize);
+	    if (buffer == NULL) {
+		int articleSize = DOpts.FeederBufferSize;
+#ifdef DIABLO_BENCH_RELAY
+		if (BenchArticle4M)
+		    articleSize = 4 * 1024 * 1024;
+#endif
+		buffer = bopen(-1, articleSize);
+	    }
 	    if (buffer == NULL) {
 		logit(LOG_CRIT, "Unable to allocate memory buffer for incoming article");
 		LogSession();

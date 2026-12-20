@@ -1003,12 +1003,12 @@ changes. From the repository root with GNU Make, run
 ./configure
 CPPFLAGS="-DDIABLO_BENCH_RELAY" make
 cd tests/e2e
-unset DIABLO_BENCH_PORT DIABLO_BENCH_OV_PORT
+unset DIABLO_BENCH_PORT DIABLO_BENCH_OV_PORT DIABLO_BENCH_ARTICLE_4M
 DIABLO_BIN="$PWD/../../dbin" E2E_BENCH_RELAY=1 go test -count=1 -v \
   -run '^(TestBenchRelay|TestBenchRelayOverview|TestTransitWireBuffer|TestTransitWireLimit)$' .
 ```
 
-The relay tests set the ports only for their own feeders. With both
+The relay tests set the ports only for their own feeders. With these
 variables unset the feeder follows the normal storage path. For a separate
 benchmark, set `DIABLO_BENCH_PORT` to the full article sink's port
 (1024–65535) and bind the feeder to a different
@@ -1016,6 +1016,11 @@ port on `127.0.0.1`. Use `wireformat on`, a positive `feedermaxartsize`,
 `feedernocem off` and full CRLF articles. The throughput fixture also
 uses `feederarttypes off`. With `feederbuffersize 4m` each active relay
 session can reuse a 4 MiB article buffer in addition to its input buffer.
+
+To vary only article storage, keep `feederbuffersize 1m` for both runs.
+Leave `DIABLO_BENCH_ARTICLE_4M` unset for the 1 MiB baseline and set it
+to `1` for a reusable 4 MiB article buffer. The input buffer stays at
+1 MiB. This switch requires an active relay and `feederbuffersize 1m`.
 
 Each incoming session sends one article at a time over its own persistent
 `MODE STREAM` connection to the loopback sink. A slow sink stalls
