@@ -25,12 +25,13 @@ def insert(db, mid, header):
     if stored_message_id(header) != mid:
         raise ValueError("command/header Message-ID mismatch")
     groups = []
-    size = lines = None
+    sizes = b""
     kept = []
     for line in header.split(b"\r\n"):
         name, _, value = line.partition(b":")
         if name.lower() == b"bytes":
-            size, lines = map(int, value.split())
+            # Input may already contain Bytes. dnewslink -H appends its own pair.
+            sizes = value
         elif name.lower() == b"xref":
             continue
         else:
@@ -39,7 +40,10 @@ def insert(db, mid, header):
             kept.append(line)
     if not groups or not all(groups) or len(set(groups)) != len(groups):
         raise ValueError("invalid fixture groups")
-    if size is None or size <= 0 or lines < 0:
+    if len(sizes.split()) != 2:
+        raise ValueError("expected final Bytes size and line count")
+    size, lines = map(int, sizes.split())
+    if size <= 0 or lines < 0:
         raise ValueError("missing size or line count")
 
     slots = []
