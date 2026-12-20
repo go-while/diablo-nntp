@@ -147,3 +147,46 @@ python3 writer_test.py init "$scratch/writer.sqlite"
 The writer benchmark measures overview and membership data. Header
 tails, local number allocation, simultaneous readers, expiry and daemon
 integration are separate workloads.
+
+## Exercise a loopback headfeed with SQLite
+
+`headfeed.py` is an experimental sink for one local `dnewslink -H -I` and
+fresh test data. It requires Python 3.9 or later and the SQLite features
+used by [the offline converter](../../util/doverstore.md). A test driver
+binds a listening TCP socket on 127.0.0.1 with an ephemeral port and starts
+the process with the listener inherited. For example, from the repository
+root in a test guest, with a private temporary directory named by `root`:
+
+```python
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+    fd = listener.fileno()
+    process = subprocess.Popen(
+        [sys.executable, "tests/overview/headfeed.py", root / "new.sqlite", str(fd)],
+        pass_fds=(fd,),
+    )
+```
+
+Connect the link to that port in STREAM and HEADFEED mode. Use unique
+Message-IDs, plain unfolded group lists, and ordinary non-control articles.
+The final Bytes field must contain the size and body line count generated
+from the current queue. The sink strips Bytes and upstream Xref, numbers
+each membership in arrival order, and appends the local Xref. It retains
+headers and the group bounds in the DOVS schema. This disposable database
+enforces unique IDs and omits the completed snapshot record. It cannot
+replace a converted spool or serve NNTP reader commands.
+
+The single writer uses WAL and FULL synchronization. Set `OV_BATCH` from
+1 through 16 (default 12). When no further complete input is available
+it commits without waiting for another article. A 239 follows the commit
+of all memberships of that article. A failed batch aborts the trial.
+A tmpfs run measures memory-backed I/O and provides no power-loss guarantee.
+
+Run `python3 tests/overview/headfeed_test.py -v` from the repository root.
+The checks use an independent connection, the converter's paged reader,
+crossposts, rollback, and a fragmented next transfer. In performance runs
+verify every expected group and Message-ID pair and count body bytes once
+after both full-body delivery and the final overview commit. Connecting
+this sink does not change the feeder's normal inbound acknowledgement.
