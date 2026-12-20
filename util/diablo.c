@@ -32,6 +32,11 @@
 
 #include "defs.h"
 #include <poll.h>	/* lib/defs.h includes it only when USE_POLL is set */
+#ifdef DIABLO_BENCH_RELAY
+#include <sys/uio.h>
+static int BenchPort;
+static int BenchFd = -1;	/* opened by the feeder child, one per session */
+#endif
 
 #if NEED_TERMIOS
 #include <sys/termios.h>
@@ -807,6 +812,25 @@ DiabloServer(int lfd)
 #endif
     }
 
+#ifdef DIABLO_BENCH_RELAY
+    if (getenv("DIABLO_BENCH_PORT") != NULL) {
+	const char *port = getenv("DIABLO_BENCH_PORT");
+	char *end;
+	long n = strtol(port, &end, 10);
+	struct sockaddr_in local;
+	socklen_t len = sizeof(local);
+
+	if (*end || n < 1024 || n > 65535 ||
+		getsockname(lfd, (struct sockaddr *)&local, &len) < 0 ||
+		local.sin_family != AF_INET || local.sin_addr.s_addr != htonl(INADDR_LOOPBACK) ||
+		ntohs(local.sin_port) == n || !DOpts.WireFormat ||
+		DOpts.FeederMaxArtSize <= 0 || DOpts.FeederNocem) {
+	    logit(LOG_ERR, "DIABLO_BENCH_PORT needs a distinct sink port (1024-65535), 127.0.0.1 listener, wireformat on, finite feedermaxartsize and feedernocem off");
+	    exit(1);
+	}
+	BenchPort = n;
+    }
+#endif
     if (listen(lfd, 10) < 0) {
 	perror("listen");
 	exit(1);
@@ -2541,6 +2565,14 @@ DoSession(int fd, int count)
 		}
 	    }
 
+#ifdef DIABLO_BENCH_RELAY
+	    /* No temporary failure reply exists for TAKETHIS. Leave the
+	     * transfer unacknowledged, including on a failed history write. */
+	    if (BenchPort && !alreadyResponded && r == RCTRYAGAIN) {
+		LogIncoming("%s - %s %s", HLabel, msgid, rejMsg);
+		break;
+	    }
+#endif
 	    if (alreadyResponded == 0) {
 		switch(r) {
 		case RCOK:
@@ -3064,6 +3096,12 @@ DoSession(int fd, int count)
 	logit(LOG_ERR, "%s: unable to tell the master about read-only mode: %s addr=%s",
 	    HName, strerror(ReadOnlyNotifyErr), HAddr);
     SessionFd = -1;		/* before the descriptor is closed */
+#ifdef DIABLO_BENCH_RELAY
+    if (BenchFd >= 0) {
+	close(BenchFd);
+	BenchFd = -1;
+    }
+#endif
     bclose(ArticleBuffer, 0);
     ArticleBuffer = NULL;
     bclose(bi, 1);
@@ -3349,6 +3387,103 @@ ReadWireBody(Buffer *bi, Buffer *buffer, int *size, int *lines)
     return(0);
 }
 
+#ifdef DIABLO_BENCH_RELAY
+/* Only one outstanding command. Require one complete CRLF reply with the
+ * exact Message-ID, including when a sink supplies explanatory text. */
+static int
+BenchReply(const char *msgid)
+{
+    char line[512];
+    size_t used = 0;
+
+    while (used < sizeof(line)) {
+	ssize_t n = read(BenchFd, line + used, sizeof(line) - used);
+
+	if (n < 0 && errno == EINTR)
+	    continue;
+	if (n <= 0)
+	    return(-1);
+	used += n;
+	if (memchr(line + used - n, '\n', n))
+	    break;
+    }
+    if (used < 5 || memcmp(line + used - 2, "\r\n", 2) ||
+	    memchr(line, '\n', used - 2) || memchr(line, '\r', used - 2) ||
+	    memchr(line, 0, used) || (used > 5 && line[3] != ' '))
+	return(-1);
+    if (msgid) {
+	size_t len = strlen(msgid);
+
+	if (used < 6 + len || memcmp(line + 4, msgid, len) ||
+		(used > 6 + len && line[4 + len] != ' '))
+	    return(-1);
+    }
+    if (!isdigit((unsigned char)line[0]) || !isdigit((unsigned char)line[1]) ||
+	    !isdigit((unsigned char)line[2]))
+	return(-1);
+    line[3] = 0;
+    return(atoi(line));
+}
+
+/* A synchronous loopback benchmark, with no queue or spool. The validated
+ * wire buffer already includes the final dot. Never replay it on a broken
+ * connection: the sink may have accepted it just before the failure. */
+static int
+BenchRelay(const char *msgid, Buffer *buffer)
+{
+    char cmd[MAXMSGIDLEN + 16];
+    struct iovec vec[2];
+    int len, code;
+    ssize_t n;
+
+    if (BenchFd < 0) {
+	struct sockaddr_in sink = { 0 };
+	struct timeval timeout = { 10, 0 };
+	int one = 1;
+
+	sink.sin_family = AF_INET;
+	sink.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	sink.sin_port = htons(BenchPort);
+	BenchFd = socket(AF_INET, SOCK_STREAM, 0);
+	if (BenchFd < 0)
+	    return(RCTRYAGAIN);
+	if (setsockopt(BenchFd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
+		setsockopt(BenchFd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+		setsockopt(BenchFd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) ||
+		connect(BenchFd, (struct sockaddr *)&sink, sizeof(sink)) ||
+		BenchReply(NULL) != 200 || WriteAll(BenchFd, "MODE STREAM\r\n", 13) ||
+		BenchReply(NULL) != 203)
+	    goto failed;
+    }
+    len = snprintf(cmd, sizeof(cmd), "TAKETHIS %s\r\n", msgid);
+    if (len < 0 || (size_t)len >= sizeof(cmd))
+	goto failed;
+    vec[0].iov_base = cmd;
+    vec[0].iov_len = len;
+    vec[1].iov_base = bstart(buffer);
+    vec[1].iov_len = bsize(buffer);
+    do {
+	n = writev(BenchFd, vec, 2);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0)
+	goto failed;
+    if (n < len && WriteAll(BenchFd, cmd + n, len - n))
+	goto failed;
+    n = n > len ? n - len : 0;
+    if (WriteAll(BenchFd, bstart(buffer) + n, bsize(buffer) - n))
+	goto failed;
+    code = BenchReply(msgid);
+    if (code == 239)
+	return(RCOK);
+    if (code == 439)
+	return(RCREJECT);
+failed:
+    close(BenchFd);
+    BenchFd = -1;
+    return(RCTRYAGAIN);
+}
+#endif
+
 int
 LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *rejBuf, char *artType)
 {
@@ -3392,6 +3527,9 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	int lastNl = 0;
 	int thisNl = 1;
 	int lastCrlf = 0;	/* the previous line ended with CRLF */
+#ifdef DIABLO_BENCH_RELAY
+	int bareLF = 0;
+#endif
 	int thisCrlf = 1;
 	int skipHeader = 0;
 	int haveMsgId = 0;
@@ -3528,6 +3666,10 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	    thisNl = (p[bytes-1] == '\n');
 	    lastCrlf = thisCrlf;
 	    thisCrlf = (bytes > 1 && p[bytes-1] == '\n' && p[bytes-2] == '\r');
+#ifdef DIABLO_BENCH_RELAY
+	    if (thisNl && !thisCrlf)
+		bareLF = 1;
+#endif
 	    headerEndLine = 0;
 
 	    if (artError == 0 && (DOpts.RejectArtsWithNul ||
@@ -4316,6 +4458,20 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	 * is set to a zero size on the spool, effectively deleting it
 	 */
 
+#ifdef DIABLO_BENCH_RELAY
+	if (BenchPort) {
+	    if (retcode == RCOK && !artError && buffer != NULL) {
+		/* A bare LF can make a sink see a different terminator. */
+		retcode = (headerOnly || bareLF) ? RCREJECT : BenchRelay(msgid, buffer);
+		if (retcode != RCOK) {
+		    (void)PreCommit(msgid, PC_DELCOMM);
+		    DoArtStats(STATS_REJECTED, STATS_REJ_IOERROR, size);
+		    SETREJECT(retcode == RCREJECT ? "RelayRejected" : "RelayFailed");
+		    responded = 1;
+		}
+	    }
+	} else
+#endif
 	if (retcode == RCOK && !artError && buffer != NULL) {
 	    int interval = 0;
 	    char z = 0;
@@ -4669,6 +4825,16 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	    }
 
 	    rhist = HistoryAdd(msgid, &h);
+#ifdef DIABLO_BENCH_RELAY
+	    if (BenchPort && rhist != RCOK) {
+		(void)PreCommit(msgid, PC_DELCOMM);
+		DoArtStats(STATS_REJECTED, STATS_REJ_IOERROR, size);
+		SETREJECT("RelayHistoryFailed");
+		responded = 1;
+		retcode = RCTRYAGAIN;
+		goto restoreCommitSignals;
+	    }
+#endif
 	    (void)PreCommit(msgid, PC_POSTCOMM);
 
 	    if (artFd == -1) {
@@ -4739,6 +4905,9 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		responded = 1;
 		retcode = RCREJECT;
 	    }
+#ifdef DIABLO_BENCH_RELAY
+restoreCommitSignals:
+#endif
 #if USE_POSIX_SIGMASK
 	    if (maskSaved && sigprocmask(SIG_SETMASK, &savedMask, NULL) < 0)
 		logit(LOG_ERR, "Unable to restore article commit signals: %s", strerror(errno));
