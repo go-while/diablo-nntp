@@ -3285,6 +3285,35 @@ SendArticle(const char *data, int fsize, FILE *fo, int doHead, int doBody)
 #define	LAERR_DISTTAB		0x1000000	/* TAB in Distribution: where RFC 5536 allows none */
 #define	LAERR_BADDATE		0x2000000
 
+/*
+ * After a CRLF, consume complete wire body lines already in the input
+ * buffer. Leave a bare LF, partial line, terminator or size-limit crossing
+ * to the normal loop. No refill here: the caller still owns the preceding
+ * line and can write it and these bytes together.
+ */
+static int
+WireBodySpan(Buffer *bi, int left, int *lines)
+{
+    const char *start = bi->bu_Data + bi->bu_Beg;
+    const char *p = start;
+    const char *end = bi->bu_Data + bi->bu_End;
+
+    if (left < end - p)
+	end = p + left;
+    while (p < end) {
+	const char *nl = memchr(p, '\n', end - p);
+
+	if (nl == NULL || nl == p || nl[-1] != '\r' ||
+		(nl - p == 2 && *p == '.'))
+	    break;
+	++*lines;
+	p = nl + 1;
+    }
+    bi->bu_Beg += p - start;
+    bi->bu_NLScan = bi->bu_Beg;
+    return(p - start);
+}
+
 int
 LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *rejBuf, char *artType)
 {
@@ -4015,6 +4044,15 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		if (BodyFilterFd != -1 && !inHeader && !headerEndLine) {
 		    bhash_update(p, bytes);
 		    bodyLines++;
+		} else if (!inHeader && thisCrlf && DOpts.WireFormat &&
+			!headerOnly && !DOpts.FeederArtTypes && BodyFilterFd == -1 &&
+			!delay_counter_max && !DOpts.RejectArtsWithNul &&
+			!DOpts.RejectArtsWithBareCR && DOpts.FeederMaxArtSize > 0) {
+		    int span = WireBodySpan(bi, DOpts.FeederMaxArtSize - size,
+								&artLines);
+
+		    bytes += span;
+		    size += span;
 		}
 		bwrite(buffer, p, bytes);
 	    }
