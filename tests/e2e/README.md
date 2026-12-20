@@ -46,6 +46,7 @@ sharing: they contain system/process names and test-site log contents.
 | test | programs | what it checks |
 |---|---|---|
 | `TestPeerIHAVE` | diablo | IHAVE from the peer (127.0.0.2) is accepted (335, 235); a second offer gets 435 |
+| `TestBenchRelay` | diablo | Opt-in only. Compile with `-DDIABLO_BENCH_RELAY` and set `E2E_BENCH_RELAY=1` for this test. Checks sink acknowledgement order, dot-stuffing, stream reuse, expired history, duplicate and rejection handling, wrong IDs and lost replies. |
 | `TestTransitWireBuffer` | diablo, dicmd, dnewslink | Pipelined large, small, duplicate, oversized and empty wire articles on one connection. Checks replies, body bytes and queue line counts with type detection off. |
 | `TestTransitWireLimit` | diablo, dicmd | Check the article size limit at one byte below, exactly on and one byte over the boundary, with a split terminator and a pipelined next article. |
 | `TestFeederRepliesWithoutDelayedACK` | diablo | Linux: two pipelined MODE STREAM replies reach a peer with quick ACKs disabled without waiting for its delayed-ACK timer; fails before TCP_NODELAY is enabled on accepted feeder sockets |
