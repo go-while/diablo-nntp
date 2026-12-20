@@ -848,8 +848,9 @@ DiabloServer(int lfd)
     }
     if (getenv("DIABLO_BENCH_ARTICLE_4M") != NULL) {
 	if (!BenchPort || strcmp(getenv("DIABLO_BENCH_ARTICLE_4M"), "1") ||
-		DOpts.FeederBufferSize != 1024 * 1024) {
-	    logit(LOG_ERR, "DIABLO_BENCH_ARTICLE_4M=1 requires DIABLO_BENCH_PORT and feederbuffersize 1m");
+		(DOpts.FeederBufferSize != 1024 * 1024 &&
+		 DOpts.FeederBufferSize != 256 * 1024)) {
+	    logit(LOG_ERR, "DIABLO_BENCH_ARTICLE_4M=1 requires DIABLO_BENCH_PORT and feederbuffersize 1m or 256k");
 	    exit(1);
 	}
 	BenchArticle4M = 1;

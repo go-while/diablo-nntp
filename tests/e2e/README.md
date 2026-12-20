@@ -1020,7 +1020,9 @@ session can reuse a 4 MiB article buffer in addition to its input buffer.
 To vary only article storage, keep `feederbuffersize 1m` for both runs.
 Leave `DIABLO_BENCH_ARTICLE_4M` unset for the 1 MiB baseline and set it
 to `1` for a reusable 4 MiB article buffer. The input buffer stays at
-1 MiB. This switch requires an active relay and `feederbuffersize 1m`.
+1 MiB. To vary input size instead, keep `DIABLO_BENCH_ARTICLE_4M=1`
+and compare `feederbuffersize 1m` with `feederbuffersize 256k`. Only
+these two sizes are accepted with this switch on an active relay.
 
 Each incoming session sends one article at a time over its own persistent
 `MODE STREAM` connection to the loopback sink. A slow sink stalls
