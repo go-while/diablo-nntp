@@ -472,6 +472,10 @@ Kill(pid_t pid, int sig)
     }
 }
 
+/* The feeder child owns one connection. Keep its ordinary article
+ * buffer between transfers, never the extensions for larger articles. */
+static Buffer *ArticleBuffer;
+
 /*
  * A feeder child's session socket, for sigHup() (-1: none), the request to
  * end the session, and what sigAlrm() needs to tell the master about
@@ -3060,6 +3064,8 @@ DoSession(int fd, int count)
 	logit(LOG_ERR, "%s: unable to tell the master about read-only mode: %s addr=%s",
 	    HName, strerror(ReadOnlyNotifyErr), HAddr);
     SessionFd = -1;		/* before the descriptor is closed */
+    bclose(ArticleBuffer, 0);
+    ArticleBuffer = NULL;
     bclose(bi, 1);
     fclose(fo);
     ArticleFileCloseAll();
@@ -3413,7 +3419,10 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	    bhash_init();
 
 	if (noWrite == 0) {
-	    buffer = bopen(-1, DOpts.FeederBufferSize);
+	    buffer = ArticleBuffer;
+	    ArticleBuffer = NULL;
+	    if (buffer == NULL)
+		buffer = bopen(-1, DOpts.FeederBufferSize);
 	    if (buffer == NULL) {
 		logit(LOG_CRIT, "Unable to allocate memory buffer for incoming article");
 		LogSession();
@@ -4522,7 +4531,14 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	     * descriptor (bclose() does not flush!).
 	     */
 	    bflush(buffer);
-	    bclose(buffer, 0);
+	    if (retcode == RCOK && !zstore && !berror(buffer) &&
+		    buffer->bu_BufSize <= 1024 * 1024) {
+		bclear(buffer);
+		bsetfd(buffer, -1);
+		ArticleBuffer = buffer;
+	    } else {
+		bclose(buffer, 0);
+	    }
 	    buffer = NULL;
 	}
 
