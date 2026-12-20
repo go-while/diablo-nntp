@@ -42,6 +42,7 @@ func TestTransitWireBuffer(t *testing.T) {
 		{first, []string{"duplicate", ".", "discard"}, 439},
 		{msgID(t), lines, 439},
 		{msgID(t), nil, 239},
+		{msgID(t), lines[100:5100], 239},
 		{msgID(t), []string{"after", "..", "", "last"}, 239},
 	}
 	var batch strings.Builder
@@ -79,6 +80,22 @@ func TestTransitWireBuffer(t *testing.T) {
 		want := fmt.Sprintf("L%d", len(o.body))
 		if fields := strings.Fields(line); len(fields) < 4 || fields[1] != o.id || fields[3] != want {
 			t.Errorf("queue entry %d: %q, want %s and %s", i, line, o.id, want)
+		}
+	}
+
+	// Exercise dnewslink with two large articles at different offsets in
+	// the same spool file, interspersed with command-buffer-sized writes.
+	fp := newFramingPeer(t)
+	s.dnewslink(t, fp.Server, OutLabel, "-I")
+	_, arts, unexpected := fp.result()
+	if len(arts) != len(accepted) || len(unexpected) != 0 {
+		t.Fatalf("received %d articles and %d extra lines", len(arts), len(unexpected))
+	}
+	for i, a := range arts {
+		o := accepted[i]
+		_, body, ok := strings.Cut(string(a.raw), "\r\n\r\n")
+		if !ok || !a.complete || a.cmd != "TAKETHIS "+o.id || body+".\r\n" != client.Stuff(o.body) {
+			t.Errorf("outbound article %d (%s) differs from its input", i, a.cmd)
 		}
 	}
 }
