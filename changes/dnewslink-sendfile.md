@@ -1,0 +1,2 @@
+- On Linux, `dnewslink` sends articles over 32 KiB stored with `wireformat on` from the spool file with `sendfile()` instead of writing them from a memory map. Compressed spool objects, compressed links, header-only feeds, feeds with `-L` and articles with a bare LF go out as before. Where the file system does not support `sendfile()`, `writev()` sends the article. The bytes on the wire do not change.
+- If the spool file of such an article becomes shorter while it is sent, `dnewslink` writes nothing more on that connection, so no command can end up inside the cut article.
