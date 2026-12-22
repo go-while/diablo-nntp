@@ -485,6 +485,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-524](#d-524-feeder-stats-can-count-quoted-log-text-as-feeder-activity) | Low | feeder-stats can count quoted log text as feeder activity | fixed (this PR) |
 | [D-525](#d-525-feeder-stats-combines-dotted-queue-labels) | Low | feeder-stats combines dotted queue labels | fixed (this PR) |
 | [D-528](#d-528-diablo-exits-without-a-word-when-it-cannot-open-its-port) | Low | diablo exits without a word when it cannot open its port | fixed (this PR) |
+| [D-530](#d-530-four-dexpire-test-files-fail-when-a-run-crosses-a-ten-minute-boundary) | Low | Four dexpire test files fail when a run crosses a ten-minute boundary | fixed (this PR) |
 
 Feature requests are at the end: [F-01 Cancel-Lock](#f-01-cancel-lock-rfc-8315), [F-02 configure script](#f-02-configure-script-for-the-build-options), [F-03 refeed a whole spool](#f-03-refeed-a-whole-spool-to-another-server), [F-04 NoCeM notices](#f-04-nocem-notices), [F-05 init scripts](#f-05-init-scripts-and-adm-script-replacements), [F-06 Perl authentication](#f-06-perl-authentication-for-dreaderd), [F-07 POST as an injecting agent](#f-07-dreaderd-post-as-an-rfc-55365537-injecting-agent), [F-08 smaller overview](#f-08-smaller-overview-overview-fields-only-one-copy-per-article).
 
@@ -2805,6 +2806,18 @@ Test: `contrib/feeder-stats/test-label.sh`.
 ### D-528 diablo exits without a word when it cannot open its port
 `util/diablo.c`, `DiabloServer()` (lines at main 20a570ef): the master detaches first (`:603`) and sends its stdout and stderr to `/dev/null` (`:626`), and opens its port and its control socket after that. When one of these steps fails, for example `bind()` because the port is taken (`:771`), the reason goes to `perror()`, so to `/dev/null`, and the process exits. The parent has exited with 0 by then, `diablo-ctl` says "diablo does not answer on its control socket after 30s", and no log says why. dreaderd opens its port before it detaches. Triggering input: a start of diablo while something else listens on its port, or with a wrong `-P` or bind host. Who: the local admin. Crash: none. Effect: only the time to find the cause. Seen in CI on 2026-12-22 (`TestInitSysV` on ubuntu-22.04, where most likely a parallel test had the port). Effort: S.
 Fixed (this PR): these errors also go to the general log, as "not started: <step>: <reason>"; a log file this creates as root is given to news, as in a normal start. The exit statuses are as before. Test: `TestFeederPortTakenLogged`. The tests that start diablo or dreaderd with `diablo-ctl` get a loopback address of their own on Linux, so that no parallel test can take their port; on the other systems that gap stays.
+
+### D-530 Four dexpire test files fail when a run crosses a ten-minute boundary
+The feeder makes the spool directory (`D.*`) of the current `reallocint`, ten minutes by
+default, at every connection, also at the greeting check of the start. When a new ten minutes
+began between the start and the article, a site had two, an older empty one and the one with
+the article, and five tests that want exactly one failed
+(`TestDexpireKeepsNewestDir`, `TestDexpireKeepsHistoryOfUnremovedDir`,
+`TestDeepRevDexpireDryRunList`, `TestDeepRevDexpireStatFail`, `TestDexpireUnreadableSpoolDir`).
+The last one was seen on illumos in CI. Test only, no program is wrong.
+
+Fixed (this PR): `articleSpoolDir()` takes the newest directory, which has the article; the
+last test, which removes the directories of a spool, removes all of them.
 
 ## Feature requests
 
