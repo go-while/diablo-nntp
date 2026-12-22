@@ -1592,6 +1592,39 @@ NntpCode(const char *line)
     return((line[0] - '0') * 100 + (line[1] - '0') * 10 + (line[2] - '0'));
 }
 
+#if defined(__linux__) && defined(__x86_64__) && \
+	((defined(__GNUC__) && __GNUC__ >= 6) || defined(__clang__))
+#include <immintrin.h>
+#define WIRE_AVX2 1
+
+/*
+ * WireSkipCRLF() - for WireBareLF(): skip the 32-byte blocks from art[b]
+ *		    on that have no bare LF.  Returns the offset of the
+ *		    first block that has one, or of the tail shorter than
+ *		    a block; the caller scans on from there.  carry: the
+ *		    byte before the block is a CR.
+ */
+static int __attribute__((target("avx2")))
+WireSkipCRLF(const char *art, int b, int e)
+{
+    const __m256i cr = _mm256_set1_epi8('\r');
+    const __m256i lf = _mm256_set1_epi8('\n');
+    unsigned carry = b > 0 && art[b - 1] == '\r';
+
+    while (e - b >= 32) {
+	__m256i x = _mm256_loadu_si256((const __m256i *)(art + b));
+	unsigned r = _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, cr));
+	unsigned n = _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, lf));
+
+	if (n & ~((r << 1) | carry))
+	    break;
+	carry = r >> 31;
+	b += 32;
+    }
+    return(b);
+}
+#endif
+
 /*
  * WireBareLF() - the offset of the first bare LF (an LF with no CR
  *		  before it) in art[b..e), or -1.  With dot set, only a
@@ -1614,6 +1647,10 @@ WireBareLF(const char *art, int b, int e, int dot)
 {
     const char *p;
 
+#ifdef WIRE_AVX2
+    if (!dot && e - b >= 1024 && __builtin_cpu_supports("avx2"))
+	b = WireSkipCRLF(art, b, e);
+#endif
     while (b < e && (p = memchr(art + b, '\n', e - b)) != NULL) {
 	int i = p - art;
 

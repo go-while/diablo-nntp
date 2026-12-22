@@ -385,6 +385,49 @@ func TestWireBareLFBigArticle(t *testing.T) {
 	}
 }
 
+// TestWireBareLFBlockPositions: dnewslink looks for a bare LF in 32-byte blocks where the CPU has
+// AVX2 (WireSkipCRLF). 33 articles of about 40 KiB, each with a single bare LF, before a ".",
+// one byte further on than in the article before, so that it takes every position in a block.
+// Each must arrive with that LF as CRLF and the "." stuffed. Without AVX2 (see the log) only the
+// plain scan is tested.
+func TestWireBareLFBlockPositions(t *testing.T) {
+	cpu, _ := os.ReadFile("/proc/cpuinfo")
+	t.Logf("CPU has AVX2: %v", slices.Contains(strings.Fields(string(cpu)), "avx2"))
+	s := NewSite(t, SiteOptions{Newsfeeds: OutNewsfeeds, Config: map[string]string{"wireformat": "on"}})
+	p := s.Peer(t)
+	p.ExpectCmd(203, "MODE STREAM")
+	fill := strings.Repeat(strings.Repeat("f", 70)+"\r\n", 280)
+	const n = 33
+	var bodies []string
+	for i := range n {
+		id := msgID(t)
+		pad := strings.Repeat("p", 300+i-len(id)) // the length of the ID can differ
+		body := pad + "\r\n" + fill + "text\n.\r\n" + fill
+		p.MustSend("TAKETHIS " + id + "\r\n" + crlfHead(id, "block positions") + "\r\n" + body + ".\r\n")
+		p.ExpectStatus(239, "TAKETHIS "+id)
+		bodies = append(bodies, strings.Replace(body, "text\n.", "text\r\n..", 1))
+	}
+	p.ExpectCmd(205, "QUIT")
+	s.waitQueue(t, OutLabel, n)
+	fp := newFramingPeer(t)
+	s.dnewslink(t, fp.Server, OutLabel, "-I", "-t", "10")
+	_, arts, extra := fp.result()
+	if len(arts) != n || len(extra) != 0 {
+		t.Fatalf("the peer read %d articles and %d other lines, want %d articles", len(arts), len(extra), n)
+	}
+	seen := map[int]bool{}
+	for i, a := range arts {
+		pos := bytes.Index(a.raw, []byte("text")) + len("text") // the LF's offset as stored
+		seen[pos%32] = true
+		if _, body, _ := strings.Cut(string(a.raw), "\r\n\r\n"); !a.complete || body != bodies[i] {
+			t.Errorf("article %d, bare LF at %d (%d in its block): the body differs", i, pos, pos%32)
+		}
+	}
+	if len(seen) != 32 {
+		t.Errorf("the bare LF took %d of 32 positions in a block", len(seen))
+	}
+}
+
 // TestWireBareLFSeparatorFraming: with "wireformat on" the empty line after a fed article's
 // header is a bare LF, after header lines that all end in CRLF ("crlf") or whose last line
 // ends in a bare LF too ("lf": "Date: ..." LF, LF). The feeder ends the header there (RFC 5322
