@@ -112,7 +112,8 @@ func wireBody(n int) []string {
 // TestDnewslinkSendfileFallback sends two large wire articles, both at a nonzero offset in the
 // spool file, between small ones, while a shim cuts every large sendfile short. When the
 // continuation is refused, writev must send the rest on the same connection. When it returns 0,
-// nothing may follow the cut article: it goes out whole on a new connection.
+// nothing may follow the cut article, although dnewslink has more articles for that connection
+// (-I); with one article at a time (-M 1) it goes out whole on a new connection.
 func TestDnewslinkSendfileFallback(t *testing.T) {
 	so := preloadShim(t, "shortsend", withMark(shortSendfileSource))
 	s := NewSite(t, SiteOptions{Newsfeeds: OutNewsfeeds, Config: map[string]string{"wireformat": "on"}})
@@ -132,6 +133,7 @@ func TestDnewslinkSendfileFallback(t *testing.T) {
 	}{
 		{"-I", false, fallback},
 		{"-i", false, fallback}, // IHAVE: no command goes out with the article
+		{"-I", true, []string{"partial", "zero"}},
 		{"-I -M 1", true, []string{"partial", "zero"}},
 	} {
 		if err := os.WriteFile(queue, entries, 0o644); err != nil {
@@ -152,16 +154,28 @@ func TestDnewslinkSendfileFallback(t *testing.T) {
 		if !slices.Equal(marks, m.marks) {
 			t.Errorf("%s: shim marks %q, want %q\n%s", m.args, marks, m.marks, out)
 		}
+		testkit.WaitFor(t, 10*time.Second, "the fake peer's connections to end", func() bool {
+			fp.mu.Lock()
+			defer fp.mu.Unlock()
+			return fp.ended == fp.Accepted()
+		})
 		_, arts, extra := fp.result()
-		conns := 1
+		conns, whole := 1, raws
 		if m.zero {
-			conns = 2
 			if len(arts) < 2 || arts[1].complete || len(arts[1].raw) == 0 || !strings.HasPrefix(raws[1], string(arts[1].raw)) {
 				t.Fatalf("%d articles, want the second one cut and the connection ended there", len(arts))
 			}
 			arts = slices.Delete(arts, 1, 2)
+			if m.args == "-I" { // no reply was read yet: the run ends and keeps every entry
+				whole = raws[:1]
+				if q := s.queue(t, OutLabel); len(q) != len(raws) {
+					t.Errorf("queue after the cut article: %q, want all %d entries", q, len(raws))
+				}
+			} else {
+				conns = 2
+			}
 		}
-		if fp.Accepted() != conns || len(arts) != len(raws) || len(extra) != 0 {
+		if fp.Accepted() != conns || len(arts) != len(whole) || len(extra) != 0 {
 			t.Fatalf("%s: %d connections, want %d; %d articles; other lines %q", m.args, fp.Accepted(), conns, len(arts), extra)
 		}
 		for i, a := range arts {

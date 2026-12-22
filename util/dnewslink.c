@@ -3979,9 +3979,9 @@ writeLarge(int cfd, ArtMap *am, int skip)
 		/*
 		 * The spool file ends early (0) or cannot be read (EFAULT
 		 * from the mapping): the connection still works, but
-		 * nothing may follow the cut article.  After any other
-		 * error the connection is lost; the replies that came in
-		 * before are still read.
+		 * nothing may follow the cut article.  Other errors mostly
+		 * mean a lost connection; the replies that came in before
+		 * are still read.
 		 */
 		if (status == 0 || errno == EFAULT)
 		    WritesLosing = 1;
