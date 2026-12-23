@@ -413,8 +413,8 @@
 # an IP address/range or CIDR pattern. The defaults are 'no'.
 #
 # denymismatcheddns : Deny hosts that have a mismatched Fwd/Rev DNS entry
-#			When matching against a host/domain, mismatched
-#			DNS entries are always rejected.
+#			When matching against a host/domain, the line
+#			does not apply to mismatched DNS entries.
 #
 # useverifieddns    : If the Fwd/Rev DNS entries match, then use the DNS
 #			entry in logging. Default is to log with IP, unless
@@ -515,8 +515,10 @@ end
 # compared to the DNS hostname of the incoming entry.
 # 
 # If the hostpattern is a host/domain pattern and the DNS Fwd/Rev don't
-# match, then the connection is rejected. This is a security measure to
-# prevent DNS spoofing which could match certain patterns. If you need
+# match, then the line does not apply. This is a security measure to
+# prevent DNS spoofing which could match certain patterns. An earlier
+# line with an IP hostpattern can still let the host in, unless its
+# readerdef has "denymismatcheddns yes". If you need
 # to allow hosts with mismatched Fwd/Rev DNS , then use an IP hostpattern.
 #
 # If the hostpattern is prefixed with 'db:', then the IP address is

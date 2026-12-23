@@ -281,6 +281,22 @@ AppendDefaultRealm(DnsReq *dreq, DnsRes *dres, const char *realm)
     return 1;
 }
 
+/*
+ * DnsDenies() - why the readerdef in dres refuses a client for its DNS
+ *	entries (denynodns, denymismatcheddns), for the log, or NULL.
+ *
+ *	fqdn	reverse name of the client, NULL or empty if it has none
+ */
+static const char *
+DnsDenies(const DnsRes *dres, const char *fqdn)
+{
+    if (dres->dr_ReaderDef->rd_DenyNoDns && (!fqdn || !*fqdn))
+	return("Denying host with no DNS entry");
+    if (dres->dr_ReaderDef->rd_DenyMismatchedDns && dres->dr_DnsMismatch)
+	return("Denying host with mismatched Fwd/Rev DNS entry");
+    return(NULL);
+}
+
 /* -------------------------------------------------------------------*/
 
 /*
@@ -1930,7 +1946,10 @@ void DnsTest(DnsReq *dreq, DnsRes *dres, char *fqdn, char **ary, const char *ipn
     int Authenticated = 0;
     int MatchedAuthenticated = 0;
     int MatchType;
-    char *AuthReader = NULL;
+    const char *Denied;			/* DnsDenies() of the line looked at */
+    const char *MatchedDenied = NULL;	/* the same of matchedalp */
+    char *AuthReader;			/* a backend's answer for the line */
+    char MatchedReader[DEFNAMELEN] = "";	/* readerdef of matchedalp */
     Vserver *vsp = NULL;
     AccessDef *alp;
     AccessDef *matchedalp = NULL;
@@ -2023,6 +2042,8 @@ void DnsTest(DnsReq *dreq, DnsRes *dres, char *fqdn, char **ary, const char *ipn
      *  - if last match with auth required (and no auth details) and prev
      *		match -> pass with prev match
      *  - if last match with auth required (with matching auth details) -> pass
+     *  - if last match is a readerdef that refuses the client for its DNS
+     *		entries (denynodns, denymismatcheddns) -> fail
      *  - if no auth required and no read,post,feed or status -> fail
      */
 
@@ -2168,19 +2189,19 @@ void DnsTest(DnsReq *dreq, DnsRes *dres, char *fqdn, char **ary, const char *ipn
 	    StoreDnsHost(dres, fqdn, ipname);
 
 	/*
-	 *  We can optionally deny an entry that doesn't have a DNS entry
+	 *  We can optionally deny an entry that doesn't have a DNS entry,
+	 *  or one whose Fwd/Rev mismatch.  Such a line is not skipped: it
+	 *  counts where it would count without the option (its auth has to
+	 *  fit too), and refuses the client if it is the line that decides.
 	 */
-	if (dres->dr_ReaderDef->rd_DenyNoDns && (!fqdn || !*fqdn)) {
-	    logit(LOG_ERR, "Denying host with no DNS entry: %s", ipname);
-	    continue;
-	}
+	Denied = DnsDenies(dres, fqdn);
 
 	/*
 	 * If we mismatch Fwd/Rev and we matched against a domain
-	 * then reject the connection for security reasons
+	 * then the line does not apply, for security reasons, with or
+	 * without denymismatcheddns.  The other lines still count.
 	 */
-	if (dres->dr_DnsMismatch && (dres->dr_ReaderDef->rd_DenyMismatchedDns
-			 || (dres->dr_DnsMismatch && MatchType != 1))) {
+	if (dres->dr_DnsMismatch && MatchType != 1) {
 	    if (DebugOpt)
 		printf("Not allowing DNS Fwd/Rev Mismatch for: %s matching %s%s%s\n",
 			ipname,
@@ -2207,6 +2228,7 @@ void DnsTest(DnsReq *dreq, DnsRes *dres, char *fqdn, char **ary, const char *ipn
 
 	Authenticated = 0;
 	AuthNeeded = 0;
+	AuthReader = NULL;
 
 	if (*dres->dr_AuthDef->au_Radius ||
 		*dres->dr_AuthDef->au_Perl ||
@@ -2627,6 +2649,15 @@ void DnsTest(DnsReq *dreq, DnsRes *dres, char *fqdn, char **ary, const char *ipn
 		MatchedAuthenticated = Authenticated;
 		MatchedAuthNeeded = AuthNeeded;
 	    }
+	    MatchedDenied = Denied;
+	    /*
+	     * The readerdef that a backend of this line named, or else the
+	     * one of the line.  Copied now: the backend of a later line that
+	     * does not match may answer in the same static buffer.
+	     */
+	    snprintf(MatchedReader, sizeof(MatchedReader), "%s",
+		    (AuthReader != NULL && strncmp(AuthReader, "110 ", 4) == 0) ?
+				AuthReader + 4 : matchedalp->ad_Reader);
 	    /*
 	     * "|readerdef" ends the search when the line matches and its auth,
 	     * if it has one, does too.  An auth that says nothing about this
@@ -2665,12 +2696,7 @@ authtimeout:
     }
 
 
-    if (AuthReader && strncmp(AuthReader, "110 ", 4) == 0) {
-	AuthReader += 4;
-	snprintf(dres->dr_ReaderName, sizeof(dres->dr_ReaderName), "%s", AuthReader);
-    } else {
-	snprintf(dres->dr_ReaderName, sizeof(dres->dr_ReaderName), "%s", matchedalp->ad_Reader);
-    }
+    snprintf(dres->dr_ReaderName, sizeof(dres->dr_ReaderName), "%s", MatchedReader);
 
     SetAuthDetails(dres, dres->dr_ReaderName);
 
@@ -2681,6 +2707,18 @@ authtimeout:
 
     if (DebugOpt > 1)
 	PrintAuthDetails(dres);
+
+    /*
+     * The line refuses the client for its DNS entries, or the readerdef
+     * that an auth backend named ("110 <readerdef>") does.
+     */
+    if (MatchedDenied == NULL)
+	MatchedDenied = DnsDenies(dres, fqdn);
+    if (MatchedDenied != NULL) {
+	logit(LOG_ERR, "%s: %s", MatchedDenied, ipname);
+	dres->dr_Code = 0;
+	return;
+    }
 
     /*
      * okay, if this was an authentication request, and we didn't auth,

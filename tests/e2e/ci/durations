@@ -1,8 +1,13 @@
 TestAccessAuthNotDefined 0.24
+TestAccessBackendAnswerOfItsLine 0.60
 TestAccessCacheAuthDefLayout 0.07
 TestAccessCacheOldLDAPAuthdefRefused 0.08
 TestAccessCacheWithStdinClosed 0.27
 TestAccessDefUnknownOption 0.79
+TestAccessDenyOptions 5.29
+TestAccessDenyOptionsBackendReaderdef 5.04
+TestAccessDenyOptionsKeepBackendAnswer 2.50
+TestAccessDenyOptionsLogin 4.74
 TestAccessErrorFixedInPlaceSameSecond 5.27
 TestAccessErrorNoStart 0.30
 TestAccessErrorPortFree 0.10
@@ -17,6 +22,7 @@ TestAccessLongIdentUserRefused 0.05
 TestAccessLongWelcomeCut 0.05
 TestAccessMapEmptyDeniesNoCrash 0.28
 TestAccessListIdentUser 0.06
+TestAccessNameLineNamesDiffer 1.80
 TestAccessStopOtherRealm 0.07
 TestAccessUndefinedNames 0.10
 TestAdmActsync 0.04
