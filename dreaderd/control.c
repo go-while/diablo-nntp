@@ -40,10 +40,15 @@ const char *PerformControl(Connection *conn, Control *ctl, const char **cmd, con
 const char *CtlCancel(Connection *conn, Control *ctl, const char **cmd, const char *art, const char *body, int bodyLen, char *groups);
 const char *CtlNewGroup(Connection *conn, Control *ctl, const char **cmd, const char *body, int bodyLen);
 const char *CtlRmGroup(Connection *conn, Control *ctl, const char **cmd, const char *body, int bodyLen);
-const char *CgRun(Connection *conn, Control *ctl, const char *art, int artLen, const char *body, int bodyLen, const char *sender, const char *from, int hasPGP, int hasDGP, const char *ctlMsg);
+const char *CgRun(Connection *conn, Control *ctl, const char *art, int artLen, const char *body, int bodyLen, const char *sender, const char *from, int hasPGP, const char *pgpUnlisted, int hasDGP, const char *ctlMsg);
 int CtlFromMatches(const char *pat, const char *from);
 static void CtlLogArticle(FILE *fo, const char *art, int artLen);
+#if DIABLO_PGP_SUPPORT
+static int SigListNames(const char *sig, int sigLen, const char *name);
+#endif
 const char *locateXTrace(const char *art, int headLen, int *pxtLen);
+
+static const char *SupersedeBy;	/* see below, before cancelWhat() */
 
 void
 ExecuteControl(Connection *conn, const char *ctlMsg, const char *art, int artLen)
@@ -59,6 +64,8 @@ ExecuteControl(Connection *conn, const char *ctlMsg, const char *art, int artLen
     int cmdBufLen;
 #if DIABLO_PGP_SUPPORT
     int hasXPGPSig = 0;		/* PGP signature	*/
+    const char *pgpSig = NULL;	/* the X-PGP-Sig value, after the colon */
+    int pgpSigLen = 0;
 #endif
 #if DIABLO_DGP_SUPPORT    
     int hasXDGPSig = 0;
@@ -66,6 +73,8 @@ ExecuteControl(Connection *conn, const char *ctlMsg, const char *art, int artLen
     const char *badCmd = NULL;
     Control *ctl = NULL;
     int dupHeaders = 0;
+    int notHeader = 0;		/* a signed message with a line that is no header */
+    const char *pgpUnlisted = NULL; /* a header acted on is not in the signed list */
 
     /*
      * control command and arguments
@@ -114,12 +123,19 @@ ExecuteControl(Connection *conn, const char *ctlMsg, const char *art, int artLen
 	int nSender = 0;
 	int nNewsgroups = 0;
 	int nPGPSig = 0;
+	int nNotHeader = 0;
 
 	for (line = art; line < art + artLen; line += l + 1) {
 	    for (l = line - art; l < artLen; ++l) {
 		if (art[l] == '\n') {
+		    /*
+		     * A fed article has CR LF line ends: "\r\n" is the empty
+		     * line too, and a body line after it that starts with a
+		     * space or tab is not a continuation of a header.
+		     */
 		    if (l + 1 >= artLen ||		/* end of article */
 			l == line - art ||		/* blank line	  */
+			(l == line - art + 1 && *line == '\r') || /* CRLF blank line */
 			(art[l+1] != ' ' && art[l+1] != '\t') /* !header ext */
 		    ) {
 			break;
@@ -127,6 +143,24 @@ ExecuteControl(Connection *conn, const char *ctlMsg, const char *art, int artLen
 		}
 	    }
 	    l -= line - art;
+
+	    if (l > 0 && !(l == 1 && line[0] == '\r')) {
+		/*
+		 * A header field starts with its name, printable characters
+		 * but the colon, then the colon (RFC 5322 2.2; white space
+		 * before the colon is the obsolete syntax of 4.5.8, allowed).
+		 */
+		int k = 0;
+
+		while (k < l && line[k] > ' ' && line[k] < 127 && line[k] != ':')
+		    ++k;
+		if (k > 0) {
+		    while (k < l && (line[k] == ' ' || line[k] == '\t'))
+			++k;
+		}
+		if (k == 0 || k >= l || line[k] != ':')
+		    ++nNotHeader;
+	    }
 
 	    if (l == 0 || (l == 1 && line[0] == '\r')) {
 		/* out of headers */
@@ -149,6 +183,8 @@ ExecuteControl(Connection *conn, const char *ctlMsg, const char *art, int artLen
 	    } else if (strncasecmp(line, "X-PGP-Sig:", 10) == 0) {
 		++nPGPSig;
 		hasXPGPSig = 1;
+		pgpSig = line + 10;
+		pgpSigLen = l - 10;
 #endif
 #if DIABLO_DGP_SUPPORT    
 	    } else if (strncasecmp(line, "X-DGPSig:", 9) == 0) {
@@ -168,7 +204,43 @@ ExecuteControl(Connection *conn, const char *ctlMsg, const char *art, int artLen
 	 */
 	if (nControl > 1 || nFrom > 1 || nSender > 1 || nNewsgroups > 1 || nPGPSig > 1)
 	    dupHeaders = 1;
+
+	/*
+	 * Nor is a signed one whose headers, as split here (up to the first
+	 * empty line), have a line that is not a header field: that is what
+	 * body lines look like when the empty line after the headers is
+	 * missing.  pgpverify must split the article where this does, or it
+	 * verifies another body than the one acted on.
+	 */
+	if (nNotHeader > 0 && nPGPSig > 0)
+	    notHeader = 1;
     }
+
+#if DIABLO_PGP_SUPPORT
+    /*
+     * A good signature covers the body and only the headers that the list
+     * in its X-PGP-Sig header names: any other header may have been added or
+     * changed after signing.  So a verify- line takes the signature only
+     * when the list names each header acted on here: the Control: header,
+     * or, when the article supersedes another (ExecuteSupersedes()), its
+     * Supersedes: header; the From: header, which picks the dcontrol.ctl
+     * line; and for a checkgroups the Sender: header, which is used in
+     * place of From: when it is not empty.  The signed control messages of
+     * the hierarchies name Subject, Control, Message-ID, Date, From and
+     * Sender.
+     */
+    if (hasXPGPSig) {
+	if (SupersedeBy != NULL && !SigListNames(pgpSig, pgpSigLen, "Supersedes"))
+	    pgpUnlisted = "pgp signature does not cover the Supersedes: header\n";
+	else if (SupersedeBy == NULL && !SigListNames(pgpSig, pgpSigLen, "Control"))
+	    pgpUnlisted = "pgp signature does not cover the Control: header\n";
+	else if (!SigListNames(pgpSig, pgpSigLen, "From"))
+	    pgpUnlisted = "pgp signature does not cover the From: header\n";
+	else if (strcasecmp(cmd[0], "checkgroups") == 0 && sender && sender[0] &&
+	    !SigListNames(pgpSig, pgpSigLen, "Sender"))
+	    pgpUnlisted = "pgp signature does not cover the Sender: header\n";
+    }
+#endif
 
     /*
      * newsgroup - newgroup and rmgroup only
@@ -195,6 +267,11 @@ ExecuteControl(Connection *conn, const char *ctlMsg, const char *art, int artLen
 	}
     } else if (strcasecmp(cmd[0], "checkgroups") == 0) {
 	;
+    }
+    if (badCmd == NULL && notHeader) {
+	badCmd = "signed control message with a line in its headers that is not a header field\n";
+	logit(LOG_NOTICE, "control %s %s refused: signed, and a line in its headers is not "
+	    "a header field (empty line after the headers missing?)", cmd[0], cmd[1] ? cmd[1] : "");
     }
     if (badCmd == NULL && dupHeaders) {
 	badCmd = "duplicate Control:, From:, Sender:, Newsgroups: or X-PGP-Sig: header\n";
@@ -241,7 +318,7 @@ ExecuteControl(Connection *conn, const char *ctlMsg, const char *art, int artLen
 	    hasDGP = hasXDGPSig;
 #endif
 	    if (badCmd == NULL)
-		badCmd = CgRun(conn, ctl, art, artLen, body, artLen - (body - art), (sender && sender[0]) ? sender : from, from, hasPGP, hasDGP, ctlMsg);
+		badCmd = CgRun(conn, ctl, art, artLen, body, artLen - (body - art), (sender && sender[0]) ? sender : from, from, hasPGP, pgpUnlisted, hasDGP, ctlMsg);
 	} else if (ctl->ct_Flags & CTFF_VERIFY) {
 	    /*
 	     * On success, verification routine will clear other CTFF_VERIFY
@@ -262,7 +339,9 @@ ExecuteControl(Connection *conn, const char *ctlMsg, const char *art, int artLen
 	    }
 	    if (badCmd == NULL && (ctl->ct_Flags & CTF_PGPVERIFY)) {
 #if DIABLO_PGP_SUPPORT
-		if (hasXPGPSig)
+		if (hasXPGPSig && pgpUnlisted)
+		    badCmd = pgpUnlisted;	/* as a bad signature */
+		else if (hasXPGPSig)
 		    badCmd = PGPVerify(ctl, art, artLen);
 		else
 		    badCmd = "pgp verification required, signature missing\n";
@@ -354,6 +433,46 @@ ExecuteControl(Connection *conn, const char *ctlMsg, const char *art, int artLen
     zfree(&conn->co_MemPool, cmdBuf, cmdBufLen);
     FreeControl(conn);
 }
+
+#if DIABLO_PGP_SUPPORT
+/*
+ * SigListNames() - whether the list of signed headers of an X-PGP-Sig header
+ * names the header called name.  sig is the value of the header (after the
+ * colon, with its continuation lines), sigLen bytes.  It is read as pgpverify
+ * (util/pgpverify.c) reads it: the list is the second word, words separated
+ * by spaces and line ends (not by tabs), and the names in it by commas; a
+ * name matches without regard to letter case, as pgpverify finds the header
+ * it signs.  A CR counts as a line end: the article has CR LF line ends here
+ * and LF ones in pgpverify, which refuses an article with any other CR.
+ */
+#define SIGSEP(c)	((c) == ' ' || (c) == '\r' || (c) == '\n')
+
+static int
+SigListNames(const char *sig, int sigLen, const char *name)
+{
+    int nameLen = strlen(name);
+    int i = 0;
+
+    while (i < sigLen && SIGSEP(sig[i]))	/* the version */
+	++i;
+    while (i < sigLen && !SIGSEP(sig[i]))
+	++i;
+    while (i < sigLen && SIGSEP(sig[i]))	/* the list */
+	++i;
+    while (i < sigLen && !SIGSEP(sig[i])) {
+	int n = i;
+
+	while (n < sigLen && sig[n] != ',' && !SIGSEP(sig[n]))
+	    ++n;
+	if (n - i == nameLen && strncasecmp(sig + i, name, nameLen) == 0)
+	    return(1);
+	i = (n < sigLen && sig[n] == ',') ? n + 1 : n;
+    }
+    return(0);
+}
+
+#undef SIGSEP
+#endif
 
 /*
  * The log=/doit= file that ParseControl() opened for the message, as named in
@@ -2417,11 +2536,14 @@ CgOpenLog(const char *name, const char *art, int artLen)
  * (see above).  pgpverify runs at most once.  A verify line whose signature is
  * missing or bad is skipped; one whose signature cannot be checked at all (no
  * pgpverify, its exit status 2, dgpverify, which is not implemented) blocks: its
- * groups are left alone, as by a log line.  ctlMsg is the value of the Control:
- * header, "checkgroups" and the scope of the message (CgParseScope()).
+ * groups are left alone, as by a log line.  pgpUnlisted, when not NULL, says which
+ * header acted on the list of signed headers leaves out (ExecuteControl()): a
+ * verify line is then skipped as for a bad signature, and pgpverify is not run.
+ * ctlMsg is the value of the Control: header, "checkgroups" and the scope of the
+ * message (CgParseScope()).
  */
 const char *
-CgRun(Connection *conn, Control *ctl, const char *art, int artLen, const char *body, int bodyLen, const char *sender, const char *from, int hasPGP, int hasDGP, const char *ctlMsg)
+CgRun(Connection *conn, Control *ctl, const char *art, int artLen, const char *body, int bodyLen, const char *sender, const char *from, int hasPGP, const char *pgpUnlisted, int hasDGP, const char *ctlMsg)
 {
     CgRule *rules;
     CgLimit *limits;
@@ -2521,6 +2643,8 @@ CgRun(Connection *conn, Control *ctl, const char *art, int artLen, const char *b
 #if DIABLO_PGP_SUPPORT
 		if (!hasPGP) {
 		    vbad = "pgp verification required, signature missing\n";
+		} else if (pgpUnlisted) {
+		    vbad = pgpUnlisted;		/* as a bad signature: skipped */
 		} else {
 		    if (!pgpDone) {
 			pgpBad = PGPSigner(art, artLen, signer, sizeof(signer), &pgpCannot);
@@ -2538,6 +2662,7 @@ CgRun(Connection *conn, Control *ctl, const char *art, int artLen, const char *b
 		}
 #else
 		(void)hasPGP;
+		(void)pgpUnlisted;
 		vbad = "pgp verification required, not compiled in\n";
 		cannot = 1;
 #endif

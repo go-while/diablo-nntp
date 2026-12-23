@@ -266,9 +266,17 @@ main(int ac, char **av)
      */
 
     while (ArtGets(buf, sizeof(buf)) != NULL) {
-	int l;
+	int l = strlen(buf);
 
-	if ((l = strlen(buf)) == 1)	/* blank line, end of headers */
+	/*
+	 * Blank line, end of headers: only a newline at the start of a line.
+	 * A line longer than buf comes in pieces (nl is 0 until its newline),
+	 * and the newline left over after a piece that filled buf ends that
+	 * line, not the headers.  dreaderd (dreaderd/control.c) ends the
+	 * headers at the first empty line, and both must split the article
+	 * at the same place: what is verified here is what dreaderd acts on.
+	 */
+	if (nl && l == 1 && buf[0] == '\n')
 	    break;
 
 	/*

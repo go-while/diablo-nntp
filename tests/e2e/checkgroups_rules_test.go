@@ -338,7 +338,7 @@ func TestCheckgroupsPgpverifyStatus(t *testing.T) {
 			}
 			_, port, _ := strings.Cut(s.Addr, ":")
 			startReader(t, s, "[127.0.0.1]:"+port)
-			feedReader(t, s, st, "e2e.test", cgArticle(t, "", []string{"X-PGP-Sig: 1.0 Subject,Control,Message-ID e2e"},
+			feedReader(t, s, st, "e2e.test", cgArticle(t, "", []string{"X-PGP-Sig: 1.0 Subject,Control,Message-ID,Date,From,Sender e2e"},
 				"e2e.test\tThe test group.", "e2e.new\tNew."))
 			log := cgDone(t, s)
 			if tc.made {
@@ -364,7 +364,7 @@ func TestCheckgroupsPgpverifyArgsBroken(t *testing.T) {
 	linkBin(t, s)
 	_, port, _ := strings.Cut(s.Addr, ":")
 	startReader(t, s, "[127.0.0.1]:"+port)
-	feedReader(t, s, st, "e2e.test", cgArticle(t, "", []string{"X-PGP-Sig: 1.0 Subject,Control,Message-ID e2e"},
+	feedReader(t, s, st, "e2e.test", cgArticle(t, "", []string{"X-PGP-Sig: 1.0 Subject,Control,Message-ID,Date,From,Sender e2e"},
 		"e2e.test\tThe test group.", "e2e.new\tNew."))
 	log := cgDone(t, s)
 	cgWant(t, s, log, nil, []string{"e2e.new"})

@@ -417,8 +417,17 @@ NNFeedOverview(Connection *conn)
     for (line = art; line < art + artLen; line += l + 1) {
 	for (l = line - art; l < artLen; ++l) {
 	    if (art[l] == '\n') {
+		/*
+		 * A fed article has CR LF line ends: "\r\n" is the blank line
+		 * too, and a body line after it that starts with a space or
+		 * tab is not a continuation of a header.  ExecuteControl()
+		 * (control.c) ends the headers at the same line: else the
+		 * lines after it were read as headers here, and the last
+		 * Control: among them was the one executed.
+		 */
 		if (l + 1 >= artLen || 		/* past end of article	*/
 		    l == line - art || 		/* blank line		*/
+		    (l == line - art + 1 && *line == '\r') || /* CRLF blank line */
 		    (art[l+1] != ' ' && art[l+1] != '\t')  /* !header ext */
 		) {
 		    break;

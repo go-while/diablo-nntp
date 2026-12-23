@@ -102,11 +102,12 @@ func pgpvSite(t *testing.T, dcontrol string, config map[string]string, pgpverify
 }
 
 // pgpvNewgroup is a newgroup control message for e2e.new with an X-PGP-Sig header (the
-// verifiers of these tests do not check the signature itself).
+// verifiers of these tests do not check the signature itself). Its list of signed headers is
+// signcontrol's: dreaderd runs pgpverify only when the list names Control and From.
 func pgpvNewgroup(t *testing.T) []string {
 	t.Helper()
 	a := controlArticle(t, "newgroup e2e.new", "For your newsgroups file:", "e2e.new\tNew.")
-	return append(a[:4:4], append([]string{"X-PGP-Sig: 1.0 Subject,Control,Message-ID e2e"}, a[4:]...)...)
+	return append(a[:4:4], append([]string{"X-PGP-Sig: 1.0 Subject,Control,Message-ID,Date,From,Sender e2e"}, a[4:]...)...)
 }
 
 // pgpvFeed feeds art to dreaderd of s and returns the control log once the message is
@@ -612,7 +613,7 @@ func TestPgpverifyWaitStatusUnreadable(t *testing.T) {
 		s, st := pgpvSite(t, cgLogLine+"checkgroups:*:*:verify-e2e-key\n"+cgGroupLines, nil, pgpvBuiltinsOnly...)
 		s.Env = append(s.Env, env...)
 		pgpvStartReader(t, s)
-		log := pgpvFeed(t, s, st, cgArticle(t, "", []string{"X-PGP-Sig: 1.0 Subject,Control,Message-ID e2e"},
+		log := pgpvFeed(t, s, st, cgArticle(t, "", []string{"X-PGP-Sig: 1.0 Subject,Control,Message-ID,Date,From,Sender e2e"},
 			"e2e.test\tThe test group.", "e2e.new\tNew."))
 		cgWant(t, s, log, []string{"e2e.test"}, []string{"e2e.new"})
 		if !strings.Contains(log, "cannot verify, groups left alone (newsgroups *): "+why) {
