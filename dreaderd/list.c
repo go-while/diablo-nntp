@@ -411,10 +411,16 @@ next:
 	}
     }
 
+    /*
+     * The reply is done.  The pattern is freed before NNCommand(), which
+     * may start the next command the client sent: a LIST with a pattern
+     * of its own, whose scan goes on in later passes, or an XPAT, which
+     * would go on with no pattern and crash in wildmat().
+     */
     if ((conn->co_ListCacheMode == ACMODE_NONE) && (conn->co_ListRec == 0)) {
 	MBPrintf(&conn->co_TMBuf, ".\r\n");
-	NNCommand(conn);
 	zfreeStr(&conn->co_MemPool, &conn->co_ListPat);
+	NNCommand(conn);
 	if (DebugOpt)
 	    printf("done\n");
     }
@@ -423,8 +429,8 @@ next:
 	ActiveCacheReadUnlock();
 	conn->co_ListCacheMode = ACMODE_NONE;
 	MBPrintf(&conn->co_TMBuf, ".\r\n");
-	NNCommand(conn);
 	zfreeStr(&conn->co_MemPool, &conn->co_ListPat);
+	NNCommand(conn);
 	if (DebugOpt)
 	    printf("done\n");
     }
@@ -432,8 +438,8 @@ next:
 	ActiveCacheWriteUnlock();
 	conn->co_ListCacheMode = ACMODE_NONE;
 	MBPrintf(&conn->co_TMBuf, ".\r\n");
-	NNCommand(conn);
 	zfreeStr(&conn->co_MemPool, &conn->co_ListPat);
+	NNCommand(conn);
 	if (DebugOpt)
 	    printf("done\n");
     }
