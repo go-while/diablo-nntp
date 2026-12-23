@@ -17,6 +17,9 @@
 ^TestFeederExitWithoutCleanupIsQuick$
 ^TestReaderListWildcardTime$
 ^TestReaderListWildcardLinear$
+^TestReaderListScanYields$
+^TestReaderListDeletedRowsYield$
+^TestReaderClosedClientLetGo$
 ^TestOverWideRangeDoesNotBlock$
 ^TestReaderNewnewsManyPlainNames$
 ^TestReaderNewnewsManyPlainNamesAndWild$

@@ -239,6 +239,19 @@ NNTPXPat(Connection *conn, char **pptr)
 	NNCommand(conn);
 	return;
     }
+    /*
+     * readerxpatmaxlen: the pattern, everything after the range or
+     * message-id, is matched against the header of every article of the
+     * range, so its length bounds that work.  The default, 497 bytes, is
+     * the longest argument RFC 3977 3.1 allows, as for readerlistmaxlen
+     * (dreaderd/list.c).  0 sets no limit.  Refused before any other work.
+     */
+    if (DOpts.ReaderXPatMaxLen > 0 &&
+		strlen(pat) > (size_t)DOpts.ReaderXPatMaxLen) {
+	MBLogPrintf(conn, &conn->co_TMBuf, "501 Argument too long\r\n");
+	NNCommand(conn);
+	return;
+    }
     NNStartListOverview(conn, hdr, ran, pat, COM_XPAT);
 }
 

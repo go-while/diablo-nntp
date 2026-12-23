@@ -991,6 +991,7 @@ TestReaderCapabilitiesArgument 0.06
 TestReaderCdbAuth 0.07
 TestReaderCdbDenyList 0.09
 TestReaderCheckgroupsControl 0.08
+TestReaderClosedClientLetGo 6.91
 TestReaderCommandLongLine 0.23
 TestReaderConformanceAuthinfo 21.53
 TestReaderControlCancelNoNewsgroups 0.07
@@ -1063,6 +1064,7 @@ TestReaderFutureOverviewVersion 0.30
 TestReaderFutureOverviewVersionAfterLock 0.04
 TestReaderGroupNoIndexCreate 0.14
 TestReaderGroupsByMessageId 0.38
+TestReaderHalfCloseWholeReply 5.13
 TestReaderHandbackFdLostReleased 0.53
 TestReaderHandbackFullTableKept 0.22
 TestReaderHAProxyEmptyLine 0.06
@@ -1090,10 +1092,15 @@ TestReaderListenBacklog 0.22
 TestReaderListenLineIdent 0.26
 TestReaderListLongFileLines 0.07
 TestReaderListModeratorsCRLF 0.09
+TestReaderListPipelinedPatterns 2.40
 TestReaderListRecordReplacedWhileLocked 1.68
 TestReaderListRejectedRecordLock 0.19
+TestReaderListScanComplete 2.47
+TestReaderListScanYields 7.63
 TestReaderListWildcardLinear 2.06
 TestReaderListWildcardTime 0.06
+TestReaderListWildmatMaxLen 0.06
+TestReaderListWildmatMaxLenOption 0.13
 TestReaderLocalSpoolBody 0.14
 TestReaderLocalSpoolShortFile 0.06
 TestReaderLogcmdMasksPassword 0.07
@@ -1185,6 +1192,7 @@ TestReaderTimeoutClientNotReadingClosed 60.31
 TestReaderTooManyRefsHostLimit 0.39
 TestReaderUnavailableCommand502 0.28
 TestReaderWelcomeLong 0.22
+TestReaderXPatDeepStars 0.14
 TestReaderXPatUnterminatedClass 0.06
 TestRejectArtsWithBareCR 0.10
 TestRejectArtsWithNul 0.11
@@ -1245,8 +1253,15 @@ TestVserverdefWithoutHostname 0.13
 TestWeightedAllocationWithZeroWeights 0.03
 TestWhereisArticleGoneBeforeReply 16.08
 TestWhereisClientGoneBeforeReply 77.12
+TestWildmatDeepStars 0.33
+TestWildmatResults 0.21
 TestWildmatUnterminatedClass 0.23
 TestWireFormatBareCRAtBufferBoundary 0.07
 TestWireFormatCRLFSplitAcrossBuffer 0.26
 TestXhdrXoverByMessageId 0.06
 TestZallocStrTrim2Passes 0.16
+TestReaderListPassThenXpat 4
+TestReaderXPatMaxLen 0.03
+TestReaderXPatMaxLenOption 0.06
+TestReaderListDeletedRowsYield 10
+TestReaderListDeletedRowsMixed 4

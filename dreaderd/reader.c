@@ -142,6 +142,49 @@ MaskAuthInfo(char *line)
     return("authinfo **unlogged**");
 }
 
+/*
+ * peekGone() - the look, every 50 passes of the main loop, at a descriptor
+ *		that waits only to be written: 1 if its connection is to be
+ *		let go.  r is what recv() with MSG_PEEK returned, err its
+ *		errno.
+ *
+ *	EOF (r == 0) says only that the other side sends nothing more.  A
+ *	client may half-close (shut down its sending side) and go on
+ *	reading: it waits for the rest of a reply that takes more than one
+ *	pass (a long LIST or XOVER, an article) and for the replies to the
+ *	commands it sent before its EOF (a QUIT, say).  Its EOF is read
+ *	when those are done, and its connection ends then as usual.  A
+ *	client that closed the whole connection looks the same until
+ *	something is written to it: its system answers with a reset, the
+ *	next write fails (mh_WError), and from then on the output is thrown
+ *	away.  So a client is let go here on a socket error (as
+ *	waitPostClientGone()), and on EOF only once a write to it failed or
+ *	its reset came (SO_ERROR: after an EOF, recv() reports the EOF and
+ *	not the reset on Linux).  A client that read all that was written
+ *	and closed, while nothing more is written for a long time (OVER
+ *	over a range without articles), is let go at the next write, at
+ *	the latest after its final ".".  Spool and post server connections
+ *	go on EOF, as before.
+ */
+static int
+peekGone(ForkDesc *desc, int r, int err)
+{
+    Connection *conn = desc->d_Data;
+    int soerr = 0;
+    socklen_t len = sizeof(soerr);
+
+    if (desc->d_Type != THREAD_NNTP || conn == NULL)
+	return(r == 0);
+    if (r < 0)
+	return(err != EAGAIN && err != EWOULDBLOCK && err != EINTR);
+    if (r > 0)
+	return(0);
+    if (conn->co_TMBuf.mh_WError)
+	return(1);
+    return(getsockopt(desc->d_Fd, SOL_SOCKET, SO_ERROR, &soerr, &len) == 0 &&
+	soerr != 0);
+}
+
 void
 ReaderTask(int fd, const char *id)
 {
@@ -409,6 +452,7 @@ ReaderTask(int fd, const char *id)
 	    if (FD_ISSET(i, &rfds) && FD_ISSET(i, &read_only_to_find_eof_fds)) {
 		char junk_byte;
 		int ret_val;
+		int peek_errno;
 		/*
 		 * This FD is not marked for reading, but select() claims
 		 * it has something to say. We don't actually want to read
@@ -421,13 +465,14 @@ ReaderTask(int fd, const char *id)
 		 * We shouldn't block because we're O_NONBLOCK.
 		 */
 		ret_val = recv(i, &junk_byte, 1, MSG_PEEK);
+		peek_errno = errno;
 
-		/* If ret_val is zero, this means the socket is closed.
-		 * Blast it. Otherwise, ignore it.
+		/* Blast it if it's gone (peekGone()).  Otherwise, ignore it.
 		 */
-		if(ret_val == 0) {
+		if(ret_val <= 0) {
 		    ForkDesc *desc;
-		    if((desc = FindThread(i, -1)) != NULL) {
+		    if((desc = FindThread(i, -1)) != NULL &&
+			peekGone(desc, ret_val, peek_errno)) {
 			Connection *conn = desc->d_Data;
 
 			if(conn) {
