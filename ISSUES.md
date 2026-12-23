@@ -529,6 +529,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-532](#d-532-dcancel-can-change-the-history-offset-of-a-newer-copy) | Low | dcancel can change the history offset of a newer copy | fixed (this PR) |
 | [D-533](#d-533-dcancel-manual-omits-the-risk-of-reusing-an-offset) | Low | dcancel manual omits the risk of reusing an offset | fixed (this PR) |
 | [D-534](#d-534-the-groups-of-a-checkgroups-log-line-stand-without-a-prefix-in-the-control-log) | Low | The groups of a checkgroups log line stand without a prefix in the control log | fixed (this PR) |
+| [D-556](#d-556-the-missing-source-test-can-fail-when-doverctl-sorts-the-active-file) | Low | The missing source test can fail when doverctl sorts the active file | fixed (this PR) |
 | [D-559](#d-559-dgrpctl-ignores--c-after-the-command) | Low | dgrpctl ignores -C after the command | fixed (this PR) |
 
 Feature requests are at the end: [F-01 Cancel-Lock](#f-01-cancel-lock-rfc-8315), [F-02 configure script](#f-02-configure-script-for-the-build-options), [F-03 refeed a whole spool](#f-03-refeed-a-whole-spool-to-another-server), [F-04 NoCeM notices](#f-04-nocem-notices), [F-05 init scripts](#f-05-init-scripts-and-adm-script-replacements), [F-06 Perl authentication](#f-06-perl-authentication-for-dreaderd), [F-07 POST as an injecting agent](#f-07-dreaderd-post-as-an-rfc-55365537-injecting-agent), [F-08 smaller overview](#f-08-smaller-overview-overview-fields-only-one-copy-per-article).
@@ -3034,6 +3035,16 @@ Outgoing queue entries specify a file and byte offset. The manual now explains t
 ### D-534 The groups of a checkgroups log line stand without a prefix in the control log
 `dreaderd/control.c`, `CgReport()` (`:2367` at main f6c7ee26): for a `log` or `mail` line of dcontrol.ctl that matches a checkgroups, the groups of the message are written to the control log (and to a mail made from it) as `<group>`, a tab and the description. The remarks that dreaderd adds start with `>> `, the article is copied with `<< `, and the `dgrpctl` commands start without a prefix, so that an admin can pick them out; a name in the message had no prefix either, and could look like the start of a command (a name such as `dgrpctl;x.y`). dreaderd runs nothing from the log. Triggering input: a checkgroups from a sender whose dcontrol.ctl line is `log` or `mail`. Who: whoever may send control messages. Crash: none. Effect: a log that is harder to read. Not in 6-CUR-20261024-BWH, which has no such lines. Found in the review of #630. Effort: S.
 Fixed (this PR): the lines start with `>> ` as the others. Tests: `TestCheckgroupsLaterLineWins`, `TestCheckgroupsScope/log_line` (the expected text of both changed with it).
+
+### D-556 The missing source test can fail when doverctl sorts the active file
+`TestDoverctlConversionMissingSource` compared all of `dactive.kp` before and after
+a refused conversion. When `doverctl` opens the file, it can refresh the header and
+sort offsets even if the group data is unchanged. This made the test fail
+intermittently.
+
+The test now advances the file's modification time to exercise the
+sort on open. It compares the status, key, values and order of the records and
+still checks the overview and data files byte for byte.
 
 ### D-559 dgrpctl ignores -C after the command
 `util/dgrpctl.c`, `main()`, since D-481: only the arguments before the command word go to `LoadDiabloConfig()`, so `dgrpctl rmgroup some.group -C other.config` removed the group from the active file of the default site, without a message. The last release, 6-CUR-20261024-BWH, read a `-C` anywhere, so a script can have it there. Who: the local admin. Effort: S.
