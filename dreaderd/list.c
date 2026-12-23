@@ -112,6 +112,21 @@ NNTPList(Connection *conn, char **pptr)
 	for (i = 0; ltype[i]; ++i)
 	    ltype[i] = tolower((int)(unsigned char)ltype[i]);
     }
+    /*
+     * The group lists need read access, as GROUP and NEWGROUPS do
+     * (CMDF_READ); the lists that describe the server (extensions,
+     * headers, overview.fmt, distributions, distrib.pats, moderators)
+     * do not.
+     */
+    if ((conn->co_Auth.dr_Flags & DF_READ) == 0 &&
+	(ltype == NULL || strcmp(ltype, "active") == 0 ||
+	strcmp(ltype, "active.times") == 0 ||
+	strcmp(ltype, "newsgroups") == 0 ||
+	strcmp(ltype, "subscriptions") == 0)
+    ) {
+	NNReadDenied(conn);
+	return;
+    }
     if (ltype == NULL) {
 	NNTPListActive(conn, NULL);
     } else if (strcmp(ltype, "active") == 0) {

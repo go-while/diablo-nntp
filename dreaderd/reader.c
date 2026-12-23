@@ -17,6 +17,7 @@ Prototype void NNCommand2(Connection *conn);
 static int CommandKnown(const char *cmd);
 Prototype void NNBadCommandUse(Connection *conn);
 Prototype void NNUnknownCommand(Connection *conn);
+Prototype void NNReadDenied(Connection *conn);
 Prototype void NNTerminate(Connection *conn);
 Prototype void NNAuthDone(Connection *conn);
 Prototype void NNWriteHello(Connection *conn);
@@ -1228,6 +1229,12 @@ NNWriteHello(Connection *conn)
 #define CMDF_SERVER	0x00000002
 #define CMDF_READER	0x00000004
 #define CMDF_NOTFEEDONLY 0x00000008
+/*
+ * CMDF_READ: the command returns articles, overview or header data, or
+ * groups and their contents, so it needs read access ("read yes" in the
+ * readerdef: DF_READ).  For LIST, NNTPList() checks its group keywords.
+ */
+#define CMDF_READ	0x00000010
 
 typedef struct Command {
     const char *cmd_Name;
@@ -1240,14 +1247,14 @@ typedef struct Command {
 Command Cmds[] = {
     { 
 	"article",
-	CMDF_AUTH|CMDF_SERVER|CMDF_READER|CMDF_NOTFEEDONLY,
+	CMDF_AUTH|CMDF_SERVER|CMDF_READER|CMDF_NOTFEEDONLY|CMDF_READ,
 	NNTPArticle,
 	"[MessageID|Number]",
 	DRBC_ARTICLE
     },
     { 
 	"body",
-	CMDF_AUTH|CMDF_SERVER|CMDF_READER|CMDF_NOTFEEDONLY,	
+	CMDF_AUTH|CMDF_SERVER|CMDF_READER|CMDF_NOTFEEDONLY|CMDF_READ,
 	NNTPBody,
 	"[MessageID|Number]",
 	DRBC_BODY
@@ -1268,7 +1275,7 @@ Command Cmds[] = {
     },
     { 
 	"head",	
-	CMDF_AUTH|CMDF_SERVER|CMDF_READER|CMDF_NOTFEEDONLY,
+	CMDF_AUTH|CMDF_SERVER|CMDF_READER|CMDF_NOTFEEDONLY|CMDF_READ,
 	NNTPHead,
 	"[MessageID|Number]",
 	DRBC_HEAD
@@ -1331,21 +1338,21 @@ Command Cmds[] = {
     },
     { 
 	"group",
-	CMDF_AUTH|0	     |CMDF_READER,
+	CMDF_AUTH|0	     |CMDF_READER|CMDF_READ,
 	NNTPGroup ,
 	"newsgroup",
 	DRBC_NONE
     },
     { 
 	"last",
-	CMDF_AUTH|0	     |CMDF_READER,
+	CMDF_AUTH|0	     |CMDF_READER|CMDF_READ,
 	NNTPLast,
 	"",
 	DRBC_NONE
     },
     { 
 	"next",
-	CMDF_AUTH|0	     |CMDF_READER,
+	CMDF_AUTH|0	     |CMDF_READER|CMDF_READ,
 	NNTPNext,
 	"",
 	DRBC_NONE
@@ -1359,21 +1366,21 @@ Command Cmds[] = {
     },
     { 
 	"listgroup",
-	CMDF_AUTH|0	     |CMDF_READER,
+	CMDF_AUTH|0	     |CMDF_READER|CMDF_READ,
 	NNTPListGroup,
 	"newsgroup",
 	DRBC_LIST
     },
     { 
 	"newgroups",
-	CMDF_AUTH|0	     |CMDF_READER,
+	CMDF_AUTH|0	     |CMDF_READER|CMDF_READ,
 	NNTPNewgroups,
 	"yymmdd hhmmss [\"GMT\"] [<distributions>]",
 	DRBC_LIST
     },
     { 
 	"newnews",
-	CMDF_AUTH|0	     |CMDF_READER,
+	CMDF_AUTH|0	     |CMDF_READER|CMDF_READ,
 	NNTPNewNews,
 	"newsgroups yymmdd hhmmss [\"GMT\"] [<distribution>]",
 	DRBC_LIST
@@ -1387,56 +1394,56 @@ Command Cmds[] = {
     },
     { 
 	"stat",
-	CMDF_AUTH|0	     |CMDF_READER,
+	CMDF_AUTH|0	     |CMDF_READER|CMDF_READ,
 	NNTPStat,
 	"[MessageID|Number]",
 	DRBC_NONE
     },
     { 
 	"xgtitle",
-	CMDF_AUTH|0	     |CMDF_READER,
+	CMDF_AUTH|0	     |CMDF_READER|CMDF_READ,
 	NNTPXGTitle,
 	"[group_pattern]",
 	DRBC_LIST
     },
     { 
 	"xhdr",
-	CMDF_AUTH|0	     |CMDF_READER,
+	CMDF_AUTH|0	     |CMDF_READER|CMDF_READ,
 	NNTPXHdr,
 	"header [range|MessageID]",
 	DRBC_XHDR
     },
     { 
 	"hdr",
-	CMDF_AUTH|0	     |CMDF_READER,
+	CMDF_AUTH|0	     |CMDF_READER|CMDF_READ,
 	NNTPHdr,
 	"header [range|MessageID]",
 	DRBC_XHDR
     },
     { 
 	"over",
-	CMDF_AUTH|0	     |CMDF_READER,
+	CMDF_AUTH|0	     |CMDF_READER|CMDF_READ,
 	NNTPOver,
 	"[range]",
 	DRBC_XOVER
     },
     { 
 	"xover",
-	CMDF_AUTH|0	     |CMDF_READER,
+	CMDF_AUTH|0	     |CMDF_READER|CMDF_READ,
 	NNTPXOver,
 	"[range]",
 	DRBC_XOVER
     },
     { 
 	"xzver",
-	CMDF_AUTH|0	     |CMDF_READER,
+	CMDF_AUTH|0	     |CMDF_READER|CMDF_READ,
 	NNTPXZver,
 	"[range]",
 	DRBC_XZVER
     },
     { 
 	"xpat",
-	CMDF_AUTH|0	     |CMDF_READER,
+	CMDF_AUTH|0	     |CMDF_READER|CMDF_READ,
 	NNTPXPat,
 	"header range|MessageID pat",
 	DRBC_XHDR
@@ -1805,6 +1812,11 @@ NNCommand2(Connection *conn)
 		MBLogPrintf(conn, &conn->co_TMBuf, "%s\r\n", authReply);
 		NNCommand(conn);
 	    }
+	} else if ((scan->cmd_Flags & CMDF_READ) &&
+	    (conn->co_Auth.dr_Flags & DF_READ) == 0
+	) {
+	    /* in transit mode too: a feed that may post but not read */
+	    NNReadDenied(conn);
 	} else {
 	    conn->co_ByteCountType = scan->cmd_DRBC_Type;
 	    scan->cmd_Func(conn, &ptr);
@@ -1853,6 +1865,22 @@ void
 NNUnknownCommand(Connection *conn)
 {
     MBLogPrintf(conn, &conn->co_TMBuf, "500 What?\r\n");
+    NNCommand(conn);
+}
+
+/*
+ * NNReadDenied() - the answer to a command that needs read access (a
+ *		    CMDF_READ command, a group keyword of LIST) from a
+ *		    connection without it (no DF_READ): as ArtDeniedReply(),
+ *		    480 while the client may still log in (a login can
+ *		    select a readerdef that reads), 502 after a login
+ *		    (RFC 3977 3.2.1).
+ */
+void
+NNReadDenied(Connection *conn)
+{
+    MBLogPrintf(conn, &conn->co_TMBuf, "%d Read access denied\r\n",
+	(conn->co_Flags & COF_AUTHINFO) ? 502 : 480);
     NNCommand(conn);
 }
 
@@ -1948,6 +1976,9 @@ NNTPHelp(Connection *conn, char **pptr)
 				(strcmp(scan->cmd_Name, "newnews") == 0))
 		ok = 0;
 	}
+	if ((scan->cmd_Flags & CMDF_READ) &&
+	    (conn->co_Auth.dr_Flags & DF_READ) == 0)
+	    ok = 0;
 	if (ok)
 	    MBPrintf(&conn->co_TMBuf, "  %s %s\r\n", scan->cmd_Name, scan->cmd_Help);
     }

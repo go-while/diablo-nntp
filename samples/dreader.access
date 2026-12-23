@@ -294,6 +294,11 @@
 # auth defaults are empty (i.e: no authentication required)
 #
 # read   : connections can read articles (default is 'no')
+#          Without it, GROUP, the group lists and article, overview
+#          and header data are refused (480, or 502 after a login).
+#          Add 'read yes' to a readerdef whose clients or peers must read:
+#          post-only newsreaders that send GROUP or LIST before POST, and
+#          a feed+post readerdef that a frontend uses as its spool server.
 # post   : connections can post articles (default is 'no')
 # feed   : connections can feed articles to this server (default is 'no')
 # status : connections are given a short status report and disconnected.
