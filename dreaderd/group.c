@@ -87,7 +87,9 @@ Prototype void OverCacheFdPressure(void);
 Prototype OverInfo *GetOverInfo(const char *group);
 Prototype void PutOverInfo(OverInfo *ov);
 Prototype const char *GetOverRecord(OverInfo *ov, artno_t artno, int *plen, int *aleno, int *plines, TimeRestrict *tr, int *TimeRcvd);
-Prototype OverInfo *FindCanceledMsg(const char *group, const char *msgid, artno_t *partNo, int *pvalidGroups);
+Prototype artno_t CancelScanSize(const char *group, artno_t *pbeg, artno_t *pend);
+Prototype OverInfo *FindCanceledMsg(const char *group, const char *msgid, artno_t *partNo, artno_t *pleft, artno_t beg, artno_t end);
+Prototype OverInfo *FindCanceledMsgAt(const char *group, const char *msgid, artno_t artNo);
 Prototype int CancelOverArt(OverInfo *ov, artno_t artNo);
 
 Prototype int NNTestOverview(Connection *conn);
@@ -2350,12 +2352,89 @@ OverMsgIdCheck(OverInfo *ov, artno_t artNo, const char *msgid)
 }
 
 /*
- * FindCancelMsgId() - Locate cancel by message-id in group, return OverInfo
+ * cancelRange() - NB and NE of group (ov its index), read under the record
+ *		   lock, NB raised so that the range holds no more numbers
+ *		   than the index has slots, plus one, as the cancel's scan
+ *		   has always looked at.  0 if the record cannot be read.
+ */
+static int
+cancelRange(OverInfo *ov, const char *group, artno_t *pbeg, artno_t *pend)
+{
+    const char *rec;
+    int recLen;
+
+    if ((rec = KPDBReadRecord(KDBActive, group, KP_LOCK_RO, &recLen)) == NULL)
+	return(0);
+    *pbeg = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "-1"), NULL, 10);
+    *pend = strtoll(KPDBGetField(rec, recLen, "NE", NULL, "-1"), NULL, 10);
+    KPDBUnlock(KDBActive, rec);
+    if (*pend - *pbeg > ov->ov_MaxArts)
+	*pbeg = *pend - ov->ov_MaxArts;
+    return(1);
+}
+
+/*
+ * cancelMatch() - whether the index record of artNo in ov is the article
+ *		   msgid (hv its hash): the record holds artNo, its hash is
+ *		   hv, and its header has msgid or cannot be read
+ *		   (OverMsgIdCheck()).  The slot can be reused while the
+ *		   header is read, so it is checked again after that.
+ */
+static int
+cancelMatch(OverInfo *ov, artno_t artNo, const char *msgid, const hash_t *hv)
+{
+    off_t ovpos = 0;
+    const OverArt *oa = GetOverArt(ov, artNo, &ovpos);
+
+    if (!OA_ARTNOEQ(artNo, oa->oa_ArtNo) ||
+	bcmp(&oa->oa_MsgHash, hv, sizeof(*hv)) != 0 ||
+	OverMsgIdCheck(ov, artNo, msgid) == OMC_OTHER)
+	return(0);
+    oa = GetOverArt(ov, artNo, &ovpos);
+    return(OA_ARTNOEQ(artNo, oa->oa_ArtNo) &&
+	   bcmp(&oa->oa_MsgHash, hv, sizeof(*hv)) == 0);
+}
+
+/*
+ * CancelScanSize() - for a cancel naming group: -1 if group is not in the
+ *		      active file, else the number of index records
+ *		      FindCanceledMsg() would look at to search all of it
+ *		      (0 when it has no index), and in *pbeg and *pend the
+ *		      range of numbers that is (*pend < *pbeg when none).
+ *		      CtlCancel() shares its lookup limit out by these
+ *		      numbers and hands the range to FindCanceledMsg().
+ */
+artno_t
+CancelScanSize(const char *group, artno_t *pbeg, artno_t *pend)
+{
+    int recLen;
+    OverInfo *ov;
+    artno_t artBeg;
+    artno_t artEnd;
+    artno_t n = 0;
+
+    *pbeg = 1;
+    *pend = 0;
+    if (KPDBReadRecord(KDBActive, group, 0, &recLen) == NULL)
+	return(-1);
+    if ((ov = GetOverInfo(group)) != NULL) {
+	if (cancelRange(ov, group, &artBeg, &artEnd) && artEnd >= artBeg) {
+	    n = artEnd - artBeg + 1;
+	    *pbeg = artBeg;
+	    *pend = artEnd;
+	}
+	PutOverInfo(ov);
+    }
+    return(n);
+}
+
+/*
+ * FindCanceledMsg() - Locate cancel by message-id in group, return OverInfo
  *			and article number if found.
  *
- *			Increment *pvalidGroups if the group is valid, leave
- *			alone otherwise.  Whether or not the message-id could
- *			be located.
+ *			Only a group in the active file is looked up
+ *			(CtlCancel() counts the valid groups with
+ *			CancelScanSize()).
  *
  *			An entry with the hash of msgid is the article if its
  *			header has msgid (OverMsgIdCheck()); one whose header
@@ -2364,69 +2443,103 @@ OverMsgIdCheck(OverInfo *ov, artno_t artNo, const char *msgid)
  *			still matches by its hash: see OverMsgIdCheck().
  *			NB and NE are read under the record lock; the scan
  *			(which reads headers) runs after the unlock.
+ *
+ *			*pleft is the number of index records the scan may
+ *			look at, from the group's highest article number
+ *			down (CtlCancel() gives each group its share of the
+ *			cancel's lookup limit); each record looked at counts
+ *			and is taken off *pleft.  When the group has more
+ *			records to look at than that, the scan stops there,
+ *			*pleft is set to -1 and the message-id counts as not
+ *			found in the group.
+ *
+ *			beg and end are the range CancelScanSize() gave
+ *			when the share was set: the scan keeps within it and
+ *			within the range read now, so articles that came in
+ *			since (other feed processes, readerfeedforks) do not
+ *			use up the share and leave the oldest records of the
+ *			range unsearched.  A copy of the target stored after
+ *			that is not seen by this scan, as a copy stored in a
+ *			group already searched is not.
  */
 
 OverInfo * 
-FindCanceledMsg(const char *group, const char *msgid, artno_t *partNo, int *pvalidGroups)
+FindCanceledMsg(const char *group, const char *msgid, artno_t *partNo, artno_t *pleft, artno_t beg, artno_t end)
 {
-    const char *rec;
     int recLen;
-    OverInfo *ov = NULL;
+    OverInfo *ov;
+    artno_t artBeg;
+    artno_t artEnd;
+    hash_t hv;
 
     /*
-     * Only a group in the active file counts as valid and is looked up.
-     * Don't lock the record, meaning that we have to re-read it after
+     * Don't lock the record here, meaning that we have to re-read it after
      * calling GetOverInfo (otherwise someone else can update the numeric
      * fields in the record while we are trying to process them).
      */
 
     *partNo = -1;
 
-    if ((rec = KPDBReadRecord(KDBActive, group, 0, &recLen)) != NULL) {
-
-	++*pvalidGroups;
-
-	if ((ov = GetOverInfo(group)) != NULL) {
-	    hash_t hv = msgidhash(msgid);
-
-	    if ((rec = KPDBReadRecord(KDBActive, group, KP_LOCK_RO, &recLen)) != NULL) {
-		artno_t artBeg;
-		artno_t artEnd;
-
-		artBeg = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "-1"), NULL, 10);
-		artEnd = strtoll(KPDBGetField(rec, recLen, "NE", NULL, "-1"), NULL, 10);
-		KPDBUnlock(KDBActive, rec);
-
-		if (artEnd - artBeg > ov->ov_MaxArts)
-		    artBeg = artEnd - ov->ov_MaxArts;
-
-		while (artEnd >= artBeg) {
-		    off_t ovpos = 0;
-		    const OverArt *oa = GetOverArt(ov, artEnd, &ovpos);
-
-		    if (OA_ARTNOEQ(artEnd, oa->oa_ArtNo) && 
-			bcmp(&oa->oa_MsgHash, &hv, sizeof(hv)) == 0 &&
-			OverMsgIdCheck(ov, artEnd, msgid) != OMC_OTHER
-		    ) {
-			/* the slot can be reused while the header is read */
-			oa = GetOverArt(ov, artEnd, &ovpos);
-			if (OA_ARTNOEQ(artEnd, oa->oa_ArtNo) &&
-			    bcmp(&oa->oa_MsgHash, &hv, sizeof(hv)) == 0
-			) {
-			    *partNo = artEnd;
-			    break;
-			}
-		    }
-		    --artEnd;
-		} /* while */
+    if (KPDBReadRecord(KDBActive, group, 0, &recLen) == NULL)
+	return(NULL);
+    if ((ov = GetOverInfo(group)) == NULL)
+	return(NULL);
+    hv = msgidhash(msgid);
+    if (cancelRange(ov, group, &artBeg, &artEnd)) {
+	if (artBeg < beg)
+	    artBeg = beg;
+	if (artEnd > end)
+	    artEnd = end;
+	while (artEnd >= artBeg) {
+	    if (*pleft <= 0) {
+		*pleft = -1;	/* its share of the lookup limit */
+		break;
 	    }
-	    if (*partNo == -1) {
-		PutOverInfo(ov);
-		ov = NULL;
+	    --*pleft;
+	    if (cancelMatch(ov, artEnd, msgid, &hv)) {
+		*partNo = artEnd;
+		break;
 	    }
-	} /* if */
+	    --artEnd;
+	}
+    }
+    if (*partNo == -1) {
+	PutOverInfo(ov);
+	ov = NULL;
     }
     return(ov);
+}
+
+/*
+ * FindCanceledMsgAt() - the article artNo of group, if it is msgid, with
+ *			its OverInfo; else NULL.  For a number the Xref: header
+ *			of a copy already found gives (CtlCancel()): the group
+ *			must be in the active file, artNo within its NB..NE
+ *			(as FindCanceledMsg() would look at it), and the index
+ *			record must pass the same check as in the scan
+ *			(cancelMatch()).  It looks at that one record only.
+ */
+
+OverInfo *
+FindCanceledMsgAt(const char *group, const char *msgid, artno_t artNo)
+{
+    int recLen;
+    OverInfo *ov;
+    artno_t artBeg;
+    artno_t artEnd;
+    hash_t hv;
+
+    if (artNo < 1 || KPDBReadRecord(KDBActive, group, 0, &recLen) == NULL)
+	return(NULL);
+    if ((ov = GetOverInfo(group)) == NULL)
+	return(NULL);
+    hv = msgidhash(msgid);
+    if (cancelRange(ov, group, &artBeg, &artEnd) &&
+	artNo >= artBeg && artNo <= artEnd &&
+	cancelMatch(ov, artNo, msgid, &hv))
+	return(ov);
+    PutOverInfo(ov);
+    return(NULL);
 }
 
 /*
