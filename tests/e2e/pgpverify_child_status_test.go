@@ -321,7 +321,7 @@ func TestPgpverifyPgp2Refused(t *testing.T) {
 		s, st := pgpvSite(t, cgLogLine+"checkgroups:*:*:doit\ncheckgroups:*:e2e.*:verify-"+pgpvPgp2Fpr+"\n"+cgGroupLines,
 			map[string]string{"pgpverifyargs": pgp}, fmt.Sprintf("exec %s \"$@\"", pgpverify))
 		pgpvStartReader(t, s)
-		log := pgpvFeed(t, s, st, cgArticle(t, "", []string{"X-PGP-Sig: 1.0 Subject,Control,Message-ID e2e"},
+		log := pgpvFeed(t, s, st, cgArticle(t, "", []string{"X-PGP-Sig: 1.0 Subject,Control,Message-ID,Date,From,Sender e2e"},
 			"e2e.test\tThe test group.", "e2e.new\tNew."))
 		cgWant(t, s, log, []string{"e2e.test"}, []string{"e2e.new"})
 		if !strings.Contains(log, "cannot verify, groups left alone (newsgroups e2e.*)") {
@@ -427,7 +427,7 @@ func TestPgpverifyV3KeyMD5Refused(t *testing.T) {
 
 	v3Checkgroups := cgLogLine + "checkgroups:*:*:doit\ncheckgroups:*:e2e.*:verify-" + pgpvPgp2Fpr + "\n" + cgGroupLines
 	cgArt := func(t *testing.T) []string {
-		return cgArticle(t, "", []string{"X-PGP-Sig: 1.0 Subject,Control,Message-ID e2e"}, "e2e.test\tThe test group.", "e2e.new\tNew.")
+		return cgArticle(t, "", []string{"X-PGP-Sig: 1.0 Subject,Control,Message-ID,Date,From,Sender e2e"}, "e2e.test\tThe test group.", "e2e.new\tNew.")
 	}
 	t.Run("dreaderd checkgroups, v3 key", func(t *testing.T) {
 		s, st := pgpvSite(t, v3Checkgroups, map[string]string{"pgpverifyargs": pgpvGpgv1(t, pgpvV3Valid)},

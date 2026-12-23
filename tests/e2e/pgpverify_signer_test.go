@@ -907,7 +907,7 @@ func TestControlVerifyAnswer(t *testing.T) {
 		s, st := pgpvSite(t, cgLogLine+"checkgroups:*:*:doit\ncheckgroups:*:e2e.*:verify-foo@example.org\n"+cgGroupLines, nil,
 			"cat > /dev/null", "printf '%s\\n' '"+fpr+"' 'foo@example.org 1 "+fpr+"'", "exit 0")
 		pgpvStartReader(t, s)
-		log := pgpvFeed(t, s, st, cgArticle(t, "", []string{"X-PGP-Sig: 1.0 Subject,Control,Message-ID e2e"},
+		log := pgpvFeed(t, s, st, cgArticle(t, "", []string{"X-PGP-Sig: 1.0 Subject,Control,Message-ID,Date,From,Sender e2e"},
 			"e2e.test\tThe test group.", "e2e.new\tNew."))
 		cgWant(t, s, log, []string{"e2e.test"}, []string{"e2e.new"})
 		for _, w := range []string{noNames, "cannot verify, groups left alone (newsgroups e2e.*)"} {

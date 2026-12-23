@@ -51,21 +51,24 @@ func pipedListAll() []string {
 }
 
 // newPipedListSite writes a reader site (readerforks 1: one reader process serves every
-// client), adds the pipedListPairs pairs of groups with dgrpctl checkgroups (in one run; they
-// get a creation time, so NEWGROUPS lists them) and starts dreaderd. It returns the site and
-// the store of its spool server (group e2e.test).
+// client), adds the pipedListPairs pairs of groups with dgrpctl checkgroups (500 pairs in a run,
+// a run of all takes most of the time a command gets; they get a creation time, so NEWGROUPS
+// lists them) and starts dreaderd. It returns the site and the store of its spool server (group
+// e2e.test).
 func newPipedListSite(t *testing.T) (*Site, *fakeserver.Store) {
 	t.Helper()
 	st, spool := spoolStore(t)
 	s := NewReaderSite(t, ReaderOptions{Spool: spool, NoStart: true})
-	var cg strings.Builder
-	for i := 0; i < pipedListPairs; i++ {
-		for _, half := range []byte{'a', 'b'} {
-			fmt.Fprintf(&cg, "%s piped list group\n", pipedListGroup(i, half))
+	for from := 0; from < pipedListPairs; from += 500 {
+		var cg strings.Builder
+		for i := from; i < min(from+500, pipedListPairs); i++ {
+			for _, half := range []byte{'a', 'b'} {
+				fmt.Fprintf(&cg, "%s piped list group\n", pipedListGroup(i, half))
+			}
 		}
+		s.WriteFile(t, "piped.groups", cg.String())
+		s.Run(t, "dgrpctl", "checkgroups", "exec", filepath.Join(s.Dir, "piped.groups"))
 	}
-	s.WriteFile(t, "piped.groups", cg.String())
-	s.Run(t, "dgrpctl", "checkgroups", "exec", filepath.Join(s.Dir, "piped.groups"))
 	startReader(t, s, "[127.0.0.1]:"+s.Addr[strings.LastIndex(s.Addr, ":")+1:])
 	return s, st
 }
