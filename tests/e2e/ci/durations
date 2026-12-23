@@ -844,6 +844,13 @@ TestLocalspoolDfaPathWhitespaceEdge 1.06
 TestLocalspoolDiabloFallback 0.37
 TestLocalspoolDiabloPlain 0.35
 TestLocalspoolDiabloWhereis 0.04
+TestLocalspoolHeaderEndByNumber 0.77
+TestLocalspoolHeaderEndDiablo 3.32
+TestLocalspoolHeaderEndGroups 4.60
+TestLocalspoolHeaderEndNextServer 0.45
+TestLocalspoolHeaderEndPastFile 0.13
+TestLocalspoolHeaderEndReadError 0.20
+TestLocalspoolHeaderEndSameBytes 4.88
 TestLocalspoolHeaderedRecordFallsBack 0.05
 TestLogNoBlankLines 0.33
 TestLongPgpKeyAndSignature 0.09
