@@ -1168,3 +1168,51 @@ func TestSomething(t *testing.T) {
 `SiteOptions` adds or replaces `diablo.config` directives, replaces
 `dnewsfeeds` or `dspool.ctl`, writes further files, and runs a `Setup`
 function before `diablo` starts (e.g. `PrimeHostCache`).
+
+## Linux loopback relay and splice tests
+
+Build a separate test feeder with `CPPFLAGS=-DDIABLO_BENCH_RELAY` in the
+environment for make. The ordinary feeder build excludes this path. Use
+only a private IPv4 loopback listener, a fresh test site, `wireformat on`,
+a positive `feedermaxartsize`, `feedernocem off` and an independent
+`127.0.0.1` streaming sink. Set `DIABLO_BENCH_PORT` to the distinct
+unprivileged sink port. This single-sink relay bypasses outgoing feed
+selection and creates no spool or durable queue. It needs unique offers
+or external admission control. Its local history check does not serialize
+simultaneous offers from independent senders.
+
+For the Linux experiment set `feederarttypes off`, `feederbuffersize 256k`,
+`DIABLO_BENCH_ARTICLE_4M=1` and `DIABLO_BENCH_SPLICE=1`. The Linux splice build also accepts a 128 KiB input buffer to reduce
+the amount pulled into the ordinary input buffer before capture. Each active
+feeder can reuse a 4 MiB article allocation plus an input buffer and one
+pipe with a requested capacity of 1 MiB. The article may grow to the
+configured size limit. Setting only the article switch retains the
+buffered relay for comparison. That switch also accepts a 1 MiB input
+buffer, where `DIABLO_BENCH_DIRECT_256K=1` caps ordinary direct reads.
+
+The receiver peeks into the article allocation and scans complete CRLF
+lines. It captures at most 800 KiB in one contiguous range. It leaves
+the terminator and following commands to the ordinary parser. Compressed
+input, active body checks, ineligible lines and unavailable pipes use
+buffered I/O. Only validated articles reach the sink. After a short
+splice the sender writes the remaining bytes from the validated copy.
+It never retries an ambiguous delivery. The optional
+`DIABLO_BENCH_OV_PORT` adds a second loopback headfeed after the
+matching body acknowledgement. Rejection there can leave the body
+delivered. Power loss, replay and recovery are outside this fixture.
+
+Set `DIABLO_BENCH_SPAN_DIR` to an existing private writable directory for
+per-process `dspan.<pid>` files. A SPAN row records articles with positive
+splice output, spliced bytes and buffered suffix fallbacks after attempted
+splice output. Samples are written on the first success, every 10,000
+successes and at orderly session end. Never infer splice activity from
+the switch alone.
+
+In an approved Linux test guest, from tests/e2e, compile
+`testdata/splice_fault.c` with `cc -shared -fPIC -o "$TMPDIR/fault.so" testdata/splice_fault.c -ldl`.
+Set `DIABLO_BIN` to the test dbin directory, `E2E_BENCH_RELAY=1` and
+`E2E_SPLICE_FAULT="$TMPDIR/fault.so"` for
+`go test -count=1 -run '^TestBenchRelay' .`.
+The two fault cases exercise partial progress and unsupported splice
+with a split terminator and a pipelined second article. Successful
+splice coverage requires that the guest allow a 1 MiB pipe.
