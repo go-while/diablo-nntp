@@ -874,6 +874,11 @@ HandleReaderMsg(ForkDesc *desc)
 		    ++InitialPending;
 		}
 		NNWriteHello(conn);
+		/*
+		 * The proxy's line was already there: the main loop hands
+		 * the connection back in the next pass, and NNCommand2()
+		 * runs no command until then.
+		 */
 		if (conn->co_Auth.dr_ResultFlags & DR_REQUIRE_DNS) {
 	          FD_SET(ndesc->d_Fd, &WFds);
                 }
@@ -1584,6 +1589,19 @@ NNCommand2(Connection *conn)
     conn->co_State = "waitcmd";
 
     /*
+     * DR_REQUIRE_DNS: the connection goes back to the main server for the
+     * check of the client's own address (after a PROXY or "proxied" line,
+     * below) or of an AUTHINFO login; the main loop hands it back when
+     * this call returns.  Until then no further line is read or run.  A
+     * proxy line taken when the connection came in (HandleReaderMsg())
+     * leaves the hand-back to the next pass, which calls this first: a
+     * command sent with that line would otherwise be run with the access
+     * of the proxy's readerdef, before the check.
+     */
+    if (conn->co_Auth.dr_ResultFlags & DR_REQUIRE_DNS)
+	return;
+
+    /*
      * we have to be careful in regards to recursive operation, nor do
      * we want one descriptor to hog the process.  We can't set RFds
      * because the next command may already be entirely loaded into an
@@ -1660,6 +1678,12 @@ NNCommand2(Connection *conn)
 	printf("command: %s\n", MaskAuthInfo(ptr));
 
     ++conn->co_CommandCount;
+    /*
+     * useproxied and haproxy apply to this line only, if it is the first
+     * (below): once DF_LINEREAD is set, SetAuthDetails() no longer sets
+     * them.  The flag goes along with the hand-backs to the main server.
+     */
+    conn->co_Auth.dr_Flags |= DF_LINEREAD;
     LogCmd(conn, '<', MaskAuthInfo(ptr));
 
     /*

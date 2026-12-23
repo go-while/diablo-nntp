@@ -1087,6 +1087,7 @@ TestReaderHalfCloseWholeReply 5.13
 TestReaderHandbackFdLostReleased 0.53
 TestReaderHandbackFullTableKept 0.22
 TestReaderHAProxyEmptyLine 0.06
+TestReaderHAProxyFromRejectedEntry 2.61
 TestReaderHashHierLongGroupName 0.05
 TestReaderHtpasswdAuth 0.46
 TestReaderHtpasswdNoFile 0.12
@@ -1182,6 +1183,12 @@ TestReaderPostRFC5537Default 0.45
 TestReaderPostTrailerEmptyAccepted 0.05
 TestReaderPostTrailerIgnored 0.19
 TestReaderProxyFromAllowlist 0.39
+TestReaderProxyFromAnyPeer 0.30
+TestReaderProxyFromOldCache 0.17
+TestReaderProxyFromPlainReaderdef 0.48
+TestReaderProxyFromRejectedDefault 0.23
+TestReaderProxyFromRejectedEntry 2.93
+TestReaderProxyFromRejectedReload 0.61
 TestReaderQueuedRequestClientGone 82.28
 TestReaderQueueWaitLimit 3.74
 TestReaderQuitAlone 0.06

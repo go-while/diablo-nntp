@@ -569,10 +569,20 @@ access	jane@*.example.com	rp
 access	feed.example.com	feed
 
 # Readers behind a proxy: "useproxied yes" (first line "proxied ip:port") and "haproxy yes"
-# (PROXY protocol v1) take the client address from the first line the client sends. Any
-# client that matches the readerdef's access line can send it, so also list the proxy
-# addresses with proxyfrom (an address or address/bits, repeated up to 8 times): other peers
-# are refused with 400. Without proxyfrom a notice is logged at start.
+# (PROXY protocol v1) take the client address from the first line the client sends. List
+# the proxy addresses with proxyfrom (an address or address/bits, repeated up to 8 times):
+# other peers are refused with 400. Without proxyfrom dreaderd does not start with this
+# file: it prints and logs the error. To accept the line
+# from any peer, as a readerdef without proxyfrom did before, list proxyfrom 0.0.0.0/0 and
+# proxyfrom ::/0: both are needed, because an IPv4-mapped IPv6 peer (::ffff:a.b.c.d) is
+# compared with the IPv4 entries only, and a proxyfrom ::ffff:... entry never matches any
+# peer; list the IPv4 address instead. If a proxyfrom entry is rejected (bad address or
+# /bits, an entry of 64 characters or more, more than 8 entries), dreaderd does not start
+# either.
+# The client's own access line and readerdef are checked before any command is run: a
+# command that dreaderd read together with the proxy's line is dropped without an answer.
+# Only the first line of a connection names a client. One readerdef can serve the proxy
+# and its clients: a client's lines are always commands.
 #
 # readerdef proxied
 #     useproxied yes

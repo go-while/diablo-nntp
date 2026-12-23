@@ -3196,8 +3196,15 @@ CreateAccessCache(const char *path, int kind)
 
 /*
  * ProxyFromOk() - may this peer send a proxied address (useproxied/haproxy)?
- * A readerdef without proxyfrom entries accepts any peer that matched its
- * access line; with entries, the peer must be inside one of them.
+ * Only a peer inside one of the readerdef's proxyfrom entries may.
+ * To accept any peer, list "proxyfrom 0.0.0.0/0" (every IPv4 peer; an
+ * IPv4-mapped IPv6 peer is compared as IPv4) and "proxyfrom ::/0" (every
+ * other IPv6 peer).  InstallAccessCache() installs no readerdef with one of
+ * the two options and no entries, or with an entry that it cannot use.  But a
+ * cache.readerdef that an older dreaderd wrote can hold a count of 0, which
+ * meant any peer there: it accepts no peer here.  Nor does an entry of family
+ * AF_UNSPEC (all zero), whatever its prefix length: the family is compared
+ * first.  A negative count is written by no parser; it is refused too.
  */
 int
 ProxyFromOk(const ReaderDef *rd, const struct sockaddr_storage *peer)
@@ -3207,7 +3214,7 @@ ProxyFromOk(const ReaderDef *rd, const struct sockaddr_storage *peer)
     int i;
 
     if (rd == NULL || rd->rd_NProxyFrom <= 0)
-	return(1);
+	return(0);
     memset(a, 0, sizeof(a));
     if (peer->ss_family == AF_INET) {
 	memcpy(a, &((const struct sockaddr_in *)peer)->sin_addr, 4);
@@ -3231,6 +3238,7 @@ ProxyFromOk(const ReaderDef *rd, const struct sockaddr_storage *peer)
 	int bits = pf->pf_Bits;
 	int full;
 
+	/* family is AF_INET or AF_INET6: an AF_UNSPEC entry never matches */
 	if (pf->pf_Family != family)
 	    continue;
 	full = bits / 8;
@@ -3244,6 +3252,70 @@ ProxyFromOk(const ReaderDef *rd, const struct sockaddr_storage *peer)
 	return(1);
     }
     return(0);
+}
+
+/*
+ * parseProxyFrom() - one proxyfrom value: an IPv4 or IPv6 address, or
+ * address/bits with bits all digits from 0 to 32 (IPv4) or 128 (IPv6).
+ * White space and a "# comment" after it are allowed.  Returns NULL and
+ * fills *pf, or why the value is rejected.  A prefix length out of range
+ * is rejected, not clamped: the entry would be another one than written.
+ */
+static const char *
+parseProxyFrom(const char *val, ProxyFrom *pf)
+{
+    char abuf[64];
+    const char *end;
+    char *sl;
+    size_t len;
+    int max;
+    int bits;
+
+    bzero(pf, sizeof(*pf));
+    /* "192.0.2.10  # the proxy": a # after white space starts a comment */
+    for (end = val; *end; end++)
+	if (*end == '#' && end > val && isspace((unsigned char)end[-1]))
+	    break;
+    while (end > val && isspace((unsigned char)end[-1]))
+	end--;
+    len = end - val;
+    if (len == 0)
+	return("no address");
+    if (len >= sizeof(abuf))
+	return("too long");
+    memcpy(abuf, val, len);
+    abuf[len] = 0;
+
+    if ((sl = strchr(abuf, '/')) != NULL)
+	*sl++ = 0;
+    if (inet_pton(AF_INET, abuf, pf->pf_Addr) == 1) {
+	pf->pf_Family = AF_INET;
+	max = 32;
+    } else if (inet_pton(AF_INET6, abuf, pf->pf_Addr) == 1) {
+	pf->pf_Family = AF_INET6;
+	max = 128;
+    } else {
+	return("not an IPv4 or IPv6 address");
+    }
+    if (sl == NULL) {
+	pf->pf_Bits = max;
+	return(NULL);
+    }
+    /* digits only: atoi() read "/x" and "/" as /0 */
+    bits = 0;
+    if (*sl == 0 || strlen(sl) > 3)
+	bits = -1;
+    for (; bits >= 0 && *sl; ++sl) {
+	if (!isdigit((unsigned char)*sl))
+	    bits = -1;
+	else
+	    bits = bits * 10 + (*sl - '0');
+    }
+    if (bits < 0 || bits > max)
+	return((max == 32) ? "the prefix length is not a number from 0 to 32" :
+			"the prefix length is not a number from 0 to 128");
+    pf->pf_Bits = bits;
+    return(NULL);
 }
 
 /*
@@ -4441,8 +4513,12 @@ InstallAccessCache(void) {
 		    break;
 		case OPT_READERGRP:
 		    if ((readerdef.rd_UseProxied || readerdef.rd_HaProxy) &&
-			readerdef.rd_NProxyFrom == 0)
-			logit(LOG_NOTICE, "readerdef %s: useproxied/haproxy without proxyfrom trusts the client address sent by any client that matches its access line", readerdef.rd_Name);
+			readerdef.rd_NProxyFrom == 0) {
+			logit(LOG_ERR, "dreader.access: readerdef %s (line %d): %s without proxyfrom; write proxyfrom lines with the addresses of the proxies, or proxyfrom 0.0.0.0/0 and proxyfrom ::/0 for any peer",
+				readerdef.rd_Name, rdLine,
+				readerdef.rd_UseProxied ? "useproxied" : "haproxy");
+			parseError = 1;
+		    }
 		    {
 			GroupListRef *r = realloc(glRefs, (glRefCount + 1) * sizeof(*glRefs));
 
@@ -4800,36 +4876,29 @@ InstallAccessCache(void) {
 		    continue;
 		}
 		if (*val && strcmp(opt, "proxyfrom") == 0) {
-		    /* trusted proxy: address or address/bits; repeat for several */
-		    if (readerdef.rd_NProxyFrom < MAXPROXYFROM) {
-			ProxyFrom *pf = &readerdef.rd_ProxyFrom[readerdef.rd_NProxyFrom];
-			char abuf[64];
-			char *sl;
+		    /*
+		     * trusted proxy: address or address/bits; repeat for several.
+		     * An entry that cannot be taken as written (a bad address or
+		     * prefix length) is an error, and so is each one after
+		     * MAXPROXYFROM entries.
+		     */
+		    ProxyFrom pf;
+		    const char *why = parseProxyFrom(val, &pf);
+		    char many[32];
 
-			snprintf(abuf, sizeof(abuf), "%s", val);
-			bzero(pf, sizeof(*pf));
-			if ((sl = strchr(abuf, '/')) != NULL)
-			    *sl++ = 0;
-			if (inet_pton(AF_INET, abuf, pf->pf_Addr) == 1) {
-			    pf->pf_Family = AF_INET;
-			    pf->pf_Bits = sl ? atoi(sl) : 32;
-			    if (pf->pf_Bits < 0 || pf->pf_Bits > 32)
-				pf->pf_Bits = 32;
-			    ++readerdef.rd_NProxyFrom;
-			} else if (inet_pton(AF_INET6, abuf, pf->pf_Addr) == 1) {
-			    pf->pf_Family = AF_INET6;
-			    pf->pf_Bits = sl ? atoi(sl) : 128;
-			    if (pf->pf_Bits < 0 || pf->pf_Bits > 128)
-				pf->pf_Bits = 128;
-			    ++readerdef.rd_NProxyFrom;
-			} else {
-			    logit(LOG_ERR, "readerdef %s: bad proxyfrom address %s",
-						readerdef.rd_Name, val);
-			}
-		    } else {
-			logit(LOG_ERR, "readerdef %s: too many proxyfrom entries",
-						readerdef.rd_Name);
+		    if (why == NULL && readerdef.rd_NProxyFrom >= MAXPROXYFROM) {
+			snprintf(many, sizeof(many), "more than %d entries", MAXPROXYFROM);
+			why = many;
 		    }
+		    if (why != NULL) {
+			logit(LOG_ERR, "dreader.access: readerdef %s: proxyfrom '%s' in line %d: %s; write the address of a proxy, or address/bits for a network of them",
+						readerdef.rd_Name, val, linecount, why);
+			parseError = 1;
+			/* it counts, empty: 'end' does not say there is none */
+			bzero(&pf, sizeof(pf));
+		    }
+		    if (readerdef.rd_NProxyFrom < MAXPROXYFROM)
+			readerdef.rd_ProxyFrom[readerdef.rd_NProxyFrom++] = pf;
 		    continue;
 		}
 		if (*val && strcmp(opt, "haproxy") == 0) {
@@ -5854,11 +5923,24 @@ SetAuthDetails(DnsRes *dres, char *which)
 	dres->dr_Flags |= DF_STATUS;
     else
 	dres->dr_Flags &= ~DF_STATUS;
-    if (dres->dr_ReaderDef->rd_UseProxied)
+    /*
+     * useproxied and haproxy: the first line of a connection names the
+     * client (NNCommand2()).  They are set only while no line has been
+     * read from the client (DF_LINEREAD; the hand-backs for the client's
+     * own check and for a login keep it, an access reload leaves it).
+     * After the first line, the proxy's or a direct client's command, the
+     * next line would otherwise be read as a proxy line whenever the
+     * readerdef has them: when the proxied client's own access line gives
+     * such a readerdef, or a login or a reload gives one to a direct
+     * client.  The client would be refused, or get the address it names.
+     */
+    if (dres->dr_ReaderDef->rd_UseProxied &&
+	    (dres->dr_Flags & DF_LINEREAD) == 0)
       dres->dr_Flags |= DF_USEPROXIED;
     else
       dres->dr_Flags &= ~DF_USEPROXIED;
-    if (dres->dr_ReaderDef->rd_HaProxy)
+    if (dres->dr_ReaderDef->rd_HaProxy &&
+	    (dres->dr_Flags & DF_LINEREAD) == 0)
       dres->dr_Flags |= DF_HAPROXY;
     else
       dres->dr_Flags &= ~DF_HAPROXY;
