@@ -240,6 +240,19 @@ NNSLA_Loop(Connection *conn)
 void
 NNSendLocalArticle(Connection *conn)
 {
+    ServReq *sreq = conn->co_SReq;
+
+    /*
+     * STAT: the status line is the whole reply, as in NNSpoolResponse3().
+     * That the article is all in the file was checked by NewDFA().
+     */
+    if (sreq->sr_CConn && sreq->sr_CConn->co_ArtMode == COM_STAT) {
+      MBCopy(&sreq->sr_CConn->co_ArtBuf, &sreq->sr_CConn->co_TMBuf);
+      DelDFA(conn);
+      NNFinishSReq(conn, "", 0);
+      return;
+    }
+
     /* blocking loop */
     NNSLA_Loop(conn);
 }

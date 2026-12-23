@@ -57,8 +57,7 @@ func lheCmds(id string) []string {
 
 // lheAsk sends each command to the reader s from the address ip, on a connection of its own, and
 // returns the replies: the status line and, after a 220, 221 or 222, the bytes of the block as
-// they came, without the "." line. A DATE after the command shows that nothing else was sent,
-// but not after a 223: there the status line is all that is looked at.
+// they came, without the "." line. A DATE after the command shows that nothing else was sent.
 func lheAsk(t *testing.T, s *Site, ip string, cmds ...string) []string {
 	t.Helper()
 	out := make([]string, len(cmds))
@@ -81,9 +80,7 @@ func lheAsk(t *testing.T, s *Site, ip string, cmds ...string) []string {
 			}
 			out[i] += string(raw)
 		}
-		if code != 223 {
-			c.ExpectCmd(111, "DATE")
-		}
+		c.ExpectCmd(111, "DATE")
 		c.Close()
 	}
 	return out
@@ -301,7 +298,8 @@ func TestLocalspoolHeaderEndReadError(t *testing.T) {
 			t.Errorf("the reader sent %d whereis and %d article, want %d of each", w, a, 4*(n+1))
 		}
 	}
-	if l := generalLog(s); strings.Count(l, "cannot read the header of ") != 8 || strings.Contains(l, " bytes read of ") {
+	// where read() of a directory works (NetBSD), no end of the header is found in what it gives
+	if l := generalLog(s); dirReadFails(t) && (strings.Count(l, "cannot read the header of ") != 8 || strings.Contains(l, " bytes read of ")) {
 		t.Errorf("general.log, want 8 lines \"cannot read the header of\":\n%s", l)
 	}
 }
