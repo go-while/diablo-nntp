@@ -26,6 +26,9 @@ func xzverSite(t *testing.T, access string) (*Site, *client.Conn) {
 	const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-"
 	st, spool := spoolStore(t)
 	s := NewReaderSite(t, ReaderOptions{Spool: spool, Access: access,
+		// glibc: keep the roughly 300 KiB deflate states below a fixed mmap threshold.
+		// Retain the test heap so freed states can be reused across the measured groups.
+		Env:    []string{"MALLOC_MMAP_THRESHOLD_=4194304", "MALLOC_TRIM_THRESHOLD_=1073741824"},
 		Config: map[string]string{"readerthreads": "100"}, // one reader process: two groups of 32 clients and one more
 		Files:  map[string]string{"dexpire.ctl": "*:x30:a1000\n"}})
 	rnd := rand.New(rand.NewSource(1))
