@@ -532,5 +532,5 @@
     dreaderd checks the signatures of control messages with dbin/pgpverify,
     which runs GnuPG's gpgv (1.x or 2.x).  README.PGP explains how to install
     gpgv, build the keyring /news/pgp/trustedkeys.gpg from ISC's PGPKEYS,
-    and test it.  PGP 2.x is no longer needed.
+    and test it.  PGP 2.x is no longer supported (README.PGP, "PGP 2.x").
 

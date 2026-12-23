@@ -1182,7 +1182,11 @@ CtlRmGroup(Connection *conn, Control *ctl, const char **cmd, const char *body, i
  *					as if it were not there.  One whose signature
  *					cannot be checked (no pgpverify, its exit
  *					status 2) leaves its groups alone, as a log
- *					line does.
+ *					line does.  So does a verify- line that names
+ *					a version 3 (PGP 2.x) key by its fingerprint,
+ *					and an answer of pgpverify without a
+ *					fingerprint or with lines that are no names
+ *					(PGPSignerMatches()).
  *	    dgpverify			not implemented: leaves its groups alone.
  *	    drop			the groups are left out of the list, so that
  *					a group of them that exists is removed by an
@@ -1257,6 +1261,7 @@ typedef struct CgRule {
     char *cr_Log;		/* the line's =xxx log, or NULL */
     int   cr_Kind;
     int   cr_Flags;		/* CTF_PGPVERIFY, CTF_DGPVERIFY, CTF_MAIL */
+    const char *cr_Signer;	/* pgpverify's answer once the verify- line accepted it (CgRun()), else NULL */
 } CgRule;
 
 typedef struct CgLimit {
@@ -1665,8 +1670,11 @@ CgReadGrpRules(const char *from, CgGrpRule **pgrules, int *pnGrules)
 /*
  * A newgroup (type CGG_NEWGROUP) or rmgroup (CGG_RMGROUP) of the group from the
  * sender would be executed, as ParseControl() decides it: its last matching line
- * is doit, or verify-<key> with the key the checkgroups line (rule) was verified
- * with.  dgpverify is never verified for a checkgroups.
+ * is doit, or verify-<key> that accepts the key that signed the checkgroups, the
+ * signer the checkgroups line (rule) was verified with (PGPSignerAccepted(), the
+ * rules of PGPSignerMatches()).  So verify-<name> and verify-<fingerprint> lines
+ * count as the same key when each accepts that signer.  dgpverify is never
+ * verified for a checkgroups.
  */
 static int
 CgGrpAllowed(const CgGrpRule *grules, int nGrules, int type, const char *group, const CgRule *rule)
@@ -1688,8 +1696,10 @@ CgGrpAllowed(const CgGrpRule *grules, int nGrules, int type, const char *group, 
     if (last->gr_Flags & CTF_DGPVERIFY)
 	return(0);
     if (last->gr_Flags & CTF_PGPVERIFY) {
-	return((rule->cr_Flags & CTF_PGPVERIFY) && rule->cr_Verify &&
-	    last->gr_Verify && strcmp(rule->cr_Verify, last->gr_Verify) == 0);
+	/* the line accepts the key that signed, however each line names it */
+	if (!(rule->cr_Flags & CTF_PGPVERIFY) || rule->cr_Signer == NULL)
+	    return(0);
+	return(PGPSignerAccepted(last->gr_Verify, rule->cr_Signer));
     }
     return(1);
 }
@@ -2422,7 +2432,7 @@ CgRun(Connection *conn, Control *ctl, const char *art, int artLen, const char *b
     int nGrules = 0;
     char *exclude = NULL;	/* the patterns of the later lines used */
     char *drop = NULL;		/* the patterns of the later drop lines */
-    char signer[256];
+    char signer[PGP_SIGNER_MAX];
     const char *pgpBad = NULL;
     int pgpDone = 0;
     int pgpCannot = 0;
@@ -2519,8 +2529,11 @@ CgRun(Connection *conn, Control *ctl, const char *art, int artLen, const char *b
 		    if (pgpBad) {
 			vbad = pgpBad;
 			cannot = pgpCannot;
-		    } else if (strcmp(signer, rule->cr_Verify) != 0) {
-			vbad = "pgp parsed ok, but label did not match\n";
+		    } else {
+			/* the key the line names: fingerprint or name, see PGPSignerMatches() */
+			vbad = PGPSignerMatches(ctl, rule->cr_Verify, signer, &cannot);
+			if (vbad == NULL)
+			    rule->cr_Signer = signer;	/* for CgGrpAllowed() */
 		    }
 		}
 #else
