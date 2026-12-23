@@ -686,6 +686,11 @@ TestFeederLogFrequency 3.11
 TestFeederLogFrequencyDicmd 1.09
 TestFeederLogProgramNoHistory 0.07
 TestFeederLogsPrivate 0.03
+TestFeederLoneCRFirstHeaderLine 0.12
+TestFeederLoneCRHeaderArtType 0.07
+TestFeederLoneCRHeaderLine 0.18
+TestFeederLoneCRNoEmptyLine 0.05
+TestFeederLoneCRNoEmptyLineIhave 0.04
 TestFeederMasterSigtermEndsSessions 0.03
 TestFeederMaxAcceptAge 1.49
 TestFeederMaxHeaderSize 0.04
@@ -694,6 +699,7 @@ TestFeederModeCompressTwiceRefused 0.04
 TestFeederNulCommandLine 0.04
 TestFeederOutqRunning 0.04
 TestFeederPidFileOfNewerMaster 0.03
+TestFeederPieceBoundaryHeaderArtType 0.11
 TestFeederPortTakenLogged 0.10
 TestFeederQuietFollowsNewHistory 10.06
 TestFeederReadOnlyTakethis 0.03

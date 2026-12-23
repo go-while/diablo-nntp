@@ -3626,13 +3626,17 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		 * The line without its end of line.  A piece of a long line
 		 * (the buffer was full, no newline yet) is passed whole: a
 		 * base64 text part is decoded across the pieces and must not
-		 * lose a character.
+		 * lose a character.  Without wireformat the CRLF is already
+		 * an LF here, so a CR before it is part of the line: a header
+		 * line of a lone CR (CR CR LF from the peer) is passed as
+		 * that CR, as with wireformat on, and does not look like the
+		 * empty line that ends the header block.
 		 */
 		int alen = bytes;
 
 		if (thisNl) {
 		    --alen;
-		    if (alen > 0 && p[alen - 1] == '\r')
+		    if (DOpts.WireFormat && alen > 0 && p[alen - 1] == '\r')
 			--alen;
 		}
 		if (thisNl)
@@ -3754,8 +3758,17 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		}
 
 		hch = tolower((unsigned char)*p);
+		/*
+		 * The empty line ends the headers.  Without wireformat the
+		 * CRLF is already an LF here, so "\r\n" is a header line
+		 * that held a lone CR (CR CR LF from the peer), not the
+		 * empty line: it is stored as a header line, as with
+		 * wireformat on, and the headers end at the real empty
+		 * line, where SendArticle() and dnewslink find their end.
+		 */
 		if (bytes <= 2 && thisNl &&
-			(p[0] == '\n' || (p[0] == '\r' && p[1] == '\n'))) {
+			(p[0] == '\n' || (DOpts.WireFormat &&
+					p[0] == '\r' && p[1] == '\n'))) {
 		    /*
 		     * We have reached the end of the headers
 		     * Do a bunch of checks on what we have so that we
