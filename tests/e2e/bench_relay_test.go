@@ -269,6 +269,7 @@ func TestBenchRelaySplitBuffer(t *testing.T) {
 				"DIABLO_BENCH_ARTICLE_4M=1",
 			}
 			dir := t.TempDir()
+			marker := filepath.Join(dir, "splice-einval")
 			splice := strings.HasPrefix(tc.name, "splice")
 			if splice {
 				if runtime.GOOS != "linux" {
@@ -282,7 +283,7 @@ func TestBenchRelaySplitBuffer(t *testing.T) {
 					}
 					env = append(env, "LD_PRELOAD="+so)
 					if tc.name == "splice-unsupported" {
-						env = append(env, "E2E_SPLICE_UNSUPPORTED=1")
+						env = append(env, "E2E_SPLICE_UNSUPPORTED="+marker)
 					}
 				}
 			}
@@ -342,6 +343,9 @@ func TestBenchRelaySplitBuffer(t *testing.T) {
 					t.Fatal(err)
 				}
 				if tc.name == "splice-unsupported" {
+					if raw, err := os.ReadFile(marker); err != nil || string(raw) != "EINVAL\n" {
+						t.Fatalf("missing splice EINVAL evidence: %q (%v)", raw, err)
+					}
 					if len(paths) != 0 {
 						t.Fatal("unexpected splice")
 					}

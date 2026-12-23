@@ -11,7 +11,8 @@
 ssize_t
 splice(int in, off_t *ioff, int out, off_t *ooff, size_t len, unsigned flags)
 {
-    static int sent;
+    static int sent, marked;
+    const char *marker = getenv("E2E_SPLICE_UNSUPPORTED");
     struct stat st;
     ssize_t (*real)(int, off_t *, int, off_t *, size_t, unsigned);
     ssize_t n;
@@ -19,7 +20,14 @@ splice(int in, off_t *ioff, int out, off_t *ooff, size_t len, unsigned flags)
     real = dlsym(RTLD_NEXT, "splice");
     if (!real || fstat(in, &st) < 0)
 	_exit(95);
-    if (getenv("E2E_SPLICE_UNSUPPORTED")) {
+    if (marker) {
+	/* Only an attempted socket-to-pipe transfer proves this fallback. */
+	if (!marked && S_ISSOCK(st.st_mode)) {
+	    int fd = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	    if (fd < 0 || write(fd, "EINVAL\n", 7) != 7 || close(fd) < 0)
+		_exit(96);
+	    marked = 1;
+	}
 	errno = EINVAL;
 	return -1;
     }

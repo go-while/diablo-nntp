@@ -1314,9 +1314,9 @@ only a private IPv4 loopback listener, a fresh test site, `wireformat on`,
 a positive `feedermaxartsize`, `feedernocem off` and an independent
 `127.0.0.1` streaming sink. Set `DIABLO_BENCH_PORT` to the distinct
 unprivileged sink port. This single-sink relay bypasses outgoing feed
-selection and creates no spool or durable queue. It needs unique offers
-or external admission control. Its local history check does not serialize
-simultaneous offers from independent senders.
+selection, stores no article bodies and creates no durable delivery queue.
+The test site still needs its usual directories. Use unique offers or
+external admission control. Local history checks can race across senders.
 
 For the Linux experiment set `feederarttypes off`, `feederbuffersize 256k`,
 `DIABLO_BENCH_ARTICLE_4M=1` and `DIABLO_BENCH_SPLICE=1`. The Linux splice build also accepts a
@@ -1341,11 +1341,12 @@ matching body acknowledgement. Rejection there can leave the body
 delivered. Power loss, replay and recovery are outside this fixture.
 
 Set `DIABLO_BENCH_SPAN_DIR` to an existing private writable directory for
-per-process `dspan.<pid>` files. A SPAN row records articles with positive
-splice output, spliced bytes and buffered suffix fallbacks after attempted
-splice output. Samples are written on the first success, every 10,000
-successes and at orderly session end. Never infer splice activity from
-the switch alone.
+per-process `dspan.<pid>` files. The first two SPAN fields count completed
+article writes with positive splice output and the bytes spliced in those
+writes, before reading the sink reply. They do not measure delivery acknowledgements.
+The third counts buffered suffix fallbacks after attempted splice output.
+Samples are written on the first positive write, every 10,000 such writes
+and at orderly session end. Never infer splice activity from the switch alone.
 
 In an approved Linux test guest, from tests/e2e, compile
 `testdata/splice_fault.c` with `cc -shared -fPIC -o "$TMPDIR/fault.so" testdata/splice_fault.c -ldl`.
@@ -1353,5 +1354,6 @@ Set `DIABLO_BIN` to the test dbin directory, `E2E_BENCH_RELAY=1` and
 `E2E_SPLICE_FAULT="$TMPDIR/fault.so"` for
 `go test -count=1 -run '^TestBenchRelay' .`.
 The two fault cases exercise partial progress and unsupported splice
-with a split terminator and a pipelined second article. Successful
-splice coverage requires that the guest allow a 1 MiB pipe.
+with a split terminator and a pipelined second article. The unsupported
+case requires evidence that the shim returned `EINVAL` on socket input.
+The guest must allow a 1 MiB pipe to reach the splice calls.
