@@ -599,6 +599,8 @@ sharing: they contain system/process names and test-site log contents.
 | `TestPostHeaderDotLineModerated` | dreaderd | a post to a moderated group with such a header line gets the same 441, is not mailed (checked with the fake sendmail) and does not reach the post server; a plain post to an open group does. **Fails** on main 773422f4: dreaderd goes on to mail it (441 `Unable to mail article ...` without a sendmail) |
 | `TestFeederHeaderDotLine` | diablo, dnewslink, dreaderd | articles with a header line that comes with one dot in front get the same answer with `wireformat` off and on, the one they get without the dot: `filter` of a group in Newsgroups: or its continuation line and of a control group (GroupFilter), a second Newsgroups:, Message-ID: or Date: (MissingHeader), a moderated group with and without Approved: under `activedrop yes`, the only Newsgroups:, Path:, Subject: or Message-ID: line (235), an Xref:, and a binary told by its headers or by its uuencoded lines (IncomingFilter). The feeder returns the same header lines (dot-stuffed as they must be), the reader behind it files the article in the same groups, and with wireformat on the lines are in the spool file without the dot they came with. Controls: the headers without the dot, a real dot (sent as two), a dot after a bare LF. **Fails** on main 773422f4 with wireformat on: 235 for 437 and 437 for 235 |
 | `TestFeederHeaderEndsAtDotLF` | diablo, dnewslink | a line of a dot and a bare LF after the header lines ends the header, with `wireformat` off and on: ARTICLE, HEAD and BODY give the same split, and dnewslink (full and header-only feed) sends one article and nothing after it. **Fails** on main 773422f4 with wireformat on: the peer gets the end of the article at that line |
+| `TestTransitWireBuffer`, `TestTransitWireLimit` | diablo, dnewslink | Check article sizes, body bytes, line counts and command boundaries across pipelined transfers, duplicates and oversized articles. |
+| `TestBenchRelay`, `TestBenchRelayOverview`, `TestBenchRelaySplitBuffer` | opt-in diablo | Check sink acknowledgements, failures, headfeed framing, dot handling and splice fallback. See the Linux loopback instructions below. |
 | `TestFeederStoredDotLines` | diablo, dnewslink | an article with header and body lines that come with one, two or three dots in front, after a CRLF and after a bare LF, `.` with a bare LF, and lines longer than the feeder's input buffer that start with dots or have a dot where the second piece begins: ARTICLE gives the lines a receiver of the original reads, with `wireformat` off and on. With it on the spool file is checked byte for byte (a dot in front only where a line needs one), and ArtHdrLen, ArtLen, the size and `L<lines>` of the queue line and the `Bytes:` of a header feed fit it. **Fails** on main 773422f4 with wireformat on |
 | `TestFeederDroppedXrefDotLine` | diablo, dnewslink, dreaderd | the feeder drops a peer's `Xref:` header, and a line after it that starts with a dot is stored by the end of the line stored before it: an `Xref:` (also folded, also as the first line) that ended in a bare LF and then a line whose dot is data, or a line of `.`, and a kept line that ended in a bare LF, an `Xref:` with CRLF and a stuffed line. With `wireformat` off and on ARTICLE gives the lines the feeder read, dnewslink sends one article (full and header-only feed) and nothing after it, and the reader files it in e2e.test alone. **Fails** on main 773422f4 with wireformat on |
 | `TestWireStoredLoneDot` | diablo, dnewslink | an article in a wireformat spool with a line of `.` and a bare LF, as an older feeder stored it (put in by the test), first, last or followed by a dot line, in the header and in the body, below and above dnewslink's output buffer: ARTICLE, HEAD, BODY and dnewslink (full and header-only feed) send the line as `..` CRLF and exactly one article, with nothing left over after it. **Fails** on main 773422f4 |
@@ -1303,3 +1305,53 @@ func TestSomething(t *testing.T) {
 `SiteOptions` adds or replaces `diablo.config` directives, replaces
 `dnewsfeeds` or `dspool.ctl`, writes further files, and runs a `Setup`
 function before `diablo` starts (e.g. `PrimeHostCache`).
+
+## Linux loopback relay and splice tests
+
+Build a separate test feeder with `CPPFLAGS=-DDIABLO_BENCH_RELAY` in the
+environment for make. The ordinary feeder build excludes this path. Use
+only a private IPv4 loopback listener, a fresh test site, `wireformat on`,
+a positive `feedermaxartsize`, `feedernocem off` and an independent
+`127.0.0.1` streaming sink. Set `DIABLO_BENCH_PORT` to the distinct
+unprivileged sink port. This single-sink relay bypasses outgoing feed
+selection and creates no spool or durable queue. It needs unique offers
+or external admission control. Its local history check does not serialize
+simultaneous offers from independent senders.
+
+For the Linux experiment set `feederarttypes off`, `feederbuffersize 256k`,
+`DIABLO_BENCH_ARTICLE_4M=1` and `DIABLO_BENCH_SPLICE=1`. The Linux splice build also accepts a
+128 KiB input buffer to reduce
+the amount pulled into the ordinary input buffer before capture. Each active
+feeder can reuse a 4 MiB article allocation plus an input buffer and one
+pipe with a requested capacity of 1 MiB. The article may grow to the
+configured size limit. Setting only the article switch retains the
+buffered relay for comparison. That switch also accepts a 1 MiB input
+buffer, where `DIABLO_BENCH_DIRECT_256K=1` caps ordinary direct reads.
+
+The receiver peeks into the article allocation and scans complete CRLF
+lines in chunks of up to 384 KiB. It captures at most 800 KiB in one
+contiguous range. It leaves single leading dots that need decoding,
+the terminator and following commands to the ordinary parser. Compressed
+input, active body checks, ineligible lines and unavailable pipes use
+buffered I/O. Only validated articles reach the sink. After a short
+splice the sender writes the remaining bytes from the validated copy.
+It never retries an ambiguous delivery. The optional
+`DIABLO_BENCH_OV_PORT` adds a second loopback headfeed after the
+matching body acknowledgement. Rejection there can leave the body
+delivered. Power loss, replay and recovery are outside this fixture.
+
+Set `DIABLO_BENCH_SPAN_DIR` to an existing private writable directory for
+per-process `dspan.<pid>` files. A SPAN row records articles with positive
+splice output, spliced bytes and buffered suffix fallbacks after attempted
+splice output. Samples are written on the first success, every 10,000
+successes and at orderly session end. Never infer splice activity from
+the switch alone.
+
+In an approved Linux test guest, from tests/e2e, compile
+`testdata/splice_fault.c` with `cc -shared -fPIC -o "$TMPDIR/fault.so" testdata/splice_fault.c -ldl`.
+Set `DIABLO_BIN` to the test dbin directory, `E2E_BENCH_RELAY=1` and
+`E2E_SPLICE_FAULT="$TMPDIR/fault.so"` for
+`go test -count=1 -run '^TestBenchRelay' .`.
+The two fault cases exercise partial progress and unsupported splice
+with a split terminator and a pipelined second article. Successful
+splice coverage requires that the guest allow a 1 MiB pipe.
