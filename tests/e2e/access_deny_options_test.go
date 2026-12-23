@@ -16,12 +16,13 @@ import (
 
 const denyGoodIP = "127.1.0.1" // has a name that leads back to it
 
-// denyOption is one of the two options, a client it refuses, and what the log says then.
+// denyOption is one of the two options, a client it refuses, and what the log says then. The BSD
+// jobs of ci-matrix.yml give lo0 the addresses the tests dial from: badIP must be one of them.
 type denyOption struct{ option, badIP, log string }
 
 var denyOptions = []denyOption{
-	{"denynodns", "127.9.0.1", "Denying host with no DNS entry: 127.9.0.1"},
-	{"denymismatcheddns", "127.7.0.1", "Denying host with mismatched Fwd/Rev DNS entry: 127.7.0.1"},
+	{"denynodns", "127.9.1.1", "Denying host with no DNS entry: 127.9.1.1"},
+	{"denymismatcheddns", "127.7.1.1", "Denying host with mismatched Fwd/Rev DNS entry: 127.7.1.1"},
 }
 
 // defs is a dreader.access without access lines. The readerdefs whose name starts with strict
@@ -77,7 +78,7 @@ func runDenyCases(t *testing.T, options []denyOption, more string, cases []denyC
 				if c.good {
 					ip = denyGoodIP
 				}
-				lines := strings.ReplaceAll(c.lines, "@net", strings.TrimSuffix(ip, "0.1")+"0.0/16")
+				lines := strings.ReplaceAll(c.lines, "@net", strings.Join(strings.Split(ip, ".")[:2], ".")+".0.0/16")
 				t.Run(c.name, func(t *testing.T) {
 					c.check(t, denySite(t, sh, o.defs("", more)+lines, nil), o, ip, "dreader.access")
 					own.WriteFile(t, "access.own", lines)
