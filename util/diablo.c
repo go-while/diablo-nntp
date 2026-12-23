@@ -1162,10 +1162,15 @@ pidFileIsOurs(void)
 
 /*
  * DOXCLIENT()	- handle the XCLIENT command loop.
+ *
+ *	res has room for ressize bytes: a sockaddr_storage, or in a build
+ *	without INET6 a sockaddr_in, which cannot hold an IPv6 address.  An
+ *	address that does not fit is refused with a 501 like the other bad
+ *	xclient lines, and the loop waits for the next line.
  */
 
 void
-DoXClient(FILE *fp, struct sockaddr *res, char *ipst)
+DoXClient(FILE *fp, struct sockaddr *res, socklen_t ressize, char *ipst)
 {
     char buf[256];
     struct addrinfo *ai, hints;
@@ -1215,6 +1220,11 @@ DoXClient(FILE *fp, struct sockaddr *res, char *ipst)
 	if (strlen(addr) >= sizeof(PeerIpName)) {
 	    freeaddrinfo(ai);
 	    xfprintf(fp, "501 numeric address too long\r\n");
+	    continue;
+	}
+	if (ai->ai_addrlen > ressize) {
+	    freeaddrinfo(ai);
+	    xfprintf(fp, "501 address family not supported\r\n");
 	    continue;
 	}
 	memcpy(res, ai->ai_addr, ai->ai_addrlen);
@@ -1493,9 +1503,9 @@ authenticate:
 			exit(1);
 		    }
 #ifdef INET6
-		    DoXClient(fp, (struct sockaddr *)&res, addrst);
+		    DoXClient(fp, (struct sockaddr *)&res, sizeof(res), addrst);
 #else
-		    DoXClient(fp, (struct sockaddr *)&asin, addrst);
+		    DoXClient(fp, (struct sockaddr *)&asin, sizeof(asin), addrst);
 #endif
 		    goto authenticate;
 		}
