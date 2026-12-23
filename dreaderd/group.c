@@ -599,20 +599,33 @@ NNFeedOverview(Connection *conn)
 	/*
 	 * if it is a control message, we don't really care what the newsgroups
 	 * line says.  instead, we cobble up "control.<type>" or just "control"
+	 *
+	 * <type> is the leading letters of the command, at most 63, in
+	 * small letters, as the feeder takes them for the group it adds
+	 * (ctlAdd() in util/diablo.c: keep the two the same).  This copy of
+	 * the value has no CR or LF (zallocStrTrim2()), and the feeder skips
+	 * them too, so a fold or a CR before the command, or a CR in it,
+	 * gives both the same letters.  Only a value that starts with no
+	 * letter differs: it is filed under "control" here, and the feeder
+	 * adds no group for it.  Nothing else of the value goes in: the name
+	 * is read as a list of groups below, where a comma would start
+	 * another one.
 	 */
 
 	if (conn->co_Flags & COF_WASCONTROL) {
-	    char cmsgtype[64];
-	    char *cptr;
+	    char cmsgtype[8 + 64] = "control.";	/* the letters and a NUL after it */
+	    const char *cptr;
+	    int i = 8;
 
 	    cptr = control;
 	    while (*cptr == ' ' || *cptr == '\t') {
 		cptr++;
 	    }
-	    snprintf(cmsgtype, sizeof(cmsgtype), "control%s%s", *cptr ? "." : "", cptr);
-	    if (((cptr = strchr(cmsgtype, ' '))) || ((cptr = strchr(cmsgtype, '\t')))) {
-		*cptr = '\0';
-	    }
+	    while (i < sizeof(cmsgtype) - 1 && isalpha((unsigned char)*cptr))
+		cmsgtype[i++] = tolower((unsigned char)*cptr++);
+	    if (i == 8)
+		--i;			/* no letters: just "control" */
+	    cmsgtype[i] = '\0';
 	    zfreeStr(&conn->co_MemPool, &newsgroups);
 	    newsgroups = zallocStr(&conn->co_MemPool, cmsgtype);
 	}

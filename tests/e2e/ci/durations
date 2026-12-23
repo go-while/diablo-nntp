@@ -136,8 +136,12 @@ TestCompressedOverviewFullTempKeepsReader 10.06
 TestConfigLongLine 0.00
 TestConfigPathPercent 0.01
 TestConfigWhitespaceBeforeComment 0.02
+TestControlCommandFolded 6.86
+TestControlCommandLongList 0.72
 TestControlConnectionNotInherited 32.04
 TestControlDuplicateHeadersRefused 1.30
+TestControlGroupName 4.29
+TestControlGroupNameNoLetters 0.70
 TestControlHeaderOwnership 0.13
 TestControlLogRuleReopenFailure 0.08
 TestControlMailRuleTempFile 0.59
@@ -666,6 +670,7 @@ TestFeederCompressedSpoolKeepsLock 0.04
 TestFeederCorruptGzipData 0.05
 TestFeederCorruptSpoolHeader 0.06
 TestFeederDeadHistoryNotReplaced 48.23
+TestFeederDroppedXrefDotLine 2.78
 TestFeederExitWithoutCleanupIsQuick 0.03
 TestFeederFullDiskBacksOff 10.18
 TestFeederFullDiskCountsWriteFailuresInARow 19.58
@@ -673,6 +678,8 @@ TestFeederFullDiskOpenFileBacksOff 11.26
 TestFeederFullDiskOpenFileBacksOffCompressed 11.23
 TestFeederFullDiskTryAgain 2.16
 TestFeederFullSpoolFileKeepsLock 0.04
+TestFeederHeaderDotLine 5.49
+TestFeederHeaderEndsAtDotLF 2.16
 TestFeederHistoryWriteFailureTryAgain 0.17
 TestFeederIdleClosesRemovedSpoolFiles 10.07
 TestFeederLogFrequency 3.11
@@ -718,6 +725,7 @@ TestFeedWriteLongFirstPathElement 0.68
 TestFeederNewPeerBrokenQueue 0.14
 TestFeederOtherLabelsBrokenQueue 0.52
 TestFeederStdinBrokenQueue 0.08
+TestFeederStoredDotLines 0.99
 TestFilterBadRecordPassesLogged 10.03
 TestFilterFirstLineDotStuffed 5.92
 TestFilterUnreadArticlesJudged 5.52
@@ -966,11 +974,15 @@ TestPostBareLFBlankBodyControl 0.06
 TestPostBareLFBlankBodyHeaderLike 0.11
 TestPostBareLFHeaders 0.07
 TestPostBareLFLastLineToFeeder 0.14
+TestPostBodyDotLines 1.54
 TestPostClientCloseKeepsPost 122.14
 TestPostClientGoneAfterIhave 51.20
 TestPostClientGoneUnqueued 73.38
 TestPostClientGoneWhileQueued 50.56
 TestPostClientTimeoutWholeArticle 31.29
+TestPostControlCancelWord 1.13
+TestPostHeaderDotLine 4.10
+TestPostHeaderDotLineModerated 2.42
 TestPostLineEndsToPostServer 0.06
 TestPostPipelinedCommandWhileQueued 48.07
 TestPostQueuedClientGoneNotOffered 51.06
@@ -1015,6 +1027,7 @@ TestReaderCommandLongLine 0.23
 TestReaderConformanceAuthinfo 21.53
 TestReaderControlCancelNoNewsgroups 0.07
 TestReaderControlLogLockFailure 0.47
+TestReaderGroupsHeaderDotLine 2.25
 TestReaderLargeArtnums 0.30
 TestReaderLargeArtnumsAlias 0.14
 TestReaderLargeArtnumsDataFileOnce 0.42
@@ -1238,6 +1251,7 @@ TestSpoolCtlTooManySpoolLines 0.00
 TestSpoolCtlUnknownOption 0.01
 TestSpoolDefaultWeightPath 0.00
 TestSpoolDirRemovedWhileWriting 0.03
+TestSpoolHeaderDotLineTools 1.98
 TestSpoolLongXrefPath 0.06
 TestSpoolReplyOverCap 0.12
 TestSpoolUsesMetaspoolDirectoryTime 0.07
@@ -1284,6 +1298,7 @@ TestWildmatResults 0.21
 TestWildmatUnterminatedClass 0.23
 TestWireFormatBareCRAtBufferBoundary 0.07
 TestWireFormatCRLFSplitAcrossBuffer 0.26
+TestWireStoredLoneDot 14.48
 TestXhdrXoverByMessageId 0.06
 TestZallocStrTrim2Passes 0.16
 TestReaderListPassThenXpat 4

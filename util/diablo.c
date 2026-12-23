@@ -110,6 +110,7 @@ void ArticleFileClose(int i);
 void ArticleFileTrunc(int artFd, off_t bpos);
 void ArticleFileSetSize(int artFd);
 void ngAddControl(char *nglist, int ngSize, const char *ctl);
+int ctlAdd(char *control, int ctlSize, const char *s, int n);
 int ngAdd(char *nglist, int ngSize, const char *s, int n, int sep, int lineEnd);
 int ngAddFolded(char *nglist, int ngSize, const char *s, int n, int lineEnd);
 int xrefAdd(char *xref, int *xrefLen, int xrefSize, const char *s, int n, int sep);
@@ -3123,7 +3124,7 @@ DoSession(int fd, int count)
  * is the first artHdrLen bytes, the empty line after it follows.  Returns
  * the number of bytes sent.
  *
- * The article goes out as the peer sent it, dot-stuffed already, except
+ * The article goes out as it is stored, dot-stuffed already, except
  * as follows, so that a receiver that ends lines only at CRLF (RFC 3977
  * 3.1.1) and one that ends them at any LF read the same lines (see
  * WireBareLF()):
@@ -3137,6 +3138,9 @@ DoSession(int fd, int count)
  *    "." is stuffed, and so is a "." that starts the body after an empty
  *    line that was a bare LF.  The stored terminator is not stuffed, and
  *    a bare LF just before it goes out as CRLF (WireTerminator()).
+ *  - a line of "." and a bare LF, in the header or the body of an article
+ *    stored before the feeder took the dot off it, goes out as ".." CRLF:
+ *    it would end the article (WireLoneDot()).
  */
 static int
 SendWireArticle(const char *art, int size, uint32 artHdrLen, FILE *fo,
@@ -3165,6 +3169,8 @@ SendWireArticle(const char *art, int size, uint32 artHdrLen, FILE *fo,
     if (doHead) {
 	for (b = 0; (i = WireBareLF(art, b, hdrLen, 0)) >= 0; b = i + 1) {
 	    bytes += fwrite(art + b, 1, i - b, fo);
+	    if (WireLoneDot(art, i))
+		bytes += fwrite(".", 1, 1, fo);
 	    bytes += fwrite("\r\n", 1, 2, fo);
 	    if (i + 1 < hdrLen && art[i + 1] == '.')
 		bytes += fwrite(".", 1, 1, fo);
@@ -3196,7 +3202,9 @@ SendWireArticle(const char *art, int size, uint32 artHdrLen, FILE *fo,
 	bytes += fwrite(".", 1, 1, fo);
     for (; (i = WireBareLF(art, b, t, 1)) >= 0; b = i + 1) {
 	bytes += fwrite(art + b, 1, i - b, fo);
-	bytes += fwrite("\r\n.", 1, 3, fo);
+	if (WireLoneDot(art, i))
+	    bytes += fwrite(".", 1, 1, fo);
+	bytes += fwrite("\r\n.", 1, (i + 1 < t && art[i + 1] == '.') ? 3 : 2, fo);
     }
     if (t < size && t > b && WireBareLF(art, t - 1, t, 0) >= 0) {
 	bytes += fwrite(art + b, 1, t - 1 - b, fo);
@@ -3393,6 +3401,7 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	DistScan distScan;	/* what DistributionAdd() keeps from line to line */
 	int pathFolded = 0;	/* the header line before was Path: or its continuation (D-405) */
 	PathScan pathScan;	/* what pathAdd() keeps from line to line */
+	int ctlFolded = 0;	/* control takes more of the Control: header (a piece of its line or a continuation line) */
 	int xrefLen = 0;	/* strlen(xrefdata) */
 	int bytes;
 	int compressedSize = -1;
@@ -3594,12 +3603,16 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	    /*
 	     * Look for dot escape.  bytes may be 0 after this.  NOTE! 
 	     * THERE IS NO TERMINATOR
+	     *
+	     * The first dot of a line is taken off, whatever follows it, as
+	     * every receiver of the article does (RFC 3977 3.1.1), with
+	     * wireformat on as well: ".Subject: x" is the Subject header
+	     * for the code below, and "." with a bare LF an empty line.
+	     * Where the line is stored it gets a dot again if it needs one.
 	     */
-	    if (!DOpts.WireFormat) {
-		if (lastCrlf && *p == '.') {
-		    ++p;
-		    --bytes;
-		}
+	    if (lastCrlf && *p == '.') {
+		++p;
+		--bytes;
 	    }
 
 	    if (artError != 0)
@@ -3677,6 +3690,9 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		    if (pathFolded && pathAdd(&pathScan, npath, sizeof(npath),
 						p, bytes, PATH_PIECE))
 			artError |= LAERR_PATHTAB;
+		    /* the rest of a Control: line or its continuation */
+		    if (ctlFolded)
+			ctlFolded = ctlAdd(control, sizeof(control), p, bytes);
 		    bwrite(buffer, p, bytes);
 		    /* the rest of a Newsgroups: line, or of its continuation */
 		    if (ngPiece)
@@ -3704,8 +3720,9 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		 * part of its list (RFC 5536 3.2.4 allows FWS, a fold, around
 		 * the commas; D-392), when that is Path:, its path elements
 		 * are part of the path (RFC 5536 3.1.5 allows FWS between
-		 * them; D-405), and when that is Xref:, its entries are part
-		 * of the value that syncs NX.  The line itself is written
+		 * them; D-405), when that is Xref:, its entries are part
+		 * of the value that syncs NX, and when that is Control:, the
+		 * command may start there.  The line itself is written
 		 * thru: it matches none of the headers below.
 		 */
 		if (bytes && (p[0] == ' ' || p[0] == '\t')) {
@@ -3726,11 +3743,14 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		    if (pathFolded && pathAdd(&pathScan, npath, sizeof(npath),
 						p, bytes, PATH_FOLD))
 			artError |= LAERR_PATHTAB;
+		    if (ctlFolded)
+			ctlFolded = ctlAdd(control, sizeof(control), p, bytes);
 		} else {
 		    ngFolded = 0;
 		    xrefFolded = 0;
 		    distFolded = 0;
 		    pathFolded = 0;
+		    ctlFolded = 0;
 		}
 
 		hch = tolower((unsigned char)*p);
@@ -4041,14 +4061,10 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		    }
 		} else if (hch == 'c' && bytes > 8 &&
 			   strncasecmp(p, "Control:", 8) == 0) {
-		    int i = 8;
-		    int j = 0;
-
-		    while (i < bytes && (p[i] == ' ' || p[i] == '\t'))
-			++i;
-		    while (j < sizeof(control) - 1 && i < bytes && isalpha((unsigned char)p[i]))
-			control[j++] = p[i++];
-		    control[j] = 0;
+		    /* a repeated header: the last one counts */
+		    control[0] = 0;
+		    ctlFolded = ctlAdd(control, sizeof(control),
+							p + 8, bytes - 8);
 		} else if (hch == 'a' && bytes >= 9 &&
 			   strncasecmp(p, "Approved:", 9) == 0) {
 		    haveApproved = 1;
@@ -4076,6 +4092,19 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		++artLines;
 
 	    if (buffer != NULL && !skipHeader && !artError) {
+		/*
+		 * With wireformat the article is stored dot-stuffed: a
+		 * line that starts with a dot has one more in front after
+		 * a CRLF, and none after a bare LF (RFC 3977 3.1.1).
+		 * What counts is the end of the line stored before it, not
+		 * of the line that came before it, which may have been left
+		 * out (an Xref: header).  So look at what is stored; a
+		 * further piece of a long line does not follow a line end.
+		 */
+		if (DOpts.WireFormat && bytes > 0 && *p == '.' &&
+			(bsize(buffer) == 0 || (bsize(buffer) > 1 &&
+			 memcmp(bstart(buffer) + bsize(buffer) - 2, "\r\n", 2) == 0)))
+		    bwrite(buffer, ".", 1);
 		if (BodyFilterFd != -1 && !inHeader && !headerEndLine) {
 		    bhash_update(p, bytes);
 		    bodyLines++;
@@ -4838,6 +4867,35 @@ ngAddControl(char *nglist, int ngSize, const char *ctl)
 
     if (strlen(ctl) + l < ngSize - 11)
 	sprintf(nglist + l, ",control.%s", ctl);
+}
+
+/*
+ * ctlAdd() - read the command of a control message from n bytes at s: the
+ * value of the Control: line, a further piece of it when the line is longer
+ * than the input buffer, or a continuation line.  The command is the
+ * leading letters of the value, at most ctlSize - 1, and is added to
+ * control in small letters: dreaderd runs "Newgroup" too, and a pattern
+ * for groups is case-sensitive.  Spaces and TABs before the first letter
+ * are skipped, CR and LF anywhere, as dreaderd reads it
+ * (NNFeedOverview() in dreaderd/group.c: keep the two the same).  Returns 1 when the command may go on in what
+ * follows, 0 when its end was found.
+ */
+int
+ctlAdd(char *control, int ctlSize, const char *s, int n)
+{
+    int l = strlen(control);
+    int i;
+
+    for (i = 0; i < n; ++i) {
+	if (s[i] == '\r' || s[i] == '\n' ||
+			(l == 0 && (s[i] == ' ' || s[i] == '\t')))
+	    continue;
+	if (l + 1 >= ctlSize || !isalpha((unsigned char)s[i]))
+	    return(0);
+	control[l++] = tolower((unsigned char)s[i]);
+	control[l] = 0;
+    }
+    return(1);
 }
 
 /*

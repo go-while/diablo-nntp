@@ -70,7 +70,7 @@ accHeaderLine(ServReq *sreq, const char *buf, int len)
  *
  * Only CRLF "." CRLF ends the block, and only a line that starts after a
  * CRLF is dot-stuffed (RFC 3977 3.1.1).  A "." line after a bare LF is
- * data: a spool server in wire format sends an article's bytes as its
+ * data: a spool server in wire format sends an article's line ends as its
  * peer sent them, bare LFs too, and the rest of the article follows.
  */
 static int
