@@ -38,6 +38,7 @@ Prototype int ValidGroupName(const char *name);
 Prototype int StrictGroupName(const char *name, int len);
 Prototype void SanitizeString(char *name);
 Prototype void SanitizeDescString(char *name);
+Prototype const char *ReplyEcho(const char *s);
 Prototype char *StrnCpyNull(char *dst, const char *src, size_t maxlen);
 Prototype const char *ftos(double d);
 Prototype const char *DgrpctlArgs(const char *group, int flag, const char *desc);
@@ -920,6 +921,50 @@ SanitizeDescString(char *name)
 	    continue;
 	*name = '?';
     }
+}
+
+/*
+ * ReplyEcho() - a word the client sent (from its command line, or MsgId()'s
+ *		 badmsgid), as a reply line may echo it.  dreaderd and the
+ *		 diablo feeder both use it.
+ *
+ *		 RFC 3977 3.1: the first line of a response ends in CRLF
+ *		 and is at most 512 octets; 9.4.1 and 9.8: the text after
+ *		 the code is U-CHAR, which has no NUL, CR or LF, and a
+ *		 message-id argument is printable US-ASCII.  A client's
+ *		 word is not that: "CHECK <a\rb@x>" has a bare CR in it
+ *		 (dreaderd splits command lines at LF only), "IHAVE <a\tb@x>"
+ *		 a TAB, and a dreaderd command line may be up to
+ *		 CLIENT_MAXLINE long.
+ *
+ *		 Each control byte (below 0x20: CR, LF, TAB and the rest;
+ *		 and DEL) is replaced with '?', not removed: the reply still
+ *		 shows where the bad byte was, and a refused "<a\rb@x>"
+ *		 cannot read as the well-formed "<ab@x>".  At most MAXGNAME
+ *		 bytes are kept (the longest group name GROUP takes; a
+ *		 message-id is shorter), so the reply stays within the 512
+ *		 octets and within dreaderd's MBLogPrintf() buffer, which
+ *		 would cut off its CRLF.  NUL ends the C string; a command
+ *		 line with a NUL in it is refused before (dreaderd
+ *		 NNCommand2(), diablo DoSession()).
+ *
+ *		 The result is good until the next ReplyEcho() call.
+ */
+const char *
+ReplyEcho(const char *s)
+{
+    static char buf[MAXGNAME + 1];
+    int i;
+
+    if (s == NULL)
+	s = "";
+    for (i = 0; i < MAXGNAME && s[i]; ++i) {
+	unsigned char c = (unsigned char)s[i];
+
+	buf[i] = (c < 0x20 || c == 0x7f) ? '?' : (char)c;
+    }
+    buf[i] = 0;
+    return(buf);
 }
 
 /*

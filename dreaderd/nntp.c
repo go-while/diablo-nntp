@@ -198,7 +198,7 @@ NNTPGroup(Connection *conn, char **pptr)
 	return;
     }
     if (SelectGroup(conn, group) < 0) {
-	MBLogPrintf(conn, &conn->co_TMBuf, "411 No such group %s\r\n", group);
+	MBLogPrintf(conn, &conn->co_TMBuf, "411 No such group %s\r\n", ReplyEcho(group));
 	NNCommand(conn);
 	return;
     }

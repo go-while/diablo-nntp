@@ -2361,7 +2361,7 @@ DoSession(int fd, int count)
 	    if (msgarg == NULL || msgarg[strspn(msgarg, " \t")] == 0) {
 		xfprintf(fo, "501 Syntax error: message-id required\r\n");
 	    } else if (strcmp(msgid, "<>") == 0) {
-		xfprintf(fo, "435 %s Bad Message-ID\r\n", msgidbuf);
+		xfprintf(fo, "435 %s Bad Message-ID\r\n", ReplyEcho(msgidbuf));
 	    } else if (ArtHashIsFiltered(msgid)) {
 		LogIncoming("%s - %s %s", HLabel, msgid, "IFILTER");
 		xfprintf(fo, "435 %s\r\n", msgid);
@@ -2398,7 +2398,7 @@ DoSession(int fd, int count)
 #endif  /* DO_PCOMMIT_POSTCACHE */
 #if USE_OFFER_FILTER
 	    } else if (OfferIsFiltered(HLabel, msgid)) {
-		xfprintf(fo, "435 %s Unwanted\r\n", msgidbuf);
+		xfprintf(fo, "435 %s Unwanted\r\n", ReplyEcho(msgidbuf));
 		DoArtStats(STATS_REFUSED, STATS_REF_BADMSGID, 0);
 #endif  /* USE_OFFER_FILTER */
 	    } else {	/* Not found in history or pre/post commit cache */
@@ -2482,7 +2482,7 @@ DoSession(int fd, int count)
 	    if (msgarg == NULL || msgarg[strspn(msgarg, " \t")] == 0) {
 		xfprintf(fo, "501 Syntax error: message-id required\r\n");
 	    } else if (strcmp(msgid, "<>") == 0) {
-		xfprintf(fo, "438 %s Bad Message-ID\r\n", msgidbuf);
+		xfprintf(fo, "438 %s Bad Message-ID\r\n", ReplyEcho(msgidbuf));
 		DoArtStats(STATS_REFUSED, STATS_REF_BADMSGID, 0);
 	    } else if (ArtHashIsFiltered(msgid)) {
 		LogIncoming("%s - %s %s", HLabel, msgid, "IFILTER");
@@ -2521,7 +2521,7 @@ DoSession(int fd, int count)
 #endif  /* DO_PCOMMIT_POSTCACHE */
 #if USE_OFFER_FILTER
 	    } else if (OfferIsFiltered(HLabel, msgid)) {
-		xfprintf(fo, "438 %s Unwanted\r\n", msgidbuf);
+		xfprintf(fo, "438 %s Unwanted\r\n", ReplyEcho(msgidbuf));
 		DoArtStats(STATS_REFUSED, STATS_REF_BADMSGID, 0);
 #endif  /* USE_OFFER_FILTER */
 	    } else {
@@ -5659,7 +5659,14 @@ FeedAddDel(FILE *fo, char *gwild, int add)
 	    continue;
 	if (gwild[i] == '+')
 	    continue;
-	xfprintf(fo, "490 illegal character: %c\r\n", gwild[i]);
+	{
+	    /* the byte as ReplyEcho() shows it: a control byte is '?' */
+	    char bad[2];
+
+	    bad[0] = gwild[i];
+	    bad[1] = 0;
+	    xfprintf(fo, "490 illegal character: %s\r\n", ReplyEcho(bad));
+	}
 	break;
     }
     if (gwild[i] == 0) {

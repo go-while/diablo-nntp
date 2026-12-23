@@ -403,6 +403,7 @@ NNFeedOverview(Connection *conn)
     char *control = NULL;
     char *supers = NULL;	/* Supersedes */
     int msgidCount = 0;		/* Message-ID: headers seen (D-402) */
+    int msgidCtl = 0;		/* a control byte inside its <...> */
 
     /*
      * Scan headers, look for Newsgroups: line, Subject:, Date:, From:, and
@@ -459,7 +460,25 @@ NNFeedOverview(Connection *conn)
 		newsgroups = t;
 	    }
 	} else if (ch == 'm' && strncasecmp(line, "Message-ID:", 11) == 0) {
+	    int k;
+
 	    ++msgidCount;
+	    /*
+	     * zallocStrTrim2() drops each CR and LF of the value, so the
+	     * copy of "<a" CR "b@x>" would match an offered "<ab@x>".  Look
+	     * at the bytes between '<' and '>' as they came: a control byte
+	     * or DEL there is refused below, as MsgId() refuses it in a
+	     * command and the feeder compares these bytes as they are.
+	     */
+	    msgidCtl = 0;
+	    for (k = 11; k < l && line[k] != '<'; ++k)
+		;
+	    for (++k; k < l && line[k] != '>'; ++k) {
+		if ((unsigned char)line[k] < 0x20 || line[k] == 0x7f) {
+		    msgidCtl = 1;
+		    break;
+		}
+	    }
 	    zfreeStr(&conn->co_MemPool, &msgid);
 	    msgid = zallocStrTrim2(&conn->co_MemPool, 0, line + 11, l - 11);
 	} else if (ch == 's' && strncasecmp(line, "Subject:", 8) == 0) {
@@ -510,7 +529,7 @@ NNFeedOverview(Connection *conn)
 	} else {
 	    MBLogPrintf(conn, &conn->co_TMBuf, "439 %s\r\n",  conn->co_IHaveMsgId);
 	}
-    } else if (msgidCount != 1 || conn->co_IHaveMsgId == NULL ||
+    } else if (msgidCount != 1 || msgidCtl || conn->co_IHaveMsgId == NULL ||
 	strcmp(msgid, conn->co_IHaveMsgId) != 0
     ) {
 	/*
@@ -520,15 +539,19 @@ NNFeedOverview(Connection *conn)
 	 * another Message-ID than the one the peer offered, which is the
 	 * one a feeder keeps it under in its history.  The feeder's
 	 * LoadArticle() refuses such an article too (MissingHeader,
-	 * MsgIdMismatch).
+	 * MsgIdMismatch).  A control byte inside the header's <...> is
+	 * refused too (msgidCtl): the copy in msgid has its CR and LF
+	 * dropped, so the compare cannot see them.
 	 */
 	const char *why = (msgidCount != 1) ?
-	    "more than one Message-ID header" : "Message-ID mismatch";
+	    "more than one Message-ID header" : msgidCtl ?
+	    "control byte in Message-ID" : "Message-ID mismatch";
 	char logbuf[1024];
 
 	conn->co_Auth.dr_PostFailCount++;
+	/* the header copy can still hold an ESC or other control byte */
 	snprintf(logbuf, sizeof(logbuf), "%s rejected: %s (header %.100s)",
-	    conn->co_IHaveMsgId ? conn->co_IHaveMsgId : "<>", why, msgid);
+	    conn->co_IHaveMsgId ? conn->co_IHaveMsgId : "<>", why, ReplyEcho(msgid));
 	LogCmd(conn, '-', logbuf);
 	if (DRIncomingLogPat != NULL)
 	    LogIncoming("%s - %s%s", conn->co_Auth.dr_Host, "", logbuf);

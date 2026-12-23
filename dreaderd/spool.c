@@ -642,7 +642,7 @@ NNSpoolHdrResponse(Connection *conn)
 		if (client->co_ListStrict)
 		    MBLogPrintf(client, &client->co_TMBuf, "225 Headers follow\r\n");
 		else
-		    MBLogPrintf(client, &client->co_TMBuf, "221 %s data follows\r\n", client->co_ListHdrs);
+		    MBLogPrintf(client, &client->co_TMBuf, "221 %s data follows\r\n", ReplyEcho(client->co_ListHdrs));
 		OutputOverview(client, headers, size, 0, -1);
 		zfree(&client->co_MemPool, headers, size + 1);
 		NNFinishSReq(conn, ".\r\n", 0);

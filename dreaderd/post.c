@@ -1142,7 +1142,7 @@ NNPostBuffer(Connection *conn)
 	       (refused = PostReservedGroup(newsGrps2, controlPurpose, pointPurpose)) != NULL) {
 	/* RFC 5537 3.5 step 4; the legacy opt-out permits local agreements. */
 	snprintf(refusedMsg, sizeof(refusedMsg),
-	    "441 Reserved newsgroup name: %s\r\n", refused);
+	    "441 Reserved newsgroup name: %s\r\n", ReplyEcho(refused));
 	errMsg = refusedMsg;
     } else if ((refused = PostRefusedGroup(newsGrps2, &refusedStatus)) != NULL) {
 	/*
