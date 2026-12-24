@@ -1,0 +1,1 @@
+- `dnewslink` now reads articles from the spool with `pread()` instead of mapping them. On ZFS on Linux, mapping the spool file the feeder was writing to could leave zeros in the page cache over a new article's start (openzfs/zfs #14548): peers refused the article, and it was lost for them. `feederpreloadart` no longer has an effect.

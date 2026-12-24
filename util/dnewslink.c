@@ -254,14 +254,13 @@ typedef struct Stream {
 int connectTo(const char *hostName, const char *serviceName, int defPort);
 int Transact(int cfd, const char *relPath, char *msgId, off_t off, int size, int cSize, int lines, int defers, int again, char *stage, char *reason, char *buf, int *sentSize);
 /*
- * An article mapped from the spool, from MapArticle() until DumpArticle()
+ * An article read from the spool, from MapArticle() until DumpArticle()
  * or UnmapArticle() releases it.
  */
 typedef struct ArtMap {
     char	*am_Base;
     int		am_Size;
     int		am_MultiArtFile;
-    int		am_Compressed;
     int		am_Lines;	/* body lines from the queue line, -1: none */
 } ArtMap;
 
@@ -292,7 +291,6 @@ void AttemptRemoveRenamedFile(struct stat *st, const char *spoolFile);
 void cdinit(void);
 char *cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile);
 int cdcheck(const char *path);
-void cdunmap(char *ptr, int bytes, int multiArtFile, int compressed);
 int extractFeedLine(const char *buf, char *relPath, char *msgId, off_t *poff, int *psize, int *pheadOnly, time_t *queuedTime, int *cSize, int *plines);
 void streamFlags(const Stream *s, char *buf, int size);
 void cdflush(void);
@@ -2964,9 +2962,9 @@ ArticleCheck(const char *relPath)
 }
 
 /*
- * MapArticle() - map a queue entry's article from the spool.  Returns
- * SPOOL_OK, or why it cannot be mapped (SpoolFault); then nothing has
- * been mapped.
+ * MapArticle() - read a queue entry's article from the spool.  Returns
+ * SPOOL_OK, or why it cannot be read (SpoolFault); then there is nothing
+ * to release.
  */
 int
 MapArticle(const char *relPath, off_t off, int size, int cSize, int lines, ArtMap *am)
@@ -2981,7 +2979,6 @@ MapArticle(const char *relPath, off_t off, int size, int cSize, int lines, ArtMa
 	return(SpoolFault);
     }
     am->am_Size = size;
-    am->am_Compressed = (cSize > 0);
     am->am_Lines = lines;
     if (DebugOpt > 1)
 	printf("%s >> map %s %lld,%d\n", dtstamp(), relPath, (long long)off, size);
@@ -3000,7 +2997,7 @@ void
 UnmapArticle(ArtMap *am)
 {
     if (am->am_Base != NULL)
-	cdunmap(am->am_Base, am->am_Size, am->am_MultiArtFile, am->am_Compressed);
+	free(am->am_Base);
     am->am_Base = NULL;
 }
 
@@ -4949,7 +4946,8 @@ cdcheck(const char *path)
 }
 
 /*
- * cdmap() - map an article; NULL if it cannot be read (SpoolFault says why).
+ * cdmap() - read an article into a malloc()ed buffer; NULL if it cannot be
+ * read (SpoolFault says why).
  */
 char *
 cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
@@ -4966,7 +4964,7 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 	return(NULL);
 
     /*
-     * When mapping multi-article files, a \0 terminator must also be mapped.
+     * From a multi-article file the \0 terminator is read too.
      * There is no \0 terminator for regular files.
      */
 
@@ -5080,7 +5078,7 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
     } else {
 	/*
 	 * An entry past the end of the file (truncated, or a bad queue
-	 * line) would fault when it is read.  The size is from the open:
+	 * line) cannot be read.  The size is from the open:
 	 * the current spool file may have grown since.
 	 */
 	if (*multiArtFile && off + *psize + 1 > (off_t)mc->mc_Size) {
@@ -5094,34 +5092,19 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 		return(NULL);
 	    }
 	}
-	ptr = xmap(NULL, *psize + *multiArtFile, PROT_READ, MAP_SHARED, mc->mc_Fd, off);
+	ptr = SpoolRead(mc->mc_Fd, off, (size_t)*psize + *multiArtFile);
 	if (ptr == NULL) {
 	    cdfault(SPOOL_ERR, errno);
 	    return(ptr);
 	}
-	if (HeaderOnlyFeed==0) {
-	    if (DOpts.FeederPreloadArt)
-		xadvise(ptr, *psize, XADV_WILLNEED);
-	    else
-		xadvise(ptr, *psize, XADV_SEQUENTIAL);
-	}
 	if (*multiArtFile && ptr[*psize] != 0) {
 	    logit(LOG_CRIT, "article batch corrupted: %s @ %lld,%d", path, (long long)off, *psize);
-	    xunmap(ptr, *psize + *multiArtFile);
+	    free(ptr);
 	    cdfault(SPOOL_BAD, 0);
 	    ptr = NULL;
 	}
     }
     return(ptr);
-}
-
-void
-cdunmap(char *ptr, int bytes, int multiArtFile, int compressed)
-{
-    if (compressed)
-	free(ptr);
-    else
-	xunmap((caddr_t)ptr, bytes + multiArtFile);
 }
 
 /*
