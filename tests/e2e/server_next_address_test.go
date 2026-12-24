@@ -368,6 +368,22 @@ func TestServerNextAddressAllDown(t *testing.T) {
 	}
 }
 
+// TestServerNextAddressGreetsAndCloses: the first address refuses; the second one greets with
+// 200 and closes at the first command, so it is of no use and dreaderd does not remember it.
+// Expected: once a server is up at the first address, the next round finds it and the client
+// that waits gets its article. (On main this passes: it only ever tries the first address.)
+func TestServerNextAddressGreetsAndCloses(t *testing.T) {
+	bad := fakeserver.New(t, fakeserver.Options{Handler: func(c *fakeserver.Conn) { _, _ = c.ReadLine() }})
+	port := bad.Port()
+	free6(t, port)
+	st := fakeserver.NewStore()
+	st.AddGroup("e2e.test", "e2e test group")
+	s, id := nextAddrReader(t, st, port, "", "::1", "127.0.0.1")
+	testkit.WaitFor(t, 60*time.Second, "a connection to the second address", func() bool { return bad.Accepted() > 0 })
+	serveAt(t, fakeserver.Options{Addr: net.JoinHostPort("::1", strconv.Itoa(port)), Store: st})
+	t.Logf("article after %v", articleWithin(t, s, id, 90*time.Second))
+}
+
 // TestServerNextAddressBind: with bind= a connection is made from a local address of the family
 // of the server's address. bind=127.0.0.1: [::1] is left out, although a server listens there,
 // and 127.0.0.1 is used. bind= with a name of both families: [::1] refuses, then 127.0.0.1 is

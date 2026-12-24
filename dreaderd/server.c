@@ -1569,9 +1569,10 @@ NNServerStart(Connection *conn)
 
     /*
      * Begin with this address next time, when others failed before it, now
-     * or the last time
+     * or the last time.  Not when the server has closed instead of answering
+     * the first command: NNServerPrime3() takes that for an answer too.
      */
-    if (sh->sh_Failed > 0 || sh->sh_Cur == sh->sh_First) {
+    if ((sh->sh_Failed > 0 || sh->sh_Cur == sh->sh_First) && !conn->co_RMBuf.mh_REof) {
 	memcpy(&sh->sh_Good, sh->sh_Cur->ai_addr, sh->sh_Cur->ai_addrlen);
 	sh->sh_GoodLen = sh->sh_Cur->ai_addrlen;
     }
