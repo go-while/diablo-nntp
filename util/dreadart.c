@@ -321,7 +321,7 @@ MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSiz
     }
 
     if (*base == NULL) {
-	fprintf(LogFo, "Unable to map file %s: %s (%lld,%d,%d)\n",
+	fprintf(LogFo, "Unable to read file %s: %s (%lld,%d,%d)\n",
 				fname,
 				strerror(errno),
 				(long long)(h->boffset - *extra),

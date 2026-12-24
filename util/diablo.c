@@ -3257,7 +3257,7 @@ SendWireArticle(const char *art, int size, uint32 artHdrLen, FILE *fo,
 }
 
 /*
- * Send a mmap'ed article to a FILE, doing conversion if necessary
+ * Send an article in memory to a FILE, doing conversion if necessary
  */
 int
 SendArticle(const char *data, int fsize, FILE *fo, int doHead, int doBody)
@@ -6412,7 +6412,7 @@ MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSiz
     }
 
     if (*base == NULL) {
-	logit(LOG_ERR, "Unable to map file %s: %s (%d,%d,%d)\n",
+	logit(LOG_ERR, "Unable to read file %s: %s (%d,%d,%d)\n",
 					fname,
 					strerror(errno),
 					(int)(h->boffset - *extra),

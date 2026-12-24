@@ -1356,3 +1356,4 @@ TestReaderXPatMaxLen 0.03
 TestReaderXPatMaxLenOption 0.06
 TestReaderListDeletedRowsYield 10
 TestReaderListDeletedRowsMixed 4
+TestSpoolReadNotMapped 1

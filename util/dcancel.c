@@ -402,7 +402,7 @@ MapArticle(int fd, char *fname, off_t offset, uint32 size, int *artSize, FILE *l
     *artSize = 0;
     base = SpoolRead(fd, offset, size);
     if (base == NULL) {
-	fprintf(logFo, "Unable to map file %s: %s (%lld,%u)\n",
+	fprintf(logFo, "Unable to read file %s: %s (%lld,%u)\n",
 				fname, strerror(errno),
 				(long long)offset, size);
 	return(NULL);
