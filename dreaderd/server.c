@@ -582,6 +582,37 @@ serverAddrNote(ServerHost *sh)
 }
 
 /*
+ * nextServerAddr() - ai, or the first address after it that is still to be
+ *		      tried: not sh_First, which was the first one, and one
+ *		      with a bind= address of its family.  One without is
+ *		      logged and left out, so it does not count as an address
+ *		      that is left.
+ */
+static struct addrinfo *
+nextServerAddr(ServerHost *sh, struct addrinfo *ai)
+{
+    struct addrinfo *src;
+    const char *st;
+
+    for (; ai != NULL; ai = ai->ai_next) {
+	if (ai == sh->sh_First)
+	    continue;
+	for (src = sh->sh_Src; src != NULL; src = src->ai_next) {
+	    if (src->ai_family == ai->ai_family)
+		break;
+	}
+	if (src != NULL || sh->sh_BindInfo == NULL)
+	    break;
+	if (sh->sh_Count > 1) {
+	    st = NetAddrToSt(0, ai->ai_addr, 1, 1, 1);
+	    logit(LOG_INFO, "connect(%s) leaves out %s: bind=%s has no address of its family",
+		sh->sh_Host, st ? st : "<unknown address>", sh->sh_BindInfo);
+	}
+    }
+    return(ai);
+}
+
+/*
  * connectServerAddr() - begin a connect() to the next address of the server,
  *			 from a bind= address of the same family.  Nothing is
  *			 waited for (asynchronous connect()).  An address that
@@ -603,10 +634,8 @@ connectServerAddr(ServerHost *sh)
 	} else {
 	    if ((dst = sh->sh_Left) == NULL)
 		return(-1);
-	    sh->sh_Left = dst->ai_next;
+	    sh->sh_Left = nextServerAddr(sh, dst->ai_next);
 	}
-	if (sh->sh_Left != NULL && sh->sh_Left == sh->sh_First)
-	    sh->sh_Left = sh->sh_Left->ai_next;	/* it is the first one tried */
 	sh->sh_Cur = dst;
 
 	if ((fd = socket(dst->ai_family, dst->ai_socktype, 0)) < 0) {
@@ -741,7 +770,7 @@ AddServer(char *bindinfo, int txbufsize, int rxbufsize, const char *host, int ty
 	logit(LOG_ERR, "hostname lookup failure: %s\n", host);
 	return(-1);
     }
-    sh->sh_Dst = sh->sh_Left = ai;
+    sh->sh_Dst = ai;
     for (; ai != NULL; ai = ai->ai_next) {
 	++sh->sh_Count;
 	if (sh->sh_First == NULL && ai->ai_addrlen == sh->sh_GoodLen &&
@@ -759,6 +788,11 @@ AddServer(char *bindinfo, int txbufsize, int rxbufsize, const char *host, int ty
 	}
 	sh->sh_Src = ai;
     }
+
+    /* when bind= fits none of them, the first one fails and says so */
+    sh->sh_Left = nextServerAddr(sh, sh->sh_Dst);
+    if (sh->sh_Left == NULL && sh->sh_First == NULL)
+	sh->sh_Left = sh->sh_Dst;
 
     if ((fd = connectServerAddr(sh)) < 0)
 	return(-1);

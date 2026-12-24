@@ -187,8 +187,8 @@ func TestServerNextAddress(t *testing.T) {
 // goes on; when the connection is lost later it begins with the address that worked, so the
 // clients do not wait again ("first"). With a second server of the same priority ("beside
 // another") the articles of that one come at once meanwhile (on main too). The last or only
-// address ("last", "only") has 60 seconds, as before, and so has an address that is connected
-// and sends its banner late ("late banner"): it is not given up after 10 seconds, although
+// address ("last", "only"), also the only one that bind= leaves ("only one for bind"), has 60
+// seconds, as before, and so has an address that is connected and sends its banner late ("late banner"): it is not given up after 10 seconds, although
 // another one is left. Fails on main: the silent address is tried again and again.
 func TestServerNextAddressSilent(t *testing.T) {
 	if runtime.GOOS != "linux" {
@@ -234,10 +234,12 @@ func TestServerNextAddressSilent(t *testing.T) {
 	})
 	for _, c := range []struct {
 		name  string
+		opts  string
 		addrs []string
 	}{
-		{"last", []string{"127.0.0.1", "::1"}},
-		{"only", []string{"::1"}},
+		{"last", "", []string{"127.0.0.1", "::1"}},
+		{"only", "", []string{"::1"}},
+		{"only one for bind", "bind=::1", []string{"::1", "127.0.0.1"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -245,7 +247,7 @@ func TestServerNextAddressSilent(t *testing.T) {
 			port := spool.Port()
 			spool.Close() // 127.0.0.1 refuses
 			silentListener6(t, port)
-			s, _ := nextAddrReader(t, st, port, "", c.addrs...)
+			s, _ := nextAddrReader(t, st, port, c.opts, c.addrs...)
 			time.Sleep(30 * time.Second)
 			if n := countLog(s, "timed out"); n != 0 {
 				t.Errorf("the last address was given up within 30 s:\n%s", strings.Join(serverLog(s), "\n"))
@@ -330,7 +332,8 @@ func TestServerNextAddressAllDown(t *testing.T) {
 // of the server's address. bind=127.0.0.1: [::1] is left out, although a server listens there,
 // and 127.0.0.1 is used. bind= with a name of both families: [::1] refuses, then 127.0.0.1 is
 // tried from the name's 127.0.0.1. Fails on main: bind() to the wrong family, and only the first
-// address of the bind= name is looked at.
+// address of the bind= name is looked at. When bind= fits no address of the server ("none", a
+// server with one address), the log says that bind() failed, as on main.
 func TestServerNextAddressBind(t *testing.T) {
 	for _, bind := range []string{"127.0.0.1", dualName} {
 		t.Run(bind, func(t *testing.T) {
@@ -342,7 +345,7 @@ func TestServerNextAddressBind(t *testing.T) {
 			want := fmt.Sprintf(" for [::1]:%d: ", port)
 			if bind == "127.0.0.1" {
 				six = serveAt(t, fakeserver.Options{Addr: net.JoinHostPort("::1", strconv.Itoa(port)), Store: st})
-				want = "failed to bind source address 127.0.0.1 ("
+				want = fmt.Sprintf("connect(%s) leaves out [::1]:%d: bind=127.0.0.1 has no address of its family", dualName, port)
 			}
 			s, id := nextAddrReader(t, st, port, "bind="+bind, "::1", "127.0.0.1")
 			articleWithin(t, s, id, 45*time.Second)
@@ -354,6 +357,15 @@ func TestServerNextAddressBind(t *testing.T) {
 			}
 		})
 	}
+	t.Run("none", func(t *testing.T) {
+		t.Parallel()
+		st, spool := spoolStore(t)
+		s, _ := nextAddrReader(t, st, spool.Port(), "bind=127.0.0.1", "::1")
+		testkit.WaitFor(t, 45*time.Second, "the failed bind", func() bool { return len(serverLog(s)) > 0 })
+		if l := serverLog(s)[0]; !strings.Contains(l, "failed to bind source address 127.0.0.1 (") || !strings.HasSuffix(l, ")") {
+			t.Errorf("the log says %q", l)
+		}
+	})
 }
 
 // TestServerNextAddressPost: the outgoing ('o') server of dserver.hosts, too: a post goes out
@@ -379,6 +391,8 @@ func TestServerNextAddressPost(t *testing.T) {
 // work, then to 127.0.0.1, where the server listens. The group list comes over 127.0.0.1: at
 // once when the first address refuses or is not of the family of -B, after 10 seconds when it
 // does not answer. When no address works, the last error is printed and the exit status is 1.
+// An address that -B leaves out is not the next one: the error printed is that of the address
+// that was tried, and one that does not answer is not given up after 10 seconds for it.
 // One address: as before, without a line about a next one. Fails on main with ::1 first:
 // "Unable to connect", or no end within 40 seconds.
 func TestDsyncgroupsNextAddress(t *testing.T) {
@@ -389,12 +403,16 @@ func TestDsyncgroupsNextAddress(t *testing.T) {
 		args   []string
 		silent bool
 		down   bool
-		say    string // about the first address, %d is the port
+		say    string // about the address that fails, %d is the port
+		next   int    // lines about a next address
+		waits  bool   // still in connect() after 15 s
 	}{
-		{name: "refused", addrs: []string{"::1", "127.0.0.1"}, say: "Unable to connect to " + dualName + ":%d at ::1 (Connection refused)" + next},
-		{name: "silent", addrs: []string{"::1", "127.0.0.1"}, silent: true, say: "Unable to connect to " + dualName + ":%d at ::1 ("},
-		{name: "bind", addrs: []string{"::1", "127.0.0.1"}, args: []string{"-B", "127.0.0.1"}, say: "Unable to connect to " + dualName + ":%d at ::1 ("},
-		{name: "all down", addrs: []string{"::1", "127.0.0.1"}, down: true, say: "Unable to connect to " + dualName + ":%d (Connection refused)\n"},
+		{name: "refused", addrs: []string{"::1", "127.0.0.1"}, say: "Unable to connect to " + dualName + ":%d at ::1 (Connection refused)" + next, next: 1},
+		{name: "silent", addrs: []string{"::1", "127.0.0.1"}, silent: true, say: "Unable to connect to " + dualName + ":%d at ::1 (", next: 1},
+		{name: "bind", addrs: []string{"::1", "127.0.0.1"}, args: []string{"-B", "127.0.0.1"}},
+		{name: "bind, last left out", addrs: []string{"127.0.0.1", "::1"}, args: []string{"-B", "127.0.0.1"}, down: true, say: "Unable to connect to " + dualName + ":%d (Connection refused)\n"},
+		{name: "bind, silent", addrs: []string{"::1", "127.0.0.1"}, args: []string{"-B", "::1"}, silent: true, waits: true},
+		{name: "all down", addrs: []string{"::1", "127.0.0.1"}, down: true, say: "Unable to connect to " + dualName + ":%d (Connection refused)\n", next: 1},
 		{name: "one address", addrs: []string{"127.0.0.1"}},
 		{name: "one address down", addrs: []string{"127.0.0.1"}, down: true, say: "Unable to connect to " + dualName + ":%d (Connection refused)\n"},
 	} {
@@ -433,12 +451,22 @@ func TestDsyncgroupsNextAddress(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- cmd.Wait() }()
 			var err error
+			limit := 40 * time.Second
+			if c.waits {
+				limit = 15 * time.Second
+			}
 			select {
 			case err = <-done:
-			case <-time.After(40 * time.Second):
+				if c.waits {
+					t.Fatalf("dsyncgroups gave up after %v (%v):\n%s", time.Since(start), err, out.String())
+				}
+			case <-time.After(limit):
 				_ = cmd.Process.Kill()
 				<-done
-				t.Fatalf("dsyncgroups still runs after 40 s:\n%s", out.String())
+				if c.waits {
+					return
+				}
+				t.Fatalf("dsyncgroups still runs after %v:\n%s", limit, out.String())
 			}
 			took := time.Since(start)
 			if c.down {
@@ -456,8 +484,8 @@ func TestDsyncgroupsNextAddress(t *testing.T) {
 			if c.say != "" && !strings.Contains(out.String(), fmt.Sprintf(c.say, port)) {
 				t.Errorf("dsyncgroups does not say %q:\n%s", fmt.Sprintf(c.say, port), out.String())
 			}
-			if n := strings.Count(out.String(), next); n != len(c.addrs)-1 {
-				t.Errorf("%d addresses, %d lines about a next one:\n%s", len(c.addrs), n, out.String())
+			if n := strings.Count(out.String(), next); n != c.next {
+				t.Errorf("%d lines about a next address, want %d:\n%s", n, c.next, out.String())
 			}
 			if c.silent && took < 9*time.Second {
 				t.Errorf("the silent address was given up after %v, want 10 s", took)

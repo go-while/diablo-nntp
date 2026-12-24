@@ -1379,9 +1379,28 @@ ConnectWithin(int fd, const struct sockaddr *sa, socklen_t len, int secs)
 }
 
 /*
+ * UsableAddr() - dst, or the first address after it for which src0 (-B, or
+ *		  NULL) has an address of the same family.  NULL: none is left.
+ */
+static struct addrinfo *
+UsableAddr(struct addrinfo *dst, struct addrinfo *src0)
+{
+    struct addrinfo *src;
+
+    for (; dst != NULL && src0 != NULL; dst = dst->ai_next) {
+	for (src = src0; src != NULL; src = src->ai_next) {
+	    if (src->ai_family == dst->ai_family)
+		return(dst);
+	}
+    }
+    return(dst);
+}
+
+/*
  * ConnectToHost() - a socket connected to host, or -1 with errno.  Every
  *		     address of host is tried once, in the resolver's order,
- *		     from a -B address of the same family.  One that does not
+ *		     from a -B address of the same family; an address for
+ *		     which -B has none is left out.  One that does not
  *		     answer is given up after CONNECT_WAIT seconds when
  *		     another one is left; the last one, or the only one, has
  *		     the time the system gives a connect() (D-571).
@@ -1390,8 +1409,8 @@ int
 ConnectToHost(const char *host, int port)
 {
     int fd = -1, e;
-    int err = 0;
-    struct addrinfo hints, *src0 = NULL, *src, *dst0, *dst;
+    int err = EAFNOSUPPORT;	/* when -B fits no address of host */
+    struct addrinfo hints, *src0 = NULL, *src, *dst0, *dst, *next;
     char portbuf[16];
     char addrbuf[64];
 
@@ -1420,7 +1439,8 @@ ConnectToHost(const char *host, int port)
 	}
     }
 
-    for (dst = dst0; dst != NULL; dst = dst->ai_next) {
+    for (dst = UsableAddr(dst0, src0); dst != NULL; dst = next) {
+	next = UsableAddr(dst->ai_next, src0);
 	addrbuf[0] = 0;
 	getnameinfo(dst->ai_addr, dst->ai_addrlen,
 			addrbuf, sizeof(addrbuf), NULL, 0, NI_NUMERICHOST);
@@ -1430,7 +1450,7 @@ ConnectToHost(const char *host, int port)
 	} else {
 	    err = 0;
 	    if (src0 != NULL) {
-		err = EAFNOSUPPORT;	/* no address of this family */
+		err = EAFNOSUPPORT;
 		for (src = src0; src != NULL && err != 0; src = src->ai_next) {
 		    if (src->ai_family == dst->ai_family)
 			err = (bind(fd, src->ai_addr, src->ai_addrlen) < 0) ? errno : 0;
@@ -1441,7 +1461,7 @@ ConnectToHost(const char *host, int port)
 		    fprintf(stderr, "Connecting to %s (%s)\n", host, addrbuf);
 		    fflush(stderr);
 		}
-		if (dst->ai_next != NULL)
+		if (next != NULL)
 		    e = ConnectWithin(fd, dst->ai_addr, dst->ai_addrlen, CONNECT_WAIT);
 		else
 		    e = connect(fd, dst->ai_addr, dst->ai_addrlen);
@@ -1456,7 +1476,7 @@ ConnectToHost(const char *host, int port)
 	    close(fd);
 	    fd = -1;
 	}
-	if (dst->ai_next != NULL)
+	if (next != NULL)
 	    fprintf(stderr, "Unable to connect to %s:%d at %s (%s), trying the next address\n",
 			host, port, addrbuf, strerror(err));
     }
