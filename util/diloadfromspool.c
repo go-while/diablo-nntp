@@ -56,8 +56,8 @@ void ScanSpoolObject(uint16 spoolobj);
 void ScanSpool(uint16 spoolobj);
 void ScanSpoolDirectory(char *dpath, int gmt, uint16 spoolobj);
 void ScanSpoolFile(char *fpath, int gmt, int iter, uint16 spoolobj);
-void ScanSpoolFileMap(const char *base, int bytes, int gmt, int iter, char *dpath, uint16 spoolobj, int fd);
-void ScanSpoolFileMapOld(const char *base, int bytes, int gmt, int iter, char *dpath, uint16 spoolobj);
+void ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spoolobj);
+void ScanSpoolFileOld(const char *base, int bytes, int gmt, int iter, char *dpath, uint16 spoolobj);
 void DoArticle(History *h, const char *id, char *nglist, char *dist,
 		char *npath, int headOnly, char *artType, char *cSize);
 int strSort(const void *s1, const void *s2);
@@ -67,8 +67,9 @@ static uint16 spoolOfName(const char *name, int gmt, uint16 spoolobj);
 static void readFailed(const char *path, uint16 spoolobj);
 static void loadDirectory(char *dpath, int gmt, uint16 spoolobj);
 static void artFailed(const char *fpath, uint16 spoolobj, int b, int rest, const char *what, const char *why);
-static int spoolArtStart(const char *base, int bytes, int b);
-static const char *spoolArtBad(const char *base, int bytes, int b, SpoolArtHdr *ah, int *next);
+static int spoolPeek(int fd, void *buf, int len, int off);
+static int spoolArtStart(const char *p, int left);
+static const char *spoolArtBad(int fd, int bytes, int b, SpoolArtHdr *ah, int *next, char *tail);
 
 void
 Usage(void)
@@ -679,9 +680,10 @@ void
 ScanSpoolFile(char *fpath, int gmt, int iter, uint16 spoolobj)
 {
     int fd;
-    char *base;
+    char start[1024];
     int bytes;
     int i;
+    int n;
     struct stat st;
 
     if (VerboseOpt)
@@ -710,8 +712,13 @@ ScanSpoolFile(char *fpath, int gmt, int iter, uint16 spoolobj)
     }
     bytes = st.st_size;
 
-    base = xmap(NULL, bytes, PROT_READ, MAP_SHARED, fd, 0);
-    if (base == NULL) {
+    /*
+     * The file is read, not mapped: the feeder can be appending to it, and
+     * on ZFS on Linux a mapping there can leave zeros in the page cache
+     * over the next article (openzfs/zfs #14548).
+     */
+    n = (bytes < (int)sizeof(start)) ? bytes : (int)sizeof(start);
+    if (spoolPeek(fd, start, n, 0) < 0) {
 	readFailed(fpath, spoolobj);
 	close(fd);
 	return;
@@ -726,41 +733,78 @@ ScanSpoolFile(char *fpath, int gmt, int iter, uint16 spoolobj)
      * present format, also when its beginning is damaged (zeros after a
      * crash): text behind that must not be loaded as an old article.
      */
-    for (i = 0; i < bytes && base[i] > ' ' && base[i] < 0x7f && base[i] != ':'; ++i)
+    for (i = 0; i < n && start[i] > ' ' && start[i] < 0x7f && start[i] != ':'; ++i)
 	;
-    if (i == 0 || i == bytes || base[i] != ':')
-	ScanSpoolFileMap(base, bytes, gmt, iter, fpath, spoolobj, fd);
-    else
-	ScanSpoolFileMapOld(base, bytes, gmt, iter, fpath, spoolobj);
+    if (i == 0 || i == n || start[i] != ':') {
+	ScanSpoolFileNew(fd, bytes, gmt, iter, fpath, spoolobj);
+    } else {
+	char *base = SpoolRead(fd, 0, bytes);
+
+	if (base == NULL)
+	    readFailed(fpath, spoolobj);
+	else
+	    ScanSpoolFileOld(base, bytes, gmt, iter, fpath, spoolobj);
+	free(base);
+    }
 
     if (!QuietOpt)
 	printf("\n");
-    xunmap(base, bytes);
     close(fd);
 }
 
 /*
- * spoolArtStart() - does the file end at b, or an article header start
- *		     there?  (Of one at the last byte of the file only the
- *		     first byte can be seen.)
+ * spoolPeek() - read len bytes of a spool file at off; -1 (errno) if it cannot
+ *		 be done or the file ends before
  */
 static int
-spoolArtStart(const char *base, int bytes, int b)
+spoolPeek(int fd, void *buf, int len, int off)
 {
-    return(b == bytes || ((uint8)base[b] == STORE_MAGIC1 &&
-		(b + 1 == bytes || (uint8)base[b + 1] == STORE_MAGIC2)));
+    int have = 0;
+
+    while (have < len) {
+	ssize_t n = pread(fd, (char *)buf + have, len - have, (off_t)off + have);
+
+	if (n < 0 && errno == EINTR)
+	    continue;
+	if (n <= 0) {
+	    if (n == 0)
+		errno = EINVAL;
+	    return(-1);
+	}
+	have += n;
+    }
+    return(0);
 }
 
 /*
+ * spoolArtStart() - does the file end at p (left is 0), or an article header
+ *		     start there?  (Of one at the last byte of the file only
+ *		     the first byte can be seen.)
+ */
+static int
+spoolArtStart(const char *p, int left)
+{
+    return(left == 0 || ((uint8)p[0] == STORE_MAGIC1 &&
+		(left == 1 || (uint8)p[1] == STORE_MAGIC2)));
+}
+
+/*
+ * The end of an article: its last bytes, as many as an article header has, the
+ * NUL as the last one, and the two bytes after them, if the file has them.
+ */
+#define TAILNEXT	((int)sizeof(SpoolArtHdr))
+#define TAILSIZE	(TAILNEXT + 2)
+
+/*
  * spoolArtBad() - is there no whole article of the present format at offset b
- *		   of a mapped spool file?  A whole one has a header as diablo
+ *		   of a spool file?  A whole one has a header as diablo
  *		   writes it, whose lengths fit each other and the file, and a
  *		   NUL at its end.  Returns NULL if there is one, with its
- *		   header in *ah and the offset after its NUL in *next, else
- *		   what is wrong.
+ *		   header in *ah, the offset after its NUL in *next and its
+ *		   end in tail[TAILSIZE], else what is wrong.
  */
 static const char *
-spoolArtBad(const char *base, int bytes, int b, SpoolArtHdr *ah, int *next)
+spoolArtBad(int fd, int bytes, int b, SpoolArtHdr *ah, int *next, char *tail)
 {
     static const uint8 start[4] = {
 	STORE_MAGIC1, STORE_MAGIC2, STOREAPI_REVISION, sizeof(SpoolArtHdr)
@@ -769,11 +813,15 @@ spoolArtBad(const char *base, int bytes, int b, SpoolArtHdr *ah, int *next)
     int gz;
     int i;
 
-    if (!spoolArtStart(base, bytes, b))
+    bzero(ah, sizeof(*ah));
+    if (spoolPeek(fd, ah, (left < sizeof(*ah)) ? left : sizeof(*ah), b) < 0) {
+	LoadFailed = 1;
+	return("cannot read the article header");
+    }
+    if (!spoolArtStart((const char *)ah, left))
 	return("no article header here");
     if (left < sizeof(*ah))
 	return("the file ends inside the article header");
-    bcopy(base + b, ah, sizeof(*ah));
     gz = (ah->StoreType & STORETYPE_GZIP) != 0;
     if (ah->Version != STOREAPI_REVISION || ah->HeadLen != sizeof(*ah) ||
 	ah->ArtLen == 0 || ah->ArtLen >= SPOOL_MAX_FILE_SIZE ||
@@ -785,7 +833,13 @@ spoolArtBad(const char *base, int bytes, int b, SpoolArtHdr *ah, int *next)
     if (ah->StoreLen > left || (gz && ah->StoreLen == left))
 	return("the file ends before the article does");
     *next = b + ah->StoreLen + gz;
-    if (base[*next - 1] != 0)
+    left = bytes - *next;
+    if (spoolPeek(fd, tail, TAILNEXT + ((left < 2) ? left : 2),
+						*next - TAILNEXT) < 0) {
+	LoadFailed = 1;
+	return("cannot read the end of the article");
+    }
+    if (tail[TAILNEXT - 1] != 0)
 	return("no NUL after the article");
     /*
      * The next article starts here, or the file ends.  If not, the article
@@ -799,20 +853,20 @@ spoolArtBad(const char *base, int bytes, int b, SpoolArtHdr *ah, int *next)
      * ones can also be text.  The data of a compressed article tell by
      * themselves.
      */
-    if (gz || spoolArtStart(base, bytes, *next))
+    if (gz || spoolArtStart(tail + TAILNEXT, left))
 	return(NULL);
-    for (i = *next - (int)sizeof(*ah); i + (int)sizeof(start) < *next - 1; ++i) {
-	int type = (uint8)base[i + sizeof(start)] & ~STORETYPE_GZIP;
+    for (i = 0; i + (int)sizeof(start) < TAILNEXT - 1; ++i) {
+	int type = (uint8)tail[i + sizeof(start)] & ~STORETYPE_GZIP;
 
-	if (memcmp(base + i, start, sizeof(start)) == 0 &&
+	if (memcmp(tail + i, start, sizeof(start)) == 0 &&
 		(type == STORETYPE_TEXT || type == STORETYPE_WIRE))
 	    return("the article is cut off");
     }
-    return((base[*next - 2] == '\n') ? NULL : "the article is cut off");
+    return((tail[TAILNEXT - 2] == '\n') ? NULL : "the article is cut off");
 }
 
 void
-ScanSpoolFileMap(const char *base, int bytes, int gmt, int iter, char *dpath, uint16 spoolobj, int fd)
+ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spoolobj)
 {
     int count = 0;
     int b = 0;
@@ -829,6 +883,7 @@ ScanSpoolFileMap(const char *base, int bytes, int gmt, int iter, char *dpath, ui
 	const char *why = NULL;
 	char zbuf[256];
 	int next;		/* where the next article starts */
+	char tail[TAILSIZE];
 
 	/*
 	 * Behind a damaged article nothing tells for sure where the next one
@@ -836,7 +891,7 @@ ScanSpoolFileMap(const char *base, int bytes, int gmt, int iter, char *dpath, ui
 	 * left out.  It gets no entry here, and with a new history the
 	 * feeder takes its articles again when a peer offers them.
 	 */
-	if ((what = spoolArtBad(base, bytes, b, &ah, &next)) != NULL) {
+	if ((what = spoolArtBad(fd, bytes, b, &ah, &next, tail)) != NULL) {
 	    artFailed(dpath, spoolobj, b, 1, what, NULL);
 	    break;
 	}
@@ -894,12 +949,20 @@ ScanSpoolFileMap(const char *base, int bytes, int gmt, int iter, char *dpath, ui
 		continue;
 	    }
 	} else {
-	    artbase = (char *)base + b + ah.HeadLen;
+	    /* only the header lines are needed, not the article */
+	    artbase = (char *)malloc((size_t)ah.ArtHdrLen + 1);
+	    if (artbase == NULL ||
+			spoolPeek(fd, artbase, ah.ArtHdrLen, b + ah.HeadLen) < 0) {
+		readFailed(dpath, spoolobj);
+		free(artbase);
+		b = next;
+		continue;
+	    }
 	    /*
 	     * An article ends with a newline.  With a NUL there the file has
 	     * its length, but the last of the data never got to the disk.
 	     */
-	    if (artbase[ah.ArtLen - 1] == 0)
+	    if (tail[TAILNEXT - 2] == 0)
 		what = "the end of the article is missing";
 	}
 	artpos = artbase;
@@ -964,22 +1027,21 @@ ScanSpoolFileMap(const char *base, int bytes, int gmt, int iter, char *dpath, ui
 	    count++;
 	} else {
 	    /* its header is right, and so is its end if one follows */
-	    int rest = !spoolArtStart(base, bytes, next);
+	    int rest = !spoolArtStart(tail + TAILNEXT, bytes - next);
 
 	    artFailed(dpath, spoolobj, b, rest, what, why);
 	    if (rest)
 		next = bytes;
 	}
 	b = next;
-	if (ah.StoreType & STORETYPE_GZIP)
-	    free(artbase);
+	free(artbase);
     }
     if (!QuietOpt)
 	printf("%d entries", count);
 }
 
 void
-ScanSpoolFileMapOld(const char *base, int bytes, int gmt, int iter, char *dpath, uint16 spoolobj)
+ScanSpoolFileOld(const char *base, int bytes, int gmt, int iter, char *dpath, uint16 spoolobj)
 {
     int b = 0;
     int count = 0;

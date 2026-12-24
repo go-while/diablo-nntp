@@ -468,6 +468,7 @@ TestDicmdLongLine 0.03
 TestDicmdWaitingBehindFlush 0.09
 TestDidumpFollowReadError 0.27
 TestDidumpReadError 0.17
+TestDiloadfromspoolNotMapped 0.50
 TestDjoblogExitStatus 0.04
 TestDjoblogLines 0.04
 TestDjoblogLogsLines 0.03
