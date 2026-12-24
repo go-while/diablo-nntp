@@ -23,10 +23,14 @@ import (
 // cases built from it put a CR at the end of a full piece: the test cannot pass without
 // hitting the boundary (on main it fails there, see the README).
 func splitDataMaxes() []int {
-	page := os.Getpagesize()
+	return splitDataMaxesOf(os.Getpagesize())
+}
+
+// splitDataMaxesOf is splitDataMaxes for a feederbuffersize of size octets.
+func splitDataMaxesOf(size int) []int {
 	var ds []int
 	for h := 40; h <= 72; h += 4 {
-		ds = append(ds, page-h-4)
+		ds = append(ds, size-h-4)
 	}
 	return ds
 }
@@ -78,25 +82,45 @@ func splitArticleRaw(id, extraHeader, body string) string {
 // (no reply), and over TAKETHIS the next command and article were read as part of this one. Each
 // article must be accepted on its own and its body must come back as sent, for every
 // candidate piece size (splitDataMaxes) and every case of splitCases, plus a header line
-// that splits the same way; the control is the same in text mode.
+// that splits the same way; the control is the same in text mode. The last mode has the settings
+// with which the feeder reads a body directly into the article buffer: there the long line of an
+// IHAVE article follows after a pause, so that such a read gets its start and has to leave the
+// line to the piece-wise reading.
 func TestWireFormatCRLFSplitAcrossBuffer(t *testing.T) {
-	ds := splitDataMaxes()
-	t.Logf("page %d, candidate piece sizes %v", os.Getpagesize(), ds)
-	for _, mode := range []string{"off", "on"} {
-		t.Run("wireformat-"+mode, func(t *testing.T) {
-			s := NewSite(t, SiteOptions{Config: map[string]string{"wireformat": mode}})
+	page := os.Getpagesize()
+	for _, m := range []struct {
+		name string
+		size int
+		conf map[string]string
+	}{
+		{"wireformat-off", page, map[string]string{"wireformat": "off"}},
+		{"wireformat-on", page, map[string]string{"wireformat": "on"}},
+		{"direct-read", 128 << 10, map[string]string{"wireformat": "on", "feederarttypes": "off",
+			"feederbuffersize": "128k", "feedermaxheadersize": "1m"}},
+	} {
+		t.Run(m.name, func(t *testing.T) {
+			ds := splitDataMaxesOf(m.size)
+			t.Logf("buffer size %d, candidate piece sizes %v", m.size, ds)
+			s := NewSite(t, SiteOptions{Config: m.conf})
 
 			// IHAVE, one connection: an article that never ends leaves it unusable
 			p := s.Peer(t)
 			p.Deadline = 10 * time.Second
 			p.Strict = false // stored lines with a CR before the CRLF are read raw
-			splitRaiseMaxLine(p, 2*os.Getpagesize()+4096)
+			splitRaiseMaxLine(p, 2*m.size+4096)
 		ihave:
 			for _, d := range ds {
 				for _, c := range splitCases(d) {
 					id := msgID(t)
 					p.ExpectCmd(335, "IHAVE %s", id)
-					p.MustSend(splitArticleRaw(id, "", c.body))
+					raw := splitArticleRaw(id, "", c.body)
+					if m.name == "direct-read" {
+						at := len(raw) - len(c.body+".\r\n")
+						p.MustSend(raw[:at])
+						time.Sleep(10 * time.Millisecond)
+						raw = raw[at:]
+					}
+					p.MustSend(raw)
 					if code, line, err := p.ReadStatus(); code != 235 {
 						t.Errorf("IHAVE %s (piece size %d, %d octets): %d %q (%v), want 235 within 10 s",
 							c.name, d, len(c.body), code, line, err)
@@ -116,7 +140,7 @@ func TestWireFormatCRLFSplitAcrossBuffer(t *testing.T) {
 			p = s.Peer(t)
 			p.Deadline = 10 * time.Second
 			p.Strict = false
-			splitRaiseMaxLine(p, 2*os.Getpagesize()+4096)
+			splitRaiseMaxLine(p, 2*m.size+4096)
 			p.ExpectCmd(203, "MODE STREAM")
 			total, ok := 0, true
 		takethis:
@@ -159,7 +183,7 @@ func TestWireFormatCRLFSplitAcrossBuffer(t *testing.T) {
 			}
 			p.ExpectCmd(205, "QUIT")
 			p.Close()
-			if mode == "on" {
+			if m.conf["wireformat"] == "on" {
 				// every byte of the articles counted once (the session line counts the bytes
 				// received, the terminators included; text mode counts a put-back CR twice)
 				want := fmt.Sprintf("recbytes=%d ", total)

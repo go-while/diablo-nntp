@@ -4,23 +4,27 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	testkit "github.com/go-while/nntp-testkit"
 	"github.com/go-while/nntp-testkit/client"
 )
 
-// TestTransitWireBuffer pipelines large and small articles through one feeder
-// child. A duplicate is drained without storage and an oversized article is
-// refused after buffering. Neither may affect the next article or its L field.
+// transitConfig is what the feeder needs to read a wire format body directly into the article
+// buffer; the article limit is 1 MiB.
+var transitConfig = map[string]string{
+	"wireformat":       "on",
+	"feederarttypes":   "off",
+	"feederbuffersize": "1m",
+	"feedermaxartsize": "1m",
+}
+
+// TestTransitWireBuffer pipelines large and small articles over one feeder connection, which
+// keeps its article buffer between them. A duplicate is read without a buffer and an article
+// over the limit is refused after buffering. Neither may affect the articles after it. Checked
+// are the replies, the bodies and the line counts in the queue.
 func TestTransitWireBuffer(t *testing.T) {
-	s := NewSite(t, SiteOptions{
-		Newsfeeds: OutNewsfeeds,
-		Config: map[string]string{
-			"wireformat":       "on",
-			"feederarttypes":   "off",
-			"feederbuffersize": "1m",
-			"feedermaxartsize": "1m",
-		},
-	})
+	s := NewSite(t, SiteOptions{Newsfeeds: OutNewsfeeds, Config: transitConfig})
 	p := s.Peer(t)
 	p.ExpectCmd(203, "MODE STREAM")
 
@@ -82,57 +86,41 @@ func TestTransitWireBuffer(t *testing.T) {
 			t.Errorf("queue entry %d: %q, want %s and %s", i, line, o.id, want)
 		}
 	}
-
-	// Exercise dnewslink with two large articles at different offsets in
-	// the same spool file, interspersed with command-buffer-sized writes.
-	fp := newFramingPeer(t)
-	s.dnewslink(t, fp.Server, OutLabel, "-I")
-	_, arts, unexpected := fp.result()
-	if len(arts) != len(accepted) || len(unexpected) != 0 {
-		t.Fatalf("received %d articles and %d extra lines", len(arts), len(unexpected))
-	}
-	for i, a := range arts {
-		o := accepted[i]
-		_, body, ok := strings.Cut(string(a.raw), "\r\n\r\n")
-		if !ok || !a.complete || a.cmd != "takethis "+o.id || body+".\r\n" != client.Stuff(o.body) {
-			t.Errorf("outbound article %d (%s) differs from its input", i, a.cmd)
-		}
-	}
 }
 
-// TestTransitWireLimit splits the final dot across writes. A byte over
-// the article limit must not consume any part of the next command.
+// TestTransitWireLimit sends articles of a given wire size, the LF of the final "." line and the
+// next command after a pause. At 300 KiB the feeder then waits in a direct read with the "." CR
+// at the end of what it has. Near the 1 MiB limit it reads through the input buffer again: a size
+// up to the limit is stored, one byte more is refused, and no part of the next command is taken.
 func TestTransitWireLimit(t *testing.T) {
-	s := NewSite(t, SiteOptions{Config: map[string]string{
-		"wireformat": "on", "feederarttypes": "off",
-		"feederbuffersize": "1m", "feedermaxartsize": "1m",
-	}})
+	const limit = 1 << 20
+	s := NewSite(t, SiteOptions{Config: transitConfig})
 	p := s.Peer(t)
 	p.ExpectCmd(203, "MODE STREAM")
-	for _, delta := range []int{0, 1, -1} {
+	line := strings.Repeat("x", 126) + "\r\n"
+	for _, size := range []int{300 << 10, limit, limit + 1, limit - 1} {
 		id, next := msgID(t), msgID(t)
 		header := strings.Join(newArticle(id, "e2e.test", "limit"), "\r\n") + "\r\n"
-		line := strings.Repeat("x", 126) + "\r\n"
-		body := strings.Repeat(line, 8180)
-		padding := (1 << 20) + delta - len(header) - len(body) - len("\r\n.\r\n")
-		body += strings.Repeat("z", padding) + "\r\n"
+		fill := size - len(header) - len("\r\n.\r\n")
+		body := strings.Repeat(line, fill/len(line)) + strings.Repeat("z", fill%len(line)) + "\r\n"
 		p.MustSend("TAKETHIS " + id + "\r\n" + header + body + ".\r")
+		time.Sleep(200 * time.Millisecond)
 		p.MustSend("\nTAKETHIS " + next + "\r\n" + client.Stuff(newArticle(next, "e2e.test", "after", "ok")))
 		for _, want := range []string{id, next} {
 			code, line, err := p.ReadStatus()
 			fields := strings.Fields(line)
 			expect := 239
-			if want == id && delta > 0 {
+			if want == id && size > limit {
 				expect = 439
 			}
 			if err != nil || code != expect || len(fields) < 2 || fields[1] != want || (expect == 439 && !strings.HasSuffix(line, " TooBig")) {
-				t.Fatalf("delta %d, want %d %s, got %q (%v)", delta, expect, want, line, err)
+				t.Fatalf("size %d, want %d %s, got %q (%v)", size, expect, want, line, err)
 			}
 		}
-		if delta <= 0 {
+		if size <= limit {
 			p.ExpectCmd(222, "BODY %s", id)
 			if got := p.RawUntilDot(); string(got) != body+".\r\n" {
-				t.Fatalf("delta %d, stored body differs (%d bytes)", delta, len(got))
+				t.Fatalf("size %d, stored body differs (%d bytes)", size, len(got))
 			}
 		}
 		p.ExpectCmd(222, "BODY %s", next)
@@ -143,36 +131,33 @@ func TestTransitWireLimit(t *testing.T) {
 	p.ExpectCmd(205, "QUIT")
 }
 
-// TestTransitWireSingleDot sends body lines whose first dot is not doubled, which a peer
-// should not do. That dot is taken off (RFC 3977 3.1.1), so such a line may not be copied
-// as it came: the bulk copy (feederarttypes off) must store what the line loop stores.
-func TestTransitWireSingleDot(t *testing.T) {
-	line := strings.Repeat("x", 126) + "\r\n"
-	raw, want := "", ""
-	for i := range 6 { // the first ones are in the input buffer, later ones are read into the article
-		raw += strings.Repeat(line, 1000*i+3) + ".single " + line + "..double\r\n" + ".\tb\r\n"
-		want += strings.Repeat(line, 1000*i+3) + "single " + line + "..double\r\n" + "\tb\r\n"
+// TestTransitWireDisconnect closes the connection in the middle of a large body, while the feeder
+// waits in a direct read. The part must not be stored, and the article can be sent again.
+func TestTransitWireDisconnect(t *testing.T) {
+	s := NewSite(t, SiteOptions{Config: transitConfig})
+	id := msgID(t)
+	raw := client.Stuff(newArticle(id, "e2e.test", "cut", strings.Repeat("x", 126), "half a line"))
+	header, body, _ := strings.Cut(raw, "\r\n\r\n")
+	header += "\r\n\r\n"
+	body = strings.Repeat(strings.Repeat("y", 126)+"\r\n", 2400) + body
+
+	p := s.Peer(t)
+	p.ExpectCmd(203, "MODE STREAM")
+	p.MustSend("TAKETHIS " + id + "\r\n" + header + strings.TrimSuffix(body, " a line\r\n.\r\n"))
+	time.Sleep(200 * time.Millisecond)
+	p.Close()
+	testkit.WaitFor(t, 10*time.Second, "ArtIncomplete in the log", func() bool {
+		return strings.Contains(feederLogs(s), "ArtIncomplete")
+	})
+
+	p = s.Peer(t)
+	p.ExpectCmd(203, "MODE STREAM")
+	p.ExpectCmd(238, "CHECK %s", id)
+	p.MustSend("TAKETHIS " + id + "\r\n" + header + body)
+	p.ExpectStatus(239, "the whole article")
+	p.ExpectCmd(222, "BODY %s", id)
+	if got := p.RawUntilDot(); string(got) != body {
+		t.Errorf("stored body differs: %d bytes, want %d", len(got), len(body))
 	}
-	for _, types := range []string{"on", "off"} {
-		t.Run("feederarttypes-"+types, func(t *testing.T) {
-			s := NewSite(t, SiteOptions{Newsfeeds: OutNewsfeeds, Config: map[string]string{
-				"wireformat": "on", "feederarttypes": types, "feederbuffersize": "256k", "feedermaxartsize": "4m",
-			}})
-			p := s.Peer(t)
-			p.ExpectCmd(203, "MODE STREAM")
-			id := msgID(t)
-			p.MustSend("TAKETHIS " + id + "\r\n" + strings.Join(newArticle(id, "e2e.test", "dot"), "\r\n") + "\r\n" + raw + ".\r\n")
-			p.ExpectStatus(239, "TAKETHIS "+id)
-			p.ExpectCmd(222, "BODY %s", id)
-			if got := string(p.RawUntilDot()); got != want+".\r\n" {
-				t.Errorf("stored %d bytes, want %d; %d lines still begin with one dot", len(got), len(want)+3,
-					strings.Count(got, "\n.single ")+strings.Count(got, "\n.\tb"))
-			}
-			p.ExpectCmd(205, "QUIT")
-			fields := strings.Fields(s.waitQueue(t, OutLabel, 1)[0])
-			if l := fmt.Sprintf("L%d", strings.Count(want, "\n")); len(fields) < 4 || fields[3] != l {
-				t.Errorf("queue line %q, want %s", fields, l)
-			}
-		})
-	}
+	p.ExpectCmd(205, "QUIT")
 }

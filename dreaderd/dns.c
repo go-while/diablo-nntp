@@ -41,6 +41,7 @@ Prototype void DnsTask(int fd, const char *id);
 Prototype const char *AuthTimeoutName(int how);
 Prototype void InstallAccessCache(void);
 Prototype int AccessStart;
+Prototype int AccessCheck;
 Prototype int AccessRetryMs(int maxMs);
 Prototype int ReadAccessCache(void);
 Prototype int ProxyFromOk(const ReaderDef *rd, const struct sockaddr_storage *peer);
@@ -101,6 +102,12 @@ MemPool	*DnsMemPool;
  * errors, there are no rules to go on with, and main() ends dreaderd (D-529).
  */
 int AccessStart = 1;
+
+/*
+ * dreaderd -t (D-535): InstallAccessCache() reads dreader.access as at a start
+ * but installs nothing.  AccessStart is 0 after it when a start takes the file.
+ */
+int AccessCheck = 0;
 
 time_t Access_LastUpdate = 0;
 static long Access_LastNsec = 0;	/* the nanoseconds of that mtime */
@@ -1931,6 +1938,9 @@ char *PamAuthenticate(char *user, char *pass, char *conf, const char *rhost)
 }
 #endif /* PAM_ENABLE */
 
+/* set when an accessfile is opened: readAccessLine() begins with a new line */
+static int AccessFileOpened = 0;
+
 /*
  * DnsTest() - test access file entry against host.
  *
@@ -2028,6 +2038,7 @@ void DnsTest(DnsReq *dreq, DnsRes *dres, char *fqdn, char **ary, const char *ipn
 	    logit(LOG_CRIT, "Unable to open %s", afname);
 	    accessok = 0;
 	}
+	AccessFileOpened = 1;
     }
 
     /*
@@ -2954,20 +2965,31 @@ isReaderDef(const char *name)
  * for a line that is no access line or when the file cannot be read.  An
  * access line that cannot be used is logged and left out; in dreader.access
  * such a line is an error (InstallAccessCache()).
+ *
+ * A line with a list of patterns is returned once for each of them (D-276).
+ * The readerdef and the "|" stay in *adef for the next pattern, so the caller
+ * must not change it between two calls.  The caller can stop at any pattern:
+ * a file that is opened again begins with a new line.
  */
 int
 readAccessLine(FILE *af, char *fname, AccessDef *adef)
 {
-    static int needread = 1;
+    static int needread = 1;	/* 0: opt has more patterns of the line */
     static int linecount = 0;
     static char buf[8192] = "";
     static char *opt;
     static char *val;
     char *p;
 
-    /* the file is opened for each client: count its lines from the start */
-    if (ftell(af) == 0)
+    /*
+     * The file is opened for each client: count its lines from the start, and
+     * forget the patterns that the last client did not get to.
+     */
+    if (AccessFileOpened) {
+	AccessFileOpened = 0;
 	linecount = 0;
+	needread = 1;
+    }
 
 nextline:
     while (needread) {
@@ -3057,13 +3079,16 @@ nextline:
 	    goto nextline;
 	}
     }
+    /* take one pattern off the list; empty ones ("a,,b", ",a") do not count */
+    opt += strspn(opt, ",");
     p = strchr(opt, ',');
     if (p != NULL) {
 	*p++ = '\0';
-	needread = 1;
-    } else {
-	p = opt;
+	p += strspn(p, ",");
     }
+    needread = (p == NULL || *p == '\0');
+    /* the ident user belongs to one pattern of the list (D-516) */
+    adef->ad_IdentUser[0] = '\0';
     {
 	/*
 	 *  Check for identuser@
@@ -3078,7 +3103,7 @@ nextline:
 	    if (strlen(opt) >= sizeof(adef->ad_IdentUser)) {
 		logit(LOG_ERR, "%s: Bad length for ident user %s in line %d",
 					fname, opt, linecount);
-		needread = 1;
+		opt = p;
 		goto nextline;
 	    }
 	    snprintf(adef->ad_IdentUser, sizeof(adef->ad_IdentUser), "%s", opt);
@@ -3093,7 +3118,7 @@ nextline:
     }
     logit(LOG_ERR, "%s: Bad length for access %s in line %d",
 					fname, opt, linecount);
-    needread = 1;
+    opt = p;
     goto nextline;
 }
 
@@ -3221,6 +3246,8 @@ CreateAccessCache(const char *path, int kind)
     FILE *f;
     int fd;
 
+    if (AccessCheck)	/* not the .new files: a running dreaderd may write them */
+	return(fopen("/dev/null", "w"));
     if ((fd = open(path, O_RDWR|O_CREAT|O_TRUNC, 0600)) < 0)
 	return(NULL);
     if (fchmod(fd, 0600) < 0 || (f = fdopen(fd, "w+")) == NULL) {
@@ -5274,9 +5301,12 @@ InstallAccessCache(void) {
 		    r->ar_Line = linecount;
 		}
 	    }
-	    p = strtok(val, ",");
-	    p = strtok(NULL, ",");
-	    for (q = val; q != NULL; q = p, p = strtok(NULL, ",")) {
+	    /* empty patterns ("a,,b", ",a") do not count: strtok() skips them */
+	    if ((q = strtok(val, ",")) == NULL) {
+		logit(LOG_ERR, "dreader.access: Bad length for access %s in line %d", val, linecount);
+		parseError = 1;
+	    }
+	    for (p = strtok(NULL, ","); q != NULL; q = p, p = strtok(NULL, ",")) {
 		char *pp = q;
 
 		/* the ident user belongs to one pattern of the list (D-516) */
@@ -5373,7 +5403,8 @@ InstallAccessCache(void) {
 	 * file is parsed again.  Transient failures below still retry.
 	 */
 	if (AccessStart) {
-	    logit(LOG_ERR, "Errors in dreader.access file - not starting");
+	    logit(LOG_ERR, "Errors in dreader.access file - %s",
+		AccessCheck ? "dreaderd would not start" : "not starting");
 	    AccessStart = -1;
 	    return;
 	}
@@ -5394,6 +5425,10 @@ InstallAccessCache(void) {
 	logit(LOG_CRIT, "Unable to write the new access cache files (%s etc.) - not updating",
 		vsnewbuf);
 	AccessInstallFailed();
+	return;
+    }
+    if (AccessCheck) {
+	AccessStart = 0;
 	return;
     }
     switch (RenameAccessCache()) {
