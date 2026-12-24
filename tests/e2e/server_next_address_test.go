@@ -182,23 +182,25 @@ func TestServerNextAddress(t *testing.T) {
 	}
 }
 
-// TestServerNextAddressSilent: as TestServerNextAddress, with a first address that does not
-// answer at all. dreaderd gives it the 60 seconds it gives every server (checked every 30
-// seconds or so), then goes on to the second one; when the connection is lost later it begins
-// with that one, so the clients do not wait again. Fails on main: the silent address is tried
-// again and again. With a second server of the same priority ("beside another"), the articles
-// of that one come at once all the time (on main too).
+// TestServerNextAddressSilent: as TestServerNextAddress, with an address that does not answer
+// at all. While another address is left dreaderd gives it 10 seconds, as dnewslink does, then
+// goes on; when the connection is lost later it begins with the address that worked, so the
+// clients do not wait again ("first"). With a second server of the same priority ("beside
+// another") the articles of that one come at once meanwhile (on main too). The last or only
+// address ("last", "only") has 60 seconds, as before, and so has an address that is connected
+// and sends its banner late ("late banner"): it is not given up after 10 seconds, although
+// another one is left. Fails on main: the silent address is tried again and again.
 func TestServerNextAddressSilent(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("needs a listener that drops SYNs (Linux, a full accept queue)")
 	}
-	t.Run("only server", func(t *testing.T) {
+	t.Run("first", func(t *testing.T) {
 		t.Parallel()
 		st, spool := spoolStore(t)
 		port := spool.Port()
 		silentListener6(t, port)
 		s, id := nextAddrReader(t, st, port, "", "::1", "127.0.0.1")
-		t.Logf("article after %v", articleWithin(t, s, id, 140*time.Second))
+		t.Logf("article after %v", articleWithin(t, s, id, 40*time.Second))
 		want := fmt.Sprintf("connect(%s) timed out for [::1]:%d\n", dualName, port)
 		if n := countLog(s, want); n != 1 {
 			t.Errorf("%q is %d times in the log, want once:\n%s", want, n, strings.Join(serverLog(s), "\n"))
@@ -218,15 +220,62 @@ func TestServerNextAddressSilent(t *testing.T) {
 		id2 := msgID(t)
 		feedReader(t, s, other, "e2e.test", newArticle(id2, "e2e.test", "at the other server", "body of "+id2))
 		took := articleWithin(t, s, id2, 45*time.Second)
-		if n := spool.Accepted(); n != 0 {
-			t.Errorf("the article of the other server took %v; the silent address was given up already", took)
+		if spool.Accepted() != 0 {
+			t.Logf("the article of the other server took %v, but the silent address was given up already", took)
+		} else if took > 5*time.Second {
+			t.Errorf("the article of the other server took %v", took)
 		}
-		testkit.WaitFor(t, 140*time.Second, "the article of the server with the silent address", func() bool {
+		testkit.WaitFor(t, 40*time.Second, "the article of the server with the silent address", func() bool {
 			c := s.Reader(t)
 			defer c.Close()
 			code, _ := c.Cmd("BODY %s", id)
 			return code == 222
 		})
+	})
+	for _, c := range []struct {
+		name  string
+		addrs []string
+	}{
+		{"last", []string{"127.0.0.1", "::1"}},
+		{"only", []string{"::1"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			st, spool := spoolStore(t)
+			port := spool.Port()
+			spool.Close() // 127.0.0.1 refuses
+			silentListener6(t, port)
+			s, _ := nextAddrReader(t, st, port, "", c.addrs...)
+			time.Sleep(30 * time.Second)
+			if n := countLog(s, "timed out"); n != 0 {
+				t.Errorf("the last address was given up within 30 s:\n%s", strings.Join(serverLog(s), "\n"))
+			}
+			testkit.WaitFor(t, 90*time.Second, "the end of the 60 s", func() bool { return countLog(s, "timed out") > 0 })
+		})
+	}
+	t.Run("late banner", func(t *testing.T) {
+		t.Parallel()
+		st, spool := spoolStore(t)
+		port := spool.Port()
+		six := serveAt(t, fakeserver.Options{Addr: net.JoinHostPort("::1", strconv.Itoa(port)), NoGreeting: true,
+			Handler: func(c *fakeserver.Conn) {
+				c.Sleep(20 * time.Second)
+				_ = c.WriteLines("200 late")
+				for {
+					if _, err := c.ReadLine(); err != nil {
+						return
+					}
+					_ = c.WriteLines("500 what?")
+				}
+			}})
+		s, _ := nextAddrReader(t, st, port, "", "::1", "127.0.0.1")
+		testkit.WaitFor(t, 45*time.Second, "the late banner", func() bool {
+			return countLog(s, "connect("+dualName+") 200 late") > 0
+		})
+		if n := countLog(s, "[::1]"); n != 0 || six.Accepted() != 1 || spool.Accepted() != 0 {
+			t.Errorf("connections: [::1] %d, 127.0.0.1 %d; want 1 and 0:\n%s", six.Accepted(), spool.Accepted(),
+				strings.Join(serverLog(s), "\n"))
+		}
 	})
 }
 

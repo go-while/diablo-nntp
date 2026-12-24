@@ -23,6 +23,7 @@ Prototype int	NReadServers;
 Prototype int	NReadServAct;
 Prototype int	NWriteServers;
 Prototype int	NWriteServAct;
+Prototype time_t ServerConnectDue;
 
 /*
  * Longest line taken from a spool server (newline included).  A longer
@@ -66,9 +67,11 @@ static int PostServersAway;
  * Each connection (AddServer()) looks the name up again and tries its
  * addresses one after the other, each once, in the resolver's order, until
  * one gives a good banner.  serverConnectFailed() takes the next one: at once
- * when an address refuses, closes or greets with something else, after the
- * 60 seconds of checkSetupTime() when it does not answer.  With no address
- * left the server is away until the next pass of CheckServerConfig().
+ * when an address refuses, closes or greets with something else, after
+ * CONNECT_WAIT seconds when it does not answer the connect().  The last or
+ * only address, and one that is connected but sends no banner, has the 60
+ * seconds of checkSetupTime().  With no address left the server is away until
+ * the next pass of CheckServerConfig().
  *
  * When a server came up only after an address had failed, the address that
  * worked is tried first the next time (sh_Good), while the name still leads
@@ -90,7 +93,7 @@ typedef struct ServerHost {
     struct addrinfo *sh_Src;	/* the addresses of sh_BindInfo	*/
     struct addrinfo *sh_Dst;	/* the addresses of sh_Host	*/
     struct addrinfo *sh_First;	/* that of sh_Good in sh_Dst, or NULL */
-    struct addrinfo *sh_Left;	/* where to go on in sh_Dst	*/
+    struct addrinfo *sh_Left;	/* the next one, NULL: none is left */
     struct addrinfo *sh_Cur;	/* the one tried now, or in use	*/
     int		sh_Count;	/* number of addresses in sh_Dst */
     int		sh_Failed;	/* of them, failed since the lookup */
@@ -98,7 +101,13 @@ typedef struct ServerHost {
     socklen_t	sh_GoodLen;	/* 0: none			*/
 } ServerHost;
 
+#define CONNECT_WAIT	10	/* seconds for a connect(), as dnewslink */
+
 static ServerHost *ServerHostBase;
+time_t	ServerConnectDue;	/* when the main loop has to call
+				 * checkSetupTime() for a connect() that has
+				 * only CONNECT_WAIT seconds; 0: none */
+static void checkSetupTime(Connection *conn);
 
 static ServerHost *
 findServerHost(int type, const char *host)
@@ -592,12 +601,12 @@ connectServerAddr(ServerHost *sh)
 	if (sh->sh_Cur == NULL && sh->sh_First != NULL) {
 	    dst = sh->sh_First;
 	} else {
-	    if ((dst = sh->sh_Left) != NULL && dst == sh->sh_First)
-		dst = dst->ai_next;	/* it was the first one tried */
-	    if (dst == NULL)
+	    if ((dst = sh->sh_Left) == NULL)
 		return(-1);
 	    sh->sh_Left = dst->ai_next;
 	}
+	if (sh->sh_Left != NULL && sh->sh_Left == sh->sh_First)
+	    sh->sh_Left = sh->sh_Left->ai_next;	/* it is the first one tried */
 	sh->sh_Cur = dst;
 
 	if ((fd = socket(dst->ai_family, dst->ai_socktype, 0)) < 0) {
@@ -685,6 +694,7 @@ serverConnectFailed(Connection *conn, const char *what, const char *why)
 	    conn->co_RMBuf.mh_MaxLine = SERVER_MAXLINE;
 	    conn->co_SessionStartTime = time(NULL);	/* for checkSetupTime() */
 	    FD_SET(conn->co_Desc->d_Fd, &RFds);
+	    checkSetupTime(conn);	/* sets ServerConnectDue */
 	    return;
 	}
     }
@@ -1326,18 +1336,32 @@ NNFinishSReq(Connection *conn, const char *ctl, int requeue)
  *		      seconds after its banner (NNServerConnect() sets the
  *		      time anew): NNServerPrime1() and the functions after it
  *		      wait for its replies.  Without a banner the next address
- *		      of the server is tried first, with 60 seconds of its own.
+ *		      of the server is tried first, with a time of its own.
+ *		      While there is a next one, an address that is not
+ *		      connected has only CONNECT_WAIT seconds: the main loop
+ *		      calls this again at ServerConnectDue, and not only at
+ *		      its look at all connections every 30 seconds.
  */
 static void
 checkSetupTime(Connection *conn)
 {
-    if ( (conn->co_SessionStartTime + 60 ) < CurTime.tv_sec) {
+    struct sockaddr_storage peer;
+    socklen_t len = sizeof(peer);
+    int wait = 60;
+
+    if (conn->co_Func == NNServerConnect &&
+	    findServerHost(conn->co_Desc->d_Type, conn->co_Desc->d_Id)->sh_Left != NULL &&
+	    getpeername(conn->co_Desc->d_Fd, (struct sockaddr *)&peer, &len) < 0)
+	wait = CONNECT_WAIT;
+    if ( (conn->co_SessionStartTime + wait ) < CurTime.tv_sec) {
 	if (conn->co_Func == NNServerConnect) {
 	    serverConnectFailed(conn, "timed out", NULL);
 	    return;
 	}
 	logit(LOG_ERR, "connect(%s) timed out",  conn->co_Desc->d_Id);
 	NNServerTerminate(conn);
+    } else if (wait == CONNECT_WAIT && ServerConnectDue == 0) {
+	ServerConnectDue = conn->co_SessionStartTime + CONNECT_WAIT + 1;
     }
 }
 
