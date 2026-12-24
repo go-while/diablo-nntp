@@ -476,6 +476,7 @@ ReaderTask(int fd, const char *id)
 			peekGone(desc, ret_val, peek_errno)) {
 			Connection *conn = desc->d_Data;
 
+			D304Log("peekgone", i, ret_val < 0 ? peek_errno : 0);
 			if(conn) {
 			    NNTerminate(conn);
 			    DeleteConnection(conn);

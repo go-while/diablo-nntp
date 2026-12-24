@@ -14,7 +14,11 @@
 #define DEBUG_MBUF_OFF
 #define DEBUG_ZALLOC_OFF
 #include "defs.h"
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 
+Prototype void D304Log(const char *what, int fd, int err);
 Prototype void MBFlush(Connection *conn, MBufHead *mh);
 Prototype void MBFree(MBufHead *mh);
 Prototype void MBPoll(MBufHead *mh);
@@ -39,6 +43,29 @@ void DebugData(const char *h, const void *buf, int n);
  * MBFlush() - attempt to write output to descriptor, set select bits
  *	       if anything is left after we are through.
  */
+
+/* D-304 measurement only: the socket's state when a read or write ends it */
+void
+D304Log(const char *what, int fd, int err)
+{
+    struct sockaddr_storage a;
+    socklen_t len = sizeof(a);
+    int soerr = -1, nread = -1, lr, pr, le, pe;
+    struct timeval tv;
+
+    gettimeofday(&tv, NULL);
+    lr = getsockname(fd, (struct sockaddr *)&a, &len);
+    le = errno;
+    len = sizeof(a);
+    pr = getpeername(fd, (struct sockaddr *)&a, &len);
+    pe = errno;
+    len = sizeof(soerr);
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &len);
+    ioctl(fd, FIONREAD, &nread);
+    logit(LOG_INFO, "D304 %s fd %d err %d sockname %d/%d peername %d/%d soerr %d nread %d at %ld.%06ld",
+	what, fd, err, lr, lr ? le : 0, pr, pr ? pe : 0, soerr, nread,
+	(long)tv.tv_sec, (long)tv.tv_usec);
+}
 
 void
 MBFlush(Connection *conn, MBufHead *mh)
@@ -120,6 +147,7 @@ MBFlush(Connection *conn, MBufHead *mh)
 		    break;	/* break while */
 		if (errno == ENOTCONN)
 		    break;	/* break while */
+		D304Log("write", mh->mh_Fd, errno);
 		mh->mh_WError = 1;
 		if (desc->d_Timer)
 		    DelTimer(desc->d_Timer);
@@ -757,6 +785,8 @@ MBReadLine(MBufHead *mh, char **pptr)
 	    mh->mh_RErrno = errno;
 	    n = 0;
 	}
+	if (n == 0)
+	    D304Log("readline", mh->mh_Fd, mh->mh_RErrno);
 	if (n == 0) {
 	    mh->mh_REof = 1;
 	    /*
