@@ -1,11 +1,13 @@
 package e2e
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -401,5 +403,40 @@ func TestSpoolCtlFaultyOpenConnection(t *testing.T) {
 	case <-s.Proc.Done():
 		t.Error("diablo has ended")
 	default:
+	}
+}
+
+// TestSpoolCtlSpooldirsMadeAtOnce: 24 programs load a dspool.ctl at the same moment whose new
+// spool objects have spooldirs, as the open connections of a feeder can. The N.xx directories are
+// not there yet, and each program makes those it does not find. All of them load the file. Fails
+// before the fix: most stop with "Unable to create spooldir N.xx on ...: File exists", when
+// another one has made the directory in between.
+func TestSpoolCtlSpooldirsMadeAtOnce(t *testing.T) {
+	s, _ := openSpoolSite(t, DefaultSpoolCtl)
+	id := lsStore(t, s, newArticle(msgID(t), "e2e.test", "spooldirs", "body"))[0]
+	ctl := DefaultSpoolCtl
+	for round := range 3 {
+		for i := range 4 { // 1024 directories each time
+			n := 10*(round+1) + i
+			if err := os.MkdirAll(filepath.Join(s.Dir, "spool", "news", fmt.Sprintf("P.%02d", n)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ctl += fmt.Sprintf("spool %02d\n    minfree 1m\n    spooldirs 256\nend\n", n)
+		}
+		openSpoolCtl(t, s, ctl)
+		var wg sync.WaitGroup
+		for range 24 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if out, err := s.TryRun("dilookup", id); err != nil {
+					t.Errorf("round %d: dilookup: %v\n%s", round, err, out)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	if n := strings.Count(generalLog(s), "Unable to create spooldir"); n != 0 {
+		t.Errorf("%d times \"Unable to create spooldir\" in the log", n)
 	}
 }
