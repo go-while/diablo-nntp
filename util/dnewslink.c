@@ -1726,6 +1726,16 @@ main(int ac, char **av)
 	} /* cfd=connectTo */
 
 	if (fd > 0) {
+	    /*
+	     * After a read error on the active file a realtime dnewslink
+	     * opens the same file again.  Wait first (-w, a second at
+	     * least), or it connects to the peer hundreds of times a second
+	     * as long as the error lasts.  The lock is held meanwhile, so
+	     * dspoolout does not start another one.
+	     */
+	    if (QueueReadError && RealTimeOpt && !RotatedBatch &&
+		!TermFlag && NumBatches != 0)
+		sleep(WaitTime > 0 ? WaitTime : 1);
 	    readreset(fd);
 	    close(fd);
 	}
