@@ -684,6 +684,7 @@ ScanSpoolFile(char *fpath, int gmt, int iter, uint16 spoolobj)
     int bytes;
     int i;
     int n;
+    int off = 0;
     struct stat st;
 
     if (VerboseOpt)
@@ -717,12 +718,16 @@ ScanSpoolFile(char *fpath, int gmt, int iter, uint16 spoolobj)
      * on ZFS on Linux a mapping there can leave zeros in the page cache
      * over the next article (openzfs/zfs #14548).
      */
-    n = (bytes < (int)sizeof(start)) ? bytes : (int)sizeof(start);
-    if (spoolPeek(fd, start, n, 0) < 0) {
-	readFailed(fpath, spoolobj);
-	close(fd);
-	return;
-    }
+    do {
+	if ((n = spoolPeek(fd, start, sizeof(start), off)) < 0) {
+	    readFailed(fpath, spoolobj);
+	    close(fd);
+	    return;
+	}
+	for (i = 0; i < n && start[i] > ' ' && start[i] < 0x7f && start[i] != ':'; ++i)
+	    ;
+	off += i;
+    } while (i == (int)sizeof(start));
 
     if (!QuietOpt)
 	printf("    %s: ", fpath);
@@ -733,9 +738,7 @@ ScanSpoolFile(char *fpath, int gmt, int iter, uint16 spoolobj)
      * present format, also when its beginning is damaged (zeros after a
      * crash): text behind that must not be loaded as an old article.
      */
-    for (i = 0; i < n && start[i] > ' ' && start[i] < 0x7f && start[i] != ':'; ++i)
-	;
-    if (i == 0 || i == n || start[i] != ':') {
+    if (off == 0 || i == n || start[i] != ':') {
 	ScanSpoolFileNew(fd, bytes, gmt, iter, fpath, spoolobj);
     } else {
 	char *base = SpoolRead(fd, 0, bytes);
@@ -753,8 +756,8 @@ ScanSpoolFile(char *fpath, int gmt, int iter, uint16 spoolobj)
 }
 
 /*
- * spoolPeek() - read len bytes of a spool file at off; -1 (errno) if it cannot
- *		 be done or the file ends before
+ * spoolPeek() - read len bytes of a spool file at off.  Returns how many it got,
+ *		 fewer (EINVAL) only when the file ends before, or -1 (errno).
  */
 static int
 spoolPeek(int fd, void *buf, int len, int off)
@@ -766,14 +769,15 @@ spoolPeek(int fd, void *buf, int len, int off)
 
 	if (n < 0 && errno == EINTR)
 	    continue;
-	if (n <= 0) {
-	    if (n == 0)
-		errno = EINVAL;
+	if (n < 0)
 	    return(-1);
+	if (n == 0) {
+	    errno = EINVAL;
+	    break;
 	}
 	have += n;
     }
-    return(0);
+    return(have);
 }
 
 /*
@@ -812,9 +816,11 @@ spoolArtBad(int fd, int bytes, int b, SpoolArtHdr *ah, int *next, char *tail)
     uint32 left = bytes - b;
     int gz;
     int i;
+    int n = (left < sizeof(*ah)) ? left : sizeof(*ah);
+    int have;
 
     bzero(ah, sizeof(*ah));
-    if (spoolPeek(fd, ah, (left < sizeof(*ah)) ? left : sizeof(*ah), b) < 0) {
+    if (spoolPeek(fd, ah, n, b) != n) {
 	LoadFailed = 1;
 	return("cannot read the article header");
     }
@@ -834,11 +840,17 @@ spoolArtBad(int fd, int bytes, int b, SpoolArtHdr *ah, int *next, char *tail)
 	return("the file ends before the article does");
     *next = b + ah->StoreLen + gz;
     left = bytes - *next;
-    if (spoolPeek(fd, tail, TAILNEXT + ((left < 2) ? left : 2),
-						*next - TAILNEXT) < 0) {
+    n = TAILNEXT + ((left < 2) ? left : 2);
+    have = spoolPeek(fd, tail, n, *next - TAILNEXT);
+    if (have != n)
 	LoadFailed = 1;
+    if (have < TAILNEXT)
 	return("cannot read the end of the article");
-    }
+    /*
+     * The file can end here now: diablo cuts off an article that it has
+     * taken back.  The one before it is still whole.
+     */
+    left = have - TAILNEXT;
     if (tail[TAILNEXT - 1] != 0)
 	return("no NUL after the article");
     /*
@@ -883,7 +895,7 @@ ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spool
 	const char *why = NULL;
 	char zbuf[256];
 	int next;		/* where the next article starts */
-	char tail[TAILSIZE];
+	char tail[TAILSIZE] = { 0 };
 
 	/*
 	 * Behind a damaged article nothing tells for sure where the next one
@@ -933,8 +945,12 @@ ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spool
 				(zerr != Z_OK) ? zmsg : "it ends early");
 		    why = zbuf;
 		    arthdrlen = 0;
-		    /* a read error or no memory: it may not be damaged */
-		    if (zerr == Z_ERRNO || zerr == Z_MEM_ERROR)
+		    /*
+		     * A read error, no memory or an article that was cut off
+		     * meanwhile: it may not be damaged.
+		     */
+		    if (zerr == Z_ERRNO || zerr == Z_MEM_ERROR ||
+					spoolPeek(fd, tail, 1, next - 1) < 1)
 			LoadFailed = 1;
 		}
 		gzclose(gzf);
@@ -952,7 +968,7 @@ ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spool
 	    /* only the header lines are needed, not the article */
 	    artbase = (char *)malloc((size_t)ah.ArtHdrLen + 1);
 	    if (artbase == NULL ||
-			spoolPeek(fd, artbase, ah.ArtHdrLen, b + ah.HeadLen) < 0) {
+			spoolPeek(fd, artbase, ah.ArtHdrLen, b + ah.HeadLen) != (int)ah.ArtHdrLen) {
 		readFailed(dpath, spoolobj);
 		free(artbase);
 		b = next;

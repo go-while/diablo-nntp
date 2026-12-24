@@ -3,6 +3,7 @@ package e2e
 import (
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -45,17 +46,23 @@ func TestDiloadfromspoolNotMapped(t *testing.T) {
 					t.Errorf("%s is listed %d times, want once\n%s", id, strings.Count(out, id), out)
 				}
 			}
-			mapped, short := 0, 0
+			mapped, short, read := 0, 0, 0
 			for _, l := range shimMarks(mark) {
 				if strings.HasSuffix(l, " mapped") {
 					mapped++
 				} else if strings.HasSuffix(l, " short") {
 					short++
+				} else if _, v, ok := strings.Cut(l, " read "); ok {
+					n, err := strconv.Atoi(v)
+					if err != nil {
+						t.Fatal(err)
+					}
+					read += n
 				}
 			}
-			// the header lines of the two long articles, about 6 KB each; the bodies are 210 and 420 KB
-			if mapped != 0 || short != 2 {
-				t.Errorf("%d mappings of the spool file and %d reads of more than 4093 bytes, want 0 and 2", mapped, short)
+			// the header lines of the two long articles are about 6 KB each, the bodies 210 and 420 KB
+			if mapped != 0 || short != 2 || read < 12000 || read > 20000 {
+				t.Errorf("%d mappings of the spool file, %d reads of more than 4093 bytes and %d bytes read, want 0, 2 and about 15000", mapped, short, read)
 			}
 		})
 	}

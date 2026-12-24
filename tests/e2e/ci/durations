@@ -853,6 +853,7 @@ TestHistoryRebuildCutByFewBytes 1.80
 TestHistoryRebuildCutLastArticle 13.80
 TestHistoryRebuildDamagedArticle 17.00
 TestHistoryRebuildFeederPlaces 1.80
+TestHistoryRebuildFileCut 0.50
 TestHistoryRebuildHistoryNotWritten 1.20
 TestHistoryRebuildLongerRest8Bit 0.20
 TestHistoryRebuildNamedDirectory 3.00
