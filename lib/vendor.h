@@ -274,7 +274,8 @@
 /*
  * OVER_HMAPSIZE set a maximum mmap size when reading overviews with
  * USE_OVER_MADVISE, where it is advisable to keep the data file size below it.
- * A header larger than half of it is not shown in the overview.
+ * Without USE_OVER_MADVISE, a header larger than half of it is not shown in
+ * the overview; HEAD and the like do not find it either way.
  */
 #define OVER_HMAPSIZE (1024 * 1024)
 

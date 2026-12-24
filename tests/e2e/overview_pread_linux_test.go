@@ -1,18 +1,23 @@
 package e2e
 
 import (
+	"bytes"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
 	testkit "github.com/go-while/nntp-testkit"
+	"github.com/go-while/nntp-testkit/client"
 )
 
 // TestOverviewDataNotMapped: dreaderd reads the overview data file, which the feed appends to,
-// without mapping it. OVER of the newest article is right after each one fed, and OVER of all
-// gives every article, also when each read is cut to 4093 bytes. On ZFS on Linux a mapping there
-// can leave zeros in the page cache over the next header.
+// without mapping it. Each read is cut to 4093 bytes. OVER of the newest article gives its
+// Message-ID after each of the first 20 of 300 articles and after the last, OVER of all gives the
+// number, subject and Message-ID of each, and HEAD 7 a long header line and the Message-ID. On ZFS
+// on Linux a mapping there can leave zeros in the page cache over the next header.
 func TestOverviewDataNotMapped(t *testing.T) {
 	src := strings.Replace(spoolPreadSource, `"/spool/news/D."`, `"/data."`, 1)
 	so := preloadShim(t, "overpread", withMark(src))
@@ -68,4 +73,172 @@ func TestOverviewDataNotMapped(t *testing.T) {
 	if mapped != 0 || short == 0 {
 		t.Errorf("%d mappings of an overview data file and %d short reads, want none and some", mapped, short)
 	}
+}
+
+// While the file SHIM_ARM exists, a write of an overview index record stops 4 bytes before its
+// end; the write of the rest waits until the file is gone, and then fails.
+const overPartialSource = `#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+/*MARK*/
+static int partial;
+
+static int
+over_file(int fd)
+{
+    char link[64], path[4096];
+    ssize_t n;
+
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    if ((n = readlink(link, path, sizeof(path) - 1)) <= 0)
+	return 0;
+    path[n] = 0;
+    return strstr(path, "/over.") != NULL;
+}
+
+#define OVER_WRITE(name, type) \
+ssize_t name(int fd, const void *buf, size_t len, type off) \
+{ \
+    __typeof__(&name) real = dlsym(RTLD_NEXT, #name); \
+    const char *arm = getenv("SHIM_ARM"); \
+    if (partial && len == 4 && over_file(fd)) { \
+	int i; \
+	partial = 0; \
+	for (i = 0; i < 6000 && access(arm, F_OK) == 0; ++i) \
+	    usleep(10000); \
+	shim_mark("failed"); \
+	errno = ENOSPC; \
+	return -1; \
+    } \
+    if (len == 32 && *(const int *)buf != 0 && arm && access(arm, F_OK) == 0 && over_file(fd)) { \
+	ssize_t n = real(fd, buf, 28, off); \
+	partial = 1; \
+	shim_mark("partial"); \
+	return n; \
+    } \
+    return real(fd, buf, len, off); \
+}
+OVER_WRITE(pwrite, off_t)
+#ifdef __GLIBC__
+OVER_WRITE(pwrite64, off64_t)
+#endif
+`
+
+// groupLast sends GROUP e2e.test until its last number is n.
+func groupLast(t *testing.T, c *client.Conn, n string) {
+	t.Helper()
+	testkit.WaitFor(t, testkit.Deadline(), "article "+n+" in GROUP", func() bool {
+		_, line := c.Cmd("GROUP e2e.test")
+		f := strings.Fields(line)
+		return len(f) > 3 && f[0] == "211" && f[3] == n
+	})
+}
+
+// TestOverviewRecordTakenBack: the index record of article 3 is written only in part, while a
+// reader goes through articles 1 and 2 and reads ahead; then the write fails and the feed takes
+// the data of article 3 back. Article 4 gets the same place in the data file and has a header of
+// the same length. HEAD and OVER of it in the same connection give article 4, not article 3.
+func TestOverviewRecordTakenBack(t *testing.T) {
+	so := preloadShim(t, "overpartial", withMark(overPartialSource))
+	dir := t.TempDir()
+	mark, arm := filepath.Join(dir, "mark"), filepath.Join(dir, "arm")
+	st, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, Env: []string{lockFaultEnv(so), "SHIM_MARK=" + mark, "SHIM_ARM=" + arm}})
+	id := func(n int) string { return fmt.Sprintf("<back%d@e2e.test>", n) }
+	art := func(n int) []string { return newArticle(id(n), "e2e.test", fmt.Sprintf("overview %d", n), "body") }
+	c := s.Reader(t)
+	feedReader(t, s, st, "e2e.test", art(1), art(2))
+	groupLast(t, c, "2")
+
+	if err := os.WriteFile(arm, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(arm)
+	p := s.dialFrom(t, PeerIP)
+	p.ExpectCmd(335, "IHAVE %s", id(3))
+	p.MustSend(client.Stuff(art(3)))
+	testkit.WaitFor(t, testkit.Deadline(), "the partial index record", func() bool {
+		return len(shimMarked(mark, "partial")) > 0
+	})
+	for n := 1; n <= 2; n++ {
+		c.ExpectCmd(221, "HEAD %d", n)
+		if head := c.ReadDotLines(); !containsLine(head, "Message-ID: "+id(n)) {
+			t.Errorf("HEAD %d: %q", n, head)
+		}
+	}
+	if err := os.Remove(arm); err != nil {
+		t.Fatal(err)
+	}
+	p.ExpectStatus(400, "IHAVE "+id(3))
+	if len(shimMarked(mark, "failed")) != 1 {
+		t.Fatalf("the index write did not fail once: %q", shimMarks(mark))
+	}
+
+	feedReader(t, s, st, "e2e.test", art(4))
+	groupLast(t, c, "4")
+	c.ExpectCmd(221, "HEAD 4")
+	if head := c.ReadDotLines(); !containsLine(head, "Message-ID: "+id(4)) {
+		t.Errorf("HEAD 4 is not article 4: %q", head)
+	}
+	c.ExpectCmd(224, "OVER 4")
+	if over := c.ReadDotLines(); len(over) != 1 || !strings.Contains(over[0], id(4)) {
+		t.Errorf("OVER 4 is not article 4: %q", over)
+	}
+	c.ExpectCmd(205, "QUIT")
+}
+
+// TestOverviewZerosReadAgain: zeros over a header in the data file, as from the ZFS fault, are
+// not kept by the reader process: once the file is right again, HEAD in the same connection
+// finds the article.
+func TestOverviewZerosReadAgain(t *testing.T) {
+	st, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{Spool: spool})
+	id := msgID(t)
+	feedReader(t, s, st, "e2e.test", newArticle(id, "e2e.test", "zeros", "body"))
+	c := s.Reader(t)
+	groupLast(t, c, "1")
+
+	var name string
+	var data []byte
+	err := filepath.WalkDir(s.Dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasPrefix(d.Name(), "data.") {
+			return err
+		}
+		b, err := os.ReadFile(path)
+		if err == nil && bytes.Contains(b, []byte(id)) {
+			name, data = path, b
+		}
+		return err
+	})
+	if err != nil || name == "" {
+		t.Fatalf("no data file with %s: %v", id, err)
+	}
+	write := func(b []byte) { // in place: the reader may have the file open
+		f, err := os.OpenFile(name, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt(b, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(make([]byte, len(data)))
+	if code, line := c.Cmd("HEAD 1"); code != 423 {
+		t.Fatalf("HEAD 1 with zeros over the header: %q, want 423", line)
+	}
+	write(data)
+	c.ExpectCmd(221, "HEAD 1")
+	if head := c.ReadDotLines(); !containsLine(head, "Message-ID: "+id) {
+		t.Errorf("HEAD 1: %q", head)
+	}
+	c.ExpectCmd(205, "QUIT")
 }
