@@ -3,7 +3,6 @@ package e2e
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -54,22 +53,54 @@ func TestDreadartShortSpoolCloses(t *testing.T) {
 	}
 }
 
-// TestDreadartShortSize: dreadart -h with a place and a size below that of the spool's article
-// header reads and prints no more than that size, and an article header whose ArtHdrLen does not
-// fit the article is reported. Before, dreadart read behind its buffer.
+// TestDreadartShortSize: dreadart -h with a place and a size that cut the spool's article header
+// reports it and prints no article, a short article without such a header prints just its own
+// octets, and an article header whose ArtHdrLen does not fit the article is reported. Before,
+// dreadart read behind its buffer.
 func TestDreadartShortSize(t *testing.T) {
 	s := NewSite(t, SiteOptions{})
 	id := s.Inject(t, "e2e.test", 1)[0]
 	file := onlySpoolFile(t, s)
+	// place runs dreadart -h for a FILE:offset,size, for which it exits 0 whatever it finds.
+	place := func(arg string) (stdout, stderr string) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, filepath.Join(s.Bin, "dreadart"), "-h", arg)
+		cmd.Dir = s.Dir
+		cmd.Env = append(os.Environ(), s.Env...)
+		var o, e strings.Builder
+		cmd.Stdout, cmd.Stderr = &o, &e
+		if err := cmd.Run(); err != nil {
+			t.Errorf("dreadart -h %s: %v", arg, err)
+		}
+		return o.String(), e.String()
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := 0
 	for size := 1; size < 24; size++ {
-		out, err := s.TryRun("dreadart", "-h", fmt.Sprintf("%s:0,%d", file, size))
-		var ee *exec.ExitError
-		if errors.As(err, &ee) && ee.ExitCode() < 0 {
-			t.Errorf("size %d: %v", size, err)
+		stdout, stderr := place(fmt.Sprintf("%s:0,%d", file, size))
+		if stdout != "" || strings.Contains(stderr, "OK") {
+			t.Errorf("size %d: a cut spool header printed as an article: stdout %q, stderr %q", size, stdout, stderr)
 		}
-		if len(out) > 400 {
-			t.Errorf("size %d: %d bytes of output: %q", size, len(out), out)
+		if size >= 2 && data[size] == 0 {
+			cut++
+			if !strings.Contains(stderr, "shortArtHeader") {
+				t.Errorf("size %d: no shortArtHeader: %q", size, stderr)
+			}
 		}
+	}
+	if cut == 0 {
+		t.Errorf("no zero octet in the spool header % x", data[:24])
+	}
+	old := filepath.Join(s.Dir, "old-article")
+	if err := os.WriteFile(old, []byte("\x00abcde\x00"+strings.Repeat("x", 64)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if stdout, stderr := place(old + ":1,5"); stdout != "abcde" || !strings.Contains(stderr, "(old spool) OK") {
+		t.Errorf("a 5-octet article without a spool header: stdout %q, stderr %q", stdout, stderr)
 	}
 	// (dreadart exits 0 after a FILE:offset,size that it cannot read)
 	if out, _ := s.TryRun("dreadart", "-h", file+":5,-1"); !strings.Contains(out, "Unable to read file ") {

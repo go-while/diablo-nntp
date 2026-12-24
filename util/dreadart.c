@@ -393,8 +393,16 @@ DumpArticle(char *fname, History *h, const char *msgid)
 
 	if (artSize >= (int)sizeof(ah))
 	    bcopy(ptr, &ah, sizeof(ah));
-	else
+	else {
 	    bzero(&ah, sizeof(ah));
+	    if (artSize >= 2 && (uint8)ptr[0] == (uint8)STORE_MAGIC1 &&
+				(uint8)ptr[1] == (uint8)STORE_MAGIC2) {
+		/* not an old spool's article: its header is cut */
+		if (rv == 0)
+		    fprintf(LogFo, " shortArtHeader");
+		rv = 1;
+	    }
+	}
 
 	if (DebugOpt) {
 	    printf("magic1=%x  magic2=%x\n", (uint8)ah.Magic1,

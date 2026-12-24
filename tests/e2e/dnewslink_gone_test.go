@@ -218,6 +218,11 @@ func TestDnewslinkBadPlace(t *testing.T) {
 			out := s.dnewslink(t, peer, OutLabel, "-d")
 			checkGone(t, s, peer, got, ids, gone, out)
 			wantGoneLog(t, out, 3, 1, 0)
+			for _, f := range s.queueFiles(t) {
+				if strings.Contains(f, "badplace@e2e.test") {
+					t.Errorf("the bad line is still queued:\n%s", f)
+				}
+			}
 		})
 	}
 }
