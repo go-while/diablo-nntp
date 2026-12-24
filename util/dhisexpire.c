@@ -848,6 +848,11 @@ BackupOld(void)
 	remove(BackupTmp);
 	Fail(NewFileName, "Unable to rename history backup");
     }
+    /*
+     * When OldFileName was a link to this history already (a run that ended
+     * after its backup was made), rename() has done nothing and left both.
+     */
+    remove(BackupTmp);
 }
 
 /*

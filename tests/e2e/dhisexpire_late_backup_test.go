@@ -506,9 +506,10 @@ func addRecord(t *testing.T, s *Site, hist string) string {
 // name the unfinished backup had once, and a backup name that is a hard link to the history, as a
 // run leaves it that ended after its backup was made. dhisexpire -a puts the whole new history in
 // place and keeps the old one as the backup, also with -m and the backup on the same or on
-// another filesystem. Without -m the first one fails on main, where making the backup removed the
-// new history (the old one came back); with -m and another filesystem a first version of the late
-// copy put an empty file in place.
+// another filesystem, and leaves no temporary file. Fails on main: without -m making the backup
+// removed the new history, so the old one came back, and after the hard link one more link to the
+// old history was left. With -m and another filesystem a first version of the late copy put an
+// empty file in place.
 func TestDhisexpireBackupNextToNew(t *testing.T) {
 	so := preloadShim(t, "latebackup", lateBackupSource)
 	for _, tc := range []struct {
@@ -546,7 +547,11 @@ func TestDhisexpireBackupNextToNew(t *testing.T) {
 			if tc.other {
 				env = []string{lockFaultEnv(so), "LATEBAK=" + bak}
 			}
-			_, in, buf, done := histCmd(t, s, env, "dhisexpire", append(args, hist, bak+".new")...)
+			newName := bak + ".new"
+			if tc.link {
+				newName = hist + ".new"
+			}
+			_, in, buf, done := histCmd(t, s, env, "dhisexpire", append(args, hist, newName)...)
 			in.Close()
 			if err := <-done; err != nil {
 				t.Errorf("dhisexpire: %v\n%s", err, buf.String())
@@ -555,8 +560,10 @@ func TestDhisexpireBackupNextToNew(t *testing.T) {
 			if _, found := histExp(t, s, hist, record); !found {
 				t.Errorf("the record is not in the history in use")
 			}
-			if fileExists(bak + ".new") {
-				t.Errorf("the new history is left at its first name")
+			for _, name := range []string{newName, bak + ".new"} {
+				if fileExists(name) {
+					t.Errorf("%s left behind", name)
+				}
 			}
 			wantWholeBackup(t, s, bak, keep, record, "")
 		})
@@ -576,9 +583,11 @@ func TestDhisexpireBackupNameInUse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old, err := os.Stat(hist)
-	if err != nil {
-		t.Fatal(err)
+	restore := func() { // a case that is not refused must not spoil the next one
+		os.Remove(hist)
+		if err := os.WriteFile(hist, before, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	link := filepath.Join(s.Dir, "link-to-history")
 	if err := os.Symlink("dhistory", link); err != nil {
@@ -607,6 +616,7 @@ func TestDhisexpireBackupNameInUse(t *testing.T) {
 				if mode != "" {
 					args = append([]string{mode}, args...)
 				}
+				restore()
 				out, err := s.TryRun("dhisexpire", args...)
 				if got := lateExitStatus(t, err); got != 1 || !strings.Contains(out, "would replace") {
 					t.Errorf("dhisexpire %v: exit status %d, want 1 and the reason\n%s", args, got, out)
@@ -625,6 +635,11 @@ func TestDhisexpireBackupNameInUse(t *testing.T) {
 		}
 	}
 	// -m puts the copy of the new history at dhistory.tmp before it gets its name
+	restore()
+	old, err := os.Stat(hist)
+	if err != nil {
+		t.Fatal(err)
+	}
 	out, err := s.TryRun("dhisexpire", "-a", "-m", "-o", hist+".tmp", hist)
 	if got := lateExitStatus(t, err); got != 1 || !strings.Contains(out, "would replace") {
 		t.Errorf("dhisexpire -a -m -o dhistory.tmp: exit status %d, want 1 and the reason\n%s", got, out)
