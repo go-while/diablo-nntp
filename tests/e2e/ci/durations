@@ -697,6 +697,7 @@ TestDsyncgroupsLongCredentialsRefused 0.01
 TestDsyncgroupsLongListLine 0.22
 TestDsyncgroupsMalformedActivePreservesGroups 1.48
 TestDsyncgroupsModeReaderReply 0.02
+TestDsyncgroupsNextAddress 12.04
 TestDsyncgroupsOversizedActiveKeepsNumberGuard 0.03
 TestDsyncgroupsPeerClosesAtQuit 0.01
 TestDsyncgroupsShortActiveLine 0.01
@@ -1323,6 +1324,11 @@ TestReaderXPatUnterminatedClass 0.06
 TestRejectArtsWithBareCR 0.10
 TestRejectArtsWithNul 0.11
 TestRejectDbNotBuilt 0.06
+TestServerNextAddress 20.15
+TestServerNextAddressAllDown 48.72
+TestServerNextAddressBind 1.70
+TestServerNextAddressPost 0.54
+TestServerNextAddressSilent 119.57
 TestSignedArticleNotRejectedAsBinary 0.31
 TestSiteMovesFromTakenPort 0.10
 TestSitesOwnTheirPorts 0.00
