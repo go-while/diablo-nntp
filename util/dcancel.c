@@ -413,7 +413,7 @@ MapArticle(int fd, char *fname, off_t offset, uint32 size, int *artSize, FILE *l
 
 /*
  * Uncompress the article whose spool header *ah is at offset into a
- * buffer laid out like a mapped one: the spool header, then the article.
+ * buffer laid out like an uncompressed one: the spool header, then the article.
  * SpoolGunzip() reads with pread(), so fd's offset is left alone.
  *
  * Returns:
@@ -591,8 +591,8 @@ rewriteFile(HistoryList *hl_file)
 	recLen = (off_t)artHdr.StoreLen + (compressed ? 1 : 0);
 
 	/*
-	 * Get the article into memory (including the artHdr): mapped, or
-	 * uncompressed into a buffer, which only serves to find its
+	 * Get the article into memory (including the artHdr): read as it
+	 * is, or uncompressed, which only serves to find its
 	 * Message-ID; a kept compressed article is copied as it is.
 	 */
 	if (compressed)
