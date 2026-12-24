@@ -1,0 +1,341 @@
+package e2e
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	testkit "github.com/go-while/nntp-testkit"
+	"github.com/go-while/nntp-testkit/fakeserver"
+)
+
+// D-579: read() of a queue file fails. dnewslink took that for the end of the file.
+//
+// The error comes from a preloaded read() (readFailSource): EIO on a call for the queue file.
+// dnewslink reads 8 KB at a time, which is about 170 of the lines used here.
+
+// queueReadShim builds the preloaded read(): every call from the first failing one on fails,
+// or only that one.
+func queueReadShim(t *testing.T, lasting bool) string {
+	t.Helper()
+	src := readFailSource
+	if !lasting {
+		src = strings.Replace(src, "if (++calls < atoi(at))", "if (++calls != atoi(at))", 1)
+		if src == readFailSource {
+			t.Fatal("readFailSource has changed: the call that fails is not found in it")
+		}
+	}
+	return preloadShim(t, "readfail", src)
+}
+
+// queueReadEnv is the environment for the shim so: the call-th read() of the file whose path
+// ends in path fails, and mark gets a line for it.
+func queueReadEnv(so, path string, call int, mark string) []string {
+	return []string{lockFaultEnv(so), "READFAIL_PATH=" + path, "READFAIL_CALL=" + strconv.Itoa(call), "READFAIL_MARK=" + mark}
+}
+
+// queueReadLines writes a queue file with the articles from..to and returns their message-ids.
+func queueReadLines(t *testing.T, file string, from, to int) []string {
+	t.Helper()
+	var b strings.Builder
+	var ids []string
+	for i := from; i <= to; i++ {
+		id := fmt.Sprintf("<qre%d@e2e.test>", i)
+		ids = append(ids, id)
+		fmt.Fprintf(&b, "D.00000001/B.0001 %s %d,100\n", id, i*100)
+	}
+	if err := os.WriteFile(file, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+// queueReadKept fails the test unless the queue file still is what it was, queue.
+func queueReadKept(t *testing.T, file, queue string) {
+	t.Helper()
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Errorf("the queue file did not stay after the read error: %v", err)
+	} else if string(b) != queue {
+		t.Errorf("the queue file had %d lines before the read error and has %d now", strings.Count(queue, "\n"), strings.Count(string(b), "\n"))
+	}
+}
+
+// queueReadLog returns the lines about the read error in the general log, and fails the test
+// unless there are want of them, each with the system error.
+func queueReadLog(t *testing.T, s *Site, want int) []string {
+	t.Helper()
+	var lines []string
+	for _, l := range strings.Split(generalLog(s), "\n") {
+		if strings.Contains(l, "Cannot read the queue file") {
+			lines = append(lines, l)
+			if !strings.Contains(strings.ToLower(l), strings.ToLower(syscall.EIO.Error())) {
+				t.Errorf("the log line does not have the system error (%v): %s", syscall.EIO, l)
+			}
+		}
+	}
+	if len(lines) != want {
+		t.Errorf("%d log lines about the read error, want %d:\n%s", len(lines), want, generalLog(s))
+	}
+	return lines
+}
+
+// queueReadCount fails the test unless the peers took every article of ids once. The articles
+// that are neither taken nor in a queue file are counted as lost.
+func queueReadCount(t *testing.T, s *Site, ids []string, got ...*collector) {
+	t.Helper()
+	taken := map[string]int{}
+	for _, g := range got {
+		for _, id := range g.list() {
+			taken[id]++
+		}
+	}
+	sent, lost, twice := 0, 0, 0
+	for _, id := range ids {
+		switch {
+		case taken[id] > 1:
+			twice++
+		case taken[id] == 1:
+			sent++
+		case len(outqFilesWith(t, s, id)) == 0:
+			lost++
+		}
+	}
+	if sent != len(ids) {
+		t.Errorf("%d of %d articles were taken once, %d more than once; %d were not sent and are in no queue file",
+			sent, len(ids), twice, lost)
+	}
+}
+
+// TestDnewslinkQueueReadError (D-579): a read error on a queue file is logged once, with the
+// file and the system error, and the file stays as it was. dnewslink goes on with the next
+// queue file, and the next run sends the rest: the peer takes every article once.
+//
+// dnewslink runs as dspoolout starts it (-S 0 -N 2 -D) on fake.S00000 and fake.S00001. The
+// read of fake.S00000 fails
+//   - "in the batch": from the second read on, after about 170 of 300 articles;
+//   - "one error that passes": only at the second read;
+//   - "while the rest is copied": the peer ends the session after 20 articles, and the second
+//     read, for the new file with the entries that were not sent, fails;
+//   - "at the end": a file with 5 articles, the read that looks for more fails.
+//
+// The controls are the same without an error. Fails on main: the file is removed ("in the
+// batch", "at the end") or replaced by a copy without the entries that were not read ("while the
+// rest is copied"), and nothing is logged.
+func TestDnewslinkQueueReadError(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		fail    bool
+		lasting bool
+		n       int
+		drop    int // the peer answers the CHECK after so many with 400, 0: never
+	}{
+		{"control", false, false, 300, 0},
+		{"control, the rest is copied", false, false, 300, 20},
+		{"in the batch", true, true, 300, 0},
+		{"one error that passes", true, false, 300, 0},
+		{"while the rest is copied", true, true, 300, 20},
+		{"at the end", true, true, 5, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := NewSite(t, SiteOptions{NoStart: true})
+			dnlSpool(t, s)
+			file := filepath.Join(s.Dir, "dqueue", OutLabel+".S00000")
+			next := filepath.Join(s.Dir, "dqueue", OutLabel+".S00001")
+			ids := queueReadLines(t, file, 1, c.n)
+			queue := dnlQueue(t, s, OutLabel+".S00000")
+			ids = append(ids, queueReadLines(t, next, c.n+1, c.n+3)...)
+			mark := filepath.Join(s.Dir, "readfail.mark")
+			have := map[string]bool{}
+
+			run := func(drop int, env ...string) *collector {
+				t.Helper()
+				peer, got := newPeer(t, &fakeserver.PeerOptions{Have: have, DropAfterChecks: drop})
+				ctx, cancel := context.WithTimeout(context.Background(), testkit.Deadline())
+				defer cancel()
+				cmd := exec.CommandContext(ctx, filepath.Join(s.Bin, "dnewslink"), "-h", "127.0.0.1",
+					"-b", OutLabel+".S%05d", "-S", "0", "-N", "2", "-P", strconv.Itoa(peer.Port()), "-D")
+				cmd.Dir = filepath.Join(s.Dir, "dqueue")
+				cmd.Env = append(append(os.Environ(), s.Env...), env...)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("dnewslink: %v\n%s", err, out)
+				}
+				peer.Close()
+				return got
+			}
+
+			var env []string
+			if c.fail {
+				env = queueReadEnv(queueReadShim(t, c.lasting), "/"+OutLabel+".S00000", 2, mark)
+			}
+			first := run(c.drop, env...)
+			if exists(file + ".tmp") {
+				t.Errorf("%s.S00000.tmp is left behind", OutLabel)
+			}
+			if c.fail {
+				if !exists(mark) {
+					t.Fatal("the read error was not raised")
+				}
+				queueReadKept(t, file, queue)
+				for _, l := range queueReadLog(t, s, 1) {
+					if !strings.Contains(l, file) {
+						t.Errorf("the log line does not name %s: %s", file, l)
+					}
+				}
+			} else {
+				queueReadLog(t, s, 0)
+			}
+			if c.drop == 0 && (exists(next) || !outqTaken(first, ids[c.n:]...)) {
+				t.Errorf("the next queue file was not sent (still there: %v)", exists(next))
+			}
+
+			second := run(0)
+			queueReadCount(t, s, ids, first, second)
+			if exists(file) || exists(next) {
+				t.Errorf("queue files left after the second run: %v, %v", exists(file), exists(next))
+			}
+		})
+	}
+}
+
+// TestDspooloutQueueReadError (D-579): the same through dspoolout. The first run starts a
+// dnewslink that cannot read all of fake.S00000: the file stays, with one line in the log. The
+// run after it starts one again, which can read it: every article reaches the peer once and
+// the file is gone.
+func TestDspooloutQueueReadError(t *testing.T) {
+	so := queueReadShim(t, true)
+	peer, got := newPeer(t, &fakeserver.PeerOptions{})
+	s, dir := d425Site(t, peer, "    maxparallel 1\n")
+	dnlSpool(t, s)
+	file := filepath.Join(dir, OutLabel+".S00000")
+	ids := queueReadLines(t, file, 1, 300)
+	queue := dnlQueue(t, s, OutLabel+".S00000")
+	d425Seq(t, dir, 0, 1)
+
+	idle := func() {
+		t.Helper()
+		testkit.WaitFor(t, testkit.Deadline(), "the end of dnewslink", func() bool {
+			return len(sitePids(t, s, "dnewslink")) == 0 && len(sitePids(t, s, "dspoolout")) == 0
+		})
+	}
+	env, mark := s.Env, filepath.Join(s.Dir, "readfail.mark")
+	s.Env = append(append([]string{}, env...), queueReadEnv(so, "/"+OutLabel+".S00000", 2, mark)...)
+	out := s.Run(t, "dspoolout")
+	idle()
+	s.Env = env
+	if !exists(mark) {
+		t.Fatalf("the read error was not raised; dspoolout:\n%s", out)
+	}
+	queueReadKept(t, file, queue)
+	queueReadLog(t, s, 1)
+
+	out = s.Run(t, "dspoolout")
+	if want := d425RunBatch + "00000\n"; !strings.Contains(out, want) {
+		t.Errorf("the next dspoolout run did not start a dnewslink for the file, want %q:\n%s", want, out)
+	}
+	idle()
+	queueReadCount(t, s, ids, got)
+	if exists(file) {
+		t.Error("the queue file is still there after a run without a read error")
+	}
+	queueReadLog(t, s, 1)
+}
+
+// TestDnewslinkRealtimeQueueReadError (D-579): the same for a realtime dnewslink (-r).
+//   - "rotated": dspoolout has renamed the active file. dnewslink has sent all it has read and
+//     looks once more for lines that diablo still wrote, and that read fails: the renamed file
+//     stays for a batch run, and dnewslink goes on with the new active file.
+//   - "active": every read of the active file but the first one fails. dnewslink ends its pass
+//     and opens the same file again, as before, until its -N is used up; the file stays, and
+//     the log has one line, not one for each pass.
+//
+// Linux only: the preloaded read() has to see the present name of a renamed file. Fails on main:
+// the renamed file is removed, and nothing is logged.
+func TestDnewslinkRealtimeQueueReadError(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the preloaded read() finds a renamed file through /proc/self/fd")
+	}
+	start := func(t *testing.T, s *Site, port int, env []string, args ...string) *exec.Cmd {
+		t.Helper()
+		cmd := exec.Command(filepath.Join(s.Bin, "dnewslink"), append([]string{"-h", "127.0.0.1", "-b", "rt",
+			"-P", strconv.Itoa(port)}, args...)...)
+		cmd.Dir = filepath.Join(s.Dir, "dqueue")
+		cmd.Env = append(append(os.Environ(), s.Env...), env...)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return cmd
+	}
+
+	t.Run("rotated", func(t *testing.T) {
+		peer, got := newPeer(t, &fakeserver.PeerOptions{})
+		s := NewSite(t, SiteOptions{NoStart: true})
+		q := newRtQueue(t, s)
+		ids := []string{q.add("B.0001"), q.add("B.0001")}
+		mark := filepath.Join(s.Dir, "readfail.mark")
+		// -r2: dnewslink looks at the file every two seconds. Its first read after the rename is
+		// at the end of the file and finds the new active file; the second one looks for more.
+		cmd := start(t, s, peer.Port(), queueReadEnv(queueReadShim(t, true), "/rt.S00000", 2, mark), "-r2", "-N", "100")
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		})
+		taken := func(what string, ids ...string) {
+			t.Helper()
+			if !outqWithin(30*time.Second, func() bool { return outqTaken(got, ids...) }) {
+				t.Fatalf("%s did not reach the peer, which has %q\n%s", what, got.list(), generalLog(s))
+			}
+		}
+		taken("an article of the first file", ids...)
+		q.rotate()
+		taken("the article of the new active file", q.add("B.0001"))
+		if !exists(mark) {
+			t.Fatal("the read error was not raised")
+		}
+		for _, id := range ids {
+			if f := outqFilesWith(t, s, id); len(f) != 1 || f[0] != "rt.S00000" {
+				t.Errorf("%s is in the queue files %q, want rt.S00000, which was not read to its end", id, f)
+			}
+		}
+		queueReadLog(t, s, 1)
+	})
+
+	t.Run("active", func(t *testing.T) {
+		have := map[string]bool{}
+		peer, got := newPeer(t, &fakeserver.PeerOptions{Have: have})
+		s := NewSite(t, SiteOptions{NoStart: true})
+		dnlSpool(t, s)
+		ids := queueReadLines(t, filepath.Join(s.Dir, "dqueue", "rt"), 1, 300)
+		queue := dnlQueue(t, s, "rt")
+		mark := filepath.Join(s.Dir, "readfail.mark")
+		cmd := start(t, s, peer.Port(), queueReadEnv(queueReadShim(t, true), "/rt", 2, mark), "-r", "-N", "5")
+		watch := time.AfterFunc(testkit.Deadline(), func() { _ = cmd.Process.Kill() })
+		err := cmd.Wait()
+		watch.Stop()
+		if err != nil {
+			t.Fatalf("dnewslink: %v\n%s", err, generalLog(s))
+		}
+		if !exists(mark) {
+			t.Fatal("the read error was not raised")
+		}
+		if n := peer.Accepted(); n != 5 {
+			t.Errorf("%d connections, want 5: one for each pass of -N 5", n)
+		}
+		queueReadKept(t, filepath.Join(s.Dir, "dqueue", "rt"), queue)
+		queueReadLog(t, s, 1)
+		peer.Close()
+
+		// without the error, as a batch
+		peer, rest := newPeer(t, &fakeserver.PeerOptions{Have: have})
+		s.dnewslink(t, peer, "rt")
+		queueReadCount(t, s, ids, got, rest)
+	})
+}
