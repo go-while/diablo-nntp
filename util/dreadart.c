@@ -315,8 +315,13 @@ MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSiz
 	*compressedFormat = 1;
 	gzclose(gzf);
     } else {
-	    *base = SpoolRead(fd, h->boffset - *extra,
+	    if (h->bsize < 0) {		/* from the command line */
+		*base = NULL;
+		errno = EINVAL;
+	    } else {
+		*base = SpoolRead(fd, h->boffset - *extra,
 					(size_t)h->bsize + *extra + 1);
+	    }
 	    *artSize = h->bsize;
     }
 

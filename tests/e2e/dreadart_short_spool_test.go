@@ -71,6 +71,10 @@ func TestDreadartShortSize(t *testing.T) {
 			t.Errorf("size %d: %d bytes of output: %q", size, len(out), out)
 		}
 	}
+	// (dreadart exits 0 after a FILE:offset,size that it cannot read)
+	if out, _ := s.TryRun("dreadart", "-h", file+":5,-1"); !strings.Contains(out, "Unable to read file ") {
+		t.Errorf("size -1: no \"Unable to read file\":\n%.600s", out)
+	}
 	f, err := os.OpenFile(file, os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
