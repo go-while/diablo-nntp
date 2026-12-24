@@ -185,7 +185,7 @@ expire * trad
 // buffer from it, and the connection keeps serving. **Fails** on main and before this fix:
 // no check, so the buffer size wrapped (ArtLen 0xfffffff0 allocated 10 bytes and the
 // article was inflated into it) or HeadLen copied past the header. With only ArtHdrLen unchecked (until
-// 407d2e5c) BODY read behind the buffer and the child crashed.
+// 8675e980) BODY read behind the buffer and the child crashed.
 func TestFeederCorruptSpoolHeader(t *testing.T) {
 	s := NewSite(t, SiteOptions{
 		SpoolCtl: compressedSpoolCtl,
