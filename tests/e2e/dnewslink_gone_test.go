@@ -239,6 +239,8 @@ func TestDnewslinkBadPlace(t *testing.T) {
 func TestDnewslinkBadPlaceCompressed(t *testing.T) {
 	const id = "<place@e2e.test>"
 	art := "Message-ID: " + id + "\nFrom: a@e2e.test\nSubject: old\n\nbody of " + id + "\n"
+	// its last 24 octets, with the NUL, start as a spool header does
+	first := "Message-ID: <first@e2e.test>\nFrom: a@e2e.test\nSubject: first\n\nfirst " + "\xff\x99" + strings.Repeat("x", 20) + "\n"
 	var gz bytes.Buffer
 	z := gzip.NewWriter(&gz)
 	if _, err := z.Write([]byte(art)); err != nil {
@@ -258,12 +260,14 @@ func TestDnewslinkBadPlaceCompressed(t *testing.T) {
 		{name: "offset 8", place: "8,300"},
 		// ArtLen 321 is 41 01 00 00 at octet 12 of the spool header
 		{name: "inside the header", old: "\xff\x99\x01\x18\x03\x00\x00\x00\xef\x00\x00\x00A\x01\x00\x00Z\x01\x00\x00" + strings.Repeat("\x00", 40), place: "12,2"},
+		// ArtHdrLen 39423 is ff 99 00 00 at octet 8, the start of another header with length 0
+		{name: "header in the header", old: "\xff\x99\x01\x18\x03\x00\x00\x00\xff\x99\x00\x00\x40\x9c\x00\x00Z\x01\x00\x00" + strings.Repeat("\x00", 40), place: "8,300"},
 		{name: "gzip data behind the header", place: "24,50"},
 		{name: "text fragment", old: "Path\x00", place: "0,4"},
 		{name: "text inside an article", old: art + "\x00", place: fmt.Sprintf("%d,%d", strings.Index(art, "From:"), len(art)-strings.Index(art, "From:"))},
 		{name: "text", old: art + "\x00", place: fmt.Sprintf("0,%d", len(art)), sent: true},
 		{name: "text without its NUL", old: art + "x\x00", place: fmt.Sprintf("0,%d", len(art))},
-		{name: "second text", old: art + "\x00" + art + "\x00", place: fmt.Sprintf("%d,%d", len(art)+1, len(art)), sent: true},
+		{name: "second text", old: first + "\x00" + art + "\x00", place: fmt.Sprintf("%d,%d", len(first)+1, len(art)), sent: true},
 		{name: "gzip data", old: gz.String() + "\x00", place: fmt.Sprintf("0,%d", len(art)), sent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -293,6 +297,11 @@ func TestDnewslinkBadPlaceCompressed(t *testing.T) {
 			}
 			out := s.dnewslink(t, peer, OutLabel, "-d")
 			checkGone(t, s, peer, got, want, gone, out)
+			if tc.sent && !slices.ContainsFunc(peer.Articles(), func(a []string) bool {
+				return strings.Contains(strings.Join(a, "\n"), "\nSubject: old\n\nbody of "+id)
+			}) {
+				t.Errorf("the old article is not among those the peer got: %q", peer.Articles())
+			}
 			wantGoneLog(t, out, 3, bad, 0)
 			for _, f := range s.queueFiles(t) {
 				if strings.Contains(f, id) {

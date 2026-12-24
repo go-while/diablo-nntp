@@ -5032,6 +5032,17 @@ failed:
 }
 
 /*
+ * isSpoolHeader() - do the 4 octets at p start a spool header as the feeder
+ * writes it?
+ */
+static int
+isSpoolHeader(const uint8 *p)
+{
+    return(p[0] == STORE_MAGIC1 && p[1] == STORE_MAGIC2 &&
+		p[2] == STOREAPI_REVISION && p[3] == sizeof(SpoolArtHdr));
+}
+
+/*
  * isArticleText() - do the size octets at buf start with a header line and
  * have an empty line after the headers?
  */
@@ -5081,7 +5092,7 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int lines, int *multiA
 	*psize = mc->mc_Size;
 
     if (cSize > 0) {
-	uint8 buf[sizeof(SpoolArtHdr) + 2] = { 0 };
+	uint8 buf[sizeof(SpoolArtHdr) + 4] = { 0 };
 	int before = (off < (off_t)sizeof(SpoolArtHdr)) ? (int)off : (int)sizeof(SpoolArtHdr);
 	uint8 *mg = buf + before;
 	struct stat st;
@@ -5093,18 +5104,17 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int lines, int *multiA
 	 * with the checks for the size and the \0 behind it.  Either starts
 	 * after the \0 of the article before, and not behind a spool header.
 	 */
-	if (fstat(mc->mc_Fd, &st) < 0 || (off <= st.st_size - 2 &&
-		SpoolReadBuf(mc->mc_Fd, off - before, (char *)buf, before + 2) < 0)) {
+	if (fstat(mc->mc_Fd, &st) < 0 || (off <= st.st_size - 4 &&
+		SpoolReadBuf(mc->mc_Fd, off - before, (char *)buf, before + 4) < 0)) {
 	    cdfault(SPOOL_ERR, errno);
 	    return(NULL);
 	}
-	if (mg[0] != STORE_MAGIC1 || mg[1] != STORE_MAGIC2) {
+	if (!isSpoolHeader(mg)) {
 	    if (mg[0] > ' ' && mg[0] < 0x7f)
 		oldText = 1;
 	    if ((!oldText && (mg[0] != 0x1f || mg[1] != 0x8b)) ||
 		(before > 0 && mg[-1] != 0) ||
-		(before == (int)sizeof(SpoolArtHdr) &&
-			buf[0] == STORE_MAGIC1 && buf[1] == STORE_MAGIC2)) {
+		(before == (int)sizeof(SpoolArtHdr) && isSpoolHeader(buf))) {
 		logit(LOG_CRIT, "no article at %s @ %lld", path, (long long)off);
 		cdfault(SPOOL_BAD, 0);
 		return(NULL);
@@ -5142,7 +5152,7 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int lines, int *multiA
 	    tah.StoreType = STORETYPE_TEXT;
 	    *multiArtFile = 1;
 	}
-	if (tah.HeadLen > sizeof(tah) || tah.ArtLen > (1U << 30)) {
+	if (tah.HeadLen > sizeof(tah) || tah.ArtLen == 0 || tah.ArtLen > (1U << 30)) {
 	    logit(LOG_CRIT, "Bad article header length (%d/%d)\n",
 			    (int)tah.HeadLen, (int)tah.ArtLen);
 	    cdfault(SPOOL_BAD, 0);
