@@ -6710,12 +6710,14 @@ MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSiz
 	 */
 	if (tah.HeadLen != sizeof(SpoolArtHdr) ||
 	    tah.ArtLen == 0 || tah.ArtLen >= SPOOL_MAX_FILE_SIZE ||
+	    tah.ArtHdrLen > tah.ArtLen ||	/* SendArticle() uses it */
 	    (hashdr && (size_t)tah.ArtLen + sizeof(SpoolArtHdr) !=
 						(size_t)(uint32)h->bsize)
 	) {
-	    logit(LOG_ERR, "corrupt spool header in %s@%d: headlen %d artlen %u, history size %d\n",
+	    logit(LOG_ERR, "corrupt spool header in %s@%d: headlen %d arthdrlen %u artlen %u, history size %d\n",
 		fname, (int)h->boffset, (int)tah.HeadLen,
-		(unsigned int)tah.ArtLen, (int)h->bsize);
+		(unsigned int)tah.ArtHdrLen, (unsigned int)tah.ArtLen,
+		(int)h->bsize);
 	    return(-1);
 	}
     	*base = (char *)malloc((size_t)tah.ArtLen + sizeof(SpoolArtHdr) + 2);
