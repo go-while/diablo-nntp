@@ -575,7 +575,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-567](#d-567-an-empty-dreaderaccess-is-installed-and-every-new-client-is-refused) | Medium | An empty dreader.access is installed, and every new client is refused | fixed (this PR) |
 | [D-568](#d-568-new-clients-can-wait-ten-seconds-after-a-reader-process-died) | Medium | New clients can wait ten seconds after a reader process died | fixed (this PR) |
 | [D-569](#d-569-a-history-made-from-the-spool-has-no-header-only-flags) | Low | A history made from the spool has no header-only flags | open |
-| [D-570](#d-570-diloadfromspool-beside-a-running-diablo-a-file-that-gets-shorter-an-article-taken-back) | Low | diloadfromspool beside a running diablo: a file that gets shorter, an article taken back | open |
+| [D-570](#d-570-diloadfromspool-beside-a-running-diablo-a-file-that-gets-shorter-an-article-taken-back) | Low | diloadfromspool beside a running diablo: a file that gets shorter, an article taken back | partly fixed (this PR: a file that gets shorter; an article taken back is open) |
 
 Feature requests are at the end: [F-01 Cancel-Lock](#f-01-cancel-lock-rfc-8315), [F-02 configure script](#f-02-configure-script-for-the-build-options), [F-03 refeed a whole spool](#f-03-refeed-a-whole-spool-to-another-server), [F-04 NoCeM notices](#f-04-nocem-notices), [F-05 init scripts](#f-05-init-scripts-and-adm-script-replacements), [F-06 Perl authentication](#f-06-perl-authentication-for-dreaderd), [F-07 POST as an injecting agent](#f-07-dreaderd-post-as-an-rfc-55365537-injecting-agent), [F-08 smaller overview](#f-08-smaller-overview-overview-fields-only-one-copy-per-article).
 
@@ -3283,7 +3283,8 @@ Plan: a mark in the stored header (`StoreType`) when diablo stores such an artic
 
 ### D-570 diloadfromspool beside a running diablo: a file that gets shorter, an article taken back
 `util/diloadfromspool.c` reads a spool file through a map, also one that diablo is writing. (1) diablo cuts a file off when it closes it after the last article was taken back (`ArticleFileClose()`, `util/diablo.c:6294` at main 1c425d21). If a whole page of the map goes while it is read, the program ends with SIGBUS; no entry is wrong. (2) An article that was taken back stays whole in its file until the next one is written over it or the file is closed. When two peers send the same article at the same time, the new history can get the entry for the copy that is overwritten later, and the second run counts the good copy as a duplicate. Triggering input: a new history made beside a running diablo, as in the Upgrade notes of 7.0-REL. Who: the admin who makes it. Effect: (1) the run has to be started again; (2) the feeder answers 430 for that article and refuses it from its peers. There before D-562. By reading, not run. Effort: S.
-Plan: (1) read the file with `pread()`; (2) in the second run, look whether the article of an entry is still at its place.
+Plan: (2) in the second run, look whether the article of an entry is still at its place.
+Partly fixed (this PR): (1) the file is read with `pread()`. One that gets shorter meanwhile is reported as a part that cannot be read, with exit status 1, and the program goes on with the next file. (2) is open.
 
 ## Feature requests
 
