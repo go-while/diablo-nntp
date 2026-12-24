@@ -1026,8 +1026,8 @@ func closedLetGo(t *testing.T, s *Site, c *client.Conn) time.Duration {
 //     between two sockets without dreaderd). With 100,000,000 numbers fast CI hosts took 0.39
 //     to 0.87 s for the walk, and a client let go after 251 ms was over the bound of 193 ms;
 //     with 400,000,000 the bound is four times as long, about 0.4 s or more there.
-//     A host that walks it in less than about 1 s cannot tell the two apart; the test then
-//     fails with the fix in place rather than passing without it.
+//     On a host that walks it in less than about 1 s a late reset fails the test with the
+//     fix in place; below about 0.2 s every run does.
 func TestReaderClosedClientLetGo(t *testing.T) {
 	access := strings.Replace(DefaultReaderAccess, "readerdef rp\n", "readerdef rp\n    maxconnperhost 1\n", 1)
 	t.Run("list", func(t *testing.T) {

@@ -1135,7 +1135,7 @@ TestReaderCapabilitiesArgument 0.06
 TestReaderCdbAuth 0.07
 TestReaderCdbDenyList 0.09
 TestReaderCheckgroupsControl 0.08
-TestReaderClosedClientLetGo 15.47
+TestReaderClosedClientLetGo 6.91
 TestReaderCommandLongLine 0.23
 TestReaderConformanceAuthinfo 21.53
 TestReaderControlCancelNoNewsgroups 0.07
