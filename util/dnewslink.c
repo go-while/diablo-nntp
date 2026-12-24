@@ -5078,16 +5078,22 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
     } else {
 	/*
 	 * An entry past the end of the file (truncated, or a bad queue
-	 * line) cannot be read.  The size is from the open:
+	 * line) cannot be read, nor one with a negative size.  The
+	 * size of the file is from the open:
 	 * the current spool file may have grown since.  If it gets shorter
 	 * after this check, SpoolRead() fails and the entry is kept.
 	 */
-	if (*multiArtFile && off + *psize + 1 > (off_t)mc->mc_Size) {
+	if (*multiArtFile && *psize < 0) {
+	    logit(LOG_CRIT, "bad article size: %s @ %lld,%d", path, (long long)off, *psize);
+	    cdfault(SPOOL_BAD, 0);
+	    return(NULL);
+	}
+	if (*multiArtFile && off > (off_t)mc->mc_Size - *psize - 1) {
 	    struct stat st;
 
 	    if (fstat(mc->mc_Fd, &st) == 0)
 		mc->mc_Size = st.st_size;
-	    if (off + *psize + 1 > (off_t)mc->mc_Size) {
+	    if (off > (off_t)mc->mc_Size - *psize - 1) {
 		logit(LOG_CRIT, "article batch truncated: %s @ %lld,%d", path, (long long)off, *psize);
 		cdfault(SPOOL_BAD, 0);
 		return(NULL);
