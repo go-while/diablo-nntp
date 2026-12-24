@@ -183,14 +183,17 @@ func TestServerNextAddress(t *testing.T) {
 }
 
 // TestServerNextAddressSilent: as TestServerNextAddress, with an address that does not answer
-// at all. While another address is left dreaderd gives it 10 seconds, as dnewslink does, then
+// at all. When the server has several, dreaderd gives it 10 seconds, as dnewslink does, then
 // goes on; when the connection is lost later it begins with the address that worked, so the
-// clients do not wait again ("first"). With a second server of the same priority ("beside
-// another") the articles of that one come at once meanwhile (on main too). The last or only
-// address ("last", "only"), also the only one that bind= leaves ("only one for bind"), has 60
-// seconds, as before, and so has an address that is connected and sends its banner late ("late banner"): it is not given up after 10 seconds, although
-// another one is left. Two servers that are connected at different times have 10 seconds each
-// ("two servers"). Fails on main: the silent address is tried again and again.
+// clients do not wait again ("first"). That holds for the last address too ("last"): after an
+// outage of the server the first round ends with the silent one, and the client gets its
+// article soon after the server is back ("outage"). With a second server of the same priority
+// ("beside another") the articles of that one come at once meanwhile (on main too). An address
+// that is the only one ("only"), or the only one that bind= leaves ("only one for bind"), has 60
+// seconds, as before, and so has an address that is connected and sends its banner late ("late
+// banner"): it is not given up after 10 seconds, although another one is left. Two servers that
+// are connected at different times have 10 seconds each ("two servers"). Fails on main: the
+// silent address is tried again and again.
 func TestServerNextAddressSilent(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("needs a listener that drops SYNs (Linux, a full accept queue)")
@@ -238,7 +241,6 @@ func TestServerNextAddressSilent(t *testing.T) {
 		opts  string
 		addrs []string
 	}{
-		{"last", "", []string{"127.0.0.1", "::1"}},
 		{"only", "", []string{"::1"}},
 		{"only one for bind", "bind=::1", []string{"::1", "127.0.0.1"}},
 	} {
@@ -251,11 +253,35 @@ func TestServerNextAddressSilent(t *testing.T) {
 			s, _ := nextAddrReader(t, st, port, c.opts, c.addrs...)
 			time.Sleep(30 * time.Second)
 			if n := countLog(s, "timed out"); n != 0 {
-				t.Errorf("the last address was given up within 30 s:\n%s", strings.Join(serverLog(s), "\n"))
+				t.Errorf("the only address was given up within 30 s:\n%s", strings.Join(serverLog(s), "\n"))
 			}
 			testkit.WaitFor(t, 90*time.Second, "the end of the 60 s", func() bool { return countLog(s, "timed out") > 0 })
 		})
 	}
+	t.Run("last", func(t *testing.T) {
+		t.Parallel()
+		st, spool := spoolStore(t)
+		port := spool.Port()
+		spool.Close() // 127.0.0.1 refuses
+		silentListener6(t, port)
+		s, _ := nextAddrReader(t, st, port, "", "127.0.0.1", "::1")
+		testkit.WaitFor(t, 30*time.Second, "the end of the 10 s of the last address", func() bool {
+			return countLog(s, fmt.Sprintf("connect(%s) timed out for [::1]:%d\n", dualName, port)) > 0
+		})
+	})
+	t.Run("outage", func(t *testing.T) {
+		t.Parallel()
+		st, spool := spoolStore(t)
+		port, addr := spool.Port(), spool.Addr()
+		silentListener6(t, port)
+		s, id := nextAddrReader(t, st, port, "", "::1", "127.0.0.1")
+		articleWithin(t, s, id, 40*time.Second)
+		spool.Close()
+		time.Sleep(30 * time.Second)
+		serveAt(t, fakeserver.Options{Addr: addr, Store: st})
+		// the rest of a round (10 s and a little), the pause (up to 20 s) and the next 10 s
+		t.Logf("article %v after the server is back", articleWithin(t, s, id, 45*time.Second))
+	})
 	t.Run("two servers", func(t *testing.T) {
 		t.Parallel()
 		_, spool := spoolStore(t)

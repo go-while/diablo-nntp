@@ -450,7 +450,7 @@ ReaderTask(int fd, const char *id)
 	}
 
 	/*
-	 * A connect() to a server with another address left has had its
+	 * A connect() to a server with several addresses has had its
 	 * time (checkSetupTime()).  select() returns within 2 seconds
 	 * anyway, so nothing wakes this process more often for it.
 	 */

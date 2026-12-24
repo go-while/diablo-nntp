@@ -68,10 +68,10 @@ static int PostServersAway;
  * addresses one after the other, each once, in the resolver's order, until
  * one gives a good banner.  serverConnectFailed() takes the next one: at once
  * when an address refuses, closes or greets with something else, after
- * CONNECT_WAIT seconds when it does not answer the connect().  The last or
- * only address, and one that is connected but sends no banner, has the 60
- * seconds of checkSetupTime().  With no address left the server is away until
- * the next pass of CheckServerConfig().
+ * CONNECT_WAIT seconds when it does not answer the connect().  An address
+ * that is the only one (bind= can leave out others), and one that is
+ * connected but sends no banner, has the 60 seconds of checkSetupTime().  With no address left the server is
+ * away until the next pass of CheckServerConfig().
  *
  * When a server came up only after an address had failed, the address that
  * worked is tried first the next time (sh_Good), while the name still leads
@@ -1371,20 +1371,23 @@ NNFinishSReq(Connection *conn, const char *ctl, int requeue)
  *		      time anew): NNServerPrime1() and the functions after it
  *		      wait for its replies.  Without a banner the next address
  *		      of the server is tried first, with a time of its own.
- *		      While there is a next one, an address that is not
- *		      connected has only CONNECT_WAIT seconds: the main loop
+ *		      When the server has several, an address that is not
+ *		      connected has only CONNECT_WAIT seconds, the last one
+ *		      too: after an outage a dead address can be the last,
+ *		      and the next round would wait for it.  The main loop
  *		      calls this again at ServerConnectDue, and not only at
  *		      its look at all connections every 30 seconds.
  */
 static void
 checkSetupTime(Connection *conn)
 {
+    ServerHost *sh = findServerHost(conn->co_Desc->d_Type, conn->co_Desc->d_Id);
     struct sockaddr_storage peer;
     socklen_t len = sizeof(peer);
     int wait = 60;
 
     if (conn->co_Func == NNServerConnect &&
-	    findServerHost(conn->co_Desc->d_Type, conn->co_Desc->d_Id)->sh_Left != NULL &&
+	    (sh->sh_Left != NULL || sh->sh_Failed > 0) &&
 	    getpeername(conn->co_Desc->d_Fd, (struct sockaddr *)&peer, &len) < 0)
 	wait = CONNECT_WAIT;
     if ( (conn->co_SessionStartTime + wait ) < CurTime.tv_sec) {
