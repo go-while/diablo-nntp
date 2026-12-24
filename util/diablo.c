@@ -481,6 +481,12 @@ Kill(pid_t pid, int sig)
 }
 
 /*
+ * LoadArticle()'s buffer, kept from one article to the next: a feeder
+ * child has one connection.  NULL: none kept.
+ */
+static Buffer *ArticleBuffer;
+
+/*
  * A feeder child's session socket, for sigHup() (-1: none), the request to
  * end the session, and what sigAlrm() needs to tell the master about
  * read-only mode.  Set outside the handlers, so the handlers only use
@@ -3162,6 +3168,8 @@ DoSession(int fd, int count)
 	logit(LOG_ERR, "%s: unable to tell the master about read-only mode: %s addr=%s",
 	    HName, strerror(ReadOnlyNotifyErr), HAddr);
     SessionFd = -1;		/* before the descriptor is closed */
+    bclose(ArticleBuffer, 0);
+    ArticleBuffer = NULL;
     bclose(bi, 1);
     fclose(fo);
     ArticleFileCloseAll();
@@ -3388,6 +3396,83 @@ SendArticle(const char *data, int fsize, FILE *fo, int doHead, int doBody)
 #define	LAERR_DISTTAB		0x1000000	/* TAB in Distribution: where RFC 5536 allows none */
 #define	LAERR_BADDATE		0x2000000
 
+/*
+ * WireBodySpan() - after a line that ended with CRLF, return the length of
+ * the whole CRLF lines at the start of p and add their number to *lines.
+ * It stops at a line that starts with a single dot (the end of the article,
+ * or a line the peer did not dot-stuff), a line ended by a bare LF or a line
+ * that is not complete: those are left to the loop in LoadArticle().
+ */
+static int
+WireBodySpan(const char *p, int bytes, int *lines)
+{
+    const char *start = p;
+    const char *end = p + bytes;
+    const char *nl;
+
+    while ((nl = memchr(p, '\n', end - p)) != NULL) {
+	if (nl == p || nl[-1] != '\r' || (*p == '.' && p[1] != '.'))
+	    break;
+	++*lines;
+	p = nl + 1;
+    }
+    return(p - start);
+}
+
+/*
+ * WireBody() - after a body line that ended with CRLF, move the whole lines
+ * that follow in the input buffer to the article in one piece.  While bgets()
+ * would have to read more, read into the free space of the article instead;
+ * what follows the last whole line goes back to the input buffer.  Returns
+ * -1 if the read fails or the peer has closed, as for bgets().
+ */
+static int
+WireBody(Buffer *bi, Buffer *buffer, int *size, int *lines)
+{
+    int n = bi->bu_End - bi->bu_Beg;
+
+    /* the line that passes the limit is for LoadArticle() */
+    if (n > DOpts.FeederMaxArtSize - *size)
+	n = DOpts.FeederMaxArtSize - *size;
+    n = WireBodySpan(bi->bu_Data + bi->bu_Beg, n, lines);
+    bwrite(buffer, bi->bu_Data + bi->bu_Beg, n);
+    *size += n;
+    bi->bu_Beg += n;
+    bi->bu_NLScan = bi->bu_Beg;
+
+    while (bi->bu_CBuf == NULL) {
+	const char *tail = bi->bu_Data + bi->bu_Beg;
+	int tailLen = bi->bu_End - bi->bu_Beg;
+	char *dst = buffer->bu_Data + buffer->bu_End;
+	/* one byte stays free: only bwrite() handles a full buffer */
+	int room = buffer->bu_DataMax - buffer->bu_End - 1;
+
+	if (room > DOpts.FeederMaxArtSize - *size)
+	    room = DOpts.FeederMaxArtSize - *size;
+	if (room > bi->bu_DataMax)
+	    room = bi->bu_DataMax;	/* all of it may have to go back */
+	if (room - tailLen < 64 * 1024 || tailLen > 1024 ||
+				memchr(tail, '\n', tailLen) != NULL)
+	    break;
+
+	memcpy(dst, tail, tailLen);
+	errno = 0;
+	n = read(bi->bu_Fd, dst + tailLen, room - tailLen);
+	if (n <= 0)
+	    return(-1);
+	tailLen += n;
+	n = WireBodySpan(dst, tailLen, lines);
+	buffer->bu_End += n;
+	*size += n;
+	bi->bu_Beg = bi->bu_NLScan = 0;
+	bi->bu_End = tailLen - n;
+	memcpy(bi->bu_Data, dst + n, bi->bu_End);
+	if (n == 0)
+	    break;	/* a long line, or one that comes in small parts */
+    }
+    return(0);
+}
+
 int
 LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *rejBuf, char *artType)
 {
@@ -3532,7 +3617,10 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	    bhash_init();
 
 	if (noWrite == 0) {
-	    buffer = bopen(-1, DOpts.FeederBufferSize);
+	    buffer = ArticleBuffer;
+	    ArticleBuffer = NULL;
+	    if (buffer == NULL)
+		buffer = bopen(-1, DOpts.FeederBufferSize);
 	    if (buffer == NULL) {
 		logit(LOG_CRIT, "Unable to allocate memory buffer for incoming article");
 		LogSession();
@@ -4168,6 +4256,17 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		if (BodyFilterFd != -1 && !inHeader && !headerEndLine)
 		    bhash_update(p, bytes);
 		bwrite(buffer, p, bytes);
+		/*
+		 * No option needs to see each line of a wire format body:
+		 * take the lines after this one together.
+		 */
+		if (!inHeader && thisCrlf && DOpts.WireFormat && !headerOnly &&
+			!DOpts.FeederArtTypes && BodyFilterFd == -1 &&
+			!delay_counter_max && !DOpts.RejectArtsWithNul &&
+			!DOpts.RejectArtsWithBareCR &&
+			DOpts.FeederMaxArtSize > 0 &&
+			WireBody(bi, buffer, &size, &artLines) < 0)
+		    break;
 	    }
 	} /* while bgets */
 
@@ -4704,7 +4803,15 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	     * descriptor (bclose() does not flush!).
 	     */
 	    bflush(buffer);
-	    bclose(buffer, 0);
+	    if (retcode == RCOK && !zstore && !berror(buffer) &&
+				buffer->bu_BufSize <= 1024 * 1024) {
+		/* keep it, without the extension a larger article needed */
+		bclear(buffer);
+		bsetfd(buffer, -1);
+		ArticleBuffer = buffer;
+	    } else {
+		bclose(buffer, 0);
+	    }
 	    buffer = NULL;
 	}
 
