@@ -172,6 +172,7 @@ func TestReaderOverviewRecordGone(t *testing.T) {
 			})
 			s := NewReaderSite(t, ReaderOptions{Spool: spool, Files: map[string]string{"dcontrol.ctl": "cancel:*:*:doit,break\n"},
 				Config: map[string]string{"readercache": "on", "readercanlock": "all"}})
+			defer keepBusy(t, s)() // a closed connection to the spool server is soon made again
 			feed := s.dialFrom(t, PeerIP)
 			ihave := func(id string, a []string) {
 				t.Helper()
