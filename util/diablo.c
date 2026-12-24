@@ -6637,8 +6637,8 @@ ArticleOpen(History *h, const char *msgid, char **pfi, int32 *rsize, int *pmart,
  *		  can be in a spool object that was added later (D-578).  For
  *		  such an article the session loads the file again, at most
  *		  once a minute and only if it has changed.  A file with an
- *		  error is logged, and the old configuration kept, as in the
- *		  master (LoadSpoolCtl()).
+ *		  error that stops diablo at its start is logged, and the old
+ *		  configuration kept, as in the master (LoadSpoolCtl()).
  *
  *		  Nothing outside lib/spool.c points into the tables that are
  *		  replaced; the open spool files are kept by spool number.
@@ -6659,6 +6659,13 @@ SpoolKnown(History *h, const char *msgid)
 
     if (GetSpoolPath(spool, h->gmt, ARTFILE_FILE) != NULL)
 	return(1);
+
+    /*
+     * cdcache() may have changed into a spool directory: go back to where
+     * main() started, for a relative path_dspoolctl.
+     */
+    if (chdir(PatExpand(SpoolHomePat)) == 0)
+	cdreset();
 
     t = time(NULL);
     LoadSpoolCtl(t, 0);
