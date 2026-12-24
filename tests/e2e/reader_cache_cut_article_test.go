@@ -25,7 +25,8 @@ const cutReplyLine = "(spool server died prior to completion of the article dump
 //
 //	server closed    the connection closes once cut has been called
 //	server silent    nothing, the connection stays open
-//	older dreaderd   cutReplyLine and ".", as a dreaderd of any version sends them
+//	older dreaderd   cutReplyLine and ".", as an older dreaderd sends them too when its spool
+//	                 server closes the connection
 //
 // Every later ARTICLE gets the whole article. asked counts the ARTICLE commands.
 func cutOnceServer(t *testing.T, how string, art []string) (srv *fakeserver.Server, cut func(), asked *atomic.Int32) {
@@ -74,9 +75,9 @@ func cutOnceServer(t *testing.T, how string, art []string) (srv *fakeserver.Serv
 // TestReaderCacheCutArticle: front (readercache on) fetches an article from another dreaderd,
 // whose spool server closes the connection in the middle of the body, or says nothing more
 // until the T flag of dserver.hosts closes it; or from a server that sends the end of such a
-// reply itself, as a dreaderd of an older version does. The first client gets the part that
-// came, with the line about it. The second client gets the whole article, the third one gets
-// it from the cache.
+// reply itself, as an older dreaderd does when its spool server closes the connection. The first
+// client gets the part that came, with the line about it. The second client gets the whole
+// article, the third one gets it from the cache.
 func TestReaderCacheCutArticle(t *testing.T) {
 	for _, how := range []string{"server closed", "server silent", "older dreaderd"} {
 		t.Run(how, func(t *testing.T) {

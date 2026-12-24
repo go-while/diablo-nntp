@@ -505,10 +505,12 @@ AbortCache(int fd, const char *msgid, int closefd)
  *
  *	When the server we fetch from is a dreaderd, that line and the "." are
  *	all it can tell us of the failure: the article before them is not
- *	complete.  Every version of dreaderd sends this text, so it must be
- *	known here even if a later one should send another.  An article can
- *	have the line as its own last line, and there is no way to tell: it is
- *	sent to the client like any other, it is only not kept in the cache.
+ *	complete.  Older versions send the same text, so it must be known here
+ *	even if a later one should send another.  (An older one can also start
+ *	the article again in the same reply, D-231 and D-553; that does not
+ *	show in the last line.)  An article can have the line as its own last
+ *	line, and there is no way to tell: it is sent to the client like any
+ *	other, it is only not kept in the cache.
  */
 
 static int
