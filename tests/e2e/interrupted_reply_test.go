@@ -247,6 +247,11 @@ func TestReaderOverviewRecordGone(t *testing.T) {
 				t.Errorf("DATE after them: %q %v, want 111", line, err)
 			}
 
+			if !tc.cut { // the 423 comes before the end of the article
+				testkit.WaitFor(t, 30*time.Second, "the cache file", func() bool {
+					return slices.ContainsFunc(filesBelow(t, s.Dir+"/spool/cache"), func(f string) bool { return !strings.HasSuffix(f, ".tmp") })
+				})
+			}
 			for k := range 2 {
 				code, line := other.Cmd("ARTICLE %s", id)
 				if code != 220 {
