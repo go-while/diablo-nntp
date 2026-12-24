@@ -4,10 +4,13 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+
+	"github.com/go-while/nntp-testkit/fakeserver"
 )
 
 // cacheTailSource makes the first pread() of CACHETAIL_LEN bytes, which is that of the last line
-// of a cache file (dreaderd/cache.c cacheEndsCut()), return CACHETAIL_RET (-1: EIO).
+// of a cache file (dreaderd/cache.c cacheEndsCut()), return CACHETAIL_RET (-1: EIO); when that is
+// empty, every read works.
 const cacheTailSource = `#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -20,10 +23,11 @@ ssize_t readname(int fd, void *buf, size_t len, type off) \
     static int done; \
     __typeof__(&readname) real = dlsym(RTLD_NEXT, #readname); \
     const char *want = getenv("CACHETAIL_LEN"); \
-    if (!done && want != NULL && len == strtoul(want, NULL, 10)) { \
+    const char *ret = getenv("CACHETAIL_RET"); \
+    if (!done && want && ret && *ret && len == strtoul(want, NULL, 10)) { \
 	done = 1; \
 	errno = EIO; \
-	return atoi(getenv("CACHETAIL_RET")); \
+	return atoi(ret); \
     } \
     return real(fd, buf, len, off); \
 }
@@ -34,32 +38,37 @@ TAIL_IO(pread64, off64_t)
 `
 
 // TestReaderCacheCutArticleReadFails (D-573): the last line of a cache file cannot be read, or
-// only a part of it. It is not known then whether the article is cut, and the file is dropped:
-// the second client gets the whole article, not the part.
+// only a part of it. It is not known then whether the article is cut, and the file is dropped.
+// The article here is whole and has nothing of a cut one: that the server is asked for it a
+// second time comes from the read alone, and when the read works it is asked once.
 func TestReaderCacheCutArticleReadFails(t *testing.T) {
 	so := preloadShim(t, "cachetail", cacheTailSource)
 	n := len("\n" + cutReplyLine + "\r\n")
-	for name, ret := range map[string]int{"error": -1, "short": n - 1} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, ret string
+		asked     int // ARTICLE commands for three clients
+	}{
+		{"error", "-1", 2},
+		{"short", strconv.Itoa(n - 1), 2},
+		{"read works", "", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, spool := spoolStore(t)
 			id := msgID(t)
-			body := []string{"line 1", "line 2", "line 3", "line 4", "line 5", "line 6", "line 7", "line 8", "line 9"}
-			spool, _, asked := cutOnceServer(t, "older dreaderd", newArticle(id, "e2e.test", "cut", body...))
+			head, body := splitArticle(newArticle(id, "e2e.test", "whole", "line 1", "line 2"))
+			st.AddArticle("e2e.test", fakeserver.Article{MessageID: id, Headers: head, Body: body})
 			s := NewReaderSite(t, ReaderOptions{Spool: spool, Config: map[string]string{"readercache": "on"},
-				Env: []string{lockFaultEnv(so), "CACHETAIL_LEN=" + strconv.Itoa(n), "CACHETAIL_RET=" + strconv.Itoa(ret)}})
-			for client := range 3 { // the third one gets it from the cache
+				Env: []string{lockFaultEnv(so), "CACHETAIL_LEN=" + strconv.Itoa(n), "CACHETAIL_RET=" + tc.ret}})
+			for client := range 3 {
 				c := s.Reader(t)
 				c.ExpectCmd(220, "ARTICLE %s", id)
-				_, got := splitArticle(c.ReadDotLines())
-				if client == 0 && tailOfLines(got) != cutReplyLine {
-					t.Fatalf("client 1: body %q, want a part and the line that says so", got)
-				}
-				if client > 0 && !slices.Equal(got, body) {
+				if _, got := splitArticle(c.ReadDotLines()); !slices.Equal(got, body) {
 					t.Errorf("client %d gets the body %q, want %q", client+1, got, body)
 				}
 				c.Close()
 			}
-			if k := asked.Load(); k != 2 {
-				t.Errorf("%d ARTICLE commands at the spool server for three clients, want 2", k)
+			if k := spool.Count("ARTICLE"); k != tc.asked {
+				t.Errorf("%d ARTICLE commands at the spool server for three clients, want %d", k, tc.asked)
 			}
 		})
 	}
