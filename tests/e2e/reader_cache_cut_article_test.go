@@ -130,7 +130,8 @@ func TestReaderCacheCutArticle(t *testing.T) {
 // TestReaderCacheArticleWithCutLine: an article that has the line dreaderd puts under a part of
 // an article in its own text. As the last line it cannot be told from the real one: every client
 // gets the article whole, but it is not kept in the cache. With another line after it, or quoted
-// in the last line, the article is cached like any other.
+// in the last line, the article is cached like any other, and so is one that is shorter than the
+// line.
 func TestReaderCacheArticleWithCutLine(t *testing.T) {
 	st, spool := spoolStore(t)
 	s := NewReaderSite(t, ReaderOptions{Spool: spool, Config: map[string]string{"readercache": "on"}})
@@ -139,6 +140,7 @@ func TestReaderCacheArticleWithCutLine(t *testing.T) {
 		body  []string
 		asked int // ARTICLE commands for three clients
 	}{
+		{"short article", []string{"x"}, 1},
 		{"last line", []string{"what does this mean?", cutReplyLine}, 3},
 		{"not the last line", []string{cutReplyLine, "what does this mean?"}, 1},
 		{"quoted", []string{"what does this mean?", "> " + cutReplyLine}, 1},
@@ -146,6 +148,10 @@ func TestReaderCacheArticleWithCutLine(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			id := msgID(t)
 			head, _ := splitArticle(newArticle(id, "e2e.test", tc.name))
+			if tc.name == "short article" {
+				id = "<short@e2e.test>"
+				head = []string{"Message-ID: " + id}
+			}
 			st.AddArticle("e2e.test", fakeserver.Article{MessageID: id, Headers: head, Body: tc.body})
 			before := spool.Count("ARTICLE")
 			for client := range 3 {
