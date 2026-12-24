@@ -1352,6 +1352,7 @@ TestSpoolCtlIncomplete 45.00
 TestSpoolCtlNewObjectOpenConnection 40
 TestSpoolCtlObjectNotThere 32
 TestSpoolCtlSizeSuffix 0.05
+TestSpoolCtlSpooldirsMadeAtOnce 1.50
 TestSpoolCtlTooManySpoolLines 0.00
 TestSpoolCtlUnknownOption 0.01
 TestSpoolDefaultWeightPath 0.00
