@@ -43,10 +43,11 @@ expire * trad
 `
 
 // openSpoolSite starts a feeder (labels peer and rdr of lsFeeder) that logs the pid of the
-// process with each line, and has the directories of the spool objects 01 and 02.
-func openSpoolSite(t *testing.T, ctl string) (*Site, string) {
+// process with each line, and has the directories of the spool objects 01 and 02. dspoolctl is the
+// path_dspoolctl of its diablo.config.
+func openSpoolSite(t *testing.T, ctl, dspoolctl string) (*Site, string) {
 	t.Helper()
-	return lsFeeder(t, SiteOptions{SpoolCtl: ctl, Config: map[string]string{"logformat": "syslog"},
+	return lsFeeder(t, SiteOptions{SpoolCtl: ctl, Config: map[string]string{"logformat": "syslog", "path_dspoolctl": dspoolctl},
 		Setup: func(tb testing.TB, s *Site) {
 			for _, d := range []string{"P.01", "P.zip"} {
 				if err := os.MkdirAll(filepath.Join(s.Dir, "spool", "news", d), 0o755); err != nil {
@@ -158,7 +159,7 @@ func TestSpoolCtlNewObjectOpenConnection(t *testing.T) {
 		t.Skip("waits for diablo's once-a-minute dspool.ctl check")
 	}
 	t.Parallel()
-	s, dir := openSpoolSite(t, DefaultSpoolCtl)
+	s, dir := openSpoolSite(t, DefaultSpoolCtl, "%s/dspool.ctl")
 	idA := lsStore(t, s, newArticle(msgID(t), "e2e.test", "before the change", "body A"))[0]
 
 	readers := map[string]*Site{}
@@ -301,9 +302,9 @@ func TestSpoolCtlNewObjectOpenConnection(t *testing.T) {
 
 // openSpoolRemoved returns a running site whose history has the article idB in spool object 01,
 // which is no longer in dspool.ctl, and idA in spool object 00.
-func openSpoolRemoved(t *testing.T) (s *Site, idA, idB string) {
+func openSpoolRemoved(t *testing.T, dspoolctl string) (s *Site, idA, idB string) {
 	t.Helper()
-	s, _ = openSpoolSite(t, openSpoolCtlNew)
+	s, _ = openSpoolSite(t, openSpoolCtlNew, dspoolctl)
 	idB = lsStore(t, s, newArticle(msgID(t), "e2e.test", "in spool object 01", "body B"))[0]
 	s.shutdown(t)
 	openSpoolCtl(t, s, DefaultSpoolCtl)
@@ -319,7 +320,7 @@ func openSpoolRemoved(t *testing.T) (s *Site, idA, idB string) {
 // fix: STAT says 223, and the log says "corrupt spool entry for /dev/null".
 func TestSpoolCtlObjectNotThere(t *testing.T) {
 	t.Parallel()
-	s, idA, idB := openSpoolRemoved(t)
+	s, idA, idB := openSpoolRemoved(t, "%s/dspool.ctl")
 	c := s.Stranger(t)
 	for _, cmd := range []string{"ARTICLE", "HEAD", "BODY", "STAT"} {
 		if code, line := c.Cmd("%s %s", cmd, idB); code != 430 {
@@ -370,7 +371,7 @@ func TestSpoolCtlFaultyOpenConnection(t *testing.T) {
 		t.Skip("waits for two of diablo's once-a-minute dspool.ctl checks")
 	}
 	t.Parallel()
-	s, idA, idB := openSpoolRemoved(t)
+	s, idA, idB := openSpoolRemoved(t, "%s/dspool.ctl")
 	c := s.Peer(t)
 	c.ExpectCmd(223, "STAT %s", idA)
 	openSpoolCtl(t, s, openSpoolCtlNew+"spooool 03\n    minfree 1m\nend\n")
@@ -406,13 +407,41 @@ func TestSpoolCtlFaultyOpenConnection(t *testing.T) {
 	}
 }
 
+// TestSpoolCtlRelativePathOpenConnection: path_dspoolctl is relative, so it counts from the spool
+// directory, where diablo starts. A connection that has stored and served an article stands in the
+// directory of that article; it still finds the changed dspool.ctl, serves the article in the spool
+// object that was added, and stores there. Without the way back to the spool directory it logs
+// "cannot open" and says 430.
+func TestSpoolCtlRelativePathOpenConnection(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for diablo's once-a-minute dspool.ctl check")
+	}
+	t.Parallel()
+	s, _, idB := openSpoolRemoved(t, "../../dspool.ctl")
+	c := s.Peer(t)
+	id := feedQueueArticle(t, c)
+	openSpoolBlock(t, c, "the open connection", "ARTICLE", id)
+	openSpoolCtl(t, s, openSpoolCtlNew)
+	openSpoolNextMinute(t)
+	openSpoolBlock(t, c, "the open connection, with spool object 01 added", "ARTICLE", idB)
+	openSpoolBlock(t, c, "the open connection", "ARTICLE", id)
+	id = feedQueueArticle(t, c)
+	if file := openSpoolWhere(t, s, id); !strings.HasPrefix(file, "P.01/") {
+		t.Errorf("the connection has stored in %q, want spool object 01", file)
+	}
+	openSpoolBlock(t, c, "the open connection", "ARTICLE", id)
+	if n := len(openSpoolLog(s, "cannot open")); n != 0 {
+		t.Errorf("%d processes could not open dspool.ctl", n)
+	}
+}
+
 // TestSpoolCtlSpooldirsMadeAtOnce: 24 programs load a dspool.ctl at the same moment whose new
 // spool objects have spooldirs, as the open connections of a feeder can. The N.xx directories are
 // not there yet, and each program makes those it does not find. All of them load the file. Fails
 // before the fix: most stop with "Unable to create spooldir N.xx on ...: File exists", when
 // another one has made the directory in between.
 func TestSpoolCtlSpooldirsMadeAtOnce(t *testing.T) {
-	s, _ := openSpoolSite(t, DefaultSpoolCtl)
+	s, _ := openSpoolSite(t, DefaultSpoolCtl, "%s/dspool.ctl")
 	id := lsStore(t, s, newArticle(msgID(t), "e2e.test", "spooldirs", "body"))[0]
 	ctl := DefaultSpoolCtl
 	for round := range 3 {
