@@ -238,6 +238,7 @@ rewriteBatchFile(const char *path, int pipeMode)
 #define MAXREASON       100     /* maximal length of a peer response logged */
 
 #define CMDBUFFSIZE	32768	/* Output buffer for NNTP traffic */
+#define HEADERREAD	4096	/* first read of an article for a header feed */
 
 typedef struct Stream {
     int	st_State;		/* state	*/
@@ -289,7 +290,7 @@ void logStats(const char *description);
 int ValidMsgId(char *msgid);
 void AttemptRemoveRenamedFile(struct stat *st, const char *spoolFile);
 void cdinit(void);
-char *cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile);
+char *cdmap(const char *path, off_t off, int *psize, int cSize, int lines, int *multiArtFile);
 int cdcheck(const char *path);
 int extractFeedLine(const char *buf, char *relPath, char *msgId, off_t *poff, int *psize, int *pheadOnly, time_t *queuedTime, int *cSize, int *plines);
 void streamFlags(const Stream *s, char *buf, int size);
@@ -2982,7 +2983,7 @@ MapArticle(const char *relPath, off_t off, int size, int cSize, int lines, ArtMa
     am->am_Lines = lines;
     if (DebugOpt > 1)
 	printf("%s >> map %s %lld,%d\n", dtstamp(), relPath, (long long)off, size);
-    am->am_Base = cdmap(path, off, &am->am_Size, cSize, &am->am_MultiArtFile);
+    am->am_Base = cdmap(path, off, &am->am_Size, cSize, lines, &am->am_MultiArtFile);
     if (am->am_Base == NULL) {
 	if (SpoolFault == SPOOL_OK)
 	    SpoolFault = SPOOL_ERR;
@@ -4946,11 +4947,97 @@ cdcheck(const char *path)
 }
 
 /*
+ * headersSuffice() - does DumpArticle() need no more than the headers for a
+ * header-only feed?  buf[0..n) is the start of the article, wire: it is in
+ * wire format.  No (0) for a control message, which goes out whole, when
+ * the body lines have to be counted for a Lines: header, and when the empty
+ * line after the headers is not in buf.
+ */
+static int
+headersSuffice(const char *buf, int n, int wire, int lines)
+{
+    int haveLines = 0;
+    int b = 0;
+
+    while (b < n) {
+	const char *lf = memchr(buf + b, '\n', n - b);
+	int e;
+
+	if (lf == NULL)
+	    break;
+	e = lf - buf;
+	if (wire && e > b && buf[e - 1] == '\r')
+	    --e;
+	if (e == b)
+	    return(!GenLinesHeader || haveLines || lines >= 0);
+	if (e - b >= 8 && strncasecmp(buf + b, "Control:", 8) == 0)
+	    return(0);
+	if (e - b > 6 && strncasecmp(buf + b, "Lines:", 6) == 0)
+	    haveLines = 1;
+	b = lf - buf + 1;
+    }
+    return(0);
+}
+
+/*
+ * headerFeedRead() - SpoolRead() for a header-only feed: the buffer has room
+ * for the article of size bytes and, with multi, its \0 terminator, but the
+ * body is read only when it is needed (headersSuffice()); otherwise it is
+ * zeros in the buffer.  The terminator is always read.
+ */
+static char *
+headerFeedRead(int fd, off_t off, int size, int multi, int lines)
+{
+    SpoolArtHdr ah;
+    size_t len = (size_t)size + multi;
+    size_t have = (len < HEADERREAD) ? len : HEADERREAD;
+    char *buf;
+    int error;
+
+    if (size <= (int)sizeof(ah))
+	return(SpoolRead(fd, off, len));
+    if ((buf = (char *)calloc(1, len)) == NULL)
+	return(NULL);
+    if (SpoolReadBuf(fd, off, buf, have) < 0)
+	goto failed;
+    if (have == len)
+	return(buf);
+    bcopy(buf, &ah, sizeof(ah));
+    if ((uint8)ah.Magic1 == (uint8)STORE_MAGIC1 &&
+				(uint8)ah.Magic2 == (uint8)STORE_MAGIC2) {
+	/* and an empty line, should the length not include it */
+	size_t want = (size_t)ah.HeadLen + ah.ArtHdrLen + 2;
+
+	if (want > have && want < len) {
+	    if (SpoolReadBuf(fd, off + have, buf + have, want - have) < 0)
+		goto failed;
+	    have = want;
+	}
+	if (ah.HeadLen < have &&
+		headersSuffice(buf + ah.HeadLen, have - ah.HeadLen,
+			(ah.StoreType & STORETYPE_WIRE) != 0, lines)) {
+	    if (multi && SpoolReadBuf(fd, off + size, buf + size, 1) < 0)
+		goto failed;
+	    return(buf);
+	}
+    }
+    if (SpoolReadBuf(fd, off + have, buf + have, len - have) < 0)
+	goto failed;
+    return(buf);
+failed:
+    error = errno;
+    free(buf);
+    errno = error;
+    return(NULL);
+}
+
+/*
  * cdmap() - read an article into a malloc()ed buffer; NULL if it cannot be
- * read (SpoolFault says why).
+ * read (SpoolFault says why).  For a header-only feed the body may be left
+ * out (headerFeedRead()).  lines: the body lines from the queue line, or -1.
  */
 char *
-cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
+cdmap(const char *path, off_t off, int *psize, int cSize, int lines, int *multiArtFile)
 {
     XCache *mc;
     char *ptr = NULL;
@@ -5093,7 +5180,10 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 		return(NULL);
 	    }
 	}
-	ptr = SpoolRead(mc->mc_Fd, off, (size_t)*psize + *multiArtFile);
+	if (HeaderOnlyFeed)
+	    ptr = headerFeedRead(mc->mc_Fd, off, *psize, *multiArtFile, lines);
+	else
+	    ptr = SpoolRead(mc->mc_Fd, off, (size_t)*psize + *multiArtFile);
 	if (ptr == NULL) {
 	    cdfault(SPOOL_ERR, errno);
 	    return(ptr);
