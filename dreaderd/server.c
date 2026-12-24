@@ -61,6 +61,63 @@ static int SpoolServersAway;	/* those of dserver.hosts without a connection */
 static int PostServersAway;
 
 /*
+ * The addresses that the name of a server in dserver.hosts leads to (D-571).
+ *
+ * Each connection (AddServer()) looks the name up again and tries its
+ * addresses one after the other, each once, in the resolver's order, until
+ * one gives a good banner: serverConnectFailed() goes on from an address
+ * that refuses, closes or greets with something else at once, from one that
+ * does not answer after the 60 seconds of checkSetupTime().  With no address
+ * left the server is away until the next pass of CheckServerConfig().
+ *
+ * When a server came up only after an address had failed, the address that
+ * worked is tried first the next time (sh_Good), while the name still leads
+ * to it: a client would otherwise wait for the dead address again whenever
+ * the connection is lost.  A connection that ends before it could be used
+ * makes the next one begin with the resolver's order again.
+ *
+ * There is one ServerHost for each name and type (a process has one
+ * connection for these), kept for the life of the process.
+ */
+typedef struct ServerHost {
+    struct ServerHost *sh_Next;
+    char	*sh_Host;	/* its name in dserver.hosts	*/
+    int		sh_Type;	/* THREAD_SPOOL or THREAD_POST	*/
+    int		sh_Port;
+    int		sh_TxBufSize;
+    int		sh_RxBufSize;
+    char	*sh_BindInfo;	/* bind=, NULL without		*/
+    struct addrinfo *sh_Src;	/* the addresses of sh_BindInfo	*/
+    struct addrinfo *sh_Dst;	/* the addresses of sh_Host	*/
+    struct addrinfo *sh_First;	/* that of sh_Good in sh_Dst, or NULL */
+    struct addrinfo *sh_Left;	/* where to go on in sh_Dst	*/
+    struct addrinfo *sh_Cur;	/* the one tried now, or in use	*/
+    int		sh_Count;	/* number of addresses in sh_Dst */
+    int		sh_Failed;	/* of them, failed since the lookup */
+    struct sockaddr_storage sh_Good;
+    socklen_t	sh_GoodLen;	/* 0: none			*/
+} ServerHost;
+
+static ServerHost *ServerHostBase;
+
+static ServerHost *
+findServerHost(int type, const char *host)
+{
+    ServerHost *sh;
+
+    for (sh = ServerHostBase; sh != NULL; sh = sh->sh_Next) {
+	if (sh->sh_Type == type && strcmp(sh->sh_Host, host) == 0)
+	    return(sh);
+    }
+    sh = zalloc(&SysMemPool, sizeof(ServerHost));
+    sh->sh_Host = zallocStr(&SysMemPool, host);
+    sh->sh_Type = type;
+    sh->sh_Next = ServerHostBase;
+    ServerHostBase = sh;
+    return(sh);
+}
+
+/*
  * serverAway() - a server of dserver.hosts has no connection:
  *		  CheckServerConfig() opens one at its next pass.
  */
@@ -497,19 +554,171 @@ makeGroupList(Connection *conn, char *groups)
     return(grStart);
 }
 
+/*
+ * serverAddrNote() - the address of the server that a log line is about:
+ *		      " for <address>:<port>", or "" for a server with only
+ *		      one address, whose name says it.
+ */
+static const char *
+serverAddrNote(ServerHost *sh)
+{
+    static char note[NI_MAXHOST + 32];
+    const char *st;
+
+    if (sh->sh_Count < 2 || sh->sh_Cur == NULL)
+	return("");
+    st = NetAddrToSt(0, sh->sh_Cur->ai_addr, 1, 1, 1);
+    snprintf(note, sizeof(note), " for %s", st ? st : "<unknown address>");
+    return(note);
+}
+
+/*
+ * connectServerAddr() - begin a connect() to the next address of the server,
+ *			 from a bind= address of the same family.  Nothing is
+ *			 waited for (asynchronous connect()).  An address that
+ *			 fails at once is logged and the one after it taken.
+ *			 Returns the socket, or -1 with no address left.
+ */
+static int
+connectServerAddr(ServerHost *sh)
+{
+    struct addrinfo *dst;
+    struct addrinfo *src;
+    int on = 1;
+    int err;
+    int fd;
+
+    for (;;) {
+	if (sh->sh_Cur == NULL && sh->sh_First != NULL) {
+	    dst = sh->sh_First;
+	} else {
+	    if ((dst = sh->sh_Left) != NULL && dst == sh->sh_First)
+		dst = dst->ai_next;	/* it was the first one tried */
+	    if (dst == NULL)
+		return(-1);
+	    sh->sh_Left = dst->ai_next;
+	}
+	sh->sh_Cur = dst;
+
+	if ((fd = socket(dst->ai_family, dst->ai_socktype, 0)) < 0) {
+	    logit(LOG_ERR, "socket() call failed on host %s%s\n",
+					sh->sh_Host, serverAddrNote(sh));
+	    ++sh->sh_Failed;
+	    continue;
+	}
+
+	if (sh->sh_BindInfo != NULL) {
+	    err = EAFNOSUPPORT;		/* no address of this family */
+	    for (src = sh->sh_Src; src != NULL; src = src->ai_next) {
+		if (src->ai_family != dst->ai_family)
+		    continue;
+		if (bind(fd, src->ai_addr, src->ai_addrlen) == 0)
+		    break;
+		err = errno;
+	    }
+	    if (src == NULL) {
+		close(fd);
+		logit(LOG_ERR, "failed to bind source address %s (%s)%s",
+			sh->sh_BindInfo, strerror(err), serverAddrNote(sh));
+		++sh->sh_Failed;
+		continue;
+	    }
+	}
+
+	if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (void *)&on, sizeof(on)) < 0) {
+	    syslog(LOG_ERR, "setsockopt SO_KEEPALIVE on srv fd %d: %m", fd);
+	}
+	if (sh->sh_TxBufSize > 0)
+	    if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (void *)&sh->sh_TxBufSize, sizeof(int)) < 0) {
+		syslog(LOG_ERR, "setsockopt SO_SNDBUF to %d on srv fd %d: %m",
+							sh->sh_TxBufSize, fd);
+	    }
+	if (sh->sh_RxBufSize > 0)
+	    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&sh->sh_RxBufSize, sizeof(int)) < 0) {
+		syslog(LOG_ERR, "setsockopt SO_RCVBUF to %d on srv fd %d: %m",
+							sh->sh_RxBufSize, fd);
+	    }
+
+	fcntl(fd, F_SETFL, O_NONBLOCK);	/* asynchronous connect() */
+	if (connect(fd, dst->ai_addr, dst->ai_addrlen) == 0 || errno == EINPROGRESS)
+	    return(fd);
+	err = errno;
+	close(fd);
+	logit(LOG_ERR, "connect() call failed on host %s:%d%s: %s\n",
+		sh->sh_Host, sh->sh_Port, serverAddrNote(sh), strerror(err));
+	++sh->sh_Failed;
+    }
+}
+
+/*
+ * serverConnectFailed() - the address being tried gave no good banner: log
+ *			   it (what, and why when that is known) and go on to
+ *			   the next one, or terminate the server connection
+ *			   when none is left.
+ *
+ *	The new socket takes over the descriptor number of the old one, so
+ *	the thread, its bits in SFds and RFds and the Connection stay: the
+ *	server is still being connected for everything else here, and the
+ *	requests that wait for it go on waiting.
+ */
+static void
+serverConnectFailed(Connection *conn, const char *what, const char *why)
+{
+    ServerHost *sh = findServerHost(conn->co_Desc->d_Type, conn->co_Desc->d_Id);
+    int fd;
+
+    if (why == NULL && sh->sh_Count > 1 && conn->co_RMBuf.mh_RErrno != 0)
+	why = strerror(conn->co_RMBuf.mh_RErrno);
+    logit(LOG_ERR, "connect(%s) %s%s%s%s", conn->co_Desc->d_Id, what,
+		serverAddrNote(sh), why ? ": " : "", why ? why : "");
+    ++sh->sh_Failed;
+
+    if (!TerminatePending && (fd = connectServerAddr(sh)) >= 0) {
+	int r = dup2(fd, conn->co_Desc->d_Fd);
+
+	if (r < 0)
+	    logit(LOG_ERR, "connect(%s) dup2: %s", conn->co_Desc->d_Id, strerror(errno));
+	close(fd);
+	if (r >= 0) {
+	    MBFree(&conn->co_RMBuf);
+	    MBInit(&conn->co_RMBuf, conn->co_Desc->d_Fd, &conn->co_MemPool, &conn->co_BufPool);
+	    conn->co_RMBuf.mh_MaxLine = SERVER_MAXLINE;
+	    conn->co_SessionStartTime = time(NULL);	/* for checkSetupTime() */
+	    FD_SET(conn->co_Desc->d_Fd, &RFds);
+	    return;
+	}
+    }
+    NNServerTerminate(conn);
+}
+
 int
 AddServer(char *bindinfo, int txbufsize, int rxbufsize, const char *host, int type, int port, int flags, int pri, char *groups, const char *localspool, char *hashfeed, int cache, int cachemin, int cachemax, int cacheabletime, int retention, char* groupdef, double rratio, double cratio, char *login, char *password, int timeout, int timewarn)
 {
     ForkDesc *desc;
     int fd;
-    struct addrinfo *src, *dst;
+    ServerHost *sh = findServerHost(type, host);
+    struct addrinfo *ai;
     struct addrinfo hints;
     char portbuf [32];
     Connection *conn;
 
     /*
-     * connect() to the host (use asynchronous connect())
+     * Look up the addresses of the host and of bind=, in place of those of
+     * the last connection, and connect() to the first one that lets us
      */
+
+    if (sh->sh_Dst != NULL)
+	freeaddrinfo(sh->sh_Dst);
+    if (sh->sh_Src != NULL)
+	freeaddrinfo(sh->sh_Src);
+    sh->sh_Dst = sh->sh_Src = sh->sh_First = sh->sh_Cur = NULL;
+    zfreeStr(&SysMemPool, &sh->sh_BindInfo);
+    if (bindinfo != NULL)
+	sh->sh_BindInfo = zallocStr(&SysMemPool, bindinfo);
+    sh->sh_Port = port;
+    sh->sh_TxBufSize = txbufsize;
+    sh->sh_RxBufSize = rxbufsize;
+    sh->sh_Count = sh->sh_Failed = 0;
 
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -517,65 +726,30 @@ AddServer(char *bindinfo, int txbufsize, int rxbufsize, const char *host, int ty
     hints.ai_flags = AddrConfigFlag(host);
     snprintf(portbuf, sizeof(portbuf), "%d", port);
 
-    if (getaddrinfo(host, portbuf, &hints, &dst) != 0) {
+    if (getaddrinfo(host, portbuf, &hints, &ai) != 0) {
 	logit(LOG_ERR, "hostname lookup failure: %s\n", host);
 	return(-1);
     }
-
-    if ((fd = socket(dst->ai_family, dst->ai_socktype, 0)) < 0) {
-        freeaddrinfo(dst);
-	logit(LOG_ERR, "socket() call failed on host %s\n", host);
-	return(-1);
+    sh->sh_Dst = sh->sh_Left = ai;
+    for (; ai != NULL; ai = ai->ai_next) {
+	++sh->sh_Count;
+	if (sh->sh_First == NULL && ai->ai_addrlen == sh->sh_GoodLen &&
+		memcmp(ai->ai_addr, &sh->sh_Good, sh->sh_GoodLen) == 0)
+	    sh->sh_First = ai;
     }
 
     if (bindinfo != NULL) {
 	hints.ai_flags = AddrConfigFlag(bindinfo);
-        if (getaddrinfo(bindinfo, NULL, &hints, &src) != 0) {
-	    freeaddrinfo(dst);
-	    close(fd);
+	if (getaddrinfo(bindinfo, NULL, &hints, &ai) != 0) {
 	    logit(LOG_ERR, "Unknown host for bindhost option: %s\n",
 								bindinfo);
 	    return(-1);
 	}
-	if (bind(fd, src->ai_addr, src->ai_addrlen) < 0) {
-	    freeaddrinfo(src);
-	    freeaddrinfo(dst);
-	    close(fd);
-	    logit(LOG_ERR, "failed to bind source address %s (%s)",
-						bindinfo, strerror(errno));
-	    return(-1);
-	}
-	freeaddrinfo(src);
+	sh->sh_Src = ai;
     }
 
-    {
-	int on = 1;
-	if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (void *)&on, sizeof(on)) < 0) {
-	    syslog(LOG_ERR, "setsockopt SO_KEEPALIVE on srv fd %d: %m", fd);
-	}
-	if (txbufsize > 0)
-	    if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (void *)&txbufsize, sizeof(int)) < 0) {
-		syslog(LOG_ERR, "setsockopt SO_SNDBUF to %d on srv fd %d: %m", 
-							txbufsize, fd);
-	    }
-	if (rxbufsize > 0)
-	    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&rxbufsize, sizeof(int)) < 0) {
-		syslog(LOG_ERR, "setsockopt SO_RCVBUF to %d on srv fd %d: %m", 
-							rxbufsize, fd);
-	    }
-    }
-    fcntl(fd, F_SETFL, O_NONBLOCK);	/* asynchronous connect() */
-    errno = 0;
-    if (connect(fd, dst->ai_addr, dst->ai_addrlen) < 0) {
-	if (errno != EINPROGRESS) {
-	    freeaddrinfo(dst);
-	    close(fd);
-	    logit(LOG_ERR, "connect() call failed on host %s:%d: %s\n",
-						host, port, strerror(errno));
-	    return(-1);
-	}
-    }
-    freeaddrinfo(dst);
+    if ((fd = connectServerAddr(sh)) < 0)
+	return(-1);
 
     /*
      * add thread.  Preset d_Count to LIMSIZE to prevent the server
@@ -1149,12 +1323,17 @@ NNFinishSReq(Connection *conn, const char *ctl, int requeue)
  *		      after the connect was started, or is not ready 60
  *		      seconds after its banner (NNServerConnect() sets the
  *		      time anew): NNServerPrime1() and the functions after it
- *		      wait for its replies.
+ *		      wait for its replies.  Without a banner the next address
+ *		      of the server is tried first, with 60 seconds of its own.
  */
 static void
 checkSetupTime(Connection *conn)
 {
     if ( (conn->co_SessionStartTime + 60 ) < CurTime.tv_sec) {
+	if (conn->co_Func == NNServerConnect) {
+	    serverConnectFailed(conn, "timed out", NULL);
+	    return;
+	}
 	logit(LOG_ERR, "connect(%s) timed out",  conn->co_Desc->d_Id);
 	NNServerTerminate(conn);
     }
@@ -1319,8 +1498,16 @@ NNServerPrimeAuth2(Connection *conn)
 void
 NNServerStart(Connection *conn)
 {
+    ServerHost *sh = findServerHost(conn->co_Desc->d_Type, conn->co_Desc->d_Id);
+
     conn->co_Desc->d_Count = 0;
     conn->co_Flags &= ~(COF_INPROGRESS|COF_ININIT);
+
+    /* other addresses failed before this one: begin with it next time */
+    if (sh->sh_Failed > 0) {
+	memcpy(&sh->sh_Good, sh->sh_Cur->ai_addr, sh->sh_Cur->ai_addrlen);
+	sh->sh_GoodLen = sh->sh_Cur->ai_addrlen;
+    }
 
     if (conn->co_Desc->d_Type ==  THREAD_SPOOL)
 	--NReadServAct;
@@ -1462,6 +1649,8 @@ NNServerTerminate(Connection *conn)
 
     if (conn->co_Flags & COF_ININIT) {
 	conn->co_Flags &= ~COF_ININIT;
+	/* the next connection begins with the resolver's first address */
+	findServerHost(conn->co_Desc->d_Type, conn->co_Desc->d_Id)->sh_GoodLen = 0;
 	if (conn->co_Desc->d_Type == THREAD_POST)
 	    --NWriteServAct;
 	else
@@ -1505,6 +1694,7 @@ NNServerTerminate(Connection *conn)
 void
 NNServerConnect(Connection *conn)
 {
+    ServerHost *sh;
     char *buf;
     char *ptr;
     int len;
@@ -1514,10 +1704,8 @@ NNServerConnect(Connection *conn)
     conn->co_State = "sconn";
 
     if ((len = MBReadLine(&conn->co_RMBuf, &buf)) <= 0) {
-	if (len < 0) {
-	    logit(LOG_ERR, "connect(%s) failed", conn->co_Desc->d_Id);
-	    NNServerTerminate(conn);
-	}
+	if (len < 0)
+	    serverConnectFailed(conn, "failed", NULL);
 	checkSetupTime(conn);
 	return;
     }
@@ -1532,9 +1720,16 @@ NNServerConnect(Connection *conn)
 	else
 	    logit(LOG_INFO, "connect(%s) %s", conn->co_Desc->d_Id, buf);
     } else {
-	logit(LOG_ERR, "connect(%s) unrecognized banner: %s", conn->co_Desc->d_Id, buf);
-	NNServerTerminate(conn);
+	serverConnectFailed(conn, "unrecognized banner", buf);
 	return;
+    }
+    sh = findServerHost(conn->co_Desc->d_Type, conn->co_Desc->d_Id);
+    if (sh->sh_Failed > 0) {
+	const char *st = NetAddrToSt(0, sh->sh_Cur->ai_addr, 1, 1, 1);
+
+	logit(LOG_INFO, "connect(%s) connected to %s after %d failed address%s",
+		conn->co_Desc->d_Id, st ? st : "<unknown address>",
+		sh->sh_Failed, (sh->sh_Failed == 1) ? "" : "es");
     }
     conn->co_SessionStartTime = time(NULL);	/* for checkSetupTime() */
     NNServerPrime1(conn);

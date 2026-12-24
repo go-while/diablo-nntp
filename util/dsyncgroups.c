@@ -1341,11 +1341,57 @@ EnterGroup(int pass, const char *groupName, artno_t begNo, artno_t endNo, artno_
     return(group);
 }
 
+#define CONNECT_WAIT	10	/* seconds for one address, as dnewslink */
+
+/*
+ * ConnectWithin() - connect() fd, but wait no longer than secs seconds for
+ *		     the answer (ETIMEDOUT then).  Returns 0, or -1 with errno.
+ */
+static int
+ConnectWithin(int fd, const struct sockaddr *sa, socklen_t len, int secs)
+{
+    int flags = fcntl(fd, F_GETFL);
+    int err = 0;
+    int r;
+    socklen_t elen = sizeof(err);
+    struct timeval tv;
+    fd_set wfds;
+
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+	return(-1);
+    if (connect(fd, sa, len) < 0) {
+	if (errno != EINPROGRESS)
+	    return(-1);
+	FD_ZERO(&wfds);
+	FD_SET(fd, &wfds);
+	tv.tv_sec = secs;
+	tv.tv_usec = 0;
+	if ((r = select(fd + 1, NULL, &wfds, NULL, &tv)) == 0)
+	    errno = ETIMEDOUT;
+	if (r <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, (void *)&err, &elen) < 0)
+	    return(-1);
+	if (err != 0) {
+	    errno = err;
+	    return(-1);
+	}
+    }
+    return(fcntl(fd, F_SETFL, flags) < 0 ? -1 : 0);
+}
+
+/*
+ * ConnectToHost() - a socket connected to host, or -1 with errno.  Every
+ *		     address of host is tried once, in the resolver's order,
+ *		     from a -B address of the same family.  One that does not
+ *		     answer is given up after CONNECT_WAIT seconds when
+ *		     another one is left; the last one, or the only one, has
+ *		     the time the system gives a connect() (D-571).
+ */
 int
 ConnectToHost(const char *host, int port)
 {
-    int fd, e;
-    struct addrinfo hints, *src = NULL, *dst;
+    int fd = -1, e;
+    int err = 0;
+    struct addrinfo hints, *src0 = NULL, *src, *dst0, *dst;
     char portbuf[16];
     char addrbuf[64];
 
@@ -1356,56 +1402,71 @@ ConnectToHost(const char *host, int port)
     hints.ai_protocol = IPPROTO_TCP;
 
     snprintf(portbuf, sizeof(portbuf), "%d", port);
-    e = getaddrinfo(host, portbuf, &hints, &dst);
+    e = getaddrinfo(host, portbuf, &hints, &dst0);
     if (e != 0) {
 	fprintf(stderr, "Cannot resolve %s:%s: %s\n",
 			host, portbuf, gai_strerror(e));
 	exit(1);
     }
 
-    fd = socket(dst->ai_family, dst->ai_socktype, 0);
-    if (fd < 0) {
-	freeaddrinfo(dst);
-	return(-1);
-    }
-
     if (BindHost != NULL || BindPort != NULL) {
 	hints.ai_flags = AddrConfigFlag(BindHost);
-	e = getaddrinfo(BindHost, BindPort, &hints, &src);
+	e = getaddrinfo(BindHost, BindPort, &hints, &src0);
 	if (e != 0) {
 	    fprintf(stderr, "Cannot resolve bindhost/bindport %s%s%s: %s\n",
 			BindHost ? BindHost : "", BindPort ? ":" : "",
 			BindPort ? BindPort : "", gai_strerror(e));
-	    close(fd);
 	    exit(1);
 	}
-
-	if (bind(fd, src->ai_addr, src->ai_addrlen) < 0) {
-	    freeaddrinfo(src);
-	    close(fd);
-	    freeaddrinfo(dst);
-	    return(-1);
-	}
-	freeaddrinfo(src);
     }
 
-    if (DebugOpt) {
+    for (dst = dst0; dst != NULL; dst = dst->ai_next) {
+	addrbuf[0] = 0;
 	getnameinfo(dst->ai_addr, dst->ai_addrlen,
 			addrbuf, sizeof(addrbuf), NULL, 0, NI_NUMERICHOST);
-	fprintf(stderr, "Connecting to %s (%s)\n", host, addrbuf);
-	fflush(stderr);
-    }
 
-    if (connect(fd, dst->ai_addr, dst->ai_addrlen) < 0) {
-	if (DebugOpt) {
-	    fprintf(stderr, "connection failed: %s\n", strerror(errno));
-	    fflush(stderr);
+	if ((fd = socket(dst->ai_family, dst->ai_socktype, 0)) < 0) {
+	    err = errno;
+	} else {
+	    err = 0;
+	    if (src0 != NULL) {
+		err = EAFNOSUPPORT;	/* no address of this family */
+		for (src = src0; src != NULL && err != 0; src = src->ai_next) {
+		    if (src->ai_family == dst->ai_family)
+			err = (bind(fd, src->ai_addr, src->ai_addrlen) < 0) ? errno : 0;
+		}
+	    }
+	    if (err == 0) {
+		if (DebugOpt) {
+		    fprintf(stderr, "Connecting to %s (%s)\n", host, addrbuf);
+		    fflush(stderr);
+		}
+		if (dst->ai_next != NULL)
+		    e = ConnectWithin(fd, dst->ai_addr, dst->ai_addrlen, CONNECT_WAIT);
+		else
+		    e = connect(fd, dst->ai_addr, dst->ai_addrlen);
+		if (e == 0)
+		    break;
+		err = errno;
+		if (DebugOpt) {
+		    fprintf(stderr, "connection failed: %s\n", strerror(err));
+		    fflush(stderr);
+		}
+	    }
+	    close(fd);
+	    fd = -1;
 	}
-	close(fd);
-	freeaddrinfo(dst);
+	if (dst->ai_next != NULL)
+	    fprintf(stderr, "Unable to connect to %s:%d at %s (%s), trying the next address\n",
+			host, port, addrbuf, strerror(err));
+    }
+    freeaddrinfo(dst0);
+    if (src0 != NULL)
+	freeaddrinfo(src0);
+    if (fd < 0) {
+	errno = err;	/* of the last address: the caller prints it */
 	return(-1);
     }
-    freeaddrinfo(dst);
     if (DebugOpt) {
 	fprintf(stderr, "connection success\n");
 	fflush(stderr);
