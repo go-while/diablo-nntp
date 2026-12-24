@@ -503,8 +503,8 @@ func addRecord(t *testing.T, s *Site, hist string) string {
 }
 
 // TestDhisexpireBackupNextToNew: a new history with the name of the backup and .new behind it, the
-// name the unfinished backup had once, and a backup name that is a hard link to the history, as a
-// run leaves it that ended after its backup was made. dhisexpire -a puts the whole new history in
+// name the unfinished backup had once, and a backup name that is a link to the history: a hard
+// link, as a run leaves it that ended after its backup was made, or a symbolic one. dhisexpire -a puts the whole new history in
 // place and keeps the old one as the backup, also with -m and the backup on the same or on
 // another filesystem, and leaves no temporary file. Fails on main: without -m making the backup
 // removed the new history, so the old one came back, and after the hard link one more link to the
@@ -516,13 +516,15 @@ func TestDhisexpireBackupNextToNew(t *testing.T) {
 		name  string
 		copy  bool // -m
 		other bool // the backup is on another filesystem
-		link  bool // the backup name is a link to the history
+		link  func(string, string) error // makes the backup name a link to the history
 	}{
-		{"SameFilesystem", false, false, false},
-		{"SameFilesystemCopyMode", true, false, false},
-		{"OtherFilesystem", true, true, false},
-		{"BackupIsHardLink", false, false, true},
-		{"BackupIsHardLinkCopyMode", true, false, true},
+		{"SameFilesystem", false, false, nil},
+		{"SameFilesystemCopyMode", true, false, nil},
+		{"OtherFilesystem", true, true, nil},
+		{"BackupIsHardLink", false, false, os.Link},
+		{"BackupIsHardLinkCopyMode", true, false, os.Link},
+		{"BackupIsSymlink", false, false, os.Symlink},
+		{"BackupIsSymlinkOtherFilesystem", true, true, os.Symlink},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := NewSite(t, SiteOptions{NoStart: true})
@@ -534,8 +536,8 @@ func TestDhisexpireBackupNextToNew(t *testing.T) {
 			}
 			keep := keepHistory(t, hist)
 			bak := filepath.Join(dir, "dhistory")
-			if tc.link {
-				if err := os.Link(hist, bak); err != nil {
+			if tc.link != nil {
+				if err := tc.link(hist, bak); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -548,7 +550,7 @@ func TestDhisexpireBackupNextToNew(t *testing.T) {
 				env = []string{lockFaultEnv(so), "LATEBAK=" + bak}
 			}
 			newName := bak + ".new"
-			if tc.link {
+			if tc.link != nil {
 				newName = hist + ".new"
 			}
 			_, in, buf, done := histCmd(t, s, env, "dhisexpire", append(args, hist, newName)...)
@@ -565,13 +567,43 @@ func TestDhisexpireBackupNextToNew(t *testing.T) {
 					t.Errorf("%s left behind", name)
 				}
 			}
+			if fi, err := os.Lstat(bak); err != nil || !fi.Mode().IsRegular() {
+				t.Errorf("the backup is not a regular file (%v)", err)
+			}
 			wantWholeBackup(t, s, bak, keep, record, "")
 		})
 	}
 }
 
+// TestDhisexpireBackupOutputClosed: when nobody reads the output of dhisexpire -a -m any more, the
+// message before the copy of the old history does not end the run: exit status 0 and a whole
+// backup. Fails on a first version of the late copy: SIGPIPE ended the run without a backup.
+func TestDhisexpireBackupOutputClosed(t *testing.T) {
+	so := preloadShim(t, "latebackup", lateBackupSource)
+	s := NewSite(t, SiteOptions{NoStart: true})
+	hist := newHistory(t, s)
+	record := addRecord(t, s, hist)
+	keep := keepHistory(t, hist)
+	bak := filepath.Join(t.TempDir(), "dhistory.bak")
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	defer w.Close()
+	cmd := exec.Command(filepath.Join(s.Bin, "dhisexpire"), "-a", "-m", "-o", bak, hist)
+	cmd.Dir = s.Dir
+	cmd.Env = append(append(os.Environ(), s.Env...), lockFaultEnv(so), "LATEBAK="+bak)
+	cmd.Stdout = w
+	if err := cmd.Run(); err != nil {
+		t.Errorf("dhisexpire with a closed output pipe: %v, want exit status 0", err)
+	}
+	wantNewHistory(t, hist, keep)
+	wantWholeBackup(t, s, bak, keep, record, "")
+}
+
 // TestDhisexpireBackupNameInUse: a backup that would replace the history, the new history or the
-// temporary file of one of them, also through a symbolic link, is refused with exit status 1 before
+// temporary file of one of them, also through a symbolic link to its directory, is refused with exit status 1 before
 // anything is done: the history stays in use as it was, and no new one is made. Fails on main:
 // with -o and the name of the new history, or with dhistory.bak as the new history, dhisexpire -a
 // exited 0 with the old history, marked dead, in place; with -m there was no backup.
@@ -589,10 +621,6 @@ func TestDhisexpireBackupNameInUse(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	link := filepath.Join(s.Dir, "link-to-history")
-	if err := os.Symlink("dhistory", link); err != nil {
-		t.Fatal(err)
-	}
 	linkDir := filepath.Join(s.Dir, "link-to-dir")
 	if err := os.Symlink(".", linkDir); err != nil {
 		t.Fatal(err)
@@ -605,7 +633,6 @@ func TestDhisexpireBackupNameInUse(t *testing.T) {
 		{"NewHistory", []string{"-o", rebuilt, hist, rebuilt}},
 		{"NewHistoryByDefault", []string{hist, hist + ".bak"}},
 		{"HistoryItself", []string{"-o", hist, hist}},
-		{"HistoryBySymlink", []string{"-o", link, hist}},
 		{"HistoryBySymlinkedDir", []string{"-o", filepath.Join(linkDir, "dhistory"), hist, rebuilt}},
 		{"HistoryByRelativeName", []string{"-o", "dhistory", hist, rebuilt}},
 		{"UnfinishedBackup", []string{"-o", rebuilt, hist, rebuilt + ".tmp"}},

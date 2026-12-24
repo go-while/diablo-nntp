@@ -62,36 +62,33 @@ setFileName(char *buf, size_t size, const char *name, const char *suffix)
 }
 
 /*
- * Do a and b lead to the same name in the same directory?  Symbolic links are
- * followed, but two hard links to one file are two names: one can be removed
- * or replaced without harm to the other.
+ * Are a and b the same name in the same directory?  Only links to directories
+ * are followed: rename() replaces a link at the name itself, and what it leads
+ * to stays.
  */
 static int
 sameName(const char *a, const char *b)
 {
     const char *path[2];
-    char real[2][PATH_MAX];
-    char *base[2];
+    const char *base[2];
     struct stat st[2];
     int i;
 
     path[0] = a;
     path[1] = b;
     for (i = 0; i < 2; ++i) {
+	char dir[PATH_MAX + 8];
 	char *p;
 
-	/* a file that is not there yet has the name as given */
-	if (realpath(path[i], real[i]) == NULL)
-	    snprintf(real[i], sizeof(real[i]), "%s", path[i]);
-	if ((p = strrchr(real[i], '/')) == NULL) {
-	    base[i] = real[i];
-	    if (stat(".", &st[i]) < 0)
-		return(0);
-	    continue;
+	snprintf(dir, sizeof(dir), "%s", path[i]);
+	if ((p = strrchr(dir, '/')) == NULL) {
+	    base[i] = path[i];
+	    snprintf(dir, sizeof(dir), ".");
+	} else {
+	    base[i] = path[i] + (p - dir) + 1;
+	    p[(p == dir) ? 1 : 0] = 0;
 	}
-	base[i] = p + 1;
-	*p = 0;
-	if (stat((p == real[i]) ? "/" : real[i], &st[i]) < 0)
+	if (stat(dir, &st[i]) < 0)
 	    return(0);
     }
     return(st[0].st_dev == st[1].st_dev && st[0].st_ino == st[1].st_ino &&
@@ -945,7 +942,8 @@ CopyNew(void)
  * in place; after the rename the new one is installed, and the run goes on
  * to its normal end (only the copy of a backup can still be ended by them,
  * see CopyBackup()).  A rename that fails still marks the old history
- * alive, in Fail().
+ * alive, in Fail().  SIGPIPE is ignored too: output that nobody reads any
+ * more must not end the run before the backup is copied.
  */
 void
 InstallNew(void)
@@ -953,6 +951,7 @@ InstallNew(void)
     rsignal(SIGINT, SIG_IGN);
     rsignal(SIGHUP, SIG_IGN);
     rsignal(SIGTERM, SIG_IGN);
+    rsignal(SIGPIPE, SIG_IGN);
     if (rename(FileCopy ? InstallTmp : NewFileName, FileName) == -1)
 	Fail(NewFileName, "Unable to rename new history");
     DeadFd = -1;	/* replaced: not for Fail() to mark alive either */
