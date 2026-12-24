@@ -511,6 +511,9 @@ AbortCache(int fd, const char *msgid, int closefd)
  *	show in the last line.)  An article can have the line as its own last
  *	line, and there is no way to tell: it is sent to the client like any
  *	other, it is only not kept in the cache.
+ *
+ *	Also 1 when the last line cannot be read, as the article may be cut.
+ *	A file that is shorter than the line does not have it.
  */
 
 static int
@@ -521,8 +524,11 @@ cacheEndsCut(int fd)
     char buf[sizeof(end) - 1];
     struct stat st;
 
-    return(fstat(fd, &st) == 0 && st.st_size >= (off_t)sizeof(buf) &&
-	pread(fd, buf, sizeof(buf), st.st_size - (off_t)sizeof(buf)) == (ssize_t)sizeof(buf) &&
+    if (fstat(fd, &st) < 0)
+	return(1);
+    if (st.st_size < (off_t)sizeof(buf))
+	return(0);
+    return(pread(fd, buf, sizeof(buf), st.st_size - (off_t)sizeof(buf)) != (ssize_t)sizeof(buf) ||
 	memcmp(buf, end, sizeof(buf)) == 0);
 }
 
