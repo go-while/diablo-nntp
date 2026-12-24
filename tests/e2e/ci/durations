@@ -1084,6 +1084,8 @@ TestReaderBusySpoolServerIsAsked 13.00
 TestReaderByteLimitRateLimitNoSpin 5.63
 TestReaderByteLimitStopsPipelined 0.06
 TestReaderCacheAgeLimitAsksSpool 2.06
+TestReaderCacheArticleWithCutLine 0.15
+TestReaderCacheCutArticle 35.00
 TestReaderCacheHeaderRewrite 0.09
 TestReaderCacheHitsConcurrent 0.60
 TestReaderCacheHitsOneEntry 0.11

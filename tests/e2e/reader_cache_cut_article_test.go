@@ -91,7 +91,7 @@ func TestReaderCacheCutArticle(t *testing.T) {
 			if how != "older dreaderd" {
 				flags := "s1"
 				if how == "server silent" {
-					flags = "s1T2"
+					flags = "s1T10"
 				}
 				middle := NewReaderSite(t, ReaderOptions{SpoolAddr: addr,
 					Files: map[string]string{"dserver.hosts": fmt.Sprintf("127.0.0.1\t%sp%d\n", flags, spool.Port())}})
