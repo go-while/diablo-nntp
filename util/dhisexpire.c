@@ -40,7 +40,8 @@ void CopyBackup(int fd);
 void InstallNew(void);
 void CopyNew(void);
 char InstallTmp[PATH_MAX + 8];	/* -m: the copy of the new history */
-char BackupTmp[PATH_MAX + 8];	/* the backup until it is complete */
+char BackupTmp[PATH_MAX + 8];	/* the backup until it is complete: not
+				 * .new, which the new history can be */
 int BackupFd = -1;	/* -m: BackupTmp, open for the copy after the switch */
 
 /*
@@ -57,6 +58,70 @@ setFileName(char *buf, size_t size, const char *name, const char *suffix)
 	fprintf(stderr, "dhisexpire: file name too long (%s): %.64s...\n",
 		strerror(ENAMETOOLONG), name);
 	exit(1);
+    }
+}
+
+/*
+ * Do a and b lead to the same name in the same directory?  Symbolic links are
+ * followed, but two hard links to one file are two names: one can be removed
+ * or replaced without harm to the other.
+ */
+static int
+sameName(const char *a, const char *b)
+{
+    const char *path[2];
+    char real[2][PATH_MAX];
+    char *base[2];
+    struct stat st[2];
+    int i;
+
+    path[0] = a;
+    path[1] = b;
+    for (i = 0; i < 2; ++i) {
+	char *p;
+
+	/* a file that is not there yet has the name as given */
+	if (realpath(path[i], real[i]) == NULL)
+	    snprintf(real[i], sizeof(real[i]), "%s", path[i]);
+	if ((p = strrchr(real[i], '/')) == NULL) {
+	    base[i] = real[i];
+	    if (stat(".", &st[i]) < 0)
+		return(0);
+	    continue;
+	}
+	base[i] = p + 1;
+	*p = 0;
+	if (stat((p == real[i]) ? "/" : real[i], &st[i]) < 0)
+	    return(0);
+    }
+    return(st[0].st_dev == st[1].st_dev && st[0].st_ino == st[1].st_ino &&
+	strcmp(base[0], base[1]) == 0);
+}
+
+/*
+ * The backup (and BackupTmp, its name until it is complete) replaces what is
+ * at its name.  That must not be a history of this run: the old one or the
+ * new one would be lost, or the old one, marked dead, put in place again.
+ */
+static void
+checkBackupName(void)
+{
+    char tmpName[PATH_MAX + 8];
+    const char *used[3];
+    int i;
+
+    snprintf(BackupTmp, sizeof(BackupTmp), "%s.tmp", OldFileName);
+    snprintf(tmpName, sizeof(tmpName), "%s.tmp", FileName);	/* InstallTmp */
+    used[0] = FileName;
+    used[1] = NewFileName;
+    used[2] = FileCopy ? tmpName : FileName;
+    for (i = 0; i < 3; ++i) {
+	if (sameName(OldFileName, used[i]) || sameName(BackupTmp, used[i])) {
+	    fprintf(stderr, "dhisexpire: the backup %s (%s until it is complete) would replace %s: "
+		"not expired, give another name for one of them\n",
+		OldFileName, BackupTmp, used[i]);
+	    exit(1);
+	}
     }
 }
 
@@ -269,6 +334,8 @@ main(int ac, char **av)
 	setFileName(OldFileName, sizeof(OldFileName), FileName, ".bak");
     if (strcmp(OldFileName, "0") == 0)
 	OldFileName[0] = 0;
+    if (UseNewHistory && !UnDead && OldFileName[0])
+	checkBackupName();
 
     if ((fd = open(FileName, O_RDWR)) >= 0 && fstat(fd, &st) == 0) {
 	/*
@@ -393,6 +460,7 @@ DoExpire(int fd, int hsize, int rsize)
     uint32 MaxAgeCount = 0;
     int r;
     History *h;
+    struct stat newSt = { 0 };
     int finished = 0;
     struct timeval tstart;
     struct timeval tend;
@@ -424,6 +492,7 @@ DoExpire(int fd, int hsize, int rsize)
     }
 
     HistoryOpen(NewFileName, HGF_FAST|HGF_NOSEARCH|HGF_EXCHECK);
+    (void)stat(NewFileName, &newSt);
 
     gettimeofday(&tstart, NULL);
 
@@ -461,9 +530,18 @@ DoExpire(int fd, int hsize, int rsize)
 	}
 
 	if (n == 0) {
-	    /* while the old history is still in use: see that a backup can be made */
-	    if (DonePause == 0 && UseNewHistory && FileCopy && OldFileName[0])
-		OpenBackup();
+	    /* what can still be found out while the old history is in use */
+	    if (DonePause == 0 && UseNewHistory) {
+		struct stat st;
+
+		/* can a backup be made? */
+		if (FileCopy && OldFileName[0])
+		    OpenBackup();
+		/* the new history is put in place by its name: is it still there? */
+		if (stat(NewFileName, &st) < 0 || st.st_dev != newSt.st_dev ||
+						st.st_ino != newSt.st_ino)
+		    Fail(NULL, "The new history is not at its name any more");
+	    }
 #ifdef USE_DEADMAGIC
 	    if (DonePause > 0) {
 		if (DonePause == 2) {
@@ -740,14 +818,13 @@ OpenBackup(void)
 {
     char emsg[PATH_MAX + 256];
 
-    snprintf(BackupTmp, sizeof(BackupTmp), "%s.new", OldFileName);
-    remove(BackupTmp);
+    remove(BackupTmp);	/* left by a run that was killed */
     if (link(FileName, BackupTmp) == 0) {
 	remove(BackupTmp);
 	return;
     }
     if (errno == EXDEV)
-	BackupFd = open(BackupTmp, O_CREAT|O_TRUNC|O_WRONLY, 0644);
+	BackupFd = open(BackupTmp, O_CREAT|O_EXCL|O_WRONLY, 0644);
     if (BackupFd < 0) {
 	snprintf(emsg, sizeof(emsg), "Unable to make the history backup %s: %s",
 	    OldFileName, strerror(errno));
@@ -764,14 +841,11 @@ OpenBackup(void)
 void
 BackupOld(void)
 {
-    char tmpName[PATH_MAX + 8];
-
-    snprintf(tmpName, sizeof(tmpName), "%s.new", OldFileName);
-    remove(tmpName);
-    if (link(FileName, tmpName) == -1)
+    remove(BackupTmp);
+    if (link(FileName, BackupTmp) == -1)
 	Fail(NewFileName, "Unable to make the history backup");
-    if (rename(tmpName, OldFileName) == -1) {
-	remove(tmpName);
+    if (rename(BackupTmp, OldFileName) == -1) {
+	remove(BackupTmp);
 	Fail(NewFileName, "Unable to rename history backup");
     }
 }
