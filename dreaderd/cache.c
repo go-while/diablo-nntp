@@ -499,7 +499,37 @@ AbortCache(int fd, const char *msgid, int closefd)
 }
 
 /*
+ * cacheEndsCut() - 1 if the last line of the cache file fd is the one that
+ *		    NNFinishInterruptedSpool() (spool.c) puts under an article
+ *		    whose spool server went away in the middle of it.
+ *
+ *	When the server we fetch from is a dreaderd, that line and the "." are
+ *	all it can tell us of the failure: the article before them is not
+ *	complete.  Every version of dreaderd sends this text, so it must be
+ *	known here even if a later one should send another.  An article can
+ *	have the line as its own last line, and there is no way to tell: it is
+ *	sent to the client like any other, it is only not kept in the cache.
+ */
+
+static int
+cacheEndsCut(int fd)
+{
+    static const char end[] =
+	"\n(spool server died prior to completion of the article dump)\r\n";
+    char buf[sizeof(end) - 1];
+    struct stat st;
+
+    return(fstat(fd, &st) == 0 && st.st_size >= (off_t)sizeof(buf) &&
+	pread(fd, buf, sizeof(buf), st.st_size - (off_t)sizeof(buf)) == (ssize_t)sizeof(buf) &&
+	memcmp(buf, end, sizeof(buf)) == 0);
+}
+
+/*
  * CommitCache() - cache successfully written, commit to disk
+ *
+ *	The caller has flushed the file.  A cut article (cacheEndsCut()) is
+ *	thrown away, so that the next client's request goes to the server
+ *	again.
  */
 
 void
@@ -511,6 +541,10 @@ CommitCache(Connection *conn, int closefd)
     hash_t hv = msgidhash(msgid);
     int fd = fileno(conn->co_SReq->sr_Cache);
 
+    if (cacheEndsCut(fd)) {
+	AbortCache(fd, msgid, closefd);
+	return;
+    }
     cacheWriterDel(fd);
     if (cacheFile(hv, path2, 0) < 0) {
 	/* CreateCache refuses the same names, so this is not expected */
