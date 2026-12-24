@@ -315,14 +315,8 @@ MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSiz
 	*compressedFormat = 1;
 	gzclose(gzf);
     } else {
-	    *base = xmap(
-		NULL, 
-		h->bsize + *extra + 1, 
-		PROT_READ,
-		MAP_SHARED, 
-		fd, 
-		h->boffset - *extra
-	    );
+	    *base = SpoolRead(fd, h->boffset - *extra,
+					(size_t)h->bsize + *extra + 1);
 	    *artSize = h->bsize;
     }
 
@@ -511,12 +505,7 @@ DumpArticle(char *fname, History *h, const char *msgid)
 	    }
 	    fflush(stdout);
 	}
-	if (base != NULL) {
-	    if (compressedFormat)
-		free(base);
-	    else
-		xunmap((void *)base, h->bsize + extra + 1);
-	}
+	free(base);
 	if (fd != -1 && !compressedFormat)
 	    close(fd);
     } else {

@@ -2850,12 +2850,6 @@ DoSession(int fd, int count)
 			DoSpoolStats(STATS_S_HEAD);
 			break;
 		    }
-		    if (doBody && !compressed) {
-			if (DOpts.SpoolPreloadArt)
-			    xadvise(data, fsize, XADV_WILLNEED);
-			xadvise(data, fsize, XADV_SEQUENTIAL);
-		    }
-
 		    if (DebugOpt > 2)
 			ddprintf(">> (DATA)");
 
@@ -2913,10 +2907,7 @@ DoSession(int fd, int count)
 		}
 	    }
 	    if (data) {
-		if (compressed)
-		    free(data);
-		else
-		    xunmap(data, fsize + pmart);
+		free(data);
 	    }
 	} else if (strcasecmp(cmd, "stat") == 0) {
 	    const char *msgid = MsgId(strtok(NULL, "\r\n"), NULL);
@@ -6416,14 +6407,7 @@ MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSiz
 		    (unsigned int)tah.ArtHdrLen, (int)h->bsize);
 		return(-1);
 	    }
-	    *base = xmap(
-		NULL, 
-		h->bsize + 1, 
-		PROT_READ,
-		MAP_SHARED, 
-		fd, 
-		h->boffset
-	    );
+	    *base = SpoolRead(fd, h->boffset, (size_t)h->bsize + 1);
 	    *artSize = h->bsize;
     }
 
@@ -6509,10 +6493,7 @@ ArticleOpen(History *h, const char *msgid, char **pfi, int32 *rsize, int *pmart,
 		    msgid
 		);
 		if (*pfi) {
-		    if (*compressed)
-			free(*pfi);
-		    else
-			xunmap(*pfi, *rsize);
+		    free(*pfi);
 		    *pfi = NULL;
 		}
 	    } 

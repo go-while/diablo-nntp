@@ -385,7 +385,7 @@ getMsgId(const char *buf, int size, int headLen, uint32 hdrLen)
 }
 
 /*
- * Map an uncompressed article into memory (size bytes at offset, its
+ * Read an uncompressed article into memory (size bytes at offset, its
  * spool header included).
  *
  * Returns:
@@ -395,24 +395,20 @@ getMsgId(const char *buf, int size, int headLen, uint32 hdrLen)
 char *
 MapArticle(int fd, char *fname, off_t offset, uint32 size, int *artSize, FILE *logFo)
 {
-    static char *mmapBase = NULL;
-    static off_t mmapLen = 0;
+    static char *base = NULL;
 
-    if (mmapBase != NULL)
-	xunmap(mmapBase, mmapLen);
-    mmapBase = NULL;
+    free(base);
 
     *artSize = 0;
-    mmapLen = size;
-    mmapBase = xmap(NULL, mmapLen, PROT_READ, MAP_SHARED, fd, offset);
-    if (mmapBase == NULL) {
+    base = SpoolRead(fd, offset, size);
+    if (base == NULL) {
 	fprintf(logFo, "Unable to map file %s: %s (%lld,%u)\n",
 				fname, strerror(errno),
 				(long long)offset, size);
 	return(NULL);
     }
     *artSize = size;
-    return(mmapBase);
+    return(base);
 }
 
 /*
