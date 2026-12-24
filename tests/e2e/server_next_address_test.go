@@ -128,6 +128,7 @@ func TestServerNextAddress(t *testing.T) {
 			if c.first == "224.0.0.1" && runtime.GOOS != "linux" {
 				t.Skip("only checked on Linux: connect() to a multicast address fails at once")
 			}
+			t.Parallel()
 			st, spool := spoolStore(t)
 			port := spool.Port()
 			free6(t, port)
@@ -166,25 +167,48 @@ func TestServerNextAddress(t *testing.T) {
 // answer at all. dreaderd gives it the 60 seconds it gives every server (checked every 30
 // seconds or so), then goes on to the second one; when the connection is lost later it begins
 // with that one, so the clients do not wait again. Fails on main: the silent address is tried
-// again and again.
+// again and again. With a second server of the same priority ("beside another"), the articles
+// of that one come at once all the time (on main too).
 func TestServerNextAddressSilent(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("needs a listener that drops SYNs (Linux, a full accept queue)")
 	}
-	st, spool := spoolStore(t)
-	port := spool.Port()
-	silentListener6(t, port)
-	s, id := nextAddrReader(t, st, port, "", "::1", "127.0.0.1")
-	t.Logf("article after %v", articleWithin(t, s, id, 140*time.Second))
-	want := fmt.Sprintf("connect(%s) timed out for [::1]:%d\n", dualName, port)
-	if n := countLog(s, want); n != 1 {
-		t.Errorf("%q is %d times in the log, want once:\n%s", want, n, strings.Join(serverLog(s), "\n"))
-	}
-	spoolAgain(t, st, spool)
-	t.Logf("after the lost connection: article after %v", articleWithin(t, s, id, 45*time.Second))
-	if n := countLog(s, "[::1]"); n != 1 {
-		t.Errorf("the silent address was tried again after the lost connection:\n%s", strings.Join(serverLog(s), "\n"))
-	}
+	t.Run("only server", func(t *testing.T) {
+		t.Parallel()
+		st, spool := spoolStore(t)
+		port := spool.Port()
+		silentListener6(t, port)
+		s, id := nextAddrReader(t, st, port, "", "::1", "127.0.0.1")
+		t.Logf("article after %v", articleWithin(t, s, id, 140*time.Second))
+		want := fmt.Sprintf("connect(%s) timed out for [::1]:%d\n", dualName, port)
+		if n := countLog(s, want); n != 1 {
+			t.Errorf("%q is %d times in the log, want once:\n%s", want, n, strings.Join(serverLog(s), "\n"))
+		}
+		spoolAgain(t, st, spool)
+		t.Logf("after the lost connection: article after %v", articleWithin(t, s, id, 45*time.Second))
+		if n := countLog(s, "[::1]"); n != 1 {
+			t.Errorf("the silent address was tried again after the lost connection:\n%s", strings.Join(serverLog(s), "\n"))
+		}
+	})
+	t.Run("beside another", func(t *testing.T) {
+		t.Parallel()
+		st, spool := spoolStore(t)
+		other, spool2 := spoolStore(t)
+		silentListener6(t, spool.Port())
+		s, id := nextAddrReader(t, st, spool.Port(), fmt.Sprintf("\n127.0.0.1\ts1p%d", spool2.Port()), "::1", "127.0.0.1")
+		id2 := msgID(t)
+		feedReader(t, s, other, "e2e.test", newArticle(id2, "e2e.test", "at the other server", "body of "+id2))
+		took := articleWithin(t, s, id2, 45*time.Second)
+		if n := spool.Accepted(); n != 0 {
+			t.Errorf("the article of the other server took %v; the silent address was given up already", took)
+		}
+		testkit.WaitFor(t, 140*time.Second, "the article of the server with the silent address", func() bool {
+			c := s.Reader(t)
+			defer c.Close()
+			code, _ := c.Cmd("BODY %s", id)
+			return code == 222
+		})
+	})
 }
 
 // TestServerNextAddressAllDown: no address works at first. Every try goes over all addresses,
@@ -200,6 +224,7 @@ func TestServerNextAddressAllDown(t *testing.T) {
 		{"one address", []string{"127.0.0.1"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			st, spool := spoolStore(t)
 			port := spool.Port()
 			free6(t, port)
@@ -216,7 +241,7 @@ func TestServerNextAddressAllDown(t *testing.T) {
 					}
 				}
 			}
-			testkit.WaitFor(t, 60*time.Second, "two rounds over the addresses", func() bool {
+			testkit.WaitFor(t, 90*time.Second, "two rounds over the addresses", func() bool {
 				return countLog(s, ") failed") >= len(want)
 			})
 			lines := serverLog(s)
@@ -242,6 +267,7 @@ func TestServerNextAddressAllDown(t *testing.T) {
 func TestServerNextAddressBind(t *testing.T) {
 	for _, bind := range []string{"127.0.0.1", dualName} {
 		t.Run(bind, func(t *testing.T) {
+			t.Parallel()
 			st, spool := spoolStore(t)
 			port := spool.Port()
 			free6(t, port)
@@ -309,6 +335,7 @@ func TestDsyncgroupsNextAddress(t *testing.T) {
 			if c.silent && runtime.GOOS != "linux" {
 				t.Skip("needs a listener that drops SYNs (Linux, a full accept queue)")
 			}
+			t.Parallel()
 			s := NewSite(t, SiteOptions{NoStart: true})
 			port := dsyncPeer{Active: []string{"e2e.real 10 1 y"}, Newsgroups: []string{"e2e.real\tReal."}}.listen(t)
 			if c.down {

@@ -711,7 +711,8 @@ AddServer(char *bindinfo, int txbufsize, int rxbufsize, const char *host, int ty
 	freeaddrinfo(sh->sh_Dst);
     if (sh->sh_Src != NULL)
 	freeaddrinfo(sh->sh_Src);
-    sh->sh_Dst = sh->sh_Src = sh->sh_First = sh->sh_Cur = NULL;
+    sh->sh_Dst = sh->sh_Src = NULL;
+    sh->sh_First = sh->sh_Left = sh->sh_Cur = NULL;
     zfreeStr(&SysMemPool, &sh->sh_BindInfo);
     if (bindinfo != NULL)
 	sh->sh_BindInfo = zallocStr(&SysMemPool, bindinfo);
