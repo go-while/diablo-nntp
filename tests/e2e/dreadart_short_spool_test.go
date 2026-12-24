@@ -2,6 +2,8 @@ package e2e
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -49,5 +51,35 @@ func TestDreadartShortSpoolCloses(t *testing.T) {
 	}
 	if want := fmt.Sprintf("Message-ID: %s", ids[0]); !strings.Contains(out, want) {
 		t.Errorf("the good article after them was not printed:\n%s", short)
+	}
+}
+
+// TestDreadartShortSize: dreadart -h with a place and a size below that of the spool's article
+// header reads and prints no more than that size, and an article header whose ArtHdrLen does not
+// fit the article is reported. Before, dreadart read behind its buffer.
+func TestDreadartShortSize(t *testing.T) {
+	s := NewSite(t, SiteOptions{})
+	id := s.Inject(t, "e2e.test", 1)[0]
+	file := onlySpoolFile(t, s)
+	for size := 1; size < 24; size++ {
+		out, err := s.TryRun("dreadart", "-h", fmt.Sprintf("%s:0,%d", file, size))
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && ee.ExitCode() < 0 {
+			t.Errorf("size %d: %v", size, err)
+		}
+		if len(out) > 400 {
+			t.Errorf("size %d: %d bytes of output: %q", size, len(out), out)
+		}
+	}
+	f, err := os.OpenFile(file, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := f.WriteAt(binary.NativeEndian.AppendUint32(nil, 1<<20), 8); err != nil { // ArtHdrLen
+		t.Fatal(err)
+	}
+	if out, err := s.TryRun("dreadart", "-h", id); err == nil || !strings.Contains(out, "badArtHeader") {
+		t.Errorf("dreadart -h with ArtHdrLen 1 MB: %v, want an error and badArtHeader:\n%.600s", err, out)
 	}
 }

@@ -386,7 +386,10 @@ DumpArticle(char *fname, History *h, const char *msgid)
 	    rv = 1;
 	}
 
-	bcopy(ptr, &ah, sizeof(ah));
+	if (artSize >= (int)sizeof(ah))
+	    bcopy(ptr, &ah, sizeof(ah));
+	else
+	    bzero(&ah, sizeof(ah));
 
 	if (DebugOpt) {
 	    printf("magic1=%x  magic2=%x\n", (uint8)ah.Magic1,
@@ -394,6 +397,15 @@ DumpArticle(char *fname, History *h, const char *msgid)
 	}
 	if ((uint8)ah.Magic1 == (uint8)STORE_MAGIC1 &&
 				(uint8)ah.Magic2 == (uint8)STORE_MAGIC2) {
+	    /* data from disk: the lengths must fit the article */
+	    if ((uint8)ah.HeadLen > artSize ||
+			ah.ArtHdrLen > (uint32)artSize - (uint8)ah.HeadLen) {
+		if (rv == 0)
+		    fprintf(LogFo, " badArtHeader");
+		rv = 1;
+		ah.HeadLen = 0;
+		ah.ArtHdrLen = 0;
+	    }
 	    headLen = (uint32)ah.ArtHdrLen;
 	    artSize -= (uint8)ah.HeadLen;
 	    ptr += (uint8)ah.HeadLen;
