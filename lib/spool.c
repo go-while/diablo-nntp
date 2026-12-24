@@ -545,7 +545,9 @@ addSpool(SpoolObject *so)
 	    path = GetSpoolPath(so->so_SpoolNum, 10 * i, ARTFILE_DIR);
 	    if (stat(path, &st) != 0) {
 		logit(LOG_INFO, "Creating spooldir N.%02x for %s", i, path);
-		if (mkdir(path, 0755) == -1)  {
+		/* no error if another process has just made it (D-578) */
+		if (mkdir(path, 0755) == -1 &&
+				(errno != EEXIST || stat(path, &st) != 0)) {
 		    logit(LOG_CRIT, "%s: Unable to create spooldir N.%02x on %s: %s",
 				PatLibExpand(DSpoolCtlPat), i, path, strerror(errno));
 		    exit(1);
