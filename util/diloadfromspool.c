@@ -1100,7 +1100,7 @@ ScanSpoolFileOld(const char *base, int bytes, int gmt, int iter, char *dpath, ui
 		if (l - i == 1) {
 		    inHeader = 0;
 		} else if (l - i > 6 && strncasecmp(base + i, "Lines:", 6) == 0) {
-		    char num[32];	/* strtol() needs an end, the map has none */
+		    char num[32];	/* strtol() needs an end, the buffer has none */
 		    int k = i + 6;
 
 		    while (k < l && isspace((unsigned char)base[k]))
