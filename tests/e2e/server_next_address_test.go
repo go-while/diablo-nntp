@@ -371,7 +371,7 @@ func TestServerNextAddressAllDown(t *testing.T) {
 // TestServerNextAddressGreetsAndCloses: the first address refuses; the second one greets with
 // 200 and closes at the first command, so it is of no use and dreaderd does not remember it.
 // Expected: once a server is up at the first address, the next round finds it and the client
-// that waits gets its article. (On main this passes: it only ever tries the first address.)
+// that waits gets its article. Passes on main too, which only ever tries the first address.
 func TestServerNextAddressGreetsAndCloses(t *testing.T) {
 	bad := fakeserver.New(t, fakeserver.Options{Handler: func(c *fakeserver.Conn) { _, _ = c.ReadLine() }})
 	port := bad.Port()
@@ -467,7 +467,7 @@ func TestDsyncgroupsNextAddress(t *testing.T) {
 		{name: "silent", addrs: []string{"::1", "127.0.0.1"}, silent: true, say: "Unable to connect to " + dualName + ":%d at ::1 (", next: 1},
 		{name: "bind", addrs: []string{"::1", "127.0.0.1"}, args: []string{"-B", "127.0.0.1"}},
 		{name: "bind, last left out", addrs: []string{"127.0.0.1", "::1"}, args: []string{"-B", "127.0.0.1"}, down: true, say: "Unable to connect to " + dualName + ":%d (Connection refused)\n"},
-		{name: "bind, silent", addrs: []string{"::1", "127.0.0.1"}, args: []string{"-B", "::1"}, silent: true, waits: true},
+		{name: "bind, silent", addrs: []string{"::1", "127.0.0.1"}, args: []string{"-B", "[::1]:0"}, silent: true, waits: true}, // -B ::1 is read as host ":", port 1
 		{name: "all down", addrs: []string{"::1", "127.0.0.1"}, down: true, say: "Unable to connect to " + dualName + ":%d (Connection refused)\n", next: 1},
 		{name: "one address", addrs: []string{"127.0.0.1"}},
 		{name: "one address down", addrs: []string{"127.0.0.1"}, down: true, say: "Unable to connect to " + dualName + ":%d (Connection refused)\n"},
