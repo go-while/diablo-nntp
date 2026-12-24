@@ -1365,6 +1365,7 @@ TestSpoolCtlFaultyOpenConnection 92
 TestSpoolCtlIncomplete 45.00
 TestSpoolCtlNewObjectOpenConnection 40
 TestSpoolCtlObjectNotThere 32
+TestSpoolCtlRelativePathOpenConnection 32
 TestSpoolCtlSizeSuffix 0.05
 TestSpoolCtlSpooldirsMadeAtOnce 1.50
 TestSpoolCtlTooManySpoolLines 0.00
