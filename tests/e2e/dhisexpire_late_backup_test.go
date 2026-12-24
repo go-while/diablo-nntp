@@ -514,8 +514,8 @@ func TestDhisexpireBackupNextToNew(t *testing.T) {
 	so := preloadShim(t, "latebackup", lateBackupSource)
 	for _, tc := range []struct {
 		name  string
-		copy  bool // -m
-		other bool // the backup is on another filesystem
+		copy  bool                       // -m
+		other bool                       // the backup is on another filesystem
 		link  func(string, string) error // makes the backup name a link to the history
 	}{
 		{"SameFilesystem", false, false, nil},
