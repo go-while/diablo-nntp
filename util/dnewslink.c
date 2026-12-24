@@ -3187,7 +3187,7 @@ DumpArticle(int cfd, ArtMap *am)
 		/*
 		 * the body lines: from the queue line (diablo counts them
 		 * when the article comes in, D-174), so a header feed does
-		 * not read the bodies; -1 for an older queue line.
+		 * not count them again; -1 for an older queue line.
 		 */
 		int lineCount = am->am_Lines;
 

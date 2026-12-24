@@ -55,6 +55,21 @@ ssize_t readname(int fd, void *buf, size_t len, type off) \
 SPOOL_IO(mmap, pread, off_t)
 #ifdef __GLIBC__
 SPOOL_IO(mmap64, pread64, off64_t)
+
+/* called instead of the two above with _FORTIFY_SOURCE=3 (Ubuntu's default) */
+ssize_t
+__pread_chk(int fd, void *buf, size_t len, off_t off, size_t buflen)
+{
+    (void)buflen;
+    return pread(fd, buf, len, off);
+}
+
+ssize_t
+__pread64_chk(int fd, void *buf, size_t len, off64_t off, size_t buflen)
+{
+    (void)buflen;
+    return pread64(fd, buf, len, off);
+}
 #endif
 `
 
