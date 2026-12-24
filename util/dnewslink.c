@@ -425,6 +425,7 @@ int OurMsTotal;
 int TheirMsTotal;
 int MsCountTotal;
 int WouldHaveRefiled;	/* realtime: entries not sent, which keep the queue file */
+static int QueueReadError;	/* read() of this queue file failed: it stays as it is */
 int HasStatusLine;
 
 void sigTerm(int sigNo);
@@ -776,6 +777,7 @@ main(int ac, char **av)
 	HeaderSize = 0;
 	RotatedBatch = 0;
 	IdleRetire = 0;
+	QueueReadError = 0;
 
 	Stats->SentStats.ConnectTotal = 0;
 	Stats->SentStats.OfferedTotal = 0;
@@ -1519,12 +1521,15 @@ main(int ac, char **av)
 		 * were read.
 		 */
 		more = (readline(fd, buf, sizeof(buf), TimeNow) == 0);
-		if (keepOld) {
+		if (keepOld || QueueReadError) {
 		    /*
 		     * The rewrite file could not be opened while there was
-		     * something to put into it: leave the old queue alone.
+		     * something to put into it, or the queue could not be
+		     * read to its end (readline() has logged that): leave
+		     * the old queue alone.
 		     */
-		    dl_logit("Cannot write %s: %s, keeping the old queue",
+		    if (keepOld)
+			dl_logit("Cannot write %s: %s, keeping the old queue",
 						path, strerror(errno));
 		    if (fo != NULL) {
 			fclose(fo);
@@ -1577,6 +1582,12 @@ main(int ac, char **av)
 			/* in pipe mode path is the queue itself */
 			if (PipeOpt == 0)
 			    remove(path);
+		    } else if (QueueReadError) {
+			/*
+			 * The rewrite lacks the entries that could not be
+			 * read, it must not replace the queue either.
+			 */
+			remove(path);
 		    } else if (DeleteDetectOpt && 
 			!PipeOpt && 
 			!RealTimeOpt &&
@@ -1620,7 +1631,9 @@ main(int ac, char **av)
 		    ++WouldHaveRefiled;
 		    zfreeStr(&SysMemPool, &deferbuf[deferbegin++]);
 		}
-		unread = (readline(fd, buf, sizeof(buf), TimeNow) == 0);
+		/* after a read error there may be more: do not remove the file */
+		unread = (readline(fd, buf, sizeof(buf), TimeNow) == 0 ||
+			QueueReadError);
 		if (RotatedBatch) {
 		    if (WouldHaveRefiled == 0 && !unread)
 			AttemptRemoveRenamedFile(&CurSt, BatchFileCtl);
@@ -4401,6 +4414,11 @@ readretry(char *buf, int size, int *again)
 /*
  * readline() - read next line from input.  This routine may block if we 
  *		are in realtime mode (-r), but only if StreamPend == 0
+ *
+ *		Returns 0 with a line, -1 without one: at the end of the
+ *		queue file, or after a read error, which sets QueueReadError.
+ *		Nothing more is read from the file then, and main() leaves
+ *		it as it is: the next dspoolout run tries it again.
  */
 
 int
@@ -4413,7 +4431,7 @@ readline(int fd, char *buf, int size, time_t t)
     /* A scheduled empty-queue retirement must not consume a new entry
      * that races with shutdown; the next worker must read it instead.
      */
-    if (IdleRetire)
+    if (IdleRetire || QueueReadError)
 	return(-1);
 
     if (fd < 0) {
@@ -4508,6 +4526,18 @@ readline(int fd, char *buf, int size, time_t t)
 	    rbs->rb_Base = rbs->rb_Index = rbs->rb_Len = 0;
 	}
 	n = read(fd, rbs->rb_Buf + rbs->rb_Len, sizeof(rbs->rb_Buf) - rbs->rb_Len);
+	if (n < 0 && !PipeOpt) {
+	    /*
+	     * One line for a file is enough: a realtime dnewslink opens the
+	     * same file again.  The input of -p is not a queue file of ours.
+	     */
+	    static ino_t logged;
+
+	    if (CurSt.st_ino != logged)
+		dl_logit("Cannot read the queue file: %s, keeping it", strerror(errno));
+	    logged = CurSt.st_ino;
+	    QueueReadError = 1;
+	}
 	if (n <= 0) {
 	    struct stat st;
 
