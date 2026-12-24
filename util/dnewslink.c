@@ -5032,6 +5032,27 @@ failed:
 }
 
 /*
+ * isArticleText() - do the size octets at buf start with a header line and
+ * have an empty line after the headers?
+ */
+static int
+isArticleText(const char *buf, int size)
+{
+    int i = 0;
+
+    while (i < size && buf[i] > ' ' && buf[i] < 0x7f && buf[i] != ':')
+	++i;
+    if (i == 0 || i >= size || buf[i] != ':')
+	return(0);
+    for (; i < size - 1; ++i) {
+	if (buf[i] == '\n' && (buf[i + 1] == '\n' ||
+		(buf[i + 1] == '\r' && i < size - 2 && buf[i + 2] == '\n')))
+	    return(1);
+    }
+    return(0);
+}
+
+/*
  * cdmap() - read an article into a malloc()ed buffer; NULL if it cannot be
  * read (SpoolFault says why).  For a header-only feed the body may be left
  * out (headerFeedRead()).  lines: the body lines from the queue line, or -1.
@@ -5041,6 +5062,7 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int lines, int *multiA
 {
     XCache *mc;
     char *ptr = NULL;
+    int oldText = 0;
 
     *multiArtFile = 0;
     if (*psize || off) {
@@ -5059,30 +5081,37 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int lines, int *multiA
 	*psize = mc->mc_Size;
 
     if (cSize > 0) {
-	uint8 mg[2] = { 0, 0 };
+	uint8 buf[sizeof(SpoolArtHdr) + 2] = { 0 };
+	int before = (off < (off_t)sizeof(SpoolArtHdr)) ? (int)off : (int)sizeof(SpoolArtHdr);
+	uint8 *mg = buf + before;
 	struct stat st;
 
 	/*
 	 * The place is from the queue line.  The feeder starts every article
 	 * with a spool header; without one, and without gzip data, it can
 	 * only be the text of an old article: read as an uncompressed one,
-	 * with the checks for the size and the \0 behind it.
+	 * with the checks for the size and the \0 behind it.  Either starts
+	 * after the \0 of the article before, and not behind a spool header.
 	 */
-	if (fstat(mc->mc_Fd, &st) < 0 || (off <= st.st_size - (off_t)sizeof(mg) &&
-			SpoolReadBuf(mc->mc_Fd, off, (char *)mg, sizeof(mg)) < 0)) {
+	if (fstat(mc->mc_Fd, &st) < 0 || (off <= st.st_size - 2 &&
+		SpoolReadBuf(mc->mc_Fd, off - before, (char *)buf, before + 2) < 0)) {
 	    cdfault(SPOOL_ERR, errno);
 	    return(NULL);
 	}
-	if (mg[0] > ' ' && mg[0] < 0x7f) {
-	    cSize = 0;
-	} else if (!(mg[0] == STORE_MAGIC1 && mg[1] == STORE_MAGIC2) &&
-			!(mg[0] == 0x1f && mg[1] == 0x8b)) {
-	    logit(LOG_CRIT, "no article at %s @ %lld", path, (long long)off);
-	    cdfault(SPOOL_BAD, 0);
-	    return(NULL);
+	if (mg[0] != STORE_MAGIC1 || mg[1] != STORE_MAGIC2) {
+	    if (mg[0] > ' ' && mg[0] < 0x7f)
+		oldText = 1;
+	    if ((!oldText && (mg[0] != 0x1f || mg[1] != 0x8b)) ||
+		(before > 0 && mg[-1] != 0) ||
+		(before == (int)sizeof(SpoolArtHdr) &&
+			buf[0] == STORE_MAGIC1 && buf[1] == STORE_MAGIC2)) {
+		logit(LOG_CRIT, "no article at %s @ %lld", path, (long long)off);
+		cdfault(SPOOL_BAD, 0);
+		return(NULL);
+	    }
 	}
     }
-    if (cSize > 0) {
+    if (cSize > 0 && !oldText) {
 	char *p;
 	gzFile gzf;
 	int dfd;
@@ -5220,6 +5249,12 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int lines, int *multiA
 	}
 	if (*multiArtFile && ptr[*psize] != 0) {
 	    logit(LOG_CRIT, "article batch corrupted: %s @ %lld,%d", path, (long long)off, *psize);
+	    free(ptr);
+	    cdfault(SPOOL_BAD, 0);
+	    ptr = NULL;
+	}
+	if (ptr != NULL && oldText && !isArticleText(ptr, *psize)) {
+	    logit(LOG_CRIT, "no article at %s @ %lld", path, (long long)off);
 	    free(ptr);
 	    cdfault(SPOOL_BAD, 0);
 	    ptr = NULL;

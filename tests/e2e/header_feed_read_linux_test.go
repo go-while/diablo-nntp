@@ -12,8 +12,8 @@ import (
 )
 
 // TestHeaderFeedReadsHeaders: for a header-only feed dnewslink reads the headers from the spool
-// and not the body, unless it needs the body: a control message, -L with a queue line that has
-// no line count, and an article file without a spool header. What the peer gets is the same
+// and not the rest of the body, unless it needs the body: a control message, -L with neither a
+// line count in the queue line nor a Lines: header, and an article file without a spool header. What the peer gets is the same
 // either way, and a missing terminator after the article is still found.
 func TestHeaderFeedReadsHeaders(t *testing.T) {
 	so := preloadShim(t, "spoolpread", withMark(spoolPreadSource))
@@ -38,6 +38,7 @@ func TestHeaderFeedReadsHeaders(t *testing.T) {
 		{name: "long-headers", wire: "on", head: long},
 		{name: "old-queue-line", wire: "on", noL: true},
 		{name: "lines", wire: "on", args: []string{"-L"}},
+		{name: "lines-line-old-queue-line", wire: "on", head: []string{"Lines: 3000"}, args: []string{"-L"}, noL: true},
 		{name: "lines-old-queue-line", wire: "on", args: []string{"-L"}, noL: true, whole: true},
 		{name: "lines-old-queue-line-not-wire", wire: "off", args: []string{"-L"}, noL: true, whole: true},
 		{name: "control", wire: "on", head: []string{"Control: checkgroups"}, whole: true},

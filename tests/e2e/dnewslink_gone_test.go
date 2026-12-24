@@ -232,7 +232,8 @@ func TestDnewslinkBadPlace(t *testing.T) {
 
 // TestDnewslinkBadPlaceCompressed: a queue line with a "C" field (a compressed article) whose
 // place is no article is counted bad and dropped: an offset behind the end of the file or
-// inside the spool header, or text without the NUL behind it. Before, a huge offset sent the first
+// inside or right behind the spool header, text without the NUL behind it, and text that is no
+// article or starts inside one. Before, a huge offset sent the first
 // article of the file under the Message-ID of the bad line, the others octets of the spool.
 // An old article without a spool header, as text or as gzip data, is still sent.
 func TestDnewslinkBadPlaceCompressed(t *testing.T) {
@@ -255,8 +256,14 @@ func TestDnewslinkBadPlaceCompressed(t *testing.T) {
 		{name: "offset 5", place: "5,300"},
 		{name: "offset 6", place: "6,300"},
 		{name: "offset 8", place: "8,300"},
+		// ArtLen 321 is 41 01 00 00 at octet 12 of the spool header
+		{name: "inside the header", old: "\xff\x99\x01\x18\x03\x00\x00\x00\xef\x00\x00\x00A\x01\x00\x00Z\x01\x00\x00" + strings.Repeat("\x00", 40), place: "12,2"},
+		{name: "gzip data behind the header", place: "24,50"},
+		{name: "text fragment", old: "Path\x00", place: "0,4"},
+		{name: "text inside an article", old: art + "\x00", place: fmt.Sprintf("%d,%d", strings.Index(art, "From:"), len(art)-strings.Index(art, "From:"))},
 		{name: "text", old: art + "\x00", place: fmt.Sprintf("0,%d", len(art)), sent: true},
 		{name: "text without its NUL", old: art + "x\x00", place: fmt.Sprintf("0,%d", len(art))},
+		{name: "second text", old: art + "\x00" + art + "\x00", place: fmt.Sprintf("%d,%d", len(art)+1, len(art)), sent: true},
 		{name: "gzip data", old: gz.String() + "\x00", place: fmt.Sprintf("0,%d", len(art)), sent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
