@@ -1335,7 +1335,7 @@ TestServerNextAddress 40.00
 TestServerNextAddressAllDown 48.72
 TestServerNextAddressBind 1.70
 TestServerNextAddressPost 0.54
-TestServerNextAddressSilent 119.57
+TestServerNextAddressSilent 98.08
 TestSignedArticleNotRejectedAsBinary 0.31
 TestSiteMovesFromTakenPort 0.10
 TestSitesOwnTheirPorts 0.00
