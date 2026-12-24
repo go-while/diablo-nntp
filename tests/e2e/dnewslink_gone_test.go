@@ -282,6 +282,9 @@ func TestDnewslinkBadPlaceCompressed(t *testing.T) {
 					s.WriteFile(t, filepath.Join("spool", "news", f[0]), tc.old)
 				}
 				line := strings.Join(append([]string{f[0], id, tc.place}, f[3:]...), " ")
+				if tc.name == "huge offset" { // read where the file is after its open
+					return append([]string{line}, q...)
+				}
 				return append(q[:1], append([]string{line}, q[1:]...)...)
 			})
 			want, bad := ids, 1
