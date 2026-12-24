@@ -1,0 +1,585 @@
+package e2e
+
+// The backup of the old history on another filesystem (dhisexpire -a -m -o, D-577): it has to be
+// copied, which can take minutes. dhisexpire opens the backup file before it marks the old
+// history dead, puts the new history in place and only then copies, so that no diablo process
+// waits for the copy, and nothing that happens to the copy touches the history in use.
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	testkit "github.com/go-while/nntp-testkit"
+	"github.com/go-while/nntp-testkit/client"
+)
+
+// lateBackupSource is an LD_PRELOAD shim for dhisexpire with the backup $LATEBAK.
+//
+//	LATEBAK=path       the backup; dhisexpire writes it as path.new first. A link() to that
+//	                   name fails with EXDEV, as on another filesystem, and the first write()
+//	                   to the file writes only half of its bytes
+//	LATEBAK_HOLD=dir   the second write() makes dir/reached and waits for dir/go (at most 60 s)
+//	LATEBAK_ENOSPC=1   every write() from the second on fails with ENOSPC
+//
+// It writes "latebak: marked dead" to stderr when a history is marked dead (the write of a header
+// with HDEADMAGIC).
+const lateBackupSource = `#define _GNU_SOURCE
+#define __EXTENSIONS__
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#define HEADSIZE 16	/* sizeof(HistHead) */
+
+static int
+tmpname(char *p, size_t len)
+{
+    const char *bak = getenv("LATEBAK");
+
+    if (bak == NULL)
+	return 0;
+    snprintf(p, len, "%s.new", bak);
+    return 1;
+}
+
+int
+link(const char *from, const char *to)
+{
+    int (*real)(const char *, const char *) =
+	(int (*)(const char *, const char *))dlsym(RTLD_NEXT, "link");
+    char p[4096];
+
+    if (tmpname(p, sizeof(p)) && strcmp(to, p) == 0) {
+	errno = EXDEV;
+	return -1;
+    }
+    return real(from, to);
+}
+
+ssize_t
+write(int fd, const void *buf, size_t n)
+{
+    static ssize_t (*real)(int, const void *, size_t);
+    static int calls;
+    static const char dead[] = "latebak: marked dead\n";
+    unsigned int magic;
+    struct stat a, b;
+    char p[4096];
+
+    if (real == NULL)
+	real = (ssize_t (*)(int, const void *, size_t))dlsym(RTLD_NEXT, "write");
+    if (n == HEADSIZE) {
+	memcpy(&magic, buf, sizeof(magic));
+	if (magic == 0xDEADF5E6U && real(2, dead, sizeof(dead) - 1) < 0)
+	    _exit(99);
+    }
+    if (n <= HEADSIZE || !tmpname(p, sizeof(p)) || fstat(fd, &a) != 0 || stat(p, &b) != 0 ||
+	a.st_dev != b.st_dev || a.st_ino != b.st_ino)
+	return real(fd, buf, n);
+    if (++calls == 1)
+	return real(fd, buf, n / 2);
+    if (calls == 2 && getenv("LATEBAK_HOLD") != NULL) {
+	const char *dir = getenv("LATEBAK_HOLD");
+	int i, f;
+
+	snprintf(p, sizeof(p), "%s/reached", dir);
+	if ((f = open(p, O_WRONLY|O_CREAT, 0644)) >= 0)
+	    close(f);
+	snprintf(p, sizeof(p), "%s/go", dir);
+	for (i = 0; i < 6000 && access(p, F_OK) != 0; i++)
+	    usleep(10000);
+    }
+    if (getenv("LATEBAK_ENOSPC") != NULL) {
+	errno = ENOSPC;
+	return -1;
+    }
+    return real(fd, buf, n);
+}
+`
+
+// lateBackup is a dhisexpire -a -m -o bak that the shim holds while it copies the backup.
+type lateBackup struct {
+	keep string // a link to the old history, made before the run
+	cmd  *exec.Cmd
+	out  *bytes.Buffer // to be read after wait
+	done chan error
+	hold string
+}
+
+// keepHistory gives the history file hist a second name and returns it, so that a test can look
+// at the old history after it has been replaced.
+func keepHistory(t *testing.T, hist string) string {
+	t.Helper()
+	keep := filepath.Join(filepath.Dir(hist), "old-history")
+	os.Remove(keep)
+	if err := os.Link(hist, keep); err != nil {
+		t.Fatal(err)
+	}
+	return keep
+}
+
+// holdLateBackup starts dhisexpire -a -m -o bak on hist under the shim so and returns when it
+// is in the middle of the copy of the old history to bak.new.
+func holdLateBackup(t *testing.T, s *Site, so, hist, bak string) *lateBackup {
+	t.Helper()
+	b := &lateBackup{keep: keepHistory(t, hist), hold: t.TempDir()}
+	cmd, in, out, done := histCmd(t, s, []string{lockFaultEnv(so), "LATEBAK=" + bak, "LATEBAK_HOLD=" + b.hold},
+		"dhisexpire", "-a", "-m", "-o", bak, hist)
+	in.Close()
+	b.cmd, b.out, b.done = cmd, out, done
+	testkit.WaitFor(t, 60*time.Second, "dhisexpire to copy the old history", func() bool {
+		select {
+		case err := <-done:
+			t.Fatalf("dhisexpire ended before it copied the old history: %v\n%s", err, out.String())
+		default:
+		}
+		return fileExists(filepath.Join(b.hold, "reached"))
+	})
+	return b
+}
+
+// release lets the copy go on.
+func (b *lateBackup) release(t *testing.T) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(b.hold, "go"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// wait returns the output of the run and how it ended.
+func (b *lateBackup) wait(t *testing.T) (string, error) {
+	t.Helper()
+	select {
+	case err := <-b.done:
+		return b.out.String(), err
+	case <-time.After(60 * time.Second):
+		t.Fatal("dhisexpire still runs after 60 s")
+	}
+	return "", nil
+}
+
+// lateExitStatus is the exit status of a finished command from its error, -1 when a signal ended it.
+func lateExitStatus(t *testing.T, err error) int {
+	t.Helper()
+	var ee *exec.ExitError
+	if err == nil {
+		return 0
+	}
+	if !errors.As(err, &ee) {
+		t.Fatal(err)
+	}
+	return ee.ExitCode()
+}
+
+// wantNewHistory checks that hist is not the old history (keep), that it is alive, and that the
+// old one is still marked dead, as the processes that have it open must go to the new one.
+func wantNewHistory(t *testing.T, hist, keep string) {
+	t.Helper()
+	a, err := os.Stat(hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.Stat(keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(a, b) {
+		t.Errorf("the old history is still, or again, the one in use")
+	}
+	if markedDead(t, hist) {
+		t.Errorf("the history in use is marked dead")
+	}
+	if !markedDead(t, keep) {
+		t.Errorf("the old history is marked alive again")
+	}
+}
+
+// wantWholeBackup checks that bak is a byte for byte copy of the old history (keep), that
+// dhisexpire -u makes it usable (it has the record want and not the record not, and takes a new
+// one), and that no bak.new is left.
+func wantWholeBackup(t *testing.T, s *Site, bak, keep, want, not string) {
+	t.Helper()
+	b, err := os.ReadFile(bak)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, err := os.ReadFile(keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(b, k) {
+		t.Errorf("the backup (%d bytes) is not the old history (%d bytes)", len(b), len(k))
+	}
+	if fileExists(bak + ".new") {
+		t.Errorf("%s.new left behind", bak)
+	}
+	s.Run(t, "dhisexpire", "-u", bak)
+	if _, found := histExp(t, s, bak, want); !found {
+		t.Errorf("%s is not in the backup after dhisexpire -u", want)
+	}
+	if not != "" {
+		if _, found := histExp(t, s, bak, not); found {
+			t.Errorf("%s, added after the switch, is in the backup", not)
+		}
+	}
+	_, in, out, done := histCmd(t, s, nil, "diload", bak)
+	io.WriteString(in, dumpLine(0x1234567, 0x89abcde))
+	in.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("diload into the backup: %v\n%s", err, out.String())
+	}
+	if _, found := histExp(t, s, bak, "01234567.089abcde"); !found {
+		t.Errorf("the backup did not take a new record")
+	}
+}
+
+// TestDhisexpireBackupCopiedAfterSwitch (D-577): while dhisexpire -a -m copies the old history to a
+// backup on another filesystem, the new history is already in use: a connection that had the
+// old one open gets the answer to a CHECK and can send an article, and a new connection is
+// greeted. When the copy is done the exit status is 0, the backup is the whole old history, and
+// dhisexpire -u makes it usable. Fails on main: the history was marked dead during the copy, and
+// no process could use it.
+func TestDhisexpireBackupCopiedAfterSwitch(t *testing.T) {
+	so := preloadShim(t, "latebackup", lateBackupSource)
+	s := NewSite(t, SiteOptions{Config: map[string]string{"precommittime": "0"}})
+	hist := filepath.Join(s.Dir, "dhistory")
+	bak := filepath.Join(t.TempDir(), "dhistory.bak")
+	before := s.Inject(t, "e2e.test", 1)[0]
+	p := s.Peer(t)
+	p.ExpectCmd(203, "MODE STREAM")
+	p.ExpectCmd(438, "CHECK %s", before) // opens the old history
+
+	run := holdLateBackup(t, s, so, hist, bak)
+	if markedDead(t, hist) {
+		t.Errorf("the history is marked dead while the old one is copied to the backup")
+	}
+	if fileExists(bak) {
+		t.Errorf("the unfinished backup already has its name")
+	}
+	p.Deadline = 20 * time.Second
+	during := msgID(t)
+	if code, line, err := p.TryCmd("CHECK %s", during); err != nil || code != 238 {
+		t.Fatalf("CHECK while the old history is copied to the backup: %q %v, want 238", line, err)
+	}
+	p.MustSend("TAKETHIS " + during + "\r\n" +
+		client.Stuff(newArticle(during, "e2e.test", "during the copy", "body")))
+	p.ExpectStatus(239, "TAKETHIS")
+	q := s.Peer(t)
+	q.ExpectCmd(203, "MODE STREAM")
+	q.ExpectCmd(438, "CHECK %s", before)
+	q.ExpectCmd(438, "CHECK %s", during)
+
+	run.release(t)
+	if out, err := run.wait(t); err != nil {
+		t.Fatalf("dhisexpire: %v\n%s", err, out)
+	}
+	wantNewHistory(t, hist, run.keep)
+	wantWholeBackup(t, s, bak, run.keep, before, during)
+	q.ExpectCmd(223, "STAT %s", during)
+	q.ExpectCmd(205, "QUIT")
+	p.ExpectCmd(205, "QUIT")
+}
+
+// TestDhisexpireBackupCopyFails (D-577): a copy of the old history that fails, because the disk is
+// full or because it cannot get its final name, ends dhisexpire -a -m with exit status 1 and an
+// error that names the backup and the reason. The new history stays in use, no half backup is
+// left, and an earlier backup keeps its content. Fails on main: the old history came back, and
+// the error had no reason.
+func TestDhisexpireBackupCopyFails(t *testing.T) {
+	so := preloadShim(t, "latebackup", lateBackupSource)
+	swap := preloadShim(t, "swapsig", swapSignalSource)
+	for _, tc := range []struct {
+		name   string
+		reason syscall.Errno
+	}{
+		{"DiskFull", syscall.ENOSPC},
+		{"Rename", syscall.EIO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewSite(t, SiteOptions{NoStart: true})
+			hist := newHistory(t, s)
+			addSecond := openHistWriter(t, s, hist)
+			keep := keepHistory(t, hist)
+			bak := filepath.Join(t.TempDir(), "dhistory.bak")
+			if err := os.WriteFile(bak, []byte("an earlier backup"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			env := []string{lockFaultEnv(so), "LATEBAK=" + bak, "LATEBAK_ENOSPC=1"}
+			if tc.reason == syscall.EIO {
+				env = []string{lockFaultEnv(so) + " " + swap, "LATEBAK=" + bak, "SWAPSIG_FAIL=" + bak}
+			}
+			_, in, buf, done := histCmd(t, s, env, "dhisexpire", "-a", "-m", "-o", bak, hist)
+			in.Close()
+			err := <-done
+			out := buf.String()
+			if got := lateExitStatus(t, err); got != 1 {
+				t.Errorf("exit status %d, want 1\n%s", got, out)
+			}
+			for _, want := range []string{"Unable to copy the old history to " + bak + ": ",
+				tc.reason.Error(), "The new history is in use"} {
+				if !strings.Contains(strings.ToLower(out), strings.ToLower(want)) {
+					t.Errorf("the output has no %q\n%s", want, out)
+				}
+			}
+			wantNewHistory(t, hist, keep)
+			if b, err := os.ReadFile(bak); err != nil || string(b) != "an earlier backup" {
+				t.Errorf("the earlier backup is now %d bytes, %v", len(b), err)
+			}
+			for _, name := range []string{bak + ".new", hist + ".new", hist + ".tmp"} {
+				if fileExists(name) {
+					t.Errorf("%s left behind", name)
+				}
+			}
+			if _, found := histExp(t, s, hist, addSecond()); !found {
+				t.Errorf("a record added afterwards is not in the new history")
+			}
+		})
+	}
+}
+
+// TestDhisexpireBackupCopySignal (D-577): SIGINT, SIGHUP or SIGTERM while dhisexpire -a -m copies
+// the old history ends the run with exit status 1 and a message, and removes the unfinished
+// backup; SIGKILL leaves that as .new, and the next run removes it. The new history stays in
+// use, the old one stays marked dead, and a process that had it open (diload) adds its next record
+// to the new one. Fails on main: the signals brought the old history back, and SIGKILL left it
+// marked dead.
+func TestDhisexpireBackupCopySignal(t *testing.T) {
+	so := preloadShim(t, "latebackup", lateBackupSource)
+	for _, tc := range []struct {
+		name string
+		sig  syscall.Signal
+	}{
+		{"INT", syscall.SIGINT},
+		{"HUP", syscall.SIGHUP},
+		{"TERM", syscall.SIGTERM},
+		{"KILL", syscall.SIGKILL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewSite(t, SiteOptions{NoStart: true})
+			hist := newHistory(t, s)
+			addSecond := openHistWriter(t, s, hist)
+			bak := filepath.Join(t.TempDir(), "dhistory.bak")
+			run := holdLateBackup(t, s, so, hist, bak)
+			if err := run.cmd.Process.Signal(tc.sig); err != nil {
+				t.Fatal(err)
+			}
+			out, err := run.wait(t)
+			killed := tc.sig == syscall.SIGKILL
+			if got := lateExitStatus(t, err); killed != (got == -1) || !killed && got != 1 {
+				t.Errorf("dhisexpire: %v, want exit status 1 (none after SIGKILL)\n%s", err, out)
+			}
+			if !killed && !strings.Contains(out, "the new history is in use") {
+				t.Errorf("no message that the new history is in use\n%s", out)
+			}
+			wantNewHistory(t, hist, run.keep)
+			if fileExists(bak) {
+				t.Errorf("an unfinished backup has the final name")
+			}
+			if left := fileExists(bak + ".new"); left != killed {
+				t.Errorf("%s.new there: %v, want %v", bak, left, killed)
+			}
+			for _, name := range []string{hist + ".new", hist + ".tmp"} {
+				if fileExists(name) {
+					t.Errorf("%s left behind", name)
+				}
+			}
+			second := addSecond()
+			if _, found := histExp(t, s, hist, second); !found {
+				t.Errorf("the record added after the signal is not in the new history")
+			}
+
+			// the next run is not disturbed by what is left
+			keep := keepHistory(t, hist)
+			_, in, buf, done := histCmd(t, s, []string{lockFaultEnv(so), "LATEBAK=" + bak},
+				"dhisexpire", "-a", "-m", "-o", bak, hist)
+			in.Close()
+			if err := <-done; err != nil {
+				t.Fatalf("the next dhisexpire: %v\n%s", err, buf.String())
+			}
+			wantNewHistory(t, hist, keep)
+			wantWholeBackup(t, s, bak, keep, second, "")
+		})
+	}
+}
+
+// TestDhisexpireBackupSignalAtRename: a SIGTERM when the copy of the old history is complete and
+// gets its final name no longer ends dhisexpire -a -m, which would report a failure although the
+// backup is there: exit status 0 and a whole backup. On main it brought the old history back.
+func TestDhisexpireBackupSignalAtRename(t *testing.T) {
+	so := preloadShim(t, "latebackup", lateBackupSource)
+	swap := preloadShim(t, "swapsig", swapSignalSource)
+	s := NewSite(t, SiteOptions{NoStart: true})
+	hist := newHistory(t, s)
+	addSecond := openHistWriter(t, s, hist)
+	record := addSecond()
+	keep := keepHistory(t, hist)
+	bak := filepath.Join(t.TempDir(), "dhistory.bak")
+	_, in, buf, done := histCmd(t, s, []string{lockFaultEnv(so) + " " + swap, "LATEBAK=" + bak,
+		"SWAPSIG=" + strconv.Itoa(int(syscall.SIGTERM)), "SWAPSIG_RENAME=" + bak},
+		"dhisexpire", "-a", "-m", "-o", bak, hist)
+	in.Close()
+	err := <-done
+	out := buf.String()
+	if err != nil || !strings.Contains(out, "swapsig: renamed") {
+		t.Fatalf("dhisexpire with a SIGTERM at the rename of the backup: %v, want exit status 0\n%s", err, out)
+	}
+	wantNewHistory(t, hist, keep)
+	wantWholeBackup(t, s, bak, keep, record, "")
+}
+
+// TestDhisexpireBackupNotPossible (D-577): when the backup file on another filesystem cannot be
+// made (no such directory, or no right to write there), dhisexpire -a -m ends with exit status 1
+// and the reason before it has marked the history dead, and leaves the history as it was. Fails
+// on main: the history was marked dead first and then alive again, and the error had no reason.
+func TestDhisexpireBackupNotPossible(t *testing.T) {
+	so := preloadShim(t, "latebackup", lateBackupSource)
+	for _, tc := range []struct {
+		name   string
+		reason syscall.Errno
+	}{
+		{"NoDirectory", syscall.ENOENT},
+		{"NoRight", syscall.EACCES},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "save")
+			if tc.reason == syscall.EACCES {
+				if os.Geteuid() == 0 {
+					t.Skip("root may write everywhere")
+				}
+				if err := os.Mkdir(dir, 0o555); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s := NewSite(t, SiteOptions{NoStart: true})
+			hist := newHistory(t, s)
+			keep := keepHistory(t, hist)
+			bak := filepath.Join(dir, "dhistory.bak")
+			_, in, buf, done := histCmd(t, s, []string{lockFaultEnv(so), "LATEBAK=" + bak},
+				"dhisexpire", "-a", "-m", "-o", bak, hist)
+			in.Close()
+			err := <-done
+			out := buf.String()
+			if got := lateExitStatus(t, err); got != 1 {
+				t.Errorf("exit status %d, want 1\n%s", got, out)
+			}
+			for _, want := range []string{bak + ": " + tc.reason.Error(), "keeping old history"} {
+				if !strings.Contains(strings.ToLower(out), strings.ToLower(want)) {
+					t.Errorf("the output has no %q\n%s", want, out)
+				}
+			}
+			if strings.Contains(out, "latebak: marked dead") {
+				t.Errorf("the history was marked dead before the backup file was opened\n%s", out)
+			}
+			a, errA := os.Stat(hist)
+			b, errB := os.Stat(keep)
+			if errA != nil || errB != nil || !os.SameFile(a, b) || markedDead(t, hist) {
+				t.Errorf("the old history is not in use as before (%v, %v)", errA, errB)
+			}
+			if fileExists(hist + ".new") {
+				t.Errorf("%s.new left behind", hist)
+			}
+		})
+	}
+}
+
+// TestDhisexpireBackupCopyOverlap: a second dhisexpire -a -m with the same backup name, begun on
+// the new history while the first one still copies, makes its backup. The first one, whether its
+// copy goes on to the end or a SIGTERM ends it, ends with exit status 1 without touching the
+// other's file. This could not happen on main, where the history could not be used until the copy
+// was done.
+func TestDhisexpireBackupCopyOverlap(t *testing.T) {
+	so := preloadShim(t, "latebackup", lateBackupSource)
+	for _, end := range []string{"Copied", "TERM"} {
+		t.Run(end, func(t *testing.T) {
+			s := NewSite(t, SiteOptions{NoStart: true})
+			hist := newHistory(t, s)
+			addSecond := openHistWriter(t, s, hist)
+			bak := filepath.Join(t.TempDir(), "dhistory.bak")
+			first := holdLateBackup(t, s, so, hist, bak)
+			record := addSecond()
+
+			second := holdLateBackup(t, s, so, hist, bak)
+			if end == "TERM" {
+				if err := first.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				first.release(t)
+			}
+			out, err := first.wait(t)
+			if got := lateExitStatus(t, err); got != 1 {
+				t.Errorf("the first dhisexpire: exit status %d, want 1\n%s", got, out)
+			}
+			if fileExists(bak) {
+				t.Errorf("the unfinished backup of the second dhisexpire has got the final name")
+			}
+			second.release(t)
+			if out, err := second.wait(t); err != nil {
+				t.Fatalf("the second dhisexpire: %v\n%s", err, out)
+			}
+			wantNewHistory(t, hist, second.keep)
+			wantWholeBackup(t, s, bak, second.keep, record, "")
+		})
+	}
+}
+
+// TestDhistorySaveOtherFilesystem (D-577): adm/biweekly.atrim with path_dhistory_save on another
+// filesystem: exit status 0 and a whole backup there; when the copy fails, exit status 1, the
+// trimmed history in use, and the server's active file is trimmed all the same.
+func TestDhistorySaveOtherFilesystem(t *testing.T) {
+	t.Run("Copied", func(t *testing.T) {
+		save := otherFSDir(t, t.TempDir())
+		s := NewSite(t, SiteOptions{Setup: withAdm(admSource(t)), Config: map[string]string{"path_dhistory_save": save}})
+		id := s.Inject(t, "e2e.test", 1)[0]
+		hist := filepath.Join(s.Dir, "dhistory")
+		keep := keepHistory(t, hist)
+		out := runAdm(t, s, "biweekly.atrim")
+		for _, want := range []string{"copying the old one to " + save, "dhisexpire exit status 0"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("biweekly.atrim: no %q\n%s", want, out)
+			}
+		}
+		wantNewHistory(t, hist, keep)
+		wantWholeBackup(t, s, filepath.Join(save, "dhistory.bak"), keep, id, "")
+	})
+	t.Run("Fails", func(t *testing.T) {
+		so := preloadShim(t, "latebackup", lateBackupSource)
+		save := t.TempDir()
+		bak := filepath.Join(save, "dhistory.bak")
+		s := NewSite(t, SiteOptions{Setup: withAdm(admSource(t)), Config: map[string]string{"path_dhistory_save": save}})
+		id := s.Inject(t, "e2e.test", 1)[0]
+		hist := filepath.Join(s.Dir, "dhistory")
+		keep := keepHistory(t, hist)
+		cmd := exec.Command(filepath.Join(s.Dir, "adm", "biweekly.atrim"))
+		cmd.Dir = t.TempDir()
+		cmd.Env = append(append(os.Environ(), s.Env...), lockFaultEnv(so), "LATEBAK="+bak, "LATEBAK_ENOSPC=1")
+		b, err := cmd.CombinedOutput()
+		out := string(b)
+		if got := lateExitStatus(t, err); got != 1 || !strings.Contains(out, "dhisexpire exit status 1, dkp exit status 0") {
+			t.Errorf("biweekly.atrim: exit status %d, want 1, and dkp's 0\n%s", got, out)
+		}
+		wantNewHistory(t, hist, keep)
+		if fileExists(bak) || fileExists(bak+".new") {
+			t.Errorf("a part of the backup is left in %s", save)
+		}
+		p := s.Peer(t)
+		p.ExpectCmd(435, "IHAVE %s", id)
+		p.ExpectCmd(205, "QUIT")
+	})
+}
