@@ -5,6 +5,9 @@ package e2e
 // never sent as an empty article (a 3-byte "TooSmall" reject of a good message-id).
 
 import (
+	"bytes"
+	"compress/gzip"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -221,6 +224,69 @@ func TestDnewslinkBadPlace(t *testing.T) {
 			for _, f := range s.queueFiles(t) {
 				if strings.Contains(f, "badplace@e2e.test") {
 					t.Errorf("the bad line is still queued:\n%s", f)
+				}
+			}
+		})
+	}
+}
+
+// TestDnewslinkBadPlaceCompressed: a queue line with a "C" field (a compressed article) whose
+// place is no article is counted bad and dropped: an offset behind the end of the file or
+// inside the spool header, or text without the NUL behind it. Before, a huge offset sent the first
+// article of the file under the Message-ID of the bad line, the others octets of the spool.
+// An old article without a spool header, as text or as gzip data, is still sent.
+func TestDnewslinkBadPlaceCompressed(t *testing.T) {
+	const id = "<place@e2e.test>"
+	art := "Message-ID: " + id + "\nFrom: a@e2e.test\nSubject: old\n\nbody of " + id + "\n"
+	var gz bytes.Buffer
+	z := gzip.NewWriter(&gz)
+	if _, err := z.Write([]byte(art)); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, place string
+		old         string // the spool file of the line; "": the file of the good articles
+		sent        bool
+	}{
+		{name: "huge offset", place: "9223372036854775807,300"},
+		{name: "offset 5", place: "5,300"},
+		{name: "offset 6", place: "6,300"},
+		{name: "offset 8", place: "8,300"},
+		{name: "text", old: art + "\x00", place: fmt.Sprintf("0,%d", len(art)), sent: true},
+		{name: "text without its NUL", old: art + "x\x00", place: fmt.Sprintf("0,%d", len(art))},
+		{name: "gzip data", old: gz.String() + "\x00", place: fmt.Sprintf("0,%d", len(art)), sent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer, got := newPeer(t, &fakeserver.PeerOptions{})
+			s := NewSite(t, SiteOptions{Newsfeeds: OutNewsfeeds, SpoolCtl: compressedSpoolCtl})
+			ids, gone := goneQueue(t, s, func(q []string) []string {
+				f := strings.Fields(q[0])
+				if !slices.ContainsFunc(f[3:], func(w string) bool { return w[0] == 'C' }) {
+					t.Fatalf("no C field in %q", q[0])
+				}
+				if tc.old != "" {
+					f[0] = "D.00000002/B.0001"
+					if err := os.MkdirAll(filepath.Join(s.Dir, "spool", "news", "D.00000002"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					s.WriteFile(t, filepath.Join("spool", "news", f[0]), tc.old)
+				}
+				line := strings.Join(append([]string{f[0], id, tc.place}, f[3:]...), " ")
+				return append(q[:1], append([]string{line}, q[1:]...)...)
+			})
+			want, bad := ids, 1
+			if tc.sent {
+				want, bad = append([]string{ids[0], id}, ids[1:]...), 0
+			}
+			out := s.dnewslink(t, peer, OutLabel, "-d")
+			checkGone(t, s, peer, got, want, gone, out)
+			wantGoneLog(t, out, 3, bad, 0)
+			for _, f := range s.queueFiles(t) {
+				if strings.Contains(f, id) {
+					t.Errorf("the line is still queued:\n%s", f)
 				}
 			}
 		})

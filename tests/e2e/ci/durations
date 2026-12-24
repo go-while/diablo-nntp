@@ -513,6 +513,7 @@ TestDnewsfeedsRulesReload 66.00
 TestDnewslinkAddrFallbackSilentIPv6 6.67
 TestDnewslinkBadCompressLevel 3.02
 TestDnewslinkBadPlace 0.60
+TestDnewslinkBadPlaceCompressed 1.40
 TestDnewslinkBatchTemplatePercentLabel 0.04
 TestDnewslinkBindAddressPerFamily 0.31
 TestDnewslinkCheck431DuringReplay 0.02

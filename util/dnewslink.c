@@ -5059,6 +5059,30 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int lines, int *multiA
 	*psize = mc->mc_Size;
 
     if (cSize > 0) {
+	uint8 mg[2] = { 0, 0 };
+	struct stat st;
+
+	/*
+	 * The place is from the queue line.  The feeder starts every article
+	 * with a spool header; without one, and without gzip data, it can
+	 * only be the text of an old article: read as an uncompressed one,
+	 * with the checks for the size and the \0 behind it.
+	 */
+	if (fstat(mc->mc_Fd, &st) < 0 || (off <= st.st_size - (off_t)sizeof(mg) &&
+			SpoolReadBuf(mc->mc_Fd, off, (char *)mg, sizeof(mg)) < 0)) {
+	    cdfault(SPOOL_ERR, errno);
+	    return(NULL);
+	}
+	if (mg[0] > ' ' && mg[0] < 0x7f) {
+	    cSize = 0;
+	} else if (!(mg[0] == STORE_MAGIC1 && mg[1] == STORE_MAGIC2) &&
+			!(mg[0] == 0x1f && mg[1] == 0x8b)) {
+	    logit(LOG_CRIT, "no article at %s @ %lld", path, (long long)off);
+	    cdfault(SPOOL_BAD, 0);
+	    return(NULL);
+	}
+    }
+    if (cSize > 0) {
 	char *p;
 	gzFile gzf;
 	int dfd;
@@ -5068,8 +5092,8 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int lines, int *multiA
 	const char *zmsg;
 	SpoolArtHdr tah = { 0 };
 
-	lseek(mc->mc_Fd, off, 0);
-	n = read(mc->mc_Fd, &tah, sizeof(tah));
+	n = (lseek(mc->mc_Fd, off, 0) < 0) ? -1 :
+				read(mc->mc_Fd, &tah, sizeof(tah));
 	if (n != sizeof(tah)) {
 	    if (n < 0)
 		cdfault(SPOOL_ERR, errno);
