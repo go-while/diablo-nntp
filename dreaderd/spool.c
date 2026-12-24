@@ -240,9 +240,8 @@ NNGetLocal1(Connection *conn)
 			     * the spool server answered.  Nothing follows a
 			     * whereis reply, so there is no article to drop:
 			     * answer the client, the stream is in step.
-			     * NNSpoolResponseScrap() waited here for lines
-			     * that never came.  No requeue: the record is
-			     * gone here, another spool server cannot help.
+			     * No requeue: the record is gone here, another
+			     * spool server cannot help.
 			     */
 			    NNFinishSReq(conn, "423 No such article number in this group\r\n", 0);
 			    return;
@@ -953,6 +952,13 @@ NNSpoolResponse3(Connection *conn)
 	len = MBReadLine(&conn->co_RMBuf, &buf);
 
 	/*
+	 * A line without its LF (MBReadLine() puts a \0 in the place of the
+	 * LF): the connection closed inside it, and it is left out.
+	 */
+	if (len > 0 && buf[len - 1] != '\0')
+	    len = -1;
+
+	/*
 	 * EOF: termination retries a request that has sent nothing to the
 	 * client (the lines read so far sit only in the client's ArtBuf)
 	 * and finishes one whose fast-copy output was published.
@@ -1069,41 +1075,29 @@ NNFinishInterruptedSpool(Connection *conn)
 	"(spool server died prior to completion of the article dump)\r\n.\r\n", 0);
 }
 
+/*
+ * NNSpoolResponseScrap() - ARTICLE by number, and its overview record went
+ *			    away (cancelled, expired) while the spool server
+ *			    answered.  The client gets its 423 now and is taken
+ *			    off the request.  The article, which follows the
+ *			    220 just read, is read to its end as for a client
+ *			    that has gone: the connection stays in step, and
+ *			    all of the article goes into the cache file.  No
+ *			    requeue: the record is gone here, another spool
+ *			    server cannot help.
+ */
 void
 NNSpoolResponseScrap(Connection *conn)
 {
-    char *buf;
-    int len;
     ServReq *sreq = conn->co_SReq;
+    Connection *client = sreq->sr_CConn;
 
-    conn->co_Func = NNSpoolResponse3;
-    conn->co_State = "spres3";
-
-    while ((len = MBReadLine(&conn->co_RMBuf, &buf)) > 0) {
-	conn->co_ServerByteCount += len + 1;
-	if (spoolAfterCrlf(conn, buf, len) && len == 3 &&
-		strcmp(buf, ".\r") == 0) {
-	    conn->co_ServerArticleCount++;
-	    if (sreq->sr_Cache) {
-		fflush(sreq->sr_Cache);
-		if (ferror(sreq->sr_Cache))
-		    AbortCache(fileno(sreq->sr_Cache), sreq->sr_MsgId, 0);
-		else
-		    CommitCache(conn, 0);
-		fclose(sreq->sr_Cache);
-		sreq->sr_Cache = NULL;
-	    }
-	    if (sreq->sr_CConn == NULL)
-		NNFinishSReq(conn, NULL, 0);
-	    else if (sreq->sr_CConn->co_RequestFlags == ARTFETCH_ARTNO)
-		NNFinishSReq(conn, "423 No such article number in this group\r\n", 1);
-	    else
-		NNFinishSReq(conn, "430 No such article\r\n", 1);
-	    return;
-	}
-    }
-    if (len < 0) {
-	NNServerTerminate(conn);
-    } /* else we are still waiting for input */
+    MBLogPrintf(client, &client->co_TMBuf, "423 No such article number in this group\r\n");
+    /* as NNFinishSReq(): the client's next command waits for its own turn */
+    client->co_FCounter = 1;
+    client->co_SReq = NULL;
+    sreq->sr_CConn = NULL;
+    NNCommand(client);
+    NNSpoolResponse2(conn);
 }
 
