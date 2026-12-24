@@ -35,7 +35,8 @@
 #define OVHSIZE		1024
 #define OVHMASK		(OVHSIZE-1)
 
-#define HMAPALIGN	(1024 * 64)
+#define OVER_READSIZE	(1024 * 64)	/* overview data read at once */
+#define OVER_READSLOTS	512		/* index records looked at for that */
 
 #define	GZ_MAGIC0	0x1F
 #define	GZ_MAGIC1	0x8B
@@ -1853,6 +1854,69 @@ GetOverArt(OverInfo *ov, artno_t artno, off_t *ppos)
     return(oa);
 }
 
+/*
+ * The overview data GetOverRecord() read last: OverBufBytes at OverBufPos of
+ * the data file OverBufData.  One buffer for the process, not one for each
+ * open data file.
+ */
+static OverData *OverBufData;
+static char *OverBuf;
+static int OverBufPos;
+static int OverBufBytes;
+
+/*
+ * OverDataRead() - the xsize bytes at xpos in the data file od, where the
+ *		    record of artno is, or NULL (errno).  They stay until the
+ *		    next call.
+ *
+ *	Read, not mapped: on ZFS on Linux a page fault on the end of the file
+ *	while the feed appends can leave zeros in the page cache over the new
+ *	record (openzfs/zfs #14548).
+ *
+ *	For a range of articles the records of the next ones are read with
+ *	it, up to OVER_READSIZE.  Only up to the end of a record that is in
+ *	the index: these bytes are final.  What the feed has written behind
+ *	that it can still take back and write over (WriteOverview()).
+ */
+static const char *
+OverDataRead(OverInfo *ov, OverData *od, artno_t artno, int xpos, int xsize)
+{
+    if (OverBufData != od || xpos < OverBufPos ||
+		xpos - OverBufPos > OverBufBytes - xsize) {
+	artno_t last = artno | ov->ov_DataEntryMask;
+	int bytes = xsize;
+	int i;
+
+	for (i = 1; i < OVER_READSLOTS && last - artno >= i; ++i) {
+	    const OverArt *oa = GetOverArt(ov, artno + i, NULL);
+	    OverArt next = *oa;		/* the feed can write it meanwhile */
+
+	    if (!OA_ARTNOEQ(artno + i, next.oa_ArtNo) || !OA_ARTVALID(&next) ||
+			next.oa_SeekPos < xpos || next.oa_Bytes < 0)
+		continue;
+	    if (next.oa_SeekPos - xpos >= OVER_READSIZE ||
+			next.oa_Bytes >= OVER_READSIZE - (next.oa_SeekPos - xpos))
+		break;
+	    if (next.oa_SeekPos - xpos + next.oa_Bytes + 1 > bytes)
+		bytes = next.oa_SeekPos - xpos + next.oa_Bytes + 1;
+	}
+	free(OverBuf);
+	OverBufData = NULL;
+	OverBuf = SpoolRead(od->od_HFd, xpos, bytes);
+	if (OverBuf == NULL && bytes > xsize) {
+	    /* a bad index record of another article */
+	    bytes = xsize;
+	    OverBuf = SpoolRead(od->od_HFd, xpos, bytes);
+	}
+	if (OverBuf == NULL)
+	    return(NULL);
+	OverBufData = od;
+	OverBufPos = xpos;
+	OverBufBytes = bytes;
+    }
+    return(OverBuf + (xpos - OverBufPos));
+}
+
 const char *
 GetOverRecord(OverInfo *ov, artno_t artno, int *plen, int *alen, int *plines, TimeRestrict *tr, int *TimeRcvd)
 {
@@ -1860,18 +1924,21 @@ GetOverRecord(OverInfo *ov, artno_t artno, int *plen, int *alen, int *plines, Ti
     int xpos;
     int xsize;
     int hlen;
-    const OverArt *oa;
+    OverArt rec;
+    const OverArt *oa = &rec;
+    const char *r;
     OverData *od;
 
-    oa = GetOverArt(ov, artno, NULL);
+    /* a copy: the feed can use the slot for another article meanwhile */
+    rec = *GetOverArt(ov, artno, NULL);
 
     /*
      * A slot never written is all zero, and its oa_ArtNo 0 matches the
      * numbers k * 2^31 (OA_ARTNOEQ): a record has a time received (D-344).
      */
-    if (oa == NULL || ! OA_ARTNOEQ(artno, oa->oa_ArtNo) || !OA_ARTVALID(oa) ||
+    if (! OA_ARTNOEQ(artno, oa->oa_ArtNo) || !OA_ARTVALID(oa) ||
 	(oa->oa_SeekPos == -1 && oa->oa_Bytes == 0) ||
-	oa->oa_Bytes > OVER_HMAPSIZE / 2) {
+	oa->oa_Bytes < 0 || oa->oa_Bytes > OVER_HMAPSIZE / 2) {
 	if (plen)
 	    *plen = 0;
 	return(NULL);
@@ -1908,7 +1975,7 @@ GetOverRecord(OverInfo *ov, artno_t artno, int *plen, int *alen, int *plines, Ti
 	plen = &hlen;
     }
 
-    if (oa->oa_SeekPos == -1)
+    if (oa->oa_SeekPos < 0)
 	return(NULL);
 
     if ((od = MakeOverHFile(ov, artno, 0)) == NULL)
@@ -1927,42 +1994,14 @@ GetOverRecord(OverInfo *ov, artno_t artno, int *plen, int *alen, int *plines, Ti
 	++xsize;
     }
 
-    if (
-	od->od_HMapBase == NULL || 
-	xpos < od->od_HMapPos || 
-	xpos + xsize > od->od_HMapPos + od->od_HMapBytes
-    ) {
-	struct stat st;
-
-	if (od->od_HMapBase) {
-	    xunmap((void *)od->od_HMapBase, od->od_HMapBytes);
-	    od->od_HMapBase = NULL;
-	    od->od_HMapBytes = 0;
-	    od->od_HMapPos = 0;
-	}
-
-	st.st_size = 0;
-	fstat(od->od_HFd, &st);
-
-	/*
-	 * Make sure the file is big enough to map requested header.  It
-	 * is possible for it to not be.
-	 */
-
-	if (xpos + xsize > st.st_size)
-	    return(NULL);
-
-	od->od_HMapPos = xpos & ~(HMAPALIGN-1);
-	od->od_HMapBytes = OVER_HMAPSIZE;
-	if (od->od_HMapBytes + od->od_HMapPos > st.st_size)
-	    od->od_HMapBytes = st.st_size - od->od_HMapPos;
-
-	od->od_HMapBase = xmap(NULL, od->od_HMapBytes, PROT_READ, MAP_SHARED, od->od_HFd, od->od_HMapPos);
-	if (od->od_HMapBase == NULL) {
-	    logit(LOG_CRIT, "mmap() failed B %s", strerror(errno));
-	    exit(1);
-	}
+    if ((r = OverDataRead(ov, od, artno, xpos, xsize)) == NULL) {
+	/* EINVAL: the file ends before, which is possible */
+	if (errno != EINVAL)
+	    logit(LOG_ERR, "cannot read overview data of %s:%lld: %s",
+				ov->ov_Group, artno, strerror(errno));
+	return(NULL);
     }
+    r += hvpos - xpos;
 
     /*
      * Return base of record, length in *plen.  But check for corruption...
@@ -1971,8 +2010,6 @@ GetOverRecord(OverInfo *ov, artno_t artno, int *plen, int *alen, int *plines, Ti
 
     *plen = oa->oa_Bytes;
     {
-	const char *r = od->od_HMapBase + hvpos - od->od_HMapPos;
-
 	if (*r == 0)
 	    return(NULL);
 	if (xpos < hvpos && r[-1] != 0) {
@@ -3044,6 +3081,8 @@ FreeOverInfo(OverInfo *ov)
 void
 FreeOverData(OverData *od)
 {
+    if (OverBufData == od)
+	OverBufData = NULL;
     if (od->od_HMapBase) {
 	xunmap((void *)od->od_HMapBase, od->od_HMapBytes);
 	od->od_HMapBase = NULL;
