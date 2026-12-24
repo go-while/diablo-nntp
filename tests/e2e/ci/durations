@@ -1324,7 +1324,7 @@ TestReaderXPatUnterminatedClass 0.06
 TestRejectArtsWithBareCR 0.10
 TestRejectArtsWithNul 0.11
 TestRejectDbNotBuilt 0.06
-TestServerNextAddress 20.15
+TestServerNextAddress 40.00
 TestServerNextAddressAllDown 48.72
 TestServerNextAddressBind 1.70
 TestServerNextAddressPost 0.54

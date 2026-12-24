@@ -738,6 +738,7 @@ AddServer(char *bindinfo, int txbufsize, int rxbufsize, const char *host, int ty
 		memcmp(ai->ai_addr, &sh->sh_Good, sh->sh_GoodLen) == 0)
 	    sh->sh_First = ai;
     }
+    sh->sh_GoodLen = 0;		/* NNServerStart() sets it again */
 
     if (bindinfo != NULL) {
 	hints.ai_flags = AddrConfigFlag(bindinfo);
@@ -1504,8 +1505,11 @@ NNServerStart(Connection *conn)
     conn->co_Desc->d_Count = 0;
     conn->co_Flags &= ~(COF_INPROGRESS|COF_ININIT);
 
-    /* other addresses failed before this one: begin with it next time */
-    if (sh->sh_Failed > 0) {
+    /*
+     * Begin with this address next time, when others failed before it, now
+     * or the last time
+     */
+    if (sh->sh_Failed > 0 || sh->sh_Cur == sh->sh_First) {
 	memcpy(&sh->sh_Good, sh->sh_Cur->ai_addr, sh->sh_Cur->ai_addrlen);
 	sh->sh_GoodLen = sh->sh_Cur->ai_addrlen;
     }
@@ -1650,8 +1654,6 @@ NNServerTerminate(Connection *conn)
 
     if (conn->co_Flags & COF_ININIT) {
 	conn->co_Flags &= ~COF_ININIT;
-	/* the next connection begins with the resolver's first address */
-	findServerHost(conn->co_Desc->d_Type, conn->co_Desc->d_Id)->sh_GoodLen = 0;
 	if (conn->co_Desc->d_Type == THREAD_POST)
 	    --NWriteServAct;
 	else

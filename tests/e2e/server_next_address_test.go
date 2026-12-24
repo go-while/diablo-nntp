@@ -107,7 +107,7 @@ func spoolAgain(t *testing.T, st *fakeserver.Store, spool *fakeserver.Server) *f
 // and then to 127.0.0.1, where the server listens. What the first address does: it refuses,
 // closes the connection, greets with 502, or fails connect() at once (a multicast address).
 // Expected: the client gets its article over the second address, the log names the address that
-// failed and the one that is used, and after the connection is lost dreaderd begins with the
+// failed and the one that is used, and each time the connection is lost dreaderd begins with the
 // address that worked: the bad one is not tried again. Fails on main: only the first address is
 // ever tried, and the client waits without an answer.
 func TestServerNextAddress(t *testing.T) {
@@ -150,10 +150,12 @@ func TestServerNextAddress(t *testing.T) {
 				t.Errorf("%q is %d times in the log, want once:\n%s", used, n, strings.Join(serverLog(s), "\n"))
 			}
 
-			spoolAgain(t, st, spool)
-			articleWithin(t, s, id, 45*time.Second)
+			for range 2 {
+				spool = spoolAgain(t, st, spool)
+				articleWithin(t, s, id, 45*time.Second)
+			}
 			if n := countLog(s, want); n != 1 {
-				t.Errorf("after the lost connection the first address was tried again: %q is %d times in the log:\n%s",
+				t.Errorf("after a lost connection the first address was tried again: %q is %d times in the log:\n%s",
 					want, n, strings.Join(serverLog(s), "\n"))
 			}
 			if bad != nil && bad.Accepted() != 1 {
