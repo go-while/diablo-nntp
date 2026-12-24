@@ -64,6 +64,13 @@ sharing: they contain system/process names and test-site log contents.
 | `TestGroupSyncReaderNumberToFeeder` | dsyncgroups, dreaderd, diablo | A reader-numbered group copied to a feeder continues numbering from NE. |
 | `TestGroupSyncAliasStatus` | dsyncgroups | New and updated alias statuses keep their leading equals sign. |
 | `TestPeerIHAVE` | diablo | IHAVE from the peer (127.0.0.2) is accepted (335, 235); a second offer gets 435 |
+| `TestBenchRelay` | diablo | Opt-in only. Compile with `-DDIABLO_BENCH_RELAY` and set `E2E_BENCH_RELAY=1` for this test. Checks sink acknowledgement order, dot-stuffing, stream reuse, expired history, duplicate and rejection handling, wrong IDs and lost replies. |
+| `TestBenchRelayOverview` | diablo | Same opt-in. Compares the header feed with the delivered article, including measured sizes and lines. Checks empty bodies, reuse, partial delivery, wrong IDs and acknowledgement order. |
+| `TestBenchRelaySplitBuffer` | diablo | Same opt-in. Pipelines a large body with a split terminator and a small transfer, checking the wire bytes with 256 KiB input and with 1 MiB input both with and without a direct read cap. |
+| `TestTransitWireBuffer` | diablo, dicmd, dnewslink | Pipelined large, small, duplicate, oversized and empty wire articles on one connection. Checks replies, body bytes and queue line counts with type detection off. |
+| `TestTransitWireLimit` | diablo, dicmd | Check the article size limit at one byte below, exactly on and one byte over the boundary, with a split terminator and a pipelined next article. |
+| `TestTransitWireSingleDot` | diablo, dicmd | Body lines whose first dot the peer did not double: the bulk copy of wire bodies (`feederarttypes off`) stores the same bytes and line count as the line loop (`on`), without that dot. |
+| `TestDnewslinkSendfileFallback` | diablo, dicmd, dnewslink | Linux. Force a short sendfile and an unsupported continuation. Check writev resumes with the remaining bytes and the peer receives both articles and terminators exactly. |
 | `TestFeederRepliesWithoutDelayedACK` | diablo | Linux: two pipelined MODE STREAM replies reach a peer with quick ACKs disabled without waiting for its delayed-ACK timer; fails before TCP_NODELAY is enabled on accepted feeder sockets |
 | `TestStrangerRefused` | diablo | a host that no `dnewsfeeds` label lists gets `502 ... Transfer permission denied` |
 | `TestXclientAddrFamilies`, `TestXclientAddrWithoutInet6` | diablo | a front-end under a `%XCLIENT` label names its client by address. Default build (INET6): `XCLIENT 192.0.2.10` and `XCLIENT 2001:db8::10`, each on its own connection, are taken: the session greets the client's feed (200), logs it under that address and the label `peer`, and answers MODE STREAM (203), CHECK (238) and QUIT (205). `TestXclientAddrWithoutInet6` runs only with `DIABLO_BIN_NOINET6` set to the dbin directory of a build with `#define INET6` removed from `lib/vendor.h` (skipped otherwise): the IPv6 address gets `501 address family not supported`, the session goes on, and the IPv4 address on the same connection is then taken. `TestXclientAddrFamilies` skips its IPv6 subtest if `DIABLO_BIN` itself is a build without INET6. **Fails** on main, which has no 501: the IPv6 address was copied whole into the 16-byte `sockaddr_in`. A plain build shows `502 ... Transfer permission denied to 2001:db8::10` (the overflow is silent, the address is then refused); only a build with `-fsanitize=address` stops at the copy (stack-buffer-overflow, the connection is closed) |
@@ -1278,6 +1285,67 @@ containers, FreeBSD, and best effort illumos and NetBSD; OpenBSD is built but
 not tested, see ISSUES.md D-171). That full matrix runs once a day on main, on
 a manual run, and on a pull request labelled `full-ci`; other pull requests and
 pushes to main run only the hosted ubuntu-24.04 job.
+
+### Loopback relay benchmark (test only)
+
+Use a fresh tree on a disposable test host. The build does not track flag
+changes. From the repository root with GNU Make, run
+
+```sh
+./configure
+CPPFLAGS="-DDIABLO_BENCH_RELAY" make
+cd tests/e2e
+unset DIABLO_BENCH_PORT DIABLO_BENCH_OV_PORT DIABLO_BENCH_ARTICLE_4M DIABLO_BENCH_DIRECT_256K
+DIABLO_BIN="$PWD/../../dbin" E2E_BENCH_RELAY=1 go test -count=1 -v \
+  -run '^(TestBenchRelay|TestBenchRelayOverview|TestBenchRelaySplitBuffer|TestTransitWireBuffer|TestTransitWireLimit|TestTransitWireSingleDot)$' .
+```
+
+The relay tests set the ports only for their own feeders. With these
+variables unset the feeder follows the normal storage path. For a separate
+benchmark, set `DIABLO_BENCH_PORT` to the full article sink's port
+(1024–65535) and bind the feeder to a different
+port on `127.0.0.1`. Use `wireformat on`, a positive `feedermaxartsize`,
+`feedernocem off` and full CRLF articles. The throughput fixture also
+uses `feederarttypes off`. With `feederbuffersize 4m` each active relay
+session can reuse a 4 MiB article buffer in addition to its input buffer.
+
+To vary only article storage, keep `feederbuffersize 1m` for both runs.
+Leave `DIABLO_BENCH_ARTICLE_4M` unset for the 1 MiB baseline and set it
+to `1` for a reusable 4 MiB article buffer. The input buffer stays at
+1 MiB. To vary input size instead, keep `DIABLO_BENCH_ARTICLE_4M=1`
+and compare `feederbuffersize 1m` with `feederbuffersize 256k`. Only
+these two sizes are accepted with this switch on an active relay.
+
+To isolate direct read size, keep `feederbuffersize 1m` and
+`DIABLO_BENCH_ARTICLE_4M=1`. Set `DIABLO_BENCH_DIRECT_256K=1` to cap
+each direct body read plus its partial line at 256 KiB. Leave it unset
+for every other run. The cap does not affect ordinary input refills.
+
+Each incoming session sends one article at a time over its own persistent
+`MODE STREAM` connection to the loopback sink. A slow sink stalls
+that session. The relay bypasses outgoing feed policy and keeps no article
+spool or queue for durable retries or refeeding. Use unique Message-IDs
+across concurrent offers. Two sessions can both pass the history lookup
+before either records delivery.
+
+For overview, also set `DIABLO_BENCH_OV_PORT` to a third distinct port
+(1024–65535). After the full article sink returns a matching `239`, the
+feeder sends the same wire headers to a second persistent loopback
+connection (`MODE STREAM`, then `MODE HEADFEED`). It appends
+`Bytes: <size> <lines>`, a blank line and the dot terminator. Size counts
+the full delivered article including the separator, dot-stuffing and
+terminator. The line count covers only the body. Use ordinary fixture articles,
+as this header feed never forwards a control message body.
+
+A matching full article sink `439` rejects the transfer and skips overview.
+The feeder replies `239` only after all configured sinks return a matching
+`239` and a successful history write marks the article expired. An unknown
+sink outcome, any overview failure or a history write failure closes the
+sender's connection without a TAKETHIS reply. A failed overview transfer
+cannot undo body delivery. If delivery precedes a lost reply, crash or failed
+history update, a retry can deliver twice. If the sender misses its reply
+after the history update, a retry hits the duplicate check while the entry
+remains in history.
 
 ### Sanitizer builds
 

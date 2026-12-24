@@ -45,6 +45,9 @@
 
 #include "defs.h"
 #include <sys/uio.h>
+#ifdef __linux__
+#include <sys/sendfile.h>
+#endif
 #include <limits.h>
 
 #define NDEBUG
@@ -259,6 +262,8 @@ int Transact(int cfd, const char *relPath, char *msgId, off_t off, int size, int
  */
 typedef struct ArtMap {
     char	*am_Base;
+    int		am_Fd;		/* borrowed from cdmap's cache, -1 if inflated */
+    off_t	am_Off;
     int		am_Size;
     int		am_MultiArtFile;
     int		am_Lines;	/* body lines from the queue line, -1: none */
@@ -271,8 +276,13 @@ static void putQueueLine(FILE *fo, const char *line);
 int ArticleCheck(const char *relPath);
 int MapArticle(const char *relPath, off_t off, int size, int cSize, int lines, ArtMap *am);
 void UnmapArticle(ArtMap *am);
+
+/* DumpArticle finishes with one article before the next cdmap, even
+ * when streaming.  Keep room for the spool's trailing NUL too. */
+static char ArticleBuf[1024 * 1024 + 1];
+
 int DumpArticle(int cfd, ArtMap *am);
-int writeLarge(int cfd, char *buffer, size_t size);
+int writeLarge(int cfd, ArtMap *am, int skip);
 int StreamTransact(int cfd, const char *relPath, char *msgId, off_t off, int size, int cSize, int lines, int defers, int again, char *stage, char *reason, char *buf, int *sentSize);
 void StreamReload(int cfd);
 Stream *LocateStream(const char *msgId, int state);
@@ -289,7 +299,7 @@ void logStats(const char *description);
 int ValidMsgId(char *msgid);
 void AttemptRemoveRenamedFile(struct stat *st, const char *spoolFile);
 void cdinit(void);
-char *cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile);
+char *cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile, int *pfd);
 int cdcheck(const char *path);
 int extractFeedLine(const char *buf, char *relPath, char *msgId, off_t *poff, int *psize, int *pheadOnly, time_t *queuedTime, int *cSize, int *plines);
 void streamFlags(const Stream *s, char *buf, int size);
@@ -2982,7 +2992,8 @@ MapArticle(const char *relPath, off_t off, int size, int cSize, int lines, ArtMa
     am->am_Lines = lines;
     if (DebugOpt > 1)
 	printf("%s >> map %s %lld,%d\n", dtstamp(), relPath, (long long)off, size);
-    am->am_Base = cdmap(path, off, &am->am_Size, cSize, &am->am_MultiArtFile);
+    am->am_Off = off;
+    am->am_Base = cdmap(path, off, &am->am_Size, cSize, &am->am_MultiArtFile, &am->am_Fd);
     if (am->am_Base == NULL) {
 	if (SpoolFault == SPOOL_OK)
 	    SpoolFault = SPOOL_ERR;
@@ -2996,7 +3007,7 @@ MapArticle(const char *relPath, off_t off, int size, int cSize, int lines, ArtMa
 void
 UnmapArticle(ArtMap *am)
 {
-    if (am->am_Base != NULL)
+    if (am->am_Base != NULL && am->am_Base != ArticleBuf)
 	free(am->am_Base);
     am->am_Base = NULL;
 }
@@ -3094,7 +3105,7 @@ DumpArticle(int cfd, ArtMap *am)
 	}
 
 	/*
-	 * A big wire format article goes out as stored in one write,
+	 * A big wire format article goes out as stored,
 	 * unless it has a bare LF: then it goes out as a small one does,
 	 * below (see WireBareLF()).
 	 */
@@ -3102,7 +3113,7 @@ DumpArticle(int cfd, ArtMap *am)
 			!CompressOn &&
 			artSize > CMDBUFFSIZE &&
 			WireBareLF(ptr, 0, artSize, 0) < 0) {
-	    if (writeLarge(cfd, ptr, artSize) < 0)
+	    if (writeLarge(cfd, am, ah.HeadLen) < 0)
 		r = T_FAILED;
 	    UnmapArticle(am);
 	    return(r);
@@ -3908,8 +3919,8 @@ flushCompressBuffer(int cfd)
     }   
 }
 
-int
-flushCommandBuffer(int cfd)
+static int
+flushCommands(int cfd, int flags)
 {
     int b = 0;
 
@@ -3924,7 +3935,8 @@ flushCommandBuffer(int cfd)
 	credtime(OUR_DELAY);
 
 	errno = 0;
-	r = write(cfd, Cmd + b, Cmde - b);
+	r = flags ? send(cfd, Cmd + b, Cmde - b, flags) :
+		    write(cfd, Cmd + b, Cmde - b);
 	if (r < 0) {
 	    if (errno != EAGAIN && errno != EINTR &&
 		errno != EWOULDBLOCK && errno != EINPROGRESS) {
@@ -3971,8 +3983,20 @@ flushCommandBuffer(int cfd)
 }
 
 int
-writeLarge(int cfd, char *buffer, size_t size)
+flushCommandBuffer(int cfd)
 {
+    return flushCommands(cfd, 0);
+}
+
+int
+writeLarge(int cfd, ArtMap *am, int skip)
+{
+    char *buffer = am->am_Base + skip;
+    size_t size = am->am_Size - skip;
+#ifdef __linux__
+    int fd = am->am_Fd;
+    off_t pos = am->am_Off + skip;
+#endif
     struct iovec tmpvec[3]; /* structures to store writev info */
 
     int status;	
@@ -3985,6 +4009,13 @@ writeLarge(int cfd, char *buffer, size_t size)
 	return(-1);
     }
 
+#ifdef __linux__
+    /* Send queued commands before the file, coalescing them with its start. */
+    if (fd >= 0 && Cmde && flushCommands(cfd, MSG_MORE) < 0) {
+	WritesLosing = 1;
+	return(-1);
+    }
+#endif
     if (Cmde > 0) { /* if there is something to write out in Cmd buffer */ 
         tmpvec[iovleft].iov_base=Cmd;
         tmpvec[iovleft].iov_len=Cmde;
@@ -4003,11 +4034,27 @@ writeLarge(int cfd, char *buffer, size_t size)
         /* Write out what's left and return success if it's all written. */
 	credtime(OUR_DELAY);
 	errno = 0;
-	status = writev(cfd, tmpvec + i, iovleft);
-	if (status < 0) {
-	    if (errno != EAGAIN && errno != EINTR &&
-		errno != EWOULDBLOCK && errno != EINPROGRESS) {
-		    return(-1);
+#ifdef __linux__
+	/*
+	 * The explicit offset leaves the cached descriptor position alone.
+	 * Keep the buffer's iovec in step even after a short sendfile, so an
+	 * unsupported filesystem can fall back at the first unsent byte.
+	 */
+	if (fd >= 0) {
+	    status = sendfile(cfd, fd, &pos, bytes);
+	    if (status < 0 && (errno == EINVAL || errno == ENOSYS ||
+			    errno == EOPNOTSUPP))
+		fd = -1;
+	}
+	if (fd < 0)
+#endif
+	    status = writev(cfd, tmpvec + i, iovleft);
+	if (status <= 0) {
+	    if (status == 0 || (errno != EAGAIN && errno != EINTR &&
+		    errno != EWOULDBLOCK && errno != EINPROGRESS)) {
+		/* A short file can leave the socket open mid-article. */
+		WritesLosing = 1;
+		return(-1);
 	    }
 	    status = 0; offset=0;
 	} else {
@@ -4039,7 +4086,7 @@ writeLarge(int cfd, char *buffer, size_t size)
 	credtime(THEIR_DELAY);
 
         /* Skip full iovecs */
-        for (; offset >= (size_t) tmpvec[i].iov_len && iovleft > 0; i++) {
+        for (; iovleft > 0 && offset >= tmpvec[i].iov_len; i++) {
             offset -= tmpvec[i].iov_len;
             iovleft--;
         }
@@ -4946,11 +4993,11 @@ cdcheck(const char *path)
 }
 
 /*
- * cdmap() - read an article into a malloc()ed buffer; NULL if it cannot be
+ * cdmap() - read an article into ArticleBuf or a malloc()ed buffer; NULL if it cannot be
  * read (SpoolFault says why).
  */
 char *
-cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
+cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile, int *pfd)
 {
     XCache *mc;
     char *ptr = NULL;
@@ -4962,6 +5009,7 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 
     if ((mc = cdlookup(path)) == NULL)
 	return(NULL);
+    *pfd = cSize > 0 ? -1 : mc->mc_Fd;
 
     /*
      * From a multi-article file the \0 terminator is read too.
@@ -5080,7 +5128,7 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 	 * An entry past the end of the file (truncated, or a bad queue
 	 * line) cannot be read.  The size is from the open:
 	 * the current spool file may have grown since.  If it gets shorter
-	 * after this check, SpoolRead() fails and the entry is kept.
+	 * after this check, the read below fails and the entry is kept.
 	 */
 	if (*multiArtFile && off + *psize + 1 > (off_t)mc->mc_Size) {
 	    struct stat st;
@@ -5093,14 +5141,33 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int *multiArtFile)
 		return(NULL);
 	    }
 	}
-	ptr = SpoolRead(mc->mc_Fd, off, (size_t)*psize + *multiArtFile);
-	if (ptr == NULL) {
-	    cdfault(SPOOL_ERR, errno);
-	    return(ptr);
+	/* an article of up to 1 MB goes into the reused buffer, a bigger one is malloc()ed */
+	if (*psize > 0 && (size_t)*psize + *multiArtFile <= sizeof(ArticleBuf)) {
+	    size_t done = 0, need = (size_t)*psize + *multiArtFile;
+
+	    ptr = ArticleBuf;
+	    while (done < need) {
+		ssize_t n = pread(mc->mc_Fd, ptr + done, need - done, off + (off_t)done);
+
+		if (n < 0 && errno == EINTR && !TermFlag)
+		    continue;
+		if (n <= 0) {	/* as SpoolRead(): the entry is kept */
+		    cdfault(SPOOL_ERR, (n < 0) ? errno : EINVAL);
+		    return(NULL);
+		}
+		done += n;
+	    }
+	} else {
+	    ptr = SpoolRead(mc->mc_Fd, off, (size_t)*psize + *multiArtFile);
+	    if (ptr == NULL) {
+		cdfault(SPOOL_ERR, errno);
+		return(ptr);
+	    }
 	}
 	if (*multiArtFile && ptr[*psize] != 0) {
 	    logit(LOG_CRIT, "article batch corrupted: %s @ %lld,%d", path, (long long)off, *psize);
-	    free(ptr);
+	    if (ptr != ArticleBuf)
+		free(ptr);
 	    cdfault(SPOOL_BAD, 0);
 	    ptr = NULL;
 	}
