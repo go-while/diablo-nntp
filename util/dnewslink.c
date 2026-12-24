@@ -2865,7 +2865,7 @@ Transact(int cfd, const char *relPath, char *msgId, off_t off, int size, int cSi
 	int unsent = 0;
 
 	/*
-	 * The article is mapped only now, so that an offer the peer
+	 * The article is read only now, so that an offer the peer
 	 * refuses costs no read.  Its file was opened before the offer
 	 * (ArticleCheck) and is still open in the cache, so expiry cannot
 	 * take it away here.  If it still cannot be read (a corrupt entry,
@@ -2945,7 +2945,7 @@ spoolArtPath(const char *relPath)
 /*
  * ArticleCheck() - can the spool file of a queue entry be opened?
  * SPOOL_OK, or why not (SpoolFault).  Looked up in the open-file cache
- * that the article is mapped from later, so an article whose file is
+ * that the article is read from later, so an article whose file is
  * still open (or opens now) can be sent.
  */
 int
@@ -3038,8 +3038,8 @@ wireWrite(int cfd, const char *art, int b, int e, int stuffFirst)
 }
 
 /*
- * DumpArticle() - send an article mapped by MapArticle() and its
- * terminator, and unmap it.  Returns 0 or T_FAILED.
+ * DumpArticle() - send an article read by MapArticle() and its
+ * terminator, and release it.  Returns 0 or T_FAILED.
  */
 int
 DumpArticle(int cfd, ArtMap *am)
@@ -4809,7 +4809,7 @@ AttemptRemoveRenamedFile(struct stat *st, const char *spoolFile)
 }
 
 /*
- * CDMAP() - map part of a file.  If off & *psize are 0, we map the whole
+ * cdmap() - read part of a file.  If off & *psize are 0, we read the whole
  *	     file.
  */
 

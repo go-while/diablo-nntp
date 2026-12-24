@@ -6393,7 +6393,7 @@ MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSiz
     } else {
 	    /*
 	     * The spool header is data from disk: SendArticle() steps
-	     * over HeadLen and ArtHdrLen bytes of the mapping.  (An
+	     * over HeadLen and ArtHdrLen bytes of the article.  (An
 	     * article stored without a header has no magic.)
 	     */
 	    if ((uint8)tah.Magic1 == STORE_MAGIC1 &&

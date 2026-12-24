@@ -328,6 +328,7 @@ MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSiz
 				 (int)(h->bsize + *extra + 1),
 				*extra
 	);
+	close(fd);	/* an uncompressed article: gzclose() did not */
 	return(-1);
     }
     return(0);
