@@ -254,11 +254,14 @@ func TestDspooloutQueueReadError(t *testing.T) {
 //     looks once more for lines that diablo still wrote, and that read fails: the renamed file
 //     stays for a batch run, and dnewslink goes on with the new active file.
 //   - "active": every read of the active file but the first one fails. dnewslink ends its pass
-//     and opens the same file again, as before, until its -N is used up; the file stays, and
-//     the log has one line, not one for each pass.
+//     and opens the same file again until its -N is used up, but waits for the time of -w before
+//     that, one second at least; the file stays, and the log has one line, not one for each pass.
+//   - "active, connlife": the same with -K, which has no end: no more than a connection a
+//     second. The lock on the file is held between two passes, so that dspoolout does not
+//     start a second dnewslink.
 //
 // Linux only: the preloaded read() has to see the present name of a renamed file. Fails on main:
-// the renamed file is removed, and nothing is logged.
+// the renamed file is removed, nothing is logged, and there is no pause.
 func TestDnewslinkRealtimeQueueReadError(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the preloaded read() finds a renamed file through /proc/self/fd")
@@ -308,34 +311,84 @@ func TestDnewslinkRealtimeQueueReadError(t *testing.T) {
 		queueReadLog(t, s, 1)
 	})
 
-	t.Run("active", func(t *testing.T) {
-		have := map[string]bool{}
-		peer, got := newPeer(t, &fakeserver.PeerOptions{Have: have})
+	for _, c := range []struct {
+		delay  string
+		passes int
+	}{{"1", 5}, {"0", 3}} {
+		t.Run("active, -w "+c.delay, func(t *testing.T) {
+			have := map[string]bool{}
+			peer, got := newPeer(t, &fakeserver.PeerOptions{Have: have})
+			s := NewSite(t, SiteOptions{NoStart: true})
+			dnlSpool(t, s)
+			ids := queueReadLines(t, filepath.Join(s.Dir, "dqueue", "rt"), 1, 300)
+			queue := dnlQueue(t, s, "rt")
+			mark := filepath.Join(s.Dir, "readfail.mark")
+			begin := time.Now()
+			cmd := start(t, s, peer.Port(), queueReadEnv(queueReadShim(t, true), "/rt", 2, mark),
+				"-r", "-N", strconv.Itoa(c.passes), "-w", c.delay)
+			watch := time.AfterFunc(testkit.Deadline(), func() { _ = cmd.Process.Kill() })
+			err := cmd.Wait()
+			watch.Stop()
+			if err != nil {
+				t.Fatalf("dnewslink: %v\n%s", err, generalLog(s))
+			}
+			if !exists(mark) {
+				t.Fatal("the read error was not raised")
+			}
+			if n := peer.Accepted(); n != c.passes {
+				t.Errorf("%d connections, want %d: one for each pass of -N", n, c.passes)
+			}
+			if d, want := time.Since(begin), time.Duration(c.passes-1)*time.Second; d < want {
+				t.Errorf("%d connections within %v, want a second between two of them", c.passes, d)
+			}
+			queueReadKept(t, filepath.Join(s.Dir, "dqueue", "rt"), queue)
+			queueReadLog(t, s, 1)
+			peer.Close()
+
+			// without the error, as a batch
+			peer, rest := newPeer(t, &fakeserver.PeerOptions{Have: have})
+			s.dnewslink(t, peer, "rt")
+			queueReadCount(t, s, ids, got, rest)
+		})
+	}
+
+	t.Run("active, connlife", func(t *testing.T) {
+		peer, _ := newPeer(t, &fakeserver.PeerOptions{})
 		s := NewSite(t, SiteOptions{NoStart: true})
 		dnlSpool(t, s)
-		ids := queueReadLines(t, filepath.Join(s.Dir, "dqueue", "rt"), 1, 300)
-		queue := dnlQueue(t, s, "rt")
+		file := filepath.Join(s.Dir, "dqueue", "rt")
+		queueReadLines(t, file, 1, 300)
 		mark := filepath.Join(s.Dir, "readfail.mark")
-		cmd := start(t, s, peer.Port(), queueReadEnv(queueReadShim(t, true), "/rt", 2, mark), "-r", "-N", "5")
-		watch := time.AfterFunc(testkit.Deadline(), func() { _ = cmd.Process.Kill() })
-		err := cmd.Wait()
-		watch.Stop()
-		if err != nil {
-			t.Fatalf("dnewslink: %v\n%s", err, generalLog(s))
+		begin := time.Now()
+		cmd := start(t, s, peer.Port(), queueReadEnv(queueReadShim(t, true), "/rt", 2, mark), "-r", "-K", "3600", "-w", "2")
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		})
+		testkit.WaitFor(t, testkit.Deadline(), "three connections", func() bool { return peer.Accepted() >= 3 })
+		if d := time.Since(begin); d < 4*time.Second {
+			t.Errorf("three connections within %v, want two seconds between two of them", d)
 		}
-		if !exists(mark) {
-			t.Fatal("the read error was not raised")
+		// a pass is over in a moment, so nearly all of the time is between two
+		held, looks := 0, 20
+		for range looks {
+			f, err := os.OpenFile(file, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lock := syscall.Flock_t{Type: syscall.F_WRLCK}
+			if err := syscall.FcntlFlock(f.Fd(), syscall.F_GETLK, &lock); err != nil {
+				t.Fatal(err)
+			}
+			if lock.Type != syscall.F_UNLCK {
+				held++
+			}
+			f.Close()
+			time.Sleep(100 * time.Millisecond)
 		}
-		if n := peer.Accepted(); n != 5 {
-			t.Errorf("%d connections, want 5: one for each pass of -N 5", n)
+		if held < looks/2 {
+			t.Errorf("the queue file was locked %d times of %d", held, looks)
 		}
-		queueReadKept(t, filepath.Join(s.Dir, "dqueue", "rt"), queue)
 		queueReadLog(t, s, 1)
-		peer.Close()
-
-		// without the error, as a batch
-		peer, rest := newPeer(t, &fakeserver.PeerOptions{Have: have})
-		s.dnewslink(t, peer, "rt")
-		queueReadCount(t, s, ids, got, rest)
 	})
 }
