@@ -144,7 +144,13 @@ func groupLast(t *testing.T, c *client.Conn, n string) {
 // reader goes through articles 1 and 2 and reads ahead; then the write fails and the feed takes
 // the data of article 3 back. Article 4 gets the same place in the data file and has a header of
 // the same length. HEAD and OVER of it in the same connection give article 4, not article 3.
+// HEAD 3 finds nothing, before article 4 came and after it.
 func TestOverviewRecordTakenBack(t *testing.T) {
+	t.Run("next", func(t *testing.T) { overTakenBack(t, false) })
+	t.Run("itself first", func(t *testing.T) { overTakenBack(t, true) })
+}
+
+func overTakenBack(t *testing.T, itself bool) {
 	so := preloadShim(t, "overpartial", withMark(overPartialSource))
 	dir := t.TempDir()
 	mark, arm := filepath.Join(dir, "mark"), filepath.Join(dir, "arm")
@@ -179,6 +185,17 @@ func TestOverviewRecordTakenBack(t *testing.T) {
 	if len(shimMarked(mark, "failed")) != 1 {
 		t.Fatalf("the index write did not fail once: %q", shimMarks(mark))
 	}
+	gone := func(when string) {
+		if code, line := c.Cmd("HEAD 3"); code != 423 {
+			t.Errorf("HEAD 3 %s: %q, want 423", when, line)
+			if code == 221 {
+				t.Logf("%q", c.ReadDotLines())
+			}
+		}
+	}
+	if itself {
+		gone("after the failed write")
+	}
 
 	feedReader(t, s, st, "e2e.test", art(4))
 	groupLast(t, c, "4")
@@ -190,19 +207,21 @@ func TestOverviewRecordTakenBack(t *testing.T) {
 	if over := c.ReadDotLines(); len(over) != 1 || !strings.Contains(over[0], id(4)) {
 		t.Errorf("OVER 4 is not article 4: %q", over)
 	}
+	gone("after article 4")
 	c.ExpectCmd(205, "QUIT")
 }
 
 // TestOverviewZerosReadAgain: zeros over a header in the data file, as from the ZFS fault, are
 // not kept by the reader process: once the file is right again, HEAD in the same connection
-// finds the article.
+// finds the article. Above 2^31-1 also with zeros over the Message-ID only.
 func TestOverviewZerosReadAgain(t *testing.T) {
-	st, spool := spoolStore(t)
-	s := NewReaderSite(t, ReaderOptions{Spool: spool})
-	id := msgID(t)
-	feedReader(t, s, st, "e2e.test", newArticle(id, "e2e.test", "zeros", "body"))
-	c := s.Reader(t)
-	groupLast(t, c, "1")
+	t.Run("header", func(t *testing.T) { overZerosReadAgain(t, 1) })
+	t.Run("Message-ID", func(t *testing.T) { overZerosReadAgain(t, 1<<31+5) })
+}
+
+func overZerosReadAgain(t *testing.T, no int64) {
+	ls := newLargeSite(t, no, 1, "")
+	s, id, c := ls.s, ls.ids[0], ls.conn(t)
 
 	var name string
 	var data []byte
@@ -231,14 +250,18 @@ func TestOverviewZerosReadAgain(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(make([]byte, len(data)))
-	if code, line := c.Cmd("HEAD 1"); code != 423 {
-		t.Fatalf("HEAD 1 with zeros over the header: %q, want 423", line)
+	zeros := make([]byte, len(data))
+	if no > 1 {
+		zeros = bytes.ReplaceAll(data, []byte(id), make([]byte, len(id)))
+	}
+	write(zeros)
+	if code, line := c.Cmd("HEAD %d", no); code != 423 {
+		t.Fatalf("HEAD with zeros over the header: %q, want 423", line)
 	}
 	write(data)
-	c.ExpectCmd(221, "HEAD 1")
+	c.ExpectCmd(221, "HEAD %d", no)
 	if head := c.ReadDotLines(); !containsLine(head, "Message-ID: "+id) {
-		t.Errorf("HEAD 1: %q", head)
+		t.Errorf("HEAD: %q", head)
 	}
 	c.ExpectCmd(205, "QUIT")
 }

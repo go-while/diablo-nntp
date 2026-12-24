@@ -1416,6 +1416,7 @@ WriteOverview(Connection *conn, ArtNumAss *an, const char *group, const char *xr
 	     * article record.
 	     */
 	    OverArt ovart = { 0 };
+	    OverArt oldart = { 0 };
 	    off_t ovpos = 0;
 	    artno_t endNo = 0;
 	    int locked = (LockOverviewSlot(ov, XLOCK_EX, &endNo) == 0);
@@ -1423,7 +1424,7 @@ WriteOverview(Connection *conn, ArtNumAss *an, const char *group, const char *xr
 
 	if (locked) {
 		int newer;
-		(void)GetOverArt(ov, artNo, &ovpos);
+		oldart = *GetOverArt(ov, artNo, &ovpos);
 		newer = DOpts.ReaderXRefSlaveHost ?
 		    OverviewSlotNewer(ov, artNo, endNo) : 0;
 
@@ -1481,7 +1482,12 @@ WriteOverview(Connection *conn, ArtNumAss *an, const char *group, const char *xr
 		OverWriteAt(ov->ov_OFd, &ovart, sizeof(ovart), ovpos) < 0) {
 		int error = locked ? errno : lockerr;
 
-		/* The data append is not visible without a valid index entry. */
+		/*
+		 * The data append is not visible without a valid index entry:
+		 * put back the old one, a part of the new one may be written.
+		 */
+		if (ovpos >= 0)
+		    (void)OverWriteAt(ov->ov_OFd, &oldart, sizeof(oldart), ovpos);
 		if (DOpts.ReaderXOverMode != 2 && ftruncate(hfd, pos) < 0)
 		    logit(LOG_ERR, "error rolling back overview data for %s: %s",
 			group, strerror(errno));
@@ -2049,8 +2055,10 @@ GetOverRecord(OverInfo *ov, artno_t artno, int *plen, int *alen, int *plines, Ti
 	 * its header read from this number's data file (D-344).
 	 */
 	if (artno > OA_ARTNOMASK &&
-	    !OverHeaderIsArticle(r, oa->oa_Bytes, ov->ov_Group, artno, oa->oa_MsgHash))
+	    !OverHeaderIsArticle(r, oa->oa_Bytes, ov->ov_Group, artno, oa->oa_MsgHash)) {
+	    OverBufData = NULL;
 	    return(NULL);
+	}
 	return(r);
     }
 }
