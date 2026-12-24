@@ -1394,8 +1394,12 @@ checkSetupTime(Connection *conn)
 	}
 	logit(LOG_ERR, "connect(%s) timed out",  conn->co_Desc->d_Id);
 	NNServerTerminate(conn);
-    } else if (wait == CONNECT_WAIT && ServerConnectDue == 0) {
-	ServerConnectDue = conn->co_SessionStartTime + CONNECT_WAIT + 1;
+    } else if (wait == CONNECT_WAIT) {
+	time_t due = conn->co_SessionStartTime + CONNECT_WAIT + 1;
+
+	/* the earliest of all servers; the others set it again then */
+	if (ServerConnectDue == 0 || due < ServerConnectDue)
+	    ServerConnectDue = due;
     }
 }
 

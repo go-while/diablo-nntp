@@ -189,7 +189,8 @@ func TestServerNextAddress(t *testing.T) {
 // another") the articles of that one come at once meanwhile (on main too). The last or only
 // address ("last", "only"), also the only one that bind= leaves ("only one for bind"), has 60
 // seconds, as before, and so has an address that is connected and sends its banner late ("late banner"): it is not given up after 10 seconds, although
-// another one is left. Fails on main: the silent address is tried again and again.
+// another one is left. Two servers that are connected at different times have 10 seconds each
+// ("two servers"). Fails on main: the silent address is tried again and again.
 func TestServerNextAddressSilent(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("needs a listener that drops SYNs (Linux, a full accept queue)")
@@ -255,6 +256,45 @@ func TestServerNextAddressSilent(t *testing.T) {
 			testkit.WaitFor(t, 90*time.Second, "the end of the 60 s", func() bool { return countLog(s, "timed out") > 0 })
 		})
 	}
+	t.Run("two servers", func(t *testing.T) {
+		t.Parallel()
+		_, spool := spoolStore(t)
+		_, post := spoolStore(t)
+		silentListener6(t, spool.Port())
+		silentListener6(t, post.Port())
+		env, lookups := gaiShimEnv(t, "::1", "::1", "::1", "127.0.0.1")
+		hosts := fmt.Sprintf("%s\ts1p%d\n", dualName, spool.Port())
+		s := NewReaderSite(t, ReaderOptions{SpoolAddr: dualName + ":" + strconv.Itoa(spool.Port()), Env: env,
+			Files: map[string]string{"dserver.hosts": hosts}})
+		// dreaderd reads a changed file that is not too new, about 5 s later
+		s.WriteFile(t, "dserver.hosts", hosts+fmt.Sprintf("%s\to1p%d\n", dualName, post.Port()))
+		old := time.Now().Add(-time.Minute)
+		if err := os.Chtimes(filepath.Join(s.Dir, "dserver.hosts"), old, old); err != nil {
+			t.Fatal(err)
+		}
+		c := s.Reader(t)
+		until := func(what string, ok func() bool) time.Time {
+			t.Helper()
+			for end := time.Now().Add(60 * time.Second); !ok(); time.Sleep(50 * time.Millisecond) {
+				c.ExpectCmd(111, "DATE") // the loop of dreaderd counts its passes
+				if time.Now().After(end) {
+					t.Fatalf("no %s:\n%s", what, strings.Join(serverLog(s), "\n"))
+				}
+			}
+			return time.Now()
+		}
+		start := until("connect() to the second server", func() bool {
+			b, _ := os.ReadFile(lookups)
+			return strings.Count(string(b), "\n") > 1
+		})
+		end := until("next address of the second server", func() bool {
+			return countLog(s, fmt.Sprintf("timed out for [::1]:%d\n", post.Port())) > 0
+		})
+		if took := end.Sub(start); took > 15*time.Second {
+			t.Errorf("the second server's silent address was given up after %v, want 10 s or little more:\n%s", took,
+				strings.Join(serverLog(s), "\n"))
+		}
+	})
 	t.Run("late banner", func(t *testing.T) {
 		t.Parallel()
 		st, spool := spoolStore(t)
