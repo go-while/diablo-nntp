@@ -632,10 +632,10 @@ func rebuildLongerRest(a [][]byte) []rebuildPiece {
 	return []rebuildPiece{{a[0], 0}, {a[1], 1}, {a[2][len(a[1]):], -1}}
 }
 
-// guardMapSource is an LD_PRELOAD library: a spool file (/B.xxxx) that is mapped gets a page
-// behind it that cannot be read, so a read past the last page of the file ends the program. It
-// marks that it did (SHIM_MARK).
-const guardMapSource = `#define _GNU_SOURCE
+// guardReadSource is an LD_PRELOAD library: a buffer whose size is a multiple of the page size gets
+// a page behind it that cannot be read, so a read past its end ends the program. When a spool file
+// (/B.xxxx) is read into such a buffer, it marks that (SHIM_MARK).
+const guardReadSource = `#define _GNU_SOURCE
 #define __EXTENSIONS__
 #include <dlfcn.h>
 #include <errno.h>
@@ -651,49 +651,113 @@ const guardMapSource = `#define _GNU_SOURCE
 #ifndef MAP_ANON
 #define MAP_ANON MAP_ANONYMOUS
 #endif
-static void *
-guarded(const char *name, void *addr, size_t len, int prot, int flags, int fd, off_t off)
+#define SLOTS 64
+static char *base[SLOTS];
+static size_t size[SLOTS];
+
+void *
+malloc(size_t len)
 {
-    void *(*real)(void *, size_t, int, int, int, off_t) =
-	(void *(*)(void *, size_t, int, int, int, off_t))dlsym(RTLD_NEXT, name);
+    static void *(*real)(size_t);
     size_t page = (size_t)getpagesize();
+    int i;
+
+    for (i = 0; len >= page && len % page == 0 && i < SLOTS; ++i) {
+	char *p;
+
+	if (base[i] != NULL)
+	    continue;
+	p = mmap(NULL, len + page, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
+	if (p == (char *)MAP_FAILED || mprotect(p + len, page, PROT_NONE) != 0)
+	    return NULL;
+	size[i] = len;
+	return base[i] = p;
+    }
+    if (real == NULL)
+	real = (void *(*)(size_t))dlsym(RTLD_NEXT, "malloc");
+    return real(len);
+}
+
+void
+free(void *p)
+{
+    static void (*real)(void *);
+    int i;
+
+    for (i = 0; p != NULL && i < SLOTS; ++i) {
+	if (base[i] == p) {
+	    base[i] = NULL;
+	    munmap(p, size[i] + (size_t)getpagesize());
+	    return;
+	}
+    }
+    if (real == NULL)
+	real = (void (*)(void *))dlsym(RTLD_NEXT, "free");
+    real(p);
+}
+
+static void
+guarded(int fd, char *buf)
+{
     char path[4096];
-    void *p;
+    int i;
 
-    path[0] = 0;
-    if (addr == NULL && fd >= 0)
+    for (i = 0; i < SLOTS; ++i) {
+	if (base[i] == NULL || buf < base[i] || buf >= base[i] + size[i])
+	    continue;
+	path[0] = 0;
 	fdpath(fd, path, sizeof(path));
-    if (strstr(path, "/B.") == NULL)
-	return real(addr, len, prot, flags, fd, off);
-    p = real(NULL, (len + page - 1) / page * page + page, PROT_NONE, MAP_PRIVATE|MAP_ANON, -1, 0);
-    if (p == MAP_FAILED)
-	return p;
-    p = real(p, len, prot, flags|MAP_FIXED, fd, off);
-    if (p != MAP_FAILED)
-	shim_mark("guard page behind %s", path);
-    return p;
+	if (strstr(path, "/B.") != NULL)
+	    shim_mark("guard page behind %s", path);
+	return;
+    }
 }
 
-void *
-mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+ssize_t
+pread(int fd, void *buf, size_t len, off_t off)
 {
-    return guarded("mmap", addr, len, prot, flags, fd, off);
+    ssize_t (*real)(int, void *, size_t, off_t) =
+	(ssize_t (*)(int, void *, size_t, off_t))dlsym(RTLD_NEXT, "pread");
+
+    guarded(fd, buf);
+    return real(fd, buf, len, off);
 }
 
-#ifdef __linux__
-void *
-mmap64(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+#ifdef __GLIBC__
+ssize_t
+pread64(int fd, void *buf, size_t len, off64_t off)
 {
-    return guarded("mmap64", addr, len, prot, flags, fd, off);
+    ssize_t (*real)(int, void *, size_t, off64_t) =
+	(ssize_t (*)(int, void *, size_t, off64_t))dlsym(RTLD_NEXT, "pread64");
+
+    guarded(fd, buf);
+    return real(fd, buf, len, off);
+}
+
+/* called instead of the two above with _FORTIFY_SOURCE=3 (Ubuntu's default) */
+ssize_t
+__pread_chk(int fd, void *buf, size_t len, off_t off, size_t buflen)
+{
+    (void)buflen;
+    return pread(fd, buf, len, off);
+}
+
+ssize_t
+__pread64_chk(int fd, void *buf, size_t len, off64_t off, size_t buflen)
+{
+    (void)buflen;
+    return pread64(fd, buf, len, off);
 }
 #endif
 `
 
 // TestHistoryRebuildReadsInsideFile (D-566): a spool file that ends with the last byte of a page,
-// in the middle of an article. Nothing after the end of the file may be read: here that ends the
-// program (guardMapSource). The article before the cut one is found, the cut one is reported.
+// in the middle of an article. Nothing after the end of the file may be read. A file of the old
+// format is read whole, and a read past that buffer ends the program (guardReadSource). Of the
+// present format only parts are read, and asking for one past the end of the file gives exit
+// status 1. The article before the cut one is found, the cut one is reported.
 func TestHistoryRebuildReadsInsideFile(t *testing.T) {
-	so := preloadShim(t, "guardmap", withMark(guardMapSource))
+	so := preloadShim(t, "guardread", withMark(guardReadSource))
 	page := os.Getpagesize()
 	long := []string{"X-Long: " + strings.Repeat("x", 3000), "X-Longer: " + strings.Repeat("y", 3000)}
 	old := func(id string, head ...string) []byte { return append([]byte(rebuildText(id, head...)), 0) }
@@ -739,7 +803,7 @@ func TestHistoryRebuildReadsInsideFile(t *testing.T) {
 				t.Fatalf("setup: the file has %d bytes, not whole pages", n)
 			}
 			stdout, stderr, exit := rebuildRun(t, s, s.Dir, "-Q", "-a")
-			if len(shimMarked(mark, "guard page behind ")) == 0 {
+			if c.oldFmt && len(shimMarked(mark, "guard page behind ")) == 0 {
 				t.Fatalf("setup: no page that cannot be read was put behind %s", rel)
 			}
 			if exit != 0 {
