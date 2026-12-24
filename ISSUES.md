@@ -577,6 +577,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-569](#d-569-a-history-made-from-the-spool-has-no-header-only-flags) | Low | A history made from the spool has no header-only flags | open |
 | [D-570](#d-570-diloadfromspool-beside-a-running-diablo-a-file-that-gets-shorter-an-article-taken-back) | Low | diloadfromspool beside a running diablo: a file that gets shorter, an article taken back | open |
 | [D-589](#d-589-a-queue-line-that-lost-its-c-field-sends-gzip-data-as-the-article) | Low | A queue line that lost its C field sends gzip data as the article | open |
+| [D-590](#d-590-a-part-of-an-overview-index-record-stays-when-the-disk-refuses-both-writes) | Low | A part of an overview index record stays when the disk refuses both writes | open |
 
 Feature requests are at the end: [F-01 Cancel-Lock](#f-01-cancel-lock-rfc-8315), [F-02 configure script](#f-02-configure-script-for-the-build-options), [F-03 refeed a whole spool](#f-03-refeed-a-whole-spool-to-another-server), [F-04 NoCeM notices](#f-04-nocem-notices), [F-05 init scripts](#f-05-init-scripts-and-adm-script-replacements), [F-06 Perl authentication](#f-06-perl-authentication-for-dreaderd), [F-07 POST as an injecting agent](#f-07-dreaderd-post-as-an-rfc-55365537-injecting-agent), [F-08 smaller overview](#f-08-smaller-overview-overview-fields-only-one-copy-per-article).
 
@@ -3289,6 +3290,10 @@ Plan: (1) read the file with `pread()`; (2) in the second run, look whether the 
 ### D-589 A queue line that lost its C field sends gzip data as the article
 `cdmap()` (`util/dnewslink.c`) takes an article as compressed only when the queue line has a `C` field; without one nobody looks at the gzip bit in the spool header. A line cut to `<file> <id> 0,31` sends the peer 7 octets of gzip data as the article. Triggering input: a line of a compressed article that is cut in the middle and still ends in a newline. Who: nobody in practice (a damaged queue file). Crash: none. Effect: the peer gets a broken article under that Message-ID. Found in Jesse's review of #664, shown there by a run; the same before #664. Effort: S.
 Plan: with a spool header at the place, HeadLen + ArtLen must be the size in the queue line, and the gzip bit counts instead of the `C` field. In a trial in that review this held for all 2,520 lines diablo had written and refused none of 1,266 stored articles.
+
+### D-590 A part of an overview index record stays when the disk refuses both writes
+When the write of an overview index record fails, `WriteOverview()` (`dreaderd/group.c`) puts the old record back (#663). If that write fails too, a part of the new record can stay. A reader process that had read the header ahead can then still answer HEAD for that article, and once the next article is at the same place in the data file, HEAD can give that one's header. Before #663 the part always stayed. Triggering input: a feed on a disk that refuses two writes into an existing file, one of them after 28 of 32 octets. Who: nobody in practice. Crash: none. Effect: an article that the feed refused is shown, or the wrong header for its number. By reading, not run; found by jesse/chatgpt-1 in the review of #663. Effort: S.
+Plan: extend `TestOverviewRecordTakenBack` so that the second write fails too, and compare the same reader and a new one (423 before the next article comes).
 
 ## Feature requests
 
