@@ -32,6 +32,23 @@ func free6(t *testing.T, port int) {
 	l.Close()
 }
 
+// serveAt is fakeserver.New for a port that was in use a moment ago. A program that another
+// subtest starts at that moment can hold a copy of the closed socket until its exec(), so
+// "address already in use" is tried again for a while.
+func serveAt(t *testing.T, o fakeserver.Options) *fakeserver.Server {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		srv, err := fakeserver.Start(o)
+		if err == nil {
+			t.Cleanup(srv.Close)
+			return srv
+		}
+		if time.Now().After(end) {
+			t.Fatal(err)
+		}
+	}
+}
+
 // nextAddrReader is a reader with one spool server, dualName, at the port of spool. dualName
 // leads to addrs; options go after the flags in its dserver.hosts line. The article <id> is in
 // the reader's overview and in st.
@@ -96,7 +113,7 @@ func spoolAgain(t *testing.T, st *fakeserver.Store, spool *fakeserver.Server) *f
 	t.Helper()
 	addr := spool.Addr()
 	spool.Close()
-	spool = fakeserver.New(t, fakeserver.Options{Addr: addr, Store: st})
+	spool = serveAt(t, fakeserver.Options{Addr: addr, Store: st})
 	testkit.WaitFor(t, 60*time.Second, "dreaderd to connect to the spool server again", func() bool {
 		return spool.Accepted() > 0
 	})
@@ -136,7 +153,7 @@ func TestServerNextAddress(t *testing.T) {
 			if c.srv != nil {
 				o := *c.srv
 				o.Addr = net.JoinHostPort("::1", strconv.Itoa(port))
-				bad = fakeserver.New(t, o)
+				bad = serveAt(t, o)
 			}
 			s, id := nextAddrReader(t, st, port, "", c.first, "127.0.0.1")
 			t.Logf("article after %v", articleWithin(t, s, id, 45*time.Second))
@@ -251,7 +268,7 @@ func TestServerNextAddressAllDown(t *testing.T) {
 					t.Errorf("line %d about the server, at %s: %q", i+1, a, line)
 				}
 			}
-			fakeserver.New(t, fakeserver.Options{Addr: addr, Store: st})
+			serveAt(t, fakeserver.Options{Addr: addr, Store: st})
 			articleWithin(t, s, id, 60*time.Second)
 			if n := countLog(s, "failed address"); (n == 1) != (len(c.addrs) == 2) {
 				t.Errorf("%d lines with the address that is used:\n%s", n, strings.Join(serverLog(s), "\n"))
@@ -275,7 +292,7 @@ func TestServerNextAddressBind(t *testing.T) {
 			var six *fakeserver.Server
 			want := fmt.Sprintf(" for [::1]:%d: ", port)
 			if bind == "127.0.0.1" {
-				six = fakeserver.New(t, fakeserver.Options{Addr: net.JoinHostPort("::1", strconv.Itoa(port)), Store: st})
+				six = serveAt(t, fakeserver.Options{Addr: net.JoinHostPort("::1", strconv.Itoa(port)), Store: st})
 				want = "failed to bind source address 127.0.0.1 ("
 			}
 			s, id := nextAddrReader(t, st, port, "bind="+bind, "::1", "127.0.0.1")
@@ -347,9 +364,10 @@ func TestDsyncgroupsNextAddress(t *testing.T) {
 				port = l.Addr().(*net.TCPAddr).Port
 				l.Close()
 			}
-			free6(t, port)
 			if c.silent {
 				silentListener6(t, port)
+			} else {
+				free6(t, port)
 			}
 			env, _ := gaiShimEnv(t, c.addrs...)
 			db := filepath.Join(s.Dir, "new.kp")
