@@ -65,9 +65,9 @@ static int PostServersAway;
  *
  * Each connection (AddServer()) looks the name up again and tries its
  * addresses one after the other, each once, in the resolver's order, until
- * one gives a good banner: serverConnectFailed() goes on from an address
- * that refuses, closes or greets with something else at once, from one that
- * does not answer after the 60 seconds of checkSetupTime().  With no address
+ * one gives a good banner.  serverConnectFailed() takes the next one: at once
+ * when an address refuses, closes or greets with something else, after the
+ * 60 seconds of checkSetupTime() when it does not answer.  With no address
  * left the server is away until the next pass of CheckServerConfig().
  *
  * When a server came up only after an address had failed, the address that
@@ -704,7 +704,7 @@ AddServer(char *bindinfo, int txbufsize, int rxbufsize, const char *host, int ty
 
     /*
      * Look up the addresses of the host and of bind=, in place of those of
-     * the last connection, and connect() to the first one that lets us
+     * the last connection, and begin with the connect()
      */
 
     if (sh->sh_Dst != NULL)
