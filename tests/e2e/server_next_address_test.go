@@ -371,7 +371,7 @@ func TestServerNextAddressAllDown(t *testing.T) {
 // TestServerNextAddressGreetsAndCloses: the first address refuses; the second one greets with
 // 200 and closes at the first command, so it is of no use and dreaderd does not remember it.
 // Expected: once a server is up at the first address, the next round finds it and the client
-// that waits gets its article. Passes on main too, which only ever tries the first address.
+// that waits gets its article. Fails on main: the second address is never tried.
 func TestServerNextAddressGreetsAndCloses(t *testing.T) {
 	bad := fakeserver.New(t, fakeserver.Options{Handler: func(c *fakeserver.Conn) { _, _ = c.ReadLine() }})
 	port := bad.Port()
