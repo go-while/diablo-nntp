@@ -35,9 +35,12 @@ func TestDreadartShortSpoolCloses(t *testing.T) {
 	cmd.Dir = s.Dir
 	cmd.Env = append(os.Environ(), s.Env...)
 	cmd.Stdin = strings.NewReader(in)
-	b, _ := cmd.CombinedOutput() // the exit status is that of the last line
+	b, err := cmd.CombinedOutput()
 	out := string(b)
 	short := out[max(0, len(out)-1500):]
+	if err != nil { // the exit status is that of the last line, the good article
+		t.Errorf("dreadart -f: %v\n%s", err, short)
+	}
 	if n := strings.Count(out, "Unable to read file "); n != lines {
 		t.Errorf("%d lines answered \"Unable to read file\", want %d:\n%s", n, lines, short)
 	}
