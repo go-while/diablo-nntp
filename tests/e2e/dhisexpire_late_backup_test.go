@@ -572,9 +572,9 @@ func TestDhisexpireBackupNextToNew(t *testing.T) {
 
 // TestDhisexpireBackupNameInUse: a backup that would replace the history, the new history or the
 // temporary file of one of them, also through a symbolic link, is refused with exit status 1 before
-// anything is done: the history stays in use as it was, and no new one is made. The cases without
-// -m exited 0 on main with the old history, marked dead, in place (or, HistoryItself, lost the
-// backup).
+// anything is done: the history stays in use as it was, and no new one is made. Fails on main:
+// with -o and the name of the new history, or with dhistory.bak as the new history, dhisexpire -a
+// exited 0 with the old history, marked dead, in place; with -m there was no backup.
 func TestDhisexpireBackupNameInUse(t *testing.T) {
 	s := NewSite(t, SiteOptions{NoStart: true})
 	hist := newHistory(t, s)
