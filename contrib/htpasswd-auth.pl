@@ -31,9 +31,9 @@
 # loaded less than 2 seconds after the mtime (to catch a same-second,
 # same-size edit).  For that, the clock of a file server must not be more than
 # 1 second behind the one of this host.  A file with an mtime in the future
-# works, but every login reads it again until that time has passed.
-# The whole file is slurped and parsed from memory, so a
-# login never sees a half-written file during an htpasswd rewrite.  Because
+# works, but every login reads it again until 2 seconds after that time.
+# htpasswd rewrites the file in place: a login at that moment can find only a
+# part of it and be refused, and the next one reads it again.  Because
 # the lookup is cached, an unauthenticated client looping AUTHINFO with an
 # unknown user no longer forces a full-file scan on every attempt.
 # (dreaderd runs the script in its DNS/auth worker processes, each its own
@@ -188,8 +188,7 @@ sub load_htpasswd {
 	($MTIME, $SIZE, $INO) = (-1, -1, -1);
 	return 0;
     }
-    # Slurp the whole file in one read and parse from memory, so a login never
-    # parses a half-written file in the middle of an htpasswd rewrite.
+    # Slurp the whole file and parse from memory.
     my $data = do { local $/; <$fh> };
     close($fh);
 
