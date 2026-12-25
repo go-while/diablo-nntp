@@ -1061,6 +1061,7 @@ TestOverviewResizeReleasesExclusiveLock 0.43
 TestOverviewRewriteContinuesAfterNumberAssigned 0.51
 TestOverviewRewriteKeepsDataDuringExpiry 1.25
 TestOverWideRangeDoesNotBlock 0.82
+TestOverviewControlBodyNotHeader 0.06
 TestPaddedBase64GatewayFooter 0.08
 TestParsedateNoReadPastBuffer 0.27
 TestParseDateRFC 0.09
@@ -1449,4 +1450,5 @@ TestReaderXPatMaxLen 0.03
 TestReaderXPatMaxLenOption 0.06
 TestReaderListDeletedRowsYield 10
 TestReaderListDeletedRowsMixed 4
+TestReaderNewnewsTurns 0.24
 TestSpoolReadNotMapped 1
