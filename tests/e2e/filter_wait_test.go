@@ -54,7 +54,7 @@ func logWithin(s *Site, d time.Duration, text string) bool {
 
 // filterShimSource is an LD_PRELOAD shim for diablo. While the file exists, $FILTERSHIM.wall puts
 // the wall clock (time()) ahead by the seconds in it, $FILTERSHIM.mono does the same with
-// CLOCK_MONOTONIC, and $FILTERSHIM.nonblock makes fcntl(F_SETFL) fail.
+// CLOCK_MONOTONIC, and $FILTERSHIM.nonblock makes fcntl(F_SETFL, O_NONBLOCK) fail.
 const filterShimSource = `#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -74,6 +74,7 @@ const filterShimSource = `#define _GNU_SOURCE
 
 typedef int (*fcntl_fn)(int, int, ...);
 typedef int (*gettime_fn)(clockid_t, struct timespec *);
+#define gettime(id, ts) ((gettime_fn)dlsym(RTLD_NEXT, GETTIME_NAME))(id, ts)
 
 /* the number in $FILTERSHIM<ext>, -1 when there is no such file */
 static long
@@ -92,20 +93,13 @@ shim(const char *ext)
     return(atol(buf));
 }
 
-static int
-gettime(clockid_t id, struct timespec *ts)
-{
-    return(((gettime_fn)dlsym(RTLD_NEXT, GETTIME_NAME))(id, ts));
-}
-
 int
 clock_gettime(clockid_t id, struct timespec *ts)
 {
     int r = gettime(id, ts), e = errno;
-    long n;
+    long n = id == CLOCK_MONOTONIC ? shim(".mono") : 0;
 
-    if (r == 0 && id == CLOCK_MONOTONIC && (n = shim(".mono")) > 0)
-	ts->tv_sec += n;
+    ts->tv_sec += n > 0 ? n : 0;
     errno = e;
     return(r);
 }
@@ -115,11 +109,10 @@ time(time_t *p)
 {
     struct timespec now;
     int e = errno;
-    long n;
+    long n = shim(".wall");
 
     gettime(CLOCK_REALTIME, &now);
-    if ((n = shim(".wall")) > 0)
-	now.tv_sec += n;
+    now.tv_sec += n > 0 ? n : 0;
     if (p != NULL)
 	*p = now.tv_sec;
     errno = e;
@@ -133,36 +126,23 @@ call(const char *name, int fd, int cmd, void *arg)
 
     if (real == NULL)
 	real = (fcntl_fn)dlsym(RTLD_NEXT, "fcntl");
-    if (cmd == F_SETFL && shim(".nonblock") >= 0) {
-	errno = EINVAL;
-	return(-1);
-    }
-    return(real(fd, cmd, arg));
+    /* not the way back to blocking: the main process needs that for dicmd on illumos */
+    return(cmd == F_SETFL && ((long)arg & O_NONBLOCK) && shim(".nonblock") >= 0 ? (errno = EINVAL, -1) : real(fd, cmd, arg));
 }
 
-int
-fcntl(int fd, int cmd, ...)
-{
-    va_list va;
-    void *arg;
-
-    va_start(va, cmd);
-    arg = va_arg(va, void *);
-    va_end(va);
-    return(call("fcntl", fd, cmd, arg));
+#define WRAP(name) \
+int name(int fd, int cmd, ...) \
+{ \
+    va_list va; \
+    void *arg; \
+    va_start(va, cmd); \
+    arg = va_arg(va, void *); \
+    va_end(va); \
+    return(call(#name, fd, cmd, arg)); \
 }
 
-int
-fcntl64(int fd, int cmd, ...)
-{
-    va_list va;
-    void *arg;
-
-    va_start(va, cmd);
-    arg = va_arg(va, void *);
-    va_end(va);
-    return(call("fcntl64", fd, cmd, arg));
-}
+WRAP(fcntl)
+WRAP(fcntl64)
 `
 
 // filterShim returns the environment that loads the shim, and set, which writes $FILTERSHIM.<what>.
@@ -171,7 +151,6 @@ func filterShim(t *testing.T) (env []string, set func(what string, n int)) {
 	so := preloadShim(t, "filtershim", filterShimSource)
 	base := filepath.Join(t.TempDir(), "shim")
 	return []string{lockFaultEnv(so), "FILTERSHIM=" + base}, func(what string, n int) {
-		t.Helper()
 		// in one step: diablo reads it at any time
 		err := os.WriteFile(base+".new", []byte(strconv.Itoa(n)), 0o644)
 		if err = errors.Join(err, os.Rename(base+".new", base+"."+what)); err != nil {
@@ -308,7 +287,10 @@ func injectOnConn(p *client.Conn, id string, lines []string) {
 // The program that hung must be gone, also the one that the filter script had started. Fails
 // before the fix: after 100 s the master still waits for the filter.
 //
-// In the case "slow" the filter answers after 5 s: that verdict counts, and the filter stays.
+// In the case "slow" the filter answers after 5 s: that verdict counts, and the filter stays. In the
+// case "ended" the filter starts a program that does the work, and ends. diablo reaps it, and another
+// process group could then get its number: the master must give up the program that hangs at the
+// second article, but send no signal.
 func TestFilterHangs(t *testing.T) {
 	hungLine := regexp.MustCompile(`External filter did not answer within 60 seconds for article \S+/B\.[0-9a-f]+:[0-9]+,[0-9]+, closing it`)
 	late := make(chan struct{})
@@ -388,6 +370,31 @@ func TestFilterHangs(t *testing.T) {
 		filterJudged(t, s, []string{spam, ham}, []bool{false, true}, []bool{true, false}, 2)
 		if log := generalLog(s); strings.Contains(log, "filter failed") {
 			t.Errorf("the slow filter was taken as failed:\n%s", log)
+		}
+	})
+	t.Run("ended", func(t *testing.T) {
+		t.Parallel()
+		s := filterSite(t, firstRunFilter(`echo $$ > @home@/filter.first; exec 3<&0
+    (article; echo "$ans"; article; `+filterHangs+`) <&3 &`), "", nil)
+		pid := func(name string) int {
+			n, err := strconv.Atoi(strings.TrimSpace(mustRead(t, filepath.Join(s.Dir, name))))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		ham, spam := msgID(t), msgID(t)
+		injectLines(t, s, ham, newArticle(ham, "e2e.test", "ham", "body"))
+		filterJudged(t, s, []string{ham}, []bool{true}, []bool{false}, 1)
+		if !outqWithin(20*time.Second, func() bool { return syscall.Kill(pid("filter.first"), 0) == syscall.ESRCH }) {
+			t.Fatal("setup: diablo did not reap the filter program that ended")
+		}
+		injectLines(t, s, spam, newArticle(spam, "e2e.test", "spam", "body"))
+		if !logWithin(s, 100*time.Second, "filter failed, read") || !outqWithin(10*time.Second, func() bool { return queued(t, s, OutLabel, spam)[0] }) {
+			t.Error("the master still waits for the filter")
+		}
+		if pidGone(pid("filter.pid")) {
+			t.Error("diablo sent a signal to a process group that it no longer knows as that of the filter")
 		}
 	})
 }

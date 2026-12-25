@@ -49,6 +49,7 @@
 Prototype int DiabFilter(char *fpath, char *loc, int wireformat);
 Prototype void DiabFilter_freeMem(void);
 Prototype void DiabFilterClose(int dowait);
+Prototype void DiabFilterReaped(pid_t pid);
 
 static time_t filterNow(void);
 static int filterWait(int fd, int events, time_t end);
@@ -89,10 +90,11 @@ filterNow(void)
 /*
  * Wait until fd is ready for events, at most until end (filterNow()).
  * Returns 0, or -1 with errno set, at the limit to ETIMEDOUT.  A filter
- * program is killed then: one that hangs does not see that its pipes are
- * closed.  Something still has the other end of the pipe open, so the process
- * group is still that of the filter, also if the main loop has reaped the
- * filter itself.  Only a program that left the group (setsid) lives on.
+ * program is killed then with its process group: one that hangs does not see
+ * that its pipes are closed.  Only while it is our child, running or not yet
+ * reaped, is the number of the group surely its own (DiabFilterReaped()).
+ * What it left behind when it ended, or a program that left the group
+ * (setsid), lives on.
  */
 static int
 filterWait(int fd, int events, time_t end)
@@ -178,6 +180,14 @@ filter_failed(char *reason, char *fpath)
 	}
 	filter_try_again = now + delay;
 	logit(LOG_ERR, "diab-filter(%s): filter failed, %s, sleeping for %d seconds\n", fpath, reason, delay);
+}
+
+/* the main loop has reaped pid: another process can get that number now */
+void
+DiabFilterReaped(pid_t pid)
+{
+	if (pid == filter_pid)
+		filter_pid = 0;
 }
 
 /*
