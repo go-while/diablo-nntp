@@ -29,6 +29,7 @@ char OldFileName[PATH_MAX];
 int HistoryVersion = 0;
 int HeadSize = 0;
 int DeadWait = 60;	/* -w: seconds to wait for writers once dead */
+int HupIgnored = 0;	/* SIGHUP was ignored at the start (nohup) */
 
 void DoUnDead(int fd);
 void DoExpire(int fd, int hsize, int rsize);
@@ -122,8 +123,8 @@ checkBackupName(void)
     used[2] = FileCopy ? tmpName : FileName;
     for (i = 0; i < 3; ++i) {
 	if (sameName(OldFileName, used[i]) || sameName(BackupTmp, used[i])) {
-	    fprintf(stderr, "dhisexpire: the backup %s (%s until it is complete) would replace %s: "
-		"not expired, give another name for one of them\n",
+	    fprintf(stderr, "dhisexpire: the backup %s or its temporary file %s would replace %s. "
+		"The history was not changed. Give the backup another name with -o.\n",
 		OldFileName, BackupTmp, used[i]);
 	    exit(1);
 	}
@@ -254,6 +255,10 @@ main(int ac, char **av)
     int hsize = 1024 * 1024;
     int rsize = sizeof(History);
     struct stat st;
+    struct sigaction sa;
+
+    if (sigaction(SIGHUP, NULL, &sa) == 0 && sa.sa_handler == SIG_IGN)
+	HupIgnored = 1;
 
     NewFileName[0] = 0;
     OldFileName[0] = 0;
@@ -562,7 +567,7 @@ DoExpire(int fd, int hsize, int rsize)
 		/* the new history is put in place by its name: is it still there? */
 		if (stat(NewFileName, &st) < 0 || st.st_dev != newSt.st_dev ||
 						st.st_ino != newSt.st_ino)
-		    Fail(NULL, "The new history is not at its name any more");
+		    Fail(NULL, "The new history was removed or replaced during the run");
 	    }
 #ifdef USE_DEADMAGIC
 	    if (DonePause > 0) {
@@ -613,7 +618,8 @@ DoExpire(int fd, int hsize, int rsize)
 		 */
 		DeadFd = fd;
 		rsignal(SIGINT, sigDead);
-		rsignal(SIGHUP, sigDead);
+		if (!HupIgnored)
+		    rsignal(SIGHUP, sigDead);
 		rsignal(SIGTERM, sigDead);
 		if (write(fd, &hh, sizeof(hh)) == -1) {
 		    perror("historyheadwrite");
@@ -653,7 +659,8 @@ DoExpire(int fd, int hsize, int rsize)
 	    if (DonePause > 0) {
 		if (DonePause == 2) {
 		    rsignal(SIGINT, sigInt);
-		    rsignal(SIGHUP, sigInt);
+		    if (!HupIgnored)
+			rsignal(SIGHUP, sigInt);
 		    rsignal(SIGTERM, sigInt);
 		    rsignal(SIGALRM, SIG_IGN);
 		    DonePause = 3;
@@ -933,7 +940,8 @@ CopyBackup(int fd)
 	fflush(stdout);
     }
     rsignal(SIGINT, sigBackup);
-    rsignal(SIGHUP, sigBackup);
+    if (!HupIgnored)
+	rsignal(SIGHUP, sigBackup);
     rsignal(SIGTERM, sigBackup);
 
     if (copyToFd(fd, BackupFd) < 0)
