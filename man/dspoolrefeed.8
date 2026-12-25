@@ -75,6 +75,9 @@ A read error or lack of memory while unpacking is reported too.
 The article then counts as gone.
 If the initial read of the spool header fails, the article counts as gone
 without a separate message.
+On a spool object with
+.BR compresslvl ,
+the same counts and messages apply to uncompressed articles.
 At the end, the counts of written and left-out entries go to standard
 error.
 .SH OPTIONS
