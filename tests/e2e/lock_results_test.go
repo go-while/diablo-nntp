@@ -290,6 +290,7 @@ func TestDexpireoverLockTimeoutKept(t *testing.T) {
 //
 //	LOCKFAULT=eintr        fail the first blocking lock (F_SETLKW) with EINTR
 //	LOCKFAULT=enolck       fail every blocking lock with ENOLCK
+//	LOCKFAULT=enolcknb     fail every lock that does not wait with ENOLCK (with LOCKFAULT_FILE)
 //	LOCKFAULT=unlocksleep  sleep 300 ms before and after unlocking bytes 0-3
 //	LOCKFAULT=holdlog      no fault; with LOCKFAULT_PIDLOG=f log "pid start" before each
 //	                       blocking lock, so a test can signal the process that waits
@@ -585,6 +586,9 @@ fault(int fd, int cmd, struct flock *fl)
 	(long long)fl->l_start, (long long)fl->l_len, path);
     logline("LOCKFAULT_SETLOG", line);
 
+    if (cmd == F_SETLK && mode != NULL && strcmp(mode, "enolcknb") == 0 && fl->l_type != F_UNLCK &&
+	only != NULL && strstr(path, only) != NULL)
+	return ENOLCK;
     if (cmd != F_SETLKW || mode == NULL || fl->l_type == F_UNLCK)
 	return 0;
     if (only && strstr(path, only) == NULL)
