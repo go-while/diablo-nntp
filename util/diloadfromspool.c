@@ -122,6 +122,7 @@ timeConv(char *tstr)
 	    fprintf(stderr, "Must be yyyymmddhhmm or D.nnnnnnnn\n");
 	    Usage();
 	}
+	tm.tm_isdst = -1;	/* local time, be it summer time or not */
 	t = mktime(&tm);
 	return((uint32)(t / 60));
     }
@@ -211,6 +212,7 @@ main(int ac, char **av)
 		    if (*ptr == 'b') {
 			ptr++;
 			GmtStart = timeConv(*ptr ? ptr : av[++i]);
+			GmtStart -= GmtStart % 10;	/* the directory that has it */
 		    } else if (*ptr == 'e') {
 			ptr++;
 			GmtEnd = timeConv(*ptr ? ptr : av[++i]);

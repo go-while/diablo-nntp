@@ -1,0 +1,1 @@
+- `diloadfromspool -tb` left out the spool directory that holds the given time, and with it up to ten minutes of articles (D-603). And a time given as `yyyymmddhhmm` was taken for standard time also in summer time: `-tb` and `-te` were an hour late then. Both are now as given, in local time.
