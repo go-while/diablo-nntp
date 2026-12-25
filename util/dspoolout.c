@@ -539,6 +539,55 @@ QueueFiles(const char *spoolFile, int seq, int endSeq, int max, int *next)
 }
 
 /*
+ * LockedBy() - the process that has the queue file fd locked, 0 if nobody
+ *		has, -1 if that cannot be told.  It takes no lock itself
+ *		(F_GETLK): a dnewslink that came to the file just then would
+ *		skip it.
+ */
+static int
+LockedBy(int fd)
+{
+    struct flock fl = { 0 };
+
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    if (fcntl(fd, F_GETLK, &fl) < 0)
+	return(-1);
+    if (fl.l_type == F_UNLCK)
+	return(0);
+    return((fl.l_pid > 0) ? (int)fl.l_pid : -1);
+}
+
+/*
+ * QueueBusy() - count the queue files of the label with the numbers from
+ *		 seq up to, but not including, endSeq that a dnewslink has
+ *		 locked.  *rt is set if one of them is the realtime
+ *		 dnewslink, the process rtPid.
+ */
+static int
+QueueBusy(const char *spoolFile, int seq, int endSeq, int rtPid, int *rt)
+{
+    char path[PATH_MAX];
+    int count = 0;
+    int fd;
+
+    for (; seq < endSeq; ++seq) {
+	int pid;
+
+	snprintf(path, sizeof(path), "%s.S%05d", spoolFile, seq);
+	if ((fd = open(path, O_RDWR)) < 0)
+	    continue;
+	if ((pid = LockedBy(fd)) != 0) {
+	    ++count;
+	    if (pid == rtPid)
+		*rt = 1;
+	}
+	close(fd);
+    }
+    return(count);
+}
+
+/*
  * SPOOL_FILE() - pass 1 - rename spool files
  *
  *		  pass 2 - start dnewslink processes
@@ -554,6 +603,7 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
     int begSeq = 0;
     int endSeq = 0;
     long newTime = 0;
+    int rtPid = 0;		/* the realtime dnewslink last seen */
     char portBuf[32];
     char logartsStr[MAXLOGARTS+2];
     int fd;
@@ -664,7 +714,7 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 	memset(buf, 0, sizeof(buf));
 	if (read(fd, buf, sizeof(buf) - 1) < 0)
 	    buf[0] = 0;
-	sscanf(buf, "%d %d %lx", &begSeq, &endSeq, &newTime);
+	sscanf(buf, "%d %d %lx %d", &begSeq, &endSeq, &newTime, &rtPid);
     } else {
 	int err = errno;
 
@@ -775,6 +825,7 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 			    if (VerboseOpt)
 				printf("%s: realtime already\n", spoolFile);
 			    flags &= ~SF_REALTIME;
+			    rtPid = LockedBy(tfd);
 			}
 			close(tfd);
 		    }
@@ -812,7 +863,7 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 	if (fd >= 0) {
 	    char buf[64];
 
-	    sprintf(buf, "%5d %5d %08lx\n", begSeq, endSeq, newTime);
+	    sprintf(buf, "%5d %5d %08lx %d\n", begSeq, endSeq, newTime, rtPid);
 	    lseek(fd, 0L, 0);
 	    if (WriteAll(fd, buf, strlen(buf)) < 0 ||
 		ftruncate(fd, lseek(fd, 0L, 1)) < 0)
@@ -837,6 +888,8 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 	int tries = li->li_MaxParallel;
 	int look;
 	int files = 0;		/* queue files found by the loop below */
+	int busy = 0;		/* dnewslinks with a queue file of this label */
+	int rt = 0;		/* the realtime one runs or is started */
 	/*
 	 * The realtime dnewslink is started only while the feed keeps up
 	 * (two or fewer queue files), or with -r.  A realtime-only feed
@@ -855,15 +908,24 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 	    tries = 0;
 
 	/*
-	 * maxparallel is the number of connections to the host, and the
-	 * realtime dnewslink is one of them: one running now (it holds
-	 * the lock on the active queue file) or one started below.  At
-	 * least one batch dnewslink is kept for the backlog, so with
-	 * maxparallel 1 a realtime label still has two connections.
+	 * maxparallel is the number of connections to the host.  Each
+	 * queue file that a dnewslink has locked is one of them, wherever
+	 * it is (D-595).  So is the realtime dnewslink: one running now or
+	 * one started below, unless the batch dnewslinks have all the
+	 * connections.  At least one batch dnewslink is kept for the
+	 * backlog, so with maxparallel 1 a realtime label still has two
+	 * connections.  A realtime dnewslink that still sends a file which
+	 * pass 1 has rotated, now or in an earlier run, goes on with the
+	 * active file after it.  A second one beside it would take the
+	 * connection of the backlog for good: the two take turns then.
 	 */
-	if (tries > 1 && li->li_RealTime) {
-	    int rt = (flags & SF_REALTIME) && rtRun;
-
+	if (tries > 0)
+	    busy = QueueBusy(spoolFile, begSeq, endSeq, rtPid, &rt);
+	if (tries > 0 && li->li_RealTime) {
+	    busy -= rt;			/* counted below */
+	    if (rt || (busy >= tries && busy >= 2))
+		rtRun = 0;
+	    rt |= (flags & SF_REALTIME) && rtRun;
 	    if (!rt) {
 		int tfd;
 
@@ -875,9 +937,11 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 		    close(tfd);
 		}
 	    }
-	    if (rt)
+	    if (rt && tries > 1)
 		--tries;
 	}
+	if (busy > 0)
+	    tries = (busy < tries) ? tries - busy : 0;
 
 	/*
 	 * Look at up to 32 queue files, and give each dnewslink up to 32,
@@ -1021,8 +1085,8 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 			    );
 			exit(0);
 		    }
+		    --tries;
 		}
-		--tries;	/* even if lock fails */
 		close(fd);
 	    }
 	}
