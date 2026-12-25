@@ -36,7 +36,15 @@ A batch run of `dnewslink -H` can exit successfully with deferred entries still 
 
 ## Recovery
 
-Stop feeds first. Let active requests finish, stop dreaderd, then stop the writer. Back up via the SQLite backup interface or take a consistent offline copy with any sidecars. Keep the matching active catalog. Never remove WAL files for recovery. After a crash, restart under the same account with the same files and check integrity and foreign keys before reopening a suspect database. Preserve queued offers until readback. A switch back to native requires restoring the matching native backup and replaying subsequent traffic including controls. A configuration change alone loses access to all post-conversion updates. No reverse migration is provided.
+Stop feeds first. Let active requests finish, stop dreaderd, then stop the writer. Back up via the SQLite backup interface or take a consistent offline copy with any sidecars. Keep the matching active catalog, configuration and expiry policy. Never remove WAL files for recovery.
+
+**Process restart with the current database.** Restart under the same account with the same files. Check integrity and foreign keys before reopening a suspect database. Preserve queued offers until readback.
+
+**Restore from an older backup.** An outgoing queue normally drops acknowledged entries. Even a clean integrity check and an empty queue cannot show that the backup includes every acknowledged update. To recover beyond the backup, retain an independent record of subsequent offers and controls, including acknowledged ones, and the corresponding spool data. This service does not maintain such a log. Without it, plan for loss of changes since the backup, including cancellations.
+
+Restore to a separate private directory and keep ordinary feeds and public readers off the restored site while reconciling it. Use the same catalog and policy. Replay through the normal feed path in the original commit order where known. Local article numbers can change if the order changes. Replayed inserts receive new timestamps, which shifts their expiry. Replay cannot guarantee an exact point-in-time restore. Check group watermarks, Message-IDs, numbers, crosspost memberships and the effects of cancellations against independent records before reopening the site. Keep the original files until the checks pass.
+
+**Return to native overview.** Restore the matching native backup and replay subsequent traffic including controls. A configuration change alone loses access to all post-conversion updates. No reverse migration is provided.
 
 ## Retention and service command
 
