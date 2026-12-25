@@ -1855,7 +1855,9 @@ WireTerminator(const char *art, int b, int e)
  *		     header-only feed), so the end is not looked at.  An
  *		     article without a spool header is text.  A spool
  *		     header ends with a NUL and a text begins with none:
- *		     this shows a damaged magic or HeadLen.
+ *		     this shows a damaged magic or HeadLen.  Nor does a
+ *		     text begin like gzip data: without the bit for gzip
+ *		     this shows a compressed article that has lost it.
  */
 int
 SpoolFormatOk(const char *data, int size, int headOnly)
@@ -1875,7 +1877,8 @@ SpoolFormatOk(const char *data, int size, int headOnly)
 	return(1);
     switch (ah.StoreType & ~STORETYPE_GZIP) {
     case STORETYPE_TEXT:
-	return(1);
+	return((ah.StoreType & STORETYPE_GZIP) || size - text < 2 ||
+		memcmp(data + text, "\037\213", 2) != 0);
     case STORETYPE_WIRE:
 	return(headOnly || WireTerminator(data, text, size) < size);
     }
