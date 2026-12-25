@@ -12,7 +12,8 @@ import (
 // so a line over 4095 bytes came in two pieces and the tail was read as a line of its own: its
 // first word became a group name (with -g -i the group was made), or in LIST ACTIVE a group
 // with its numbers. A line that does not fit is now read to its end and skipped whole, with one
-// note; the lines after it, the count and the "." that ends the list are not affected.
+// note; the lines after it, the count and the "." that ends the list are not affected. The exit
+// status is 1 (D-351).
 //
 // Each subtest has a line whose first 4095 bytes are the start of a real entry and whose tail
 // is "junk.tail ..." (a valid group name and, for LIST ACTIVE, with its numbers), then a short
@@ -40,11 +41,8 @@ func TestDsyncgroupsLongListLine(t *testing.T) {
 				"e2e.after\tDescribed after the long line.",
 			},
 		}.listen(t)
-		out, err := s.TryRun("dsyncgroups", "-h", "127.0.0.1", "-p", strconv.Itoa(port),
+		out := dsyncRun(t, s, 1, "-h", "127.0.0.1", "-p", strconv.Itoa(port),
 			"-F", db, "-g", "-i")
-		if err != nil {
-			t.Fatalf("dsyncgroups: %v\n%s", err, out)
-		}
 		if live, _, _ := kpRecords(t, db, "junk.tail"); len(live) != 0 {
 			t.Errorf("the tail of the long line was made a group: junk.tail %q\n%s", live, out)
 		}
@@ -96,11 +94,8 @@ func TestDsyncgroupsLongListLine(t *testing.T) {
 		port := dsyncPeer{
 			Active: []string{"e2e.real 10 1 y", long, "e2e.after 20 1 y"},
 		}.listen(t)
-		out, err := s.TryRun("dsyncgroups", "-h", "127.0.0.1", "-p", strconv.Itoa(port),
+		out := dsyncRun(t, s, 1, "-h", "127.0.0.1", "-p", strconv.Itoa(port),
 			"-F", db, "-g")
-		if err != nil {
-			t.Fatalf("dsyncgroups: %v\n%s", err, out)
-		}
 		for _, g := range []string{"junk.act", "e2e.longact"} {
 			if live, _, _ := kpRecords(t, db, g); len(live) != 0 {
 				t.Errorf("a piece of the long LIST ACTIVE line was made a group: %s %.200q\n%s", g, live, out)
@@ -149,10 +144,7 @@ func TestDsyncgroupsLongListLine(t *testing.T) {
 		db := filepath.Join(s.Dir, "long.kp")
 		over := "e2e.over 10 1 " + strings.Repeat("y", 4096-len("e2e.over 10 1 "))
 		port := dsyncPeer{Active: []string{over, "e2e.after 20 1 y"}}.listen(t)
-		out, err := s.TryRun("dsyncgroups", "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-F", db, "-g")
-		if err != nil {
-			t.Fatalf("dsyncgroups: %v\n%s", err, out)
-		}
+		out := dsyncRun(t, s, 1, "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-F", db, "-g")
 		for g, want := range map[string]int{"e2e.over": 0, "e2e.after": 1} {
 			if live, _, _ := kpRecords(t, db, g); len(live) != want {
 				t.Errorf("group %s: %d records, want %d\n%.600s", g, len(live), want, out)
@@ -173,10 +165,7 @@ func TestDsyncgroupsLongListLine(t *testing.T) {
 		if err := os.WriteFile(list, []byte(fit+"\n"+over+"\ne2e.after 20 1 y\n.\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		out, err := s.TryRun("dsyncgroups", "-G", list, "-F", db, "-g")
-		if err != nil {
-			t.Fatalf("dsyncgroups -G: %v\n%s", err, out)
-		}
+		out := dsyncRun(t, s, 1, "-G", list, "-F", db, "-g")
 		for g, want := range map[string]int{"e2e.fit": 1, "e2e.over": 0, "e2e.after": 1} {
 			if live, _, _ := kpRecords(t, db, g); len(live) != want {
 				t.Errorf("group %s: %d records, want %d\n%.600s", g, len(live), want, out)
@@ -197,10 +186,7 @@ func TestDsyncgroupsLongListLine(t *testing.T) {
 		if err := os.WriteFile(list, []byte(lines), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		out, err := s.TryRun("dsyncgroups", "-G", list, "-F", db, "-g")
-		if err != nil {
-			t.Fatalf("dsyncgroups -G: %v\n%s", err, out)
-		}
+		out := dsyncRun(t, s, 1, "-G", list, "-F", db, "-g")
 		for _, g := range []string{"junk.file", "e2e.longfile"} {
 			if live, _, _ := kpRecords(t, db, g); len(live) != 0 {
 				t.Errorf("a piece of the long line of the -G file was made a group: %s %.200q\n%s", g, live, out)
@@ -257,20 +243,14 @@ func TestDsyncgroupsLongListLine(t *testing.T) {
 		setup(t, s, db)
 		long := pad("e2e.keep 10 1 ", 'y') + "junk.act 10 1 y"
 		port := dsyncPeer{Active: []string{long, "e2e.other 10 1 y"}}.listen(t)
-		out, err := s.TryRun("dsyncgroups", "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-D")
-		if err != nil {
-			t.Fatalf("dsyncgroups -D: %v\n%s", err, out)
-		}
+		out := dsyncRun(t, s, 1, "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-D")
 		want(t, db, out, all, nil)
 		if !strings.Contains(out, note) {
 			t.Errorf("want the note %q:\n%s", note, out)
 		}
 		// control: no dropped line, the same list without the long one is a whole list
 		port = dsyncPeer{Active: []string{"e2e.keep 10 1 y", "e2e.other 10 1 y"}}.listen(t)
-		out, err = s.TryRun("dsyncgroups", "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-D")
-		if err != nil {
-			t.Fatalf("dsyncgroups -D (control): %v\n%s", err, out)
-		}
+		out = s.Run(t, "dsyncgroups", "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-D")
 		want(t, db, out, []string{"e2e.keep", "e2e.other"}, []string{"e2e.gone", "e2e.ctl"})
 		if strings.Contains(out, "not deleting groups") {
 			t.Errorf("the note is printed with no line dropped:\n%s", out)
@@ -282,21 +262,15 @@ func TestDsyncgroupsLongListLine(t *testing.T) {
 		db := filepath.Join(s.Dir, "long.kp")
 		setup(t, s, db)
 		list := writeList(t, s, pad("e2e.keep 10 1 ", 'y')+"junk.file 10 1 y", "e2e.other 10 1 y")
-		out, err := s.TryRun("dsyncgroups", "-G", list, "-f", db, "-D")
-		if err != nil {
-			t.Fatalf("dsyncgroups -G -D: %v\n%s", err, out)
-		}
+		out := dsyncRun(t, s, 1, "-G", list, "-f", db, "-D")
 		want(t, db, out, all, nil)
 		if !strings.Contains(out, note) {
 			t.Errorf("want the note %q:\n%s", note, out)
 		}
 		// control: no dropped line, and the whole list ends with its "." line (writeList adds
 		// it; -D with a -G file deletes only then, D-328): e2e.gone and e2e.ctl are deleted
-		out, err = s.TryRun("dsyncgroups", "-G", writeList(t, s, "e2e.keep 10 1 y", "e2e.other 10 1 y"),
+		out = s.Run(t, "dsyncgroups", "-G", writeList(t, s, "e2e.keep 10 1 y", "e2e.other 10 1 y"),
 			"-f", db, "-D")
-		if err != nil {
-			t.Fatalf("dsyncgroups -G -D (control): %v\n%s", err, out)
-		}
 		want(t, db, out, []string{"e2e.keep", "e2e.other"}, []string{"e2e.gone", "e2e.ctl"})
 		if strings.Contains(out, "not deleting groups") {
 			t.Errorf("the note is printed with no line dropped:\n%s", out)
@@ -314,10 +288,7 @@ func TestDsyncgroupsLongListLine(t *testing.T) {
 			Active:     []string{"e2e.other 10 1 y"},
 			Newsgroups: []string{long, "e2e.other\tShort description."},
 		}.listen(t)
-		out, err := s.TryRun("dsyncgroups", "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-D", "-i")
-		if err != nil {
-			t.Fatalf("dsyncgroups -D -i: %v\n%s", err, out)
-		}
+		out := dsyncRun(t, s, 1, "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-D", "-i")
 		want(t, db, out, all, nil)
 		if !strings.Contains(out, note) {
 			t.Errorf("want the note %q:\n%s", note, out)
@@ -328,10 +299,7 @@ func TestDsyncgroupsLongListLine(t *testing.T) {
 			Active:     []string{"e2e.other 10 1 y"},
 			Newsgroups: []string{"e2e.keep\tShort description.", "e2e.other\tShort description."},
 		}.listen(t)
-		out, err = s.TryRun("dsyncgroups", "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-D", "-i")
-		if err != nil {
-			t.Fatalf("dsyncgroups -D -i (control): %v\n%s", err, out)
-		}
+		out = s.Run(t, "dsyncgroups", "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-D", "-i")
 		want(t, db, out, []string{"e2e.keep", "e2e.other"}, []string{"e2e.gone", "e2e.ctl"})
 		if strings.Contains(out, "not deleting groups") {
 			t.Errorf("the note is printed with no line dropped:\n%s", out)

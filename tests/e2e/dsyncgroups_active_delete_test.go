@@ -8,7 +8,7 @@ import (
 )
 
 // A rejected ACTIVE row makes absence from the list insufficient evidence for -D.
-// Valid creates and number updates must still take effect in that run.
+// Valid creates and number updates must still take effect in that run. Its exit status is 1 (D-351).
 func TestDsyncgroupsMalformedActivePreservesGroups(t *testing.T) {
 	for _, tc := range []struct {
 		name, group, line string
@@ -48,7 +48,7 @@ func TestDsyncgroupsMalformedActivePreservesGroups(t *testing.T) {
 			}
 			port := dsyncPeer{Active: lines, Newsgroups: descriptions}.listen(t)
 			args = append(args, "-h", "127.0.0.1", "-p", strconv.Itoa(port))
-			out := s.Run(t, "dsyncgroups", args...)
+			out := dsyncRun(t, s, 1, args...)
 			if (tc.name == "missing_status" || tc.name == "extra_field" || tc.name == "end_text" || tc.name == "begin_suffix") &&
 				!strings.Contains(out, "Malformed active line - skipping : "+tc.group) {
 				t.Errorf("missing group name in diagnostic:\n%s", out)
@@ -116,6 +116,7 @@ func TestDsyncgroupsCompleteActiveDeletesAbsentGroups(t *testing.T) {
 
 // Oversized numeric rows retain the existing per-group protection: they do not
 // turn off deletion for unrelated groups absent from an otherwise complete list.
+// The exit status is 1 (D-351).
 func TestDsyncgroupsOversizedActiveKeepsNumberGuard(t *testing.T) {
 	s := NewReaderSite(t, ReaderOptions{SpoolAddr: "127.0.0.1:1", Groups: []string{"e2e.big", "e2e.gone"}, NoStart: true})
 	before := kpFields(t, s, "e2e.big")
@@ -126,7 +127,7 @@ func TestDsyncgroupsOversizedActiveKeepsNumberGuard(t *testing.T) {
 	args := []string{"-a", "-D", "-NE"}
 	port := dsyncPeer{Active: []string{line}}.listen(t)
 	args = append(args, "-h", "127.0.0.1", "-p", strconv.Itoa(port))
-	out := s.Run(t, "dsyncgroups", args...)
+	out := dsyncRun(t, s, 1, args...)
 	if !strings.Contains(out, "Article number out of range - skipping : e2e.big") || strings.Contains(out, "not deleting groups") {
 		t.Errorf("oversized-number guard changed:\n%s", out)
 	}
