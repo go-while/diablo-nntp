@@ -7,12 +7,12 @@
 #include "defs.h"
 
 Prototype void OpenLog(const char *ident, int option);
-Prototype void ChownGeneralLog(uid_t uid, gid_t gid);
 Prototype void CloseLog(LogInfo *LI, int killit);
 Prototype int LogProgEnded(pid_t pid, const char *how);
 Prototype void Log(LogInfo *LI, int priority, const char *ctl, ...);
 Prototype void VLog(LogInfo *LI, int priority, const char *ctl, va_list va);
 Prototype void logit(int priority, const char *ctl, ...);
+Prototype void LogUserFailed(const char *ctl, ...);
 Prototype void vlogit(int priority, const char *ctl, va_list va);
 Prototype void LogPost(int priority, const char *ctl, ...);
 Prototype void LogIncoming(const char *format, char *label, const char *msgid, char *err);
@@ -183,7 +183,16 @@ openLog(LogInfo *LI)
     if ((!LI->Fd && !LI->UseSyslog && !LI->Disabled) ||
     		(time(NULL) > LI->NextCheck)) {
 	LI->NextCheck = time(NULL) + 10;
-	if (LogSyslogOnly || strcmp(*LI->Pat, "SYSLOG") == 0) {
+	/*
+	 * As root no log file is opened and no "|prog" is started, the lines
+	 * go to syslog.  A log file must be owned by news: one that root
+	 * creates could not be opened by the daemons and jobs that run as
+	 * news.  A daemon that root starts closes the log when it has
+	 * changed to the user news, and its next line opens the one
+	 * diablo.config names.
+	 */
+	if (LogSyslogOnly || strcmp(*LI->Pat, "SYSLOG") == 0 ||
+		(geteuid() == 0 && strcmp(*LI->Pat, "NONE") != 0)) {
 	    /*
 	     * I'm sure this seemed like a good idea at the time, but
 	     * this is really and truly broken.  dreaderd ends up calling
@@ -200,6 +209,12 @@ openLog(LogInfo *LI)
 	} else if (**LI->Pat == '|') {
 	    Fname = PatLogExpand(*LI->Pat);
 	    if (LI->Fd == NULL || strcmp(Fname, LI->Fname) != 0) {
+		if (LI->Fd == NULL && LI->Pid > 0 &&
+				waitpid(LI->Pid, NULL, WNOHANG) == 0) {
+		    /* it reads no more (VLog()) but still runs */
+		    LI->UseSyslog = 1;
+		    return;
+		}
 		CloseLog(LI, 1);
 		strncpy(LI->Fname, Fname, sizeof(LI->Fname) - 1);
 		LI->Fname[sizeof(LI->Fname) - 1] = '\0';
@@ -229,31 +244,6 @@ openLog(LogInfo *LI)
 	}
     }
 
-}
-
-/*
- * diablo and dreaderd open the general log as root during startup, then drop
- * privileges to news.  Make a root-created regular log writable by the
- * runtime user before the privilege change.  Use the open descriptor to
- * avoid races with log rotation or pathname substitution.  Do not change
- * ownership of an existing log belonging to a different account.
- */
-void
-ChownGeneralLog(uid_t uid, gid_t gid)
-{
-    struct stat st;
-
-    if (geteuid() != 0 || GeneralLog.Fd == NULL || GeneralLog.UseSyslog)
-        return;
-    if (fstat(fileno(GeneralLog.Fd), &st) != 0) {
-        syslog(LOG_ERR, "Unable to stat general log: %s", strerror(errno));
-        return;
-    }
-    if (!S_ISREG(st.st_mode) || st.st_uid != 0)
-        return;
-    if (fchown(fileno(GeneralLog.Fd), uid, gid) != 0)
-        syslog(LOG_ERR, "Unable to chown general log to %lu:%lu: %s",
-            (unsigned long)uid, (unsigned long)gid, strerror(errno));
 }
 
 void
@@ -329,8 +319,20 @@ VLog(LogInfo *LI, int priority, const char *ctl, va_list va)
 		    *q = ' ';
 	    }
 	}
-	fprintf(LI->Fd, "%s\n", logLine);
-	fflush(LI->Fd);
+	if ((fprintf(LI->Fd, "%s\n", logLine) < 0 || fflush(LI->Fd) != 0) &&
+						errno == EPIPE && LI->Pid > 0) {
+	    pid_t pid = LI->Pid;
+
+	    /*
+	     * The program has ended, or it reads no more.  Only the main
+	     * processes wait for their children all the time; that of a
+	     * connection learns it here.  One that still runs is not waited
+	     * for: openLog() looks at it again.
+	     */
+	    (void)LogProgEnded(pid, waitpid(pid, NULL, WNOHANG) == 0 ?
+						NULL : strerror(EPIPE));
+	    syslog(priority, "%s", p);
+	}
     }
 }
 
@@ -363,8 +365,6 @@ CloseLog(LogInfo *LI, int killit)
 {
     if (LI == NULL)
 	LI = &GeneralLog;
-    if (LI->UseSyslog)
-	closelog();
     LI->UseSyslog = 0;	/* the next line looks at LI->Pat again: openLog() */
     if (LI->Fd != NULL) {
 	pid_t pid = -1;
@@ -393,7 +393,9 @@ CloseLog(LogInfo *LI, int killit)
  *		    syslog(), and the log goes to syslog until openLog()
  *		    starts the program again at its next check, ten seconds
  *		    on, as when the program cannot be started.  Returns 1
- *		    for such a pid, else 0.
+ *		    for such a pid, else 0.  With how NULL the program still
+ *		    runs but reads no more: its pid is kept, and openLog()
+ *		    starts the next one when it has ended.
  */
 int
 LogProgEnded(pid_t pid, const char *how)
@@ -404,11 +406,18 @@ LogProgEnded(pid_t pid, const char *how)
     for (i = 0; pid > 0 && i < (int)arysize(logs); ++i) {
 	LogInfo *LI = logs[i];
 
-	if (LI->Pid != pid || LI->Fd == NULL)
-	    continue;		/* not the program this log writes to */
-	syslog(LOG_ERR, "log program %s (pid %d) ended (%s), logging to syslog until it is started again",
-	    LI->Fname + 1, (int)pid, how);
-	LI->Pid = -1;
+	if (LI->Pid != pid)
+	    continue;		/* not the program of this log */
+	if (how != NULL)
+	    LI->Pid = -1;
+	if (LI->Fd == NULL)
+	    return(1);		/* it read no more, which is reported */
+	if (how != NULL)
+	    syslog(LOG_ERR, "log program %s (pid %d) ended (%s), logging to syslog until it is started again",
+		LI->Fname + 1, (int)pid, how);
+	else
+	    syslog(LOG_ERR, "log program %s (pid %d) still runs but reads no more lines, logging to syslog until it has ended and is started again",
+		LI->Fname + 1, (int)pid);
 	fclose(LI->Fd);
 	LI->Fd = NULL;
 	LI->LastInode = 0;
@@ -427,6 +436,33 @@ logit(int priority, const char *ctl, ...)
     va_start(va, ctl);
     vlogit(priority, ctl, va);
     va_end(va);
+}
+
+/*
+ * LogUserFailed() - a daemon could not change to the user news and does not
+ *		     start.  While it is still root this goes to syslog(), also
+ *		     with path_generallog NONE, and once to the terminal: with
+ *		     LOG_PERROR (-d) syslog() writes it there itself.  In a
+ *		     process that is not root it is a log line like any other.
+ */
+void
+LogUserFailed(const char *ctl, ...)
+{
+    char buf[1024];
+    va_list va;
+
+    va_start(va, ctl);
+    vsnprintf(buf, sizeof(buf), ctl, va);
+    va_end(va);
+    if (geteuid() != 0) {
+	logit(LOG_ERR, "%s", buf);
+	return;
+    }
+    syslog(LOG_CRIT, "%s", buf);
+    if (LogCopyFd >= 0 && (!DebugOpt || LOG_PERROR == 0)) {
+	(void)WriteAll(LogCopyFd, buf, strlen(buf));
+	(void)WriteAll(LogCopyFd, "\n", 1);
+    }
 }
 
 void

@@ -249,7 +249,14 @@ once and is disconnected, and so does a request still waiting after
 .B readerdnswait
 seconds (default 5, 1 to 300).
 .B readerdnsqueue 0
-queues no new connection.  A client the main process cannot pass to its
+queues no new connection.
+.B readerdnsqueue
+also limits how many readers wait while all reader slots are taken; the
+next one gets a 400.  With 0, no reader waits.
+With
+.B readerfeedforks 0
+this limit does not apply: all readers wait.
+A client the main process cannot pass to its
 reader at once (the reader does not read and its socket is full) waits
 for it at most
 .B readerdnswait
@@ -433,6 +440,45 @@ print the version and exit.
 dreaderd will assign article numbers based on the supplied Xref:
 header or, if the header does not exist, will assign article numbers
 in sequence.
+
+.PP
+With
+.B readercontrolagecheck
+on in diablo.config, dreaderd ignores old control messages (newgroup,
+rmgroup, checkgroups, cancel).
+The default is off.
+A message is old when its Date: is more than
+.B feedermaxacceptage
+in the past.
+A Date: that far in the future counts as well.
+The message is still stored.
+The general log has a line "control ... refused: Date: ..." when
+dcontrol.ctl would have carried it out.
+A checkgroups that only a log, mail or drop line of dcontrol.ctl matches is
+ignored too.
+Its groups are not reported.
+The general log has the line for it as well.
+With
+.BR "strictdate yes" ,
+a message whose Date: cannot be read is ignored too.
+.B "feedermaxacceptage 0"
+turns this check off.
+The replacement of an article through Supersedes: is not checked.
+.B "diablo \-r"
+does not change the limit of dreaderd.
+.PP
+The age counts when the message reaches dreaderd.
+After an outage, dreaderd ignores queued cancels whose Date: is outside the
+limit when they arrive.
+To carry them out, set this option to off before dreaderd starts.
+If dreaderd is running, stop it first with
+.BR "drcmd exit" .
+The queue then waits at the feeder.
+If dreaderd accepted the message (235 or 239), changing this option later does
+not make it carry out the skipped action.
+dreaderd reads this option only when it starts.
+After a change of feedermaxacceptage, strictdate or remember, restart
+dreaderd, so that all its processes use the new value for this check.
 
 .PP
 With

@@ -250,6 +250,7 @@ typedef struct BindList {
     struct BindList *bl_Next;
     char        *bl_Port;
     char        *bl_Host;
+    int		bl_Sockets;	/* dreaderd: sockets it listens on for this entry */
 } BindList;
 
 #define READERFORKS_AUTO	(-1)	/* readerforks auto: set from the CPU count */
@@ -289,6 +290,7 @@ struct DiabloOpts {
     int ReaderCanLock;		/* readercanlock: CANLOCK_* */
     int ReaderSupersedeLock;	/* readersupersedelock: CANLOCK_*, or CANLOCK_INHERIT */
     int ReaderAutoAddToActive;
+    int ReaderControlAgeCheck;	/* readercontrolagecheck: feedermaxacceptage for control messages */
     int ReaderDetailLog;
     int RememberSecs;
     int FeederMaxAcceptAge;

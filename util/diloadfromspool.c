@@ -47,7 +47,7 @@ int hisfd = -1;
 char msgId[MAXMSGIDLEN];
 char newsgroups[16384];
 uint32 GmtStart = 0;
-uint32 GmtEnd = 0;
+uint32 GmtEnd = (uint32)-1;	/* no end */
 const char *HistName;		/* the history file the entries go to */
 int LoadFailed = 0;		/* something could not be read: exit status 1 */
 int DamageCount = 0;		/* damaged places reported by artFailed() */
@@ -99,7 +99,7 @@ Usage(void)
 }
 
 uint32
-timeConv(char *tstr)
+timeConv(char *tstr, int last)
 {
     if (tstr == NULL || (strlen(tstr) != 12 && strlen(tstr) != 10)) {
 	fprintf(stderr, "Invalid time specification for -t option\n");
@@ -115,8 +115,10 @@ timeConv(char *tstr)
 	}
 	return(t);
     } else {
-	struct tm tm;
-	time_t t;
+	struct tm tm, lt;
+	time_t n, t = -1;
+	long long s;		/* time_t can have 32 bits */
+	int i;
 
 	bzero(&tm, sizeof(tm));
 	if (strptime(tstr, "%Y%m%d%H%M", &tm) == NULL) {
@@ -124,7 +126,27 @@ timeConv(char *tstr)
 	    fprintf(stderr, "Must be yyyymmddhhmm or D.nnnnnnnn\n");
 	    Usage();
 	}
-	t = mktime(&tm);
+	/*
+	 * This is local time.  The clock can skip it, or show it twice: then
+	 * -tb takes the first one and -te the last.  What mktime() does there
+	 * depends on the system, and it can be 25 hours off (Samoa, 2012), so
+	 * look through 26 hours before and after it.
+	 */
+	lt = tm;
+	lt.tm_isdst = -1;	/* mktime() finds out */
+	s = mktime(&lt);
+	for (i = -26 * 60; s != -1 && i <= 26 * 60 && (last || t == -1); ++i) {
+	    n = (time_t)(s + i * 60);
+	    if (n == s + i * 60 && localtime_r(&n, &lt) != NULL &&
+		lt.tm_year == tm.tm_year && lt.tm_mon == tm.tm_mon &&
+		lt.tm_mday == tm.tm_mday && lt.tm_hour == tm.tm_hour &&
+						lt.tm_min == tm.tm_min)
+		t = n;
+	}
+	if (t < 0) {
+	    fprintf(stderr, "There is no such local time: %s\n", tstr);
+	    exit(1);
+	}
 	return((uint32)(t / 60));
     }
 }
@@ -135,6 +157,7 @@ main(int ac, char **av)
     int flags = 0;
     int uflag = 0;
     int aflag = 0;
+    int startIsTime = 0;
     uint16 spoolObj = (uint16)-1;
     char *historyFileName = NULL;
 
@@ -212,10 +235,12 @@ main(int ac, char **av)
 	    case 't':
 		    if (*ptr == 'b') {
 			ptr++;
-			GmtStart = timeConv(*ptr ? ptr : av[++i]);
+			ptr = *ptr ? ptr : av[++i];
+			GmtStart = timeConv(ptr, 0);
+			startIsTime = (*ptr != 'D');
 		    } else if (*ptr == 'e') {
 			ptr++;
-			GmtEnd = timeConv(*ptr ? ptr : av[++i]);
+			GmtEnd = timeConv(*ptr ? ptr : av[++i], 1);
 		    } else {
 			fprintf(stderr, "Invalid option: %s\n", &ptr[-2]);
 			Usage();
@@ -257,12 +282,34 @@ main(int ac, char **av)
 	    flags &= ~HGF_NOSEARCH;
     }
 
+    if (GmtStart > GmtEnd) {
+	fprintf(stderr, "The time of -tb is after the time of -te\n");
+	exit(1);
+    }
+
+    LoadSpoolCtl(0, 1);
+
+    /*
+     * A connection stores for one reallocint in the directory of the time at
+     * which it began to, rounded down to a reallocint and to ten minutes.  So
+     * what came since the time of -tb can be in older directories, too.
+     */
+    if (startIsTime) {
+	MetaSpool *ms;
+	int r = 0;
+
+	for (ms = MetaSpools; ms != NULL; ms = ms->ms_Next)
+	    r = (ms->ms_ReAllocInterval > r) ? ms->ms_ReAllocInterval : r;
+	r = r / 30 + 9;		/* minutes, for two of them */
+	GmtStart = (GmtStart > r) ? GmtStart - r : 0;
+    }
+
     if (VerboseOpt) {
-	if (GmtStart != 0 && GmtEnd != 0)
+	if (GmtStart != 0 && GmtEnd != (uint32)-1)
 	    printf("Scanning directories from D.%08x to D.%08x\n", GmtStart, GmtEnd);
-	else if (GmtStart == 0 && GmtEnd != 0)
+	else if (GmtStart == 0 && GmtEnd != (uint32)-1)
 	    printf("Scanning directories from earliest to D.%08x\n", GmtEnd);
-	else if (GmtStart != 0 && GmtEnd == 0)
+	else if (GmtStart != 0)
 	    printf("Scanning directories from D.%08x to latest\n", GmtStart);
     }
     if (UnExpireOpt) {
@@ -273,8 +320,6 @@ main(int ac, char **av)
 	    exit(1);
 	}
     }
-
-    LoadSpoolCtl(0, 1);
 
     if (spoolObj != (uint16)-1 &&
 			GetSpoolPath(spoolObj, 0, ARTFILE_DIR) == NULL) {
@@ -614,8 +659,7 @@ ScanSpool(uint16 spoolobj)
 	    int sd;
 
 	    if (sscanf(den->d_name, "D.%x", &gmt) == 1) {
-		if ((GmtStart != 0 && gmt < GmtStart) ||
-					(GmtEnd != 0 && gmt > GmtEnd))
+		if (gmt < GmtStart || gmt > GmtEnd)
 		    continue;
 		addFile(strdup(den->d_name));
 	    } else if (sscanf(den->d_name, "N.%x", &sd) == 1) {
@@ -661,7 +705,7 @@ ScanSpoolDirectory(char *dpath, int gmt, uint16 spoolobj)
 {
     DIR *dir;
 
-    if ((GmtStart != 0 && gmt < GmtStart) || (GmtEnd != 0 && gmt > GmtEnd))
+    if (gmt < GmtStart || gmt > GmtEnd)
 	return;
 
     if (VerboseOpt)
@@ -917,6 +961,7 @@ ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spool
 	const char *what;	/* what is wrong with the article */
 	const char *why = NULL;
 	int gz;
+	int haveBytes = 0;
 	int len;
 	int next;		/* where the next article starts */
 	char tail[TAILSIZE] = { 0 };
@@ -983,7 +1028,7 @@ ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spool
 	artpos = artbase;
 	msgId[0] = 0;
 	newsgroups[0] = 0;
-	while (arthdrlen > 11) {
+	while (arthdrlen > 6) {
 	    int l;
 
 	    /*
@@ -1008,10 +1053,12 @@ ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spool
 		}
 	    }
 
-	    if (strncasecmp(artpos, "Message-ID:", 11) == 0) {
+	    if (l > 11 && strncasecmp(artpos, "Message-ID:", 11) == 0) {
 		diablo_strlcpynl(msgId, artpos + 11, l - 11, sizeof(msgId));
-	    } else if (strncasecmp(artpos, "Newsgroups:", 11) == 0) {
+	    } else if (l > 11 && strncasecmp(artpos, "Newsgroups:", 11) == 0) {
 		diablo_strlcpynl2(newsgroups, ',', artpos + 11, l - 11, sizeof(newsgroups));
+	    } else if (l > 6 && strncasecmp(artpos, "Bytes:", 6) == 0) {
+		haveBytes = 1;
 	    }
 	    arthdrlen -= l;
 	    artpos += l;
@@ -1021,6 +1068,9 @@ ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spool
 	    what = "no valid Message-ID in the article";
 	if (what == NULL) {
 	    History h = { 0 };
+	    /* the bytes behind the header lines, and without the "." line */
+	    int behind = ah.ArtLen - ah.ArtHdrLen;
+	    int end = behind - ((ah.StoreType & STORETYPE_WIRE) ? 3 : 0);
 
 	    h.hv = msgidhash(id);
 	    h.iter = iter;
@@ -1028,11 +1078,18 @@ ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spool
 	    h.exp = 100 + spoolobj;
 	    h.boffset = b;
 	    h.bsize = ah.StoreLen - 1;
-	    headOnly = 0;
-	    if (ah.ArtHdrLen == ah.ArtLen) {
+	    /*
+	     * An article from a header-only feed always has a Bytes: line,
+	     * as diablo refuses it without one, and seldom a body (a control
+	     * message can have one).  Without a body only the empty line is
+	     * there: LF, or CR LF in wire format.  Versions before 7.0 took
+	     * the other one too.  LF LF is a body of one empty line.  (Of
+	     * a plain article these bytes are in tail, not in artbase.)
+	     */
+	    headOnly = haveBytes && (end < 2 || (end == 2 &&
+		(gz ? artbase[ah.ArtHdrLen] : tail[TAILNEXT - 1 - behind]) == '\r'));
+	    if (headOnly)
 		h.exp |= EXPF_HEADONLY;
-		headOnly = 1;
-	    }
 	    cSize[0] = 0;
 	    if (ah.StoreType & STORETYPE_GZIP) {
 		h.bsize = ah.ArtLen + ah.HeadLen;
@@ -1255,6 +1312,7 @@ DoArticle(History *h, const char *id, char *nglist, char *dist,
     if (RequeueOpt) {
 	char path[PATH_MAX];
 	ArticleFileName(path, (int)sizeof(path), h, ARTFILE_FILE_REL);
+	NormalizeNewsgroups(nglist);	/* no tab in it: that ends a field */
 	if (printf("SOUT\t%s\t%lld,%ld\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
 	    path, (long long)h->boffset, (long)h->bsize, id, nglist, dist,
 	    npath, headOnly, artType, cSize
