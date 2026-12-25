@@ -634,7 +634,8 @@ func rebuildLongerRest(a [][]byte) []rebuildPiece {
 
 // spoolReadSource is an LD_PRELOAD library: a buffer whose size is a multiple of the page size gets
 // a page behind it that cannot be read, so a read past its end ends the program. When a spool file
-// (/B.xxxx) is read into such a buffer, it marks that (SHIM_MARK).
+// (/B.xxxx) is read into such a buffer, it marks that (SHIM_MARK). With NO_GUARD defined it leaves the
+// buffers alone, for programs that call realloc().
 //
 // When byte SHIM_AT of the spool file B.0001 is read, it first cuts the file to SHIM_CUT bytes, as the
 // feeder cuts off an article that it has taken back. Without SHIM_CUT that byte is in a bad block of
@@ -660,6 +661,7 @@ const spoolReadSource = `#define _GNU_SOURCE
 static char *base[SLOTS];
 static size_t size[SLOTS];
 
+#ifndef NO_GUARD
 void *
 malloc(size_t len)
 {
@@ -700,6 +702,7 @@ free(void *p)
 	real = (void (*)(void *))dlsym(RTLD_NEXT, "free");
     real(p);
 }
+#endif
 
 static void
 guarded(int fd, char *buf)
