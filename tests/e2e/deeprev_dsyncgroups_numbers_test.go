@@ -72,7 +72,7 @@ func TestDeepRevDsyncgroupsLargeNumbers(t *testing.T) {
 // the NB, NE and NX numbers with sprintf("%010lld") into 16-byte buffers. A number of 16
 // digits or more from the remote's LIST ACTIVE ran past the buffer on the stack. Numbers above
 // 10^14 (far above any real group) are now refused with a message, and the group keeps its
-// numbers; a number just below the bound is still taken.
+// numbers; a number just below the bound is still taken. The exit status is 1 (D-351).
 func TestDeepRevDsyncgroupsNumberBounds(t *testing.T) {
 	s := NewSite(t, SiteOptions{NoStart: true})
 	db := filepath.Join(s.Dir, "deeprev.kp")
@@ -83,10 +83,7 @@ func TestDeepRevDsyncgroupsNumberBounds(t *testing.T) {
 		"beta 99999999999999999999 1 y", // 20 digits, past 64 bits
 		"gamma 99999999999999 1 y",      // 14 digits: still taken
 	}}.listen(t)
-	out, err := s.TryRun("dsyncgroups", "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-a", "-NE", "-v")
-	if err != nil {
-		t.Fatalf("dsyncgroups with 16- and 20-digit remote numbers: %v\n%s", err, out)
-	}
+	out := dsyncRun(t, s, 1, "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-a", "-NE", "-v")
 	for _, g := range []string{"alpha", "beta"} {
 		if !strings.Contains(out, "Article number out of range - skipping : "+g) {
 			t.Errorf("%s: no \"out of range\" line:\n%s", g, out)
@@ -105,10 +102,7 @@ func TestDeepRevDsyncgroupsNumberBounds(t *testing.T) {
 		"beta 99999999999999999999 1 y",
 		"gamma 99999999999999 1 y",
 	}}.listen(t) // a fake peer takes one connection
-	out, err = s.TryRun("dsyncgroups", "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-a", "-NE", "-D", "-v")
-	if err != nil {
-		t.Fatalf("dsyncgroups -D: %v\n%s", err, out)
-	}
+	out = dsyncRun(t, s, 1, "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-a", "-NE", "-D", "-v")
 	for _, g := range []string{"alpha", "beta", "gamma"} {
 		if live, _, _ := kpRecords(t, db, g); len(live) != 1 {
 			t.Errorf("dsyncgroups -D: %s has %d live records, want 1 (it is listed by the remote)\n%s", g, len(live), out)
@@ -123,28 +117,19 @@ func TestDeepRevDsyncgroupsNumberBounds(t *testing.T) {
 		t.Fatalf("setup: dkp did not write delta with NE=1000000000000000: %q", live)
 	}
 	port = dsyncPeer{Active: []string{"gamma 99999999999999 1 y"}}.listen(t)
-	out, err = s.TryRun("dsyncgroups", "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-a", "-NE", "-v")
-	if err != nil {
-		t.Fatalf("dsyncgroups with a local NE of 16 digits: %v\n%s", err, out)
-	}
+	out = dsyncRun(t, s, 1, "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-a", "-NE", "-v")
 	if !strings.Contains(out, "Article number out of range - skipping : delta") {
 		t.Errorf("no \"out of range\" line for the local record delta:\n%s", out)
 	}
 	// with -g a remote line for delta must not make it a new group that is written over
 	// its record, and -D must not delete it (Terra, re-review of this fix)
 	port = dsyncPeer{Active: []string{"delta 50 1 y", "gamma 99999999999999 1 y"}}.listen(t)
-	out, err = s.TryRun("dsyncgroups", "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-g", "-a", "-NE", "-v")
-	if err != nil {
-		t.Fatalf("dsyncgroups -g with a remote line for delta: %v\n%s", err, out)
-	}
+	out = dsyncRun(t, s, 1, "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-g", "-a", "-NE", "-v")
 	if ne := deepRevNE(t, db, "delta"); ne != "1000000000000000" || strings.Contains(out, "Creating delta") {
 		t.Errorf("dsyncgroups -g wrote over the local record of delta: NE=%s\n%s", ne, out)
 	}
 	port = dsyncPeer{Active: []string{"gamma 99999999999999 1 y"}}.listen(t)
-	out, err = s.TryRun("dsyncgroups", "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-a", "-NE", "-D", "-v")
-	if err != nil {
-		t.Fatalf("dsyncgroups -D: %v\n%s", err, out)
-	}
+	out = dsyncRun(t, s, 1, "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db, "-a", "-NE", "-D", "-v")
 	if live, _, _ := kpRecords(t, db, "delta"); len(live) != 1 {
 		t.Errorf("dsyncgroups -D deleted delta, whose record it leaves alone\n%s", out)
 	}

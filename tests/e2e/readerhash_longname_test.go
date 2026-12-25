@@ -56,8 +56,8 @@ func TestDgrpctlMasscancelHierLongGroupName(t *testing.T) {
 	b, err := cmd.CombinedOutput()
 	out := string(b)
 	noSanitizerReport(t, out)
-	if err != nil {
-		t.Fatalf("dgrpctl masscancel: %v\n%.600s", err, out)
+	if dgrpctlStatus(t, err) != 1 { // for the invalid Message-ID (D-351)
+		t.Fatalf("dgrpctl masscancel: %v, want exit status 1\n%.600s", err, out)
 	}
 	if !strings.Contains(out, "invalid message-id: bogus") || strings.Contains(out, "invalid group") {
 		t.Errorf("dgrpctl masscancel output:\n%.600s", out)

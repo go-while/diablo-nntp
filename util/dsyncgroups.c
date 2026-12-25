@@ -74,6 +74,13 @@ int SyncArtNumbersMaxPerc = 0;	/* max % value to increase upwards	*/
 #define DSYNC_ADD_MAX	1000000000	/* -n: 10^9 */
 int VerboseOpt = 0;
 int ForReal = 1;
+
+/*
+ * 1 once something that was asked for was refused or not done (D-351).  Not for
+ * what a healthy site can have at every run: a name on the list that
+ * ValidGroupName() refuses, or an end number that a negative -n takes below 0
+ */
+static int ExitStatus = 0;
 char *SyncModStatusFlag = NULL;
 char *BindHost = NULL;
 char *BindPort = NULL;
@@ -150,6 +157,7 @@ ReadListLine(char *buf, int size, int *plen)
 	printf("Line over %d bytes - skipping : %s\n", size - 1, name);
     }
     ++ListLinesDropped;
+    ExitStatus = 1;
     return(-1);
 }
 
@@ -443,6 +451,7 @@ main(int ac, char **av)
 	    break;
 	default:
 	    fprintf(stderr, "Unknown option: %s\n", ptr - 2);
+	    ExitStatus = 1;
 	    break;
 	}
     }
@@ -710,6 +719,7 @@ main(int ac, char **av)
 		if (memchr(cmd, 0, len) != NULL) {
 		    printf("NUL in active line - skipping\n");
 		    ++ListLinesDropped;
+		    ExitStatus = 1;
 		    continue;
 		}
 		processLine(cmd, wild, &count, &ok);
@@ -774,8 +784,11 @@ main(int ac, char **av)
 	 * ReadListLine() returns 0 for an end and for a read error alike: a
 	 * "." before an error is not the end of the file.
 	 */
-	if (ferror(Fi))
+	if (ferror(Fi)) {
 	    GFileReadErr = errno ? errno : EIO;
+	    printf("-G file %s: read error (%s)\n", grpfile, strerror(GFileReadErr));
+	    ExitStatus = 1;
+	}
 	if (!dot)
 	    GFileNoDot = 1;
 	printf("%d groups found\n", count);
@@ -893,6 +906,7 @@ main(int ac, char **av)
     {
 	int i;
 	int nowt = (int)time(NULL);
+	int askedDelete = SyncDeleteOpt;
 
 	/*
 	 * A -G file whose last line that is not blank is not a
@@ -941,6 +955,12 @@ main(int ac, char **av)
 			continue;
 		}
 
+		/* -D would have deleted it, but the list is incomplete */
+		if (askedDelete && !SyncDeleteOpt &&
+		    !(group->gr_State & GRF_FROMREMOTE) &&
+		    (group->gr_State & GRF_FROMLOCAL))
+		    ExitStatus = 1;
+
 		/*
 		 * If group did not come from remote and SyncDeleteOpt is set,
 		 * delete the group.
@@ -963,6 +983,7 @@ main(int ac, char **av)
 			/* the reader layout cannot name its files (D-334) */
 			if (why != NULL) {
 			    printf("Not creating %s: %s\n", group->gr_GroupName, why);
+			    ExitStatus = 1;
 			    continue;
 			}
 			printf("Creating %s", group->gr_GroupName);
@@ -1034,7 +1055,7 @@ main(int ac, char **av)
 	}
     }
 
-    return(0);
+    return(ExitStatus);
 }
 
 void
@@ -1076,6 +1097,10 @@ processLine(char *cmd, char *wild, int *count, int *ok)
 	 * in dactive.kp and part of the overview file names
 	 */
 	if (ValidGroupName(group) < 0) {
+	    /* an older dsyncgroups may have made it: it is listed (pass 3: none is made) */
+	    grp = EnterGroup(3, group, -1, -1, -1, -1, -1, NULL, NULL);
+	    if (grp)
+		grp->gr_State |= GRF_FROMREMOTE;
 	    SanitizeString(group);
 	    printf("Invalid group name - skipping : %s\n", group);
 	    ++ListLinesDropped;
@@ -1085,6 +1110,7 @@ processLine(char *cmd, char *wild, int *count, int *ok)
 	if (*gend == '-' || *gbeg == '-') {
 	    printf("Invalid group begin or end number - skipping : %s\n", group);
 	    ++ListLinesDropped;
+	    ExitStatus = 1;
 	    return;
 	}
 
@@ -1122,6 +1148,7 @@ malformed:
 	SanitizeString(group);
 	printf("Malformed active line - skipping : %s\n", group);
 	++ListLinesDropped;
+	ExitStatus = 1;
 }
 
 char *
@@ -1173,6 +1200,7 @@ EnterGroup(int pass, const char *groupName, artno_t begNo, artno_t endNo, artno_
 	 * is, -D included.
 	 */
 	printf("Article number out of range - skipping : %s\n", groupName);
+	ExitStatus = 1;
 	if (pass == 1 && group == NULL) {
 	    *pgroup = group = calloc(sizeof(Group) + strlen(groupName) + 1, 1);
 	    group->gr_State = GRF_BADNUM;
