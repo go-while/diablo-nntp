@@ -10,6 +10,8 @@
 # through dpath, so this script never assumes /news.  The start options and
 # the other settings come from diablo-ctl.conf: given with -f, or
 # <path_home>/diablo-ctl.conf when it exists.  See samples/adm/diablo-ctl.conf.
+# If the programs are owned by root and root runs this script, the settings file and
+# its directory must be owned by root too: "Who owns the files" in INSTALL.
 #
 # Run it as root (the daemons bind their port, then switch to the news user)
 # or as the user the daemons run as.  POSIX sh.
@@ -55,7 +57,9 @@ say() { echo "diablo-ctl: $*"; }
 
 conf=""
 force=no
-while getopts C:f:F opt; do
+stage=""
+# -S is only used by this script itself: see part() and allbynews()
+while getopts C:f:FS: opt; do
     case $opt in
 	C)
 	    # absolute: the script changes to path_home before starting
@@ -63,6 +67,7 @@ while getopts C:f:F opt; do
 	    export DIABLO_CONFIG_PATH ;;
 	f) conf=$OPTARG ;;
 	F) force=yes ;;
+	S) stage=$OPTARG ;;
 	*) usage ;;
     esac
 done
@@ -73,55 +78,198 @@ which=${2:-all}
 case $action in start|stop|restart|status|check) ;; *) usage ;; esac
 case $which in diablo|dreaderd|all) ;; *) usage ;; esac
 
-# Settings, before the binary directory is known: a -f file may set DIABLO_BIN.
-if [ -n "$conf" ]; then
-    [ -r "$conf" ] || { say "cannot read $conf"; exit 1; }
-    # "." searches PATH for a name without a slash
-    case $conf in */*) ;; *) conf=./$conf ;; esac
-    . "$conf"
-fi
-
-# The binaries: DIABLO_BIN, else ../dbin next to this script (an installed
-# <home>/adm/diablo-ctl or the source tree's samples/adm), else /news/dbin.
-if [ -z "${DIABLO_BIN:-}" ]; then
-    here=$(cd "$(dirname "$0")" && pwd)
-    for d in "$here/../dbin" "$here/../../dbin" /news/dbin; do
-	if [ -x "$d/diablo" ]; then
-	    DIABLO_BIN=$(cd "$d" && pwd)
-	    break
-	fi
-    done
-fi
-[ -n "${DIABLO_BIN:-}" ] && [ -x "$DIABLO_BIN/dpath" ] || { say "no diablo binaries found; set DIABLO_BIN"; exit 1; }
-
-# The paths of the site, from the binaries' own view of diablo.config.
-derive() {
-    home=$("$DIABLO_BIN/dpath" home) || { say "dpath cannot read diablo.config"; exit 1; }
-    logdir=$("$DIABLO_BIN/dpath" log) || { say "dpath cannot read diablo.config"; exit 1; }
-    dqueue=$(cd "$("$DIABLO_BIN/dpath" dqueue 2>/dev/null)" 2>/dev/null && pwd -P) || dqueue=""
-}
-derive
-# The settings file exists but is not readable by this user (it is owned by root, mode
-# 600, and diablo-ctl runs as news): without it a start would use the wrong daemons
-# and options, so it is refused.  stop and status go on and look at both daemons,
-# as they do when DIABLO_DAEMONS names no valid one.
-if [ -z "$conf" ] && [ -e "$home/diablo-ctl.conf" ] && [ ! -r "$home/diablo-ctl.conf" ]; then
-    unread="$home/diablo-ctl.conf is not readable by user $(id -un)"
+# unreadable <file>: the settings file exists but is not readable by this user (it is
+# owned by root, mode 600, and diablo-ctl runs as news).  Without it a start would use the
+# wrong daemons and options, so it is refused.  stop and status go on and look at
+# both daemons, as they do when DIABLO_DAEMONS names no valid one.
+unreadable() {
+    unread="$1 is not readable by user $(id -un)"
     case $action in
-	start|restart|check) say "$unread.  Run as root: chgrp $(id -gn) $home/diablo-ctl.conf; chmod 640 $home/diablo-ctl.conf"; exit 1 ;;
+	start|restart|check) say "$unread.  Run as root: chgrp $(id -gn) $1; chmod 640 $1"; exit 1 ;;
     esac
     say "warning: $unread; using the defaults"
     DIABLO_DAEMONS="diablo dreaderd"
+}
+
+# The directory of this script, with symbolic links to it followed.
+me=$0
+while [ -L "$me" ]; do
+    link=$(readlink "$me") || break
+    case $link in /*) me=$link ;; *) me=$(dirname "$me")/$link ;; esac
+done
+here=$(cd "$(dirname "$me")" && pwd -P)
+me=$here/$(basename "$me")
+
+# findbin: the binaries when DIABLO_BIN is not set: ../dbin next to this script (an
+# installed <home>/adm/diablo-ctl or the source tree's samples/adm), else /news/dbin.
+findbin() {
+    for d in "$here/../dbin" "$here/../../dbin" /news/dbin; do
+	if [ -x "$d/diablo" ]; then
+	    (cd "$d" && pwd)
+	    return
+	fi
+    done
+}
+
+# onlyroot <path>: true if path is owned by root and writable only by root.  A
+# directory with the sticky bit (mode 1775, as /news) is accepted too: other users can
+# create files in it, but cannot rename or remove files that are owned by root.  A
+# symbolic link is not accepted.
+onlyroot() {
+    set -- $(ls -ldn "$1" 2>/dev/null)
+    [ "${3:-}" = 0 ] || return 1
+    case $1 in
+	l*) return 1 ;;
+	d????????[tT]*) return 0 ;;
+	?????w*|????????w*) return 1 ;;
+    esac
+    return 0
+}
+
+# judge <dbin>: sets rootowned to yes if root runs this script and the programs and the
+# directory above dbin are owned by root ("Who owns the files" in INSTALL).  Root then
+# only reads the settings file, sets the limit of open files and starts the daemon,
+# which has to open its port.  Everything else runs as the user news (asnews).  If the
+# programs are owned by news, root does everything, as in 7.0-REL.
+judge() {
+    rootowned=no
+    if [ "$(id -u)" -eq 0 ] && [ -n "$1" ] && onlyroot "$1/." && onlyroot "$1/.."; then rootowned=yes; fi
+}
+
+# asnews <program> [argument ...]: run it as the user news if
+# rootowned is yes, else as the current user.
+asnews() {
+    if [ "$rootowned" = yes ]; then "${DIABLO_BIN:-$bin}/dstart" run "$@"; else "$@"; fi
+}
+
+# allbynews: stop and status do not need root.  Runs this script again as the user
+# news, with the same settings.
+allbynews() {
+    case $rootowned:$action in yes:stop|yes:status) ;; *) return 0 ;; esac
+    set -- -S root "$action" "$which"
+    [ -z "$conf" ] || set -- -f "$conf" "$@"
+    exec "${DIABLO_BIN:-$bin}/dstart" run /bin/sh "$me" "$@"
+}
+
+# rootconf: read the settings file $conf.  It must be a regular file with only one hard
+# link, owned by root and writable only by root, and its directory must be owned by
+# root.  The checks and the reading are done from inside that directory.
+rootconf() {
+    name=$(basename "$conf")
+    cd "$(dirname "$conf")" || exit 1
+    dir=$(pwd -P)
+    ok=yes
+    onlyroot . || ok=no
+    # found through path_home: not in a directory like /tmp
+    [ -n "$named" ] || case $(ls -ldn .) in d???????w*) ok=no ;; esac
+    if [ $ok = no ]; then
+	if [ -n "$named" ] || [ "$dir" = "$(cd "$DIABLO_BIN/.." && pwd -P)" ]; then
+	    say "$conf was not read.  The directory it is in must be owned by root and have mode 755.  If news creates files in that directory, the mode must be 1775 (see \"Who owns the files\" in INSTALL)."
+	else
+	    say "path_home in diablo.config is $home, but $home is not owned by root, or other users can write to it.  If $home is the site you want, run diablo-ctl again with: -f $conf"
+	fi
+	exit 1
+    fi
+    conf=$dir/$name
+    # first the owner and the mode, then the type and the number of hard links
+    wrong=""
+    onlyroot "./$name" || wrong=owner
+    if [ -L "./$name" ] || [ ! -f "./$name" ] || [ "$(ls -ldn "./$name" | awk '{ print $2 }')" != 1 ]; then wrong=type; fi
+    case $wrong in
+	owner) say "$conf was not read.  It must be owned by root and writable only by root.  Check its contents first, then run: chown root:news $conf; chmod 640 $conf"; exit 1 ;;
+	type) say "$conf was not read.  It must be a regular file with only one hard link, not a symbolic link.  Put a regular file in its place, then run: chown root:news $conf; chmod 640 $conf"; exit 1 ;;
+    esac
+    . "./$name"
+    cd /
+}
+
+# strictconf: true if the file named with -f must follow the rules of rootconf().
+# - Its directory is owned by root: yes, unless the programs are owned by news, as far as
+#   they are known before the file is read.
+# - Its directory is owned by news: no.  The programs of that site are owned by news, and
+#   it is run as in 7.0-REL.  The exception is a directory inside the home directory of
+#   the site whose programs are owned by root.
+strictconf() {
+    [ "$(id -u)" -eq 0 ] && [ "$conf" != /dev/null ] || return 1
+    dir=$(dirname "$conf")
+    if onlyroot "$dir/."; then
+	[ -n "$bin" ] && [ "$rootowned" = no ] && [ ! -d "$dir/dbin" ] || return 0
+	# the file can set DIABLO_BIN: to a dbin that is owned by root, or to a value that
+	# only the shell can expand
+	binline=$(sed -n 's/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}DIABLO_BIN=//p' "$conf" 2>/dev/null | tail -1 | tr -d "\"'")
+	case $binline in '') return 1 ;; *[!A-Za-z0-9/._+-]*) return 0 ;; esac
+	onlyroot "$binline/."
+	return $?
+    fi
+    [ "$rootowned" = yes ] || return 1
+    site=$(cd "$bin/.." && pwd -P)
+    case $conf in "$(dirname "$bin")"/*|"$site"/*) return 0 ;; esac
+    case $(cd "$dir" 2>/dev/null && pwd -P)/ in "$site"/*) return 0 ;; esac
+    return 1
+}
+
+bin=${DIABLO_BIN:-$(findbin)}
+judge "$bin"
+named=$conf
+if [ -n "$conf" ] && [ "$(id -u)" -eq 0 ]; then
+    case $conf in /*) ;; *) conf=$(pwd)/$conf ;; esac
 fi
-if [ -z "$conf" ] && [ -r "$home/diablo-ctl.conf" ]; then
+allbynews
+
+# Settings, before the binary directory is settled: a -f file may set DIABLO_BIN.
+if [ -n "$conf" ]; then
+    [ -e "$conf" ] || { say "cannot read $conf"; exit 1; }
+    # "." searches PATH for a name without a slash
+    case $conf in */*) ;; *) conf=./$conf ;; esac
+    if strictconf; then
+	rootconf
+    elif [ -r "$conf" ]; then
+	. "$conf"
+    else
+	# With -f, stop and status end with an error too.  But when root has named the
+	# file and only news, which goes on for root (allbynews), cannot read it, they
+	# warn: root must be able to stop the daemons.
+	case $stage:$action in :stop|:status) say "cannot read $conf"; exit 1 ;; esac
+	unreadable "$conf"
+    fi
+fi
+
+DIABLO_BIN=${DIABLO_BIN:-$bin}
+[ -n "$DIABLO_BIN" ] && [ -x "$DIABLO_BIN/dpath" ] || { say "no diablo binaries found; set DIABLO_BIN"; exit 1; }
+judge "$DIABLO_BIN"
+allbynews
+asnews /bin/sh -c : || { say "$DIABLO_BIN/dstart could not run a program as user news"; exit 1; }
+
+# The paths of the site, from the binaries' own view of diablo.config.
+derive() {
+    home=$(asnews "$DIABLO_BIN/dpath" home) || { say "dpath cannot read diablo.config"; exit 1; }
+    logdir=$(asnews "$DIABLO_BIN/dpath" log) || { say "dpath cannot read diablo.config"; exit 1; }
+    dqueue=$(cd "$(asnews "$DIABLO_BIN/dpath" dqueue 2>/dev/null)" 2>/dev/null && pwd -P) || dqueue=""
+}
+derive
+# The settings of the site: diablo-ctl.conf in path_home.
+defconf=$home/diablo-ctl.conf
+if [ -z "$conf" ] && [ -e "$defconf" ]; then
     oldbin=$DIABLO_BIN
-    . "$home/diablo-ctl.conf"
+    if [ "$rootowned" = yes ]; then
+	conf=$defconf
+	rootconf
+    elif [ -r "$defconf" ]; then
+	. "$defconf"
+    else
+	unreadable "$defconf"
+    fi
     # It may name other binaries: then the paths come from those, not from
     # a mix of the two installations.
     if [ "$DIABLO_BIN" != "$oldbin" ]; then
 	[ -x "$DIABLO_BIN/dpath" ] || { say "no diablo binaries in DIABLO_BIN=$DIABLO_BIN (set in $home/diablo-ctl.conf)"; exit 1; }
+	judge "$DIABLO_BIN"
 	derive
     fi
+fi
+if [ "$rootowned" = yes ] && [ -n "$conf" ] && ! asnews /bin/sh -c '[ -r "$1" ]' sh "$conf"; then
+    say "$conf is not readable by news.  Run: chown root:news $conf; chmod 640 $conf.  News must also be able to enter the directory it is in."
+    exit 1
 fi
 
 # The option strings and lists below are split into words and must stay
@@ -236,7 +384,8 @@ ctl_status_cleanup() {
     fi
 }
 
-trap 'ctl_status_cleanup' 0
+newspart=""
+trap 'ctl_status_cleanup; [ -z "$newspart" ] || kill -TERM "$newspart" 2>/dev/null' 0
 trap 'exit 1' HUP INT TERM
 
 # A local error preparing or reading the reply says nothing about the daemon.
@@ -468,8 +617,8 @@ preflight() {
 }
 
 # dkptrim <daemon>: trim and sort the active file (dkp -t, dkp -s) while no
-# daemon of this site runs (dkp needs the file to itself).  As root the files
-# are given back to their owner.
+# daemon of this site runs (dkp needs the file to itself).  When root runs it,
+# dkp works as the user that owns the file.
 dkptrim() {
     [ "$DIABLO_DKP_TRIM" = yes ] || return 0
     for check_daemon in diablo dreaderd; do
@@ -488,9 +637,7 @@ dkptrim() {
 	dreaderd) f=$("$DIABLO_BIN/dpath" reader_dactive) ;;
     esac
     [ -f "$f" ] || return 0
-    owner=$(ls -ldn "$f" | awk '{ print $3 ":" $4 }')
     "$DIABLO_BIN/dkp" -t "$f" >/dev/null && "$DIABLO_BIN/dkp" -s "$f" >/dev/null || say "$1: dkp could not trim and sort $f"
-    [ "$(id -u)" -eq 0 ] && chown "$owner" "$f"
     return 0
 }
 
@@ -516,11 +663,38 @@ nofile_ok() {
     return 1
 }
 
-start_one() {
+# part before|after|check|stop <daemon>: one part of start, restart or check, which does
+# not need root.  If rootowned is yes, this script is run again as the user news for it
+# (option -S), with the same settings.  That run is in the background and is waited for,
+# so that a signal that only this process gets is handled at once and passed on to it (see
+# the traps above).
+part() {
+    if [ "$rootowned" = yes ]; then
+	set -- -S "$1" "$action" "$2"
+	[ "$force" != yes ] || set -- -F "$@"
+	[ -z "$conf" ] || set -- -f "$conf" "$@"
+	"$DIABLO_BIN/dstart" run /bin/sh "$me" "$@" &
+	newspart=$!
+	wait "$newspart"
+	set -- $?
+	newspart=""
+	return "$1"
+    fi
+    case $1 in
+	before) start_before "$2" ;;
+	after) start_after "$2" ;;
+	check) preflight "$2" ;;
+	stop) stop_one "$2" ;;
+	*) usage ;;
+    esac
+}
+
+# start_before <daemon>: 0, it can be started; 4, it runs already; 1, it cannot.
+start_before() {
     d=$1
     if up "$d"; then
-	report_start "$d" "is already running"
-	return $?
+	report_start "$d" "is already running" && return 4
+	return 1
     elif [ "$?" -eq 2 ]; then
 	return 1
     fi
@@ -530,7 +704,19 @@ start_one() {
     dkptrim "$d"
     case $? in
 	1) return 1 ;;
-	2) report_start "$d" "is already running"; return $? ;;
+	2) report_start "$d" "is already running" && return 4
+	   return 1 ;;
+    esac
+    return 0
+}
+
+start_one() {
+    d=$1
+    part before "$d"
+    case $? in
+	0) ;;
+	4) return 0 ;;
+	*) return 1 ;;
     esac
     nofile_ok "$d" || return 1
     [ -n "${DIABLO_NOFILE:-}" ] && ulimit -n "$DIABLO_NOFILE"
@@ -551,6 +737,12 @@ start_one() {
 		"$DIABLO_BIN/dreaderd" $DREADERD_OPTS
 	    fi ;;
     esac || { say "$d did not start (exit status $?)"; return 1; }
+    part after "$d"
+}
+
+# start_after <daemon>: wait until the started daemon answers.
+start_after() {
+    d=$1
     remaining=$DIABLO_START_WAIT
     first_probe=yes
     answer=1
@@ -678,6 +870,11 @@ status_one() {
     return 3
 }
 
+if [ -n "$stage" ] && [ "$stage" != root ]; then
+    part "$stage" "$which"
+    exit $?
+fi
+
 rc=0
 case $action in
     start)
@@ -690,13 +887,13 @@ case $action in
     restart)
 	# Check every selected daemon before stopping even the first one.
 	if [ "$force" != yes ] && [ "$DIABLO_PREFLIGHT" = yes ]; then
-	    for d in $daemons; do preflight "$d" || rc=1; done
+	    for d in $daemons; do part check "$d" || rc=1; done
 	fi
 	for d in $daemons; do nofile_ok "$d" || rc=1; done
 	[ "$rc" -eq 0 ] || { say "restart refused: a check failed; no daemon stopped"; exit 1; }
 	for d in dreaderd diablo; do
 	    case " $daemons " in
-		*" $d "*) stop_one "$d" || { rc=1; break; } ;;
+		*" $d "*) part stop "$d" || { rc=1; break; } ;;
 	    esac
 	done
 	[ "$rc" -eq 0 ] && for d in $daemons; do start_one "$d" || rc=1; done ;;
@@ -710,7 +907,7 @@ case $action in
 	done ;;
     check)
 	for d in $daemons; do
-	    if preflight "$d"; then say "$d: checks passed"; else rc=1; fi
+	    if part check "$d"; then say "$d: checks passed"; else rc=1; fi
 	done ;;
 esac
 exit $rc

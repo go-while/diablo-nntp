@@ -16,6 +16,10 @@ command line.  If no key/data is specified, DKP takes key or
 key tok=data lines from the standard input.  The data may not contain
 spaces, tabs, or newlines.
 .PP
+When root runs DKP, DKP works as the user that owns the file.
+If the file is a symbolic link, it works as the user that owns the link.
+DKP does not open a file that is owned by root and has more than one hard link.
+.PP
 .B -x
 \- cause the specified key (or keys on stdin, one per line) to be 
 deleted from the database.

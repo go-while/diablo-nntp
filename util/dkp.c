@@ -52,6 +52,40 @@ readLine(FILE *fi, char **pbuf, size_t *psize)
     return(1);
 }
 
+/*
+ * If root runs dkp, change to the user that owns the database, so that the
+ * trimmed file is owned by that user too.  For a symbolic link this is the
+ * owner of the link, not of the file it leads to.  A database that is owned
+ * by root is opened as root, but not if it has more than one hard link.  A
+ * database that does not exist (-w creates it) is created as root.  Returns
+ * -1 when dkp must not go on.
+ */
+static int
+BecomeOwner(const char *fileName)
+{
+    struct stat st;
+    struct passwd *pw;
+    gid_t gid;
+
+    if (geteuid() != 0 || lstat(fileName, &st) < 0)
+	return(0);
+    if (st.st_uid == 0) {
+	if (S_ISREG(st.st_mode) && st.st_nlink > 1) {
+	    fprintf(stderr, "%s is owned by root and has more than one hard link; dkp does not open it\n",
+		fileName);
+	    return(-1);
+	}
+	return(0);
+    }
+    gid = ((pw = getpwuid(st.st_uid)) != NULL) ? pw->pw_gid : st.st_gid;
+    if (setgroups(1, &gid) < 0 || setgid(gid) < 0 || setuid(st.st_uid) < 0) {
+	fprintf(stderr, "Unable to become uid %lu, the owner of %s: %s\n",
+		(unsigned long)st.st_uid, fileName, strerror(errno));
+	return(-1);
+    }
+    return(0);
+}
+
 int
 main(int ac, char **av)
 {
@@ -120,6 +154,9 @@ main(int ac, char **av)
 	printf("DKP [-d] [-s] [-r] [-w] [-t [-B]] filename [key [tok=data]]\n");
 	exit(0);
     }
+
+    if (BecomeOwner(fileName) < 0)
+	return(1);
 
     if (trimMode == 1) {
 	/*

@@ -9,6 +9,12 @@ dstart \- open the news port and start diablo or dreaderd as news
 [
 .I options
 ]
+.PP
+.B dstart run
+.I program
+[
+.I argument ...
+]
 .SH DESCRIPTION
 .I dstart
 opens the listening socket (by default the nntp port on all IPv4
@@ -63,6 +69,24 @@ Only one IPv4 address can be bound; start dreaderd as root to listen on
 several addresses or on IPv6.
 .I diablo-ctl
 (adm/diablo-ctl) is the usual way to start the daemons.
+.SS "dstart run"
+Runs a program, given with its full path, as the user and group news and waits
+for it.
+.I diablo-ctl
+uses it when root runs
+.IR diablo-ctl ,
+for everything that does not need root.
+Only root can use it.
+The program runs only in the group news.
+Its standard input is /dev/null.
+Apart from its output, no file is open.
+If the output is a terminal, the program can write to it but not read from it.
+Its environment has a fixed PATH, HOME, and from the caller the variables
+DIABLO_*, LANG, LC_*, TZ and TERM.
+It runs without a controlling terminal, and the signals HUP, INT, QUIT and TERM
+are passed on to it.
+The exit status is that of the program, 128 plus the number of the signal that
+ended it, 127 when it cannot be started, and 126 when dstart refuses.
 .SH SECURITY
 Don't install
 .I dstart
