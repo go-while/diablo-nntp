@@ -553,6 +553,7 @@ rewriteFile(HistoryList *hl_file)
     off_t recLen;
     off_t newpos;
     int removed = 0;
+    int empty;			/* every article was cancelled */
     int refused = 0;		/* this file only */
     hash_t hv;
     HistoryList *pend = NULL;	/* history entries to store after the rename */
@@ -793,14 +794,18 @@ again:
 	eof = 0;
 	SpoolFailed = 1;
     }
+    empty = (stat(npath, &sb) == 0 && sb.st_size == 0);
     if (eof == 1 && ForReal && !StillOurs(oldf, opath))
 	eof = 0;
     if (eof == 1) {
 	if (ForReal) {
-	    if (stat(npath, &sb) == 0 && sb.st_size == 0) {
+	    if (empty) {
 		/* every article was cancelled: the old file goes */
 		if (remove(npath) < 0) {
 		    fprintf(stderr, "Cannot remove %s : %s\n", npath, strerror(errno));
+		    HistoryStoreQueue(pend, 0);
+		    SpoolFailed = 1;
+		} else if (!StillOurs(oldf, opath)) {	/* right before it goes */
 		    HistoryStoreQueue(pend, 0);
 		    SpoolFailed = 1;
 		} else if (remove(opath) == 0) {
