@@ -69,6 +69,7 @@ static void loadDirectory(char *dpath, int gmt, uint16 spoolobj);
 static void artFailed(const char *fpath, uint16 spoolobj, int b, int rest, const char *what, const char *why);
 static int spoolPeek(int fd, void *buf, int len, int off);
 static int spoolArtStart(const char *p, int left);
+static int articleThere(History *e, const char *id);
 static const char *spoolArtBad(int fd, int bytes, int b, SpoolArtHdr *ah, int *next, char *tail, const char **why);
 
 void
@@ -1166,6 +1167,54 @@ ScanSpoolFileOld(const char *base, int bytes, int gmt, int iter, char *dpath, ui
 	printf("%d entries", count);
 }
 
+/*
+ * articleThere() - is the article of the history entry e, with the Message-ID
+ *		    id, at its place, whole and with its length?  It is not
+ *		    when it came from two peers at the same time and this is
+ *		    the entry of the copy that the feeder has taken back: the
+ *		    next article is written over that one, or it is cut off.
+ *		    Also 1 when the place cannot be read now.
+ */
+static int
+articleThere(History *e, const char *id)
+{
+    char path[PATH_MAX];
+    SpoolArtHdr ah;
+    char *art = NULL;
+    int there = 0;
+    int fd;
+
+    ArticleFileName(path, sizeof(path), e, ARTFILE_FILE);
+    if ((fd = open(path, O_RDONLY)) < 0)
+	return(errno != ENOENT);
+    if (SpoolReadBuf(fd, e->boffset, (char *)&ah, sizeof(ah)) < 0) {
+	there = (errno != EINVAL);
+    } else if (ah.Magic1 == STORE_MAGIC1 && ah.Magic2 == STORE_MAGIC2 &&
+		ah.HeadLen == sizeof(ah) && ah.ArtHdrLen <= ah.ArtLen &&
+		(int64_t)ah.ArtLen + ah.HeadLen == e->bsize) {
+	int r = -1;
+
+	if ((art = calloc(1, (size_t)ah.ArtLen + 1)) != NULL)
+	    r = SpoolGunzip(fd, (off_t)e->boffset + ah.HeadLen, &ah, art, NULL);
+	there = (r == -1);
+	if (r == 0) {
+	    char *p;
+
+	    art[ah.ArtHdrLen] = 0;
+	    for (p = art; *p != 0; p += strcspn(p, "\n"), p += (*p != 0)) {
+		if (strncasecmp(p, "Message-ID:", 11) != 0)
+		    continue;
+		p += 11;
+		p += strspn(p, " \t\r\n");
+		there = (strncmp(p, id, strlen(id)) == 0);
+	    }
+	}
+    }
+    free(art);
+    close(fd);
+    return(there);
+}
+
 void
 DoArticle(History *h, const char *id, char *nglist, char *dist,
 		char *npath, int headOnly, char *artType, char *cSize)
@@ -1185,7 +1234,21 @@ DoArticle(History *h, const char *id, char *nglist, char *dist,
     } else {
 	History htmp;
 
-	if ((r = HistoryLookupByHash(h->hv, &htmp)) == 0) {
+	if ((r = HistoryLookupByHash(h->hv, &htmp)) == 0 &&
+		!UnExpireOpt && !H_EXPIRED(htmp.exp) &&
+		(htmp.gmt / 10 != h->gmt / 10 || htmp.iter != h->iter ||
+		 H_SPOOL(htmp.exp) != H_SPOOL(h->exp) ||
+		 htmp.boffset != h->boffset || htmp.bsize != h->bsize) &&
+		!articleThere(&htmp, id)) {
+	    /* the feeder would not find the article there */
+	    if (ForReal && HistoryStore(h) < 0) {
+		fprintf(stderr, "Unable to update the history entry for %s: %s\n",
+						id, strerror(errno));
+		exit(1);
+	    }
+	    r = 1;
+	    ++LoadCount;
+	} else if (r == 0) {
 	    if (UnExpireOpt) {
 		uint32 pos = HistoryPosLookupByHash(h->hv, &htmp);
 		htmp.exp &= ~EXPF_EXPIRED;
