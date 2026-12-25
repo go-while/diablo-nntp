@@ -293,47 +293,57 @@ suffix:
 }
 
 /* Identical boundaries to the scalar loop in WireBodySpan. Stop the vector pass
- * before a suspect block. The scalar loop resumes after the last accepted
+ * before a suspect line. The scalar loop resumes after the last accepted
  * newline, including any unfinished line that crossed a vector boundary. */
 #if defined(DIABLO_LINUX_SPAN) && defined(__x86_64__) && defined(__GNUC__)
 #define BENCH_VECTOR_LINES 1
 #include <immintrin.h>
-/* Assemble two 32-byte masks so the checks and line count run once
- * per cache line. Carry across the entire word, including bit 63.
- * Locate only the last accepted LF once, outside the forward pass. */
+/* Only line boundaries need framing checks. Each mask covers 64 bytes.
+ * Keep the offset of the next line, even across a run of empty masks.
+ * Checking it when the LF is found also handles split CRLF and dot pairs. */
+__attribute__((target("avx2"), always_inline))
+static inline unsigned long long
+LineMask(const char *p)
+{
+    const __m256i nl = _mm256_set1_epi8('\n');
+    __m256i a = _mm256_loadu_si256((const __m256i *)p);
+    __m256i b = _mm256_loadu_si256((const __m256i *)(p + 32));
+    unsigned long long hi = (unsigned)_mm256_movemask_epi8(_mm256_cmpeq_epi8(b, nl));
+
+    return (hi << 32) | (unsigned)_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, nl));
+}
+
+static inline int
+CheckLines(const char *p, int pos, unsigned long long mask, int *start, int *count)
+{
+    while (mask) {
+        int lf = pos + __builtin_ctzll(mask);
+
+        if (lf == *start || p[lf - 1] != '\r' ||
+            (p[*start] == '.' && p[*start + 1] != '.'))
+            return 0;
+        *start = lf + 1;
+        ++*count;
+        mask &= mask - 1;
+    }
+    return 1;
+}
+
 __attribute__((target("avx2,popcnt")))
 static int
 PairedLines(const char *p, int bytes, int *lines)
 {
-    const __m256i nl = _mm256_set1_epi8('\n');
-    const __m256i cr = _mm256_set1_epi8('\r');
-    const __m256i dot = _mm256_set1_epi8('.');
-    unsigned long long prevCr = 0, atStart = 1;
-    int pos, count = 0;
+    int pos, start = 0, count = 0;
 
-    for (pos = 0; pos <= bytes - 64; pos += 64) {
-        __m256i a = _mm256_loadu_si256((const __m256i *)(p + pos));
-        __m256i b = _mm256_loadu_si256((const __m256i *)(p + pos + 32));
-        unsigned long long lf = (unsigned)_mm256_movemask_epi8(_mm256_cmpeq_epi8(b, nl));
-        unsigned long long r = (unsigned)_mm256_movemask_epi8(_mm256_cmpeq_epi8(b, cr));
-        lf = (lf << 32) | (unsigned)_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, nl));
-        r = (r << 32) | (unsigned)_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, cr));
-        unsigned long long dots = (unsigned)_mm256_movemask_epi8(_mm256_cmpeq_epi8(b, dot));
-        dots = (dots << 32) | (unsigned)_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, dot));
-        /* A leading dot needs a second dot, including across blocks.
-         * Leave an unresolved dot in byte 63 to the scalar parser. */
-        if ((lf & ~((r << 1) | prevCr)) ||
-            (dots & ((lf << 1) | atStart) & ~(dots >> 1)))
+    for (pos = 0; pos <= bytes - 128; pos += 128) {
+        unsigned long long lo = LineMask(p + pos);
+        unsigned long long hi = LineMask(p + pos + 64);
+
+        if (!CheckLines(p, pos, lo, &start, &count) ||
+            !CheckLines(p, pos + 64, hi, &start, &count))
             break;
-        count += __builtin_popcountll(lf);
-        prevCr = r >> 63;
-        atStart = lf >> 63;
     }
-    if (!count)
-        return 0;
     *lines += count;
-    while (pos > 0 && p[pos-1] != '\n')
-        --pos;
-    return pos;
+    return start;
 }
 #endif

@@ -284,6 +284,11 @@ func TestBenchRelaySplitBuffer(t *testing.T) {
 	// A single leading dot is removed by the ordinary feeder. Put one
 	// beyond the smaller input buffers and one in the next article.
 	large[5000] = "unstuffed"
+	// With the extra dot and CRLF, 65 bytes per wire line moves the
+	// stuffed pair through all 64 positions in each block.
+	for i := 6000; i < 6256; i++ {
+		large[i] = "." + strings.Repeat("x", 61)
+	}
 	for _, tc := range []struct {
 		name, input string
 		capRead     bool

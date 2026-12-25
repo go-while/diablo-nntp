@@ -1660,9 +1660,10 @@ limits a worker to one pipe of that size in KiB. Set it to 1024 to use
 up to six 1 MiB pipes. Only the first pipe is retained between successful
 transfers. The parent attempts to shrink the child status pipe
 to 8 KiB. Unsupported operations and short transfers use the buffered path
-for remaining bytes. The 64-byte AVX2/POPCNT scan on capable x86-64 CPUs
-defers suspect lines to the normal parser. The ordinary history and Message-ID
-rules apply. Retained feeds do not use the socket relay.
+for remaining bytes. The AVX2 scan of two 64-byte blocks on capable x86-64 CPUs
+checks line boundaries and defers suspect lines to the normal parser.
+The ordinary history and Message-ID rules apply. Retained feeds do not use
+the socket relay.
 
 For diagnostics set DIABLO_BENCH_SPAN_DIR to an existing private writable
 directory. Each dspan.PID reports SPAN (completed writes using splice,
