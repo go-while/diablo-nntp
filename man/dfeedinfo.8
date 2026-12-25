@@ -53,6 +53,8 @@ in realtime by the diablo and dnewslink processes and mmaped from a
 file so that they are persistant across restarts/reboots. dfeedinfo
 allows one to view, clear and snapshot the stats. Stats are kept for
 each hostname or label (depending on ``feederrtstats'' option).
+A count, also in a TOTAL line, starts at 0 again after 4294967295; clear the
+stats with \-z before that.
 .PP
 .B \-a
 View incoming summary, outgoing and spool stats.
