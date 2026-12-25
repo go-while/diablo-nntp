@@ -724,6 +724,7 @@ OutputOverview(Connection *conn, const char *res, int resLen, int artSize, int l
 	int hlen;
 	int hhlen;
 	int rleft;
+	int inBody = 0;
 	int printHdr = 0;
 	const char *rline;
 	char hch;
@@ -796,7 +797,8 @@ OutputOverview(Connection *conn, const char *res, int resLen, int artSize, int l
 	    for (rlen = 0; rline[rlen]; ++rlen) {
 		if (rline[rlen] != '\n')
 		    continue;
-		if (rline[rlen+1] == ' ' || rline[rlen+1] == '\t')/* multiln */
+		if (rlen > 0 && (rlen > 1 || rline[0] != '\r') && /* not the blank line */
+		    (rline[rlen+1] == ' ' || rline[rlen+1] == '\t'))/* multiln */
 		    continue;
 		++rlen;
 		break;
@@ -814,6 +816,24 @@ OutputOverview(Connection *conn, const char *res, int resLen, int artSize, int l
 
 	    if (rlen == 0)
 		break;
+
+	    /*
+	     * A bare LF ends the headers too, but WriteOverview() does not
+	     * see it: its Xref: is the last line of the body, or the one
+	     * before the first empty CR LF line there.  Only that line is
+	     * still a header.
+	     */
+	    if (rlen == 1 && rline[0] == '\n') {
+		if (hhlen != 4 || strncasecmp(hdr, "Xref", 4) != 0)
+		    break;
+		inBody = 1;
+	    }
+	    if (inBody && rlen < rleft &&
+		(rline[rlen] != '\r' || rline[rlen+1] != '\n')) {
+		rleft -= rlen;
+		rline += rlen;
+		continue;
+	    }
 
 	    /*
 	     * get just header portion, non inclusive of colon
