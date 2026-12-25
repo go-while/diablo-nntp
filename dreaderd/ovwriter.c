@@ -113,7 +113,7 @@ complete(Connection *conn)
 static int
 submit(Connection *conn, struct OvRequest *r, char *id)
 {
-    struct sockaddr_un sun;
+    struct sockaddr_un addr;
     struct stat st;
     uint64_t dev, ino;
     long long now = millis();
@@ -122,12 +122,12 @@ submit(Connection *conn, struct OvRequest *r, char *id)
 
     if (now < 0 || !r || !r->buf || TerminatePending || occupied >= NSLOTS ||
 	r->used + FRAME > MAX_QUEUED - queued ||
-	strlen(DOpts.ReaderOverDb) + sizeof(".sock") > sizeof(sun.sun_path))
+	strlen(DOpts.ReaderOverDb) + sizeof(".sock") > sizeof(addr.sun_path))
 	return 'T';
-    memset(&sun, 0, sizeof(sun));
-    sun.sun_family = AF_UNIX;
-    snprintf(sun.sun_path, sizeof(sun.sun_path), "%s.sock", DOpts.ReaderOverDb);
-    if (lstat(sun.sun_path, &st) || !S_ISSOCK(st.st_mode) ||
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s.sock", DOpts.ReaderOverDb);
+    if (lstat(addr.sun_path, &st) || !S_ISSOCK(st.st_mode) ||
 	st.st_uid != geteuid() || (st.st_mode & 077))
 	return 'T';
     buf = realloc(r->buf, FRAME + r->used);
@@ -139,7 +139,7 @@ submit(Connection *conn, struct OvRequest *r, char *id)
     if (fd >= MAXFDS || fd >= FD_SETSIZE ||
 	fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
 	goto fail;
-    if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
 	if (errno != EINPROGRESS)
 	    goto fail;
 	r->connecting = 1;
