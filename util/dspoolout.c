@@ -539,6 +539,34 @@ QueueFiles(const char *spoolFile, int seq, int endSeq, int max, int *next)
 }
 
 /*
+ * QueueBusy() - count the queue files of the label with the numbers from
+ *		 seq up to, but not including, endSeq that a dnewslink has
+ *		 locked.  The test takes no lock itself (F_GETLK): a
+ *		 dnewslink that came to the file just then would skip it.
+ */
+static int
+QueueBusy(const char *spoolFile, int seq, int endSeq)
+{
+    char path[PATH_MAX];
+    int count = 0;
+    int fd;
+
+    for (; seq < endSeq; ++seq) {
+	struct flock fl = { 0 };
+
+	snprintf(path, sizeof(path), "%s.S%05d", spoolFile, seq);
+	if ((fd = open(path, O_RDWR)) < 0)
+	    continue;
+	fl.l_type = F_WRLCK;
+	fl.l_whence = SEEK_SET;
+	if (fcntl(fd, F_GETLK, &fl) == 0 && fl.l_type != F_UNLCK)
+	    ++count;
+	close(fd);
+    }
+    return(count);
+}
+
+/*
  * SPOOL_FILE() - pass 1 - rename spool files
  *
  *		  pass 2 - start dnewslink processes
@@ -837,6 +865,7 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 	int tries = li->li_MaxParallel;
 	int look;
 	int files = 0;		/* queue files found by the loop below */
+	int busy = 0;		/* dnewslinks with a queue file of this label */
 	/*
 	 * The realtime dnewslink is started only while the feed keeps up
 	 * (two or fewer queue files), or with -r.  A realtime-only feed
@@ -855,13 +884,19 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 	    tries = 0;
 
 	/*
-	 * maxparallel is the number of connections to the host, and the
-	 * realtime dnewslink is one of them: one running now (it holds
-	 * the lock on the active queue file) or one started below.  At
-	 * least one batch dnewslink is kept for the backlog, so with
-	 * maxparallel 1 a realtime label still has two connections.
+	 * maxparallel is the number of connections to the host.  Each
+	 * queue file that a dnewslink has locked is one of them, wherever
+	 * it is (D-595).  So is the realtime dnewslink: one running now
+	 * (it holds the lock on the active queue file, or on the one
+	 * rotated last) or one started below.  At least one batch
+	 * dnewslink is kept for the backlog, so with maxparallel 1 a
+	 * realtime label still has two connections.  A realtime dnewslink
+	 * that still sends an older file cannot be told from a batch one:
+	 * with maxparallel 1 the backlog then waits for it.
 	 */
-	if (tries > 1 && li->li_RealTime) {
+	if (tries > 0)
+	    busy = QueueBusy(spoolFile, begSeq, endSeq);
+	if (tries > 0 && li->li_RealTime) {
 	    int rt = (flags & SF_REALTIME) && rtRun;
 
 	    if (!rt) {
@@ -875,9 +910,15 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 		    close(tfd);
 		}
 	    }
-	    if (rt)
+	    if (!rt && busy > 0 && QueueBusy(spoolFile, endSeq - 1, endSeq) > 0) {
+		rt = 1;
+		--busy;
+	    }
+	    if (rt && tries > 1)
 		--tries;
 	}
+	if (busy > 0)
+	    tries = (busy < tries) ? tries - busy : 0;
 
 	/*
 	 * Look at up to 32 queue files, and give each dnewslink up to 32,
@@ -1021,8 +1062,8 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 			    );
 			exit(0);
 		    }
+		    --tries;
 		}
-		--tries;	/* even if lock fails */
 		close(fd);
 	    }
 	}

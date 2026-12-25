@@ -6,7 +6,9 @@ import (
 	"github.com/go-while/nntp-testkit/fakeserver"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -82,5 +84,48 @@ end
 	open, most, accepted := peer.Open(), peer.MaxOpen(), peer.Accepted()
 	if most > 2 {
 		t.Errorf("up to %d connections to the peer with maxparallel 2 (open now %d, accepted %d); want at most 2, the realtime worker included", most, open, accepted)
+	}
+}
+
+// TestMaxParallelCountsBusy (D-595): each queue file that a dnewslink sends counts for maxparallel,
+// wherever it is. The queue files are 0 to 4, and the active file, which this dspoolout run makes
+// number 5. Some are locked, as by a dnewslink that sends them. dspoolout -n says at which files it
+// would start another one. In a realtime feed the realtime dnewslink has the file that was the active
+// one: with maxparallel 1 one for the backlog is started beside it, as samples/dnewsfeeds says.
+// **Fails** on main but for the controls: only the busy files among the first ones counted.
+func TestMaxParallelCountsBusy(t *testing.T) {
+	for _, c := range []struct {
+		name, opts string
+		busy, want []int
+	}{
+		{"maxparallel 2, two run", "maxparallel 2", []int{1, 3}, nil},
+		{"maxparallel 2, one runs", "maxparallel 2", []int{5}, []int{0}},
+		{"control: maxparallel 3, one runs", "maxparallel 3", []int{1}, []int{0, 2}},
+		{"realtime, maxparallel 2", "realtime on\n    maxparallel 2", []int{5}, []int{0}},
+		{"realtime, maxparallel 1, two run", "realtime on\n    maxparallel 1", []int{1, 5}, nil},
+		{"control: realtime, maxparallel 1", "realtime on\n    maxparallel 1", []int{5}, []int{0}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, dir := d425Site(t, newHoldPeer(t), "    "+c.opts+"\n")
+			d425Backlog(t, dir, 5)
+			for _, n := range c.busy {
+				file := fmt.Sprintf("%s.S%05d", OutLabel, n)
+				if n == 5 {
+					file = OutLabel
+				}
+				queueGapHold(t, filepath.Join(dir, file))
+			}
+			out := s.Run(t, "dspoolout", "-n")
+			var got []int
+			for _, l := range strings.Split(out, "\n") {
+				var n int
+				if _, err := fmt.Sscanf(l, d425RunBatch+"%d", &n); err == nil {
+					got = append(got, n)
+				}
+			}
+			if !slices.Equal(got, c.want) {
+				t.Errorf("a dnewslink is started at the queue files %d, want %d:\n%s", got, c.want, out)
+			}
+		})
 	}
 }
