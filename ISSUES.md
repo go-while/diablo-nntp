@@ -598,6 +598,8 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-602](#d-602-a-423-for-an-article-number-changes-the-current-article-number) | Low | A 423 for an article number changes the current article number | open |
 | [D-603](#d-603-diloadfromspool--tb-leaves-out-the-spool-directory-that-holds-the-time) | Low | diloadfromspool -tb leaves out the spool directory that holds the time | open |
 | [D-611](#d-611-a-spool-server-that-always-closes-without-a-reply-is-asked-without-an-end) | Low | A spool server that always closes without a reply is asked without an end | open |
+| [D-644](#d-644-newnews-and-newgroups-with-gmt-start-at-the-wrong-time-in-the-hour-that-the-servers-zone-skips) | Low | NEWNEWS and NEWGROUPS with GMT start at the wrong time in the hour that the server's zone skips | fixed (this PR) |
+| [D-648](#d-648-dgrpctl8-promises---and--in-patterns-which-dgrpctl-does-not-know) | Low | dgrpctl(8) promises [], ^ and \ in patterns, which dgrpctl does not know | fixed (this PR) |
 
 Feature requests are at the end: [F-01 Cancel-Lock](#f-01-cancel-lock-rfc-8315), [F-02 configure script](#f-02-configure-script-for-the-build-options), [F-03 refeed a whole spool](#f-03-refeed-a-whole-spool-to-another-server), [F-04 NoCeM notices](#f-04-nocem-notices), [F-05 init scripts](#f-05-init-scripts-and-adm-script-replacements), [F-06 Perl authentication](#f-06-perl-authentication-for-dreaderd), [F-07 POST as an injecting agent](#f-07-dreaderd-post-as-an-rfc-55365537-injecting-agent), [F-08 smaller overview](#f-08-smaller-overview-overview-fields-only-one-copy-per-article).
 
@@ -3410,6 +3412,14 @@ Plan: round the time of `-tb` down to the ten minutes of its spool directory.
 ### D-611 A spool server that always closes without a reply is asked without an end
 When a spool server closes the connection after ARTICLE, HEAD or WHEREIS without any reply, `NNServerTerminate()` (`dreaderd/server.c`) puts the request back, and it is sent again over the next connection. That is meant for a server that is being restarted: the request waits for it. Triggering input: a server that closes there each time, for example one that ends at a damaged article. Who: the client that asked, and the other clients of the same reader process, whose requests wait until the next connection is made. Crash: none. Effect: shown in a run: no answer to the client, and the server was asked 9 times in 45 seconds. The same in 7.0-REL. Effort: S.
 Plan: a limit by time or by number that is well above what a restart needs; then the next spool server, or the 430 or 423.
+
+### D-644 NEWNEWS and NEWGROUPS with GMT start at the wrong time in the hour that the server's zone skips
+`dreaderd/subs.c`, `SetTimeRestrict()` (lines at main 541bedbc: `:280-298`): a time with `GMT` went through `mktime()` as local time and was corrected by the offset of the result. For a local time that does not exist, because the clock of the server is put forward, `mktime()` gives another time or -1, and the correction does not undo that. Example: server on US Central time, `NEWGROUPS 20260308 023000 GMT`. glibc and FreeBSD: the list starts at 03:30 GMT, so groups and articles of an hour are missing. musl: it starts at 01:30 GMT. NetBSD: everything is listed. Who: any reader client that polls with a GMT time in that hour (NEWNEWS needs `allownewnews yes`). Effect: a client that goes on from the time of this poll does not get what is missing later. Conditions: the server does not run in UTC and its zone has summer time; one hour a year. Crash: none. Exploit: none. Also in 7.0-REL.
+Fixed (this PR): a time with GMT goes through `parsedate()`, which does not use the zone of the server. `TestNewnewsGMTSkippedHour`.
+
+### D-648 dgrpctl(8) promises [], ^ and \ in patterns, which dgrpctl does not know
+`man/dgrpctl.8:188-220` (lines at main 541bedbc) described sets in `[]`, `^` and `\`, and said that the LIST commands of a news server take the same form. `util/dgrpctl.c` matches with `WildCmp()` (`lib/wildcmp.c`), which knows only `*` and `?`. Who: the admin with `dgrpctl listactive 'e2e.[ot]*'`. Effect: an empty list without an error; these commands only read. Crash: none. Exploit: none. Also in 7.0-REL.
+Fixed (this PR): the page names `*` and `?` only. Text only, no test.
 
 ## Feature requests
 

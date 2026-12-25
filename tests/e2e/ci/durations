@@ -986,6 +986,7 @@ TestNewgroupsDates 0.22
 TestNewgroupsGMTAnyCase 0.06
 TestNewgroupsLegacyDistributions 0.08
 TestNewnewsDates 0.14
+TestNewnewsGMTSkippedHour 0.08
 TestNewnewsLegacyDistributions 0.06
 TestNewsfeedsGoneNewConnection 0.30
 TestNewsfeedsReload 115.00
