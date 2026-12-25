@@ -1119,6 +1119,17 @@ DiabloServer(int lfd)
 			bzero(&PidAry[i], sizeof(PidAry[0]));
 		    }
 		}
+
+		/* the program of a "|prog" log that ended on its own (D-445) */
+		{
+		    char how[32];
+
+		    if (WIFEXITED(status))
+			snprintf(how, sizeof(how), "exit status %d", WEXITSTATUS(status));
+		    else
+			snprintf(how, sizeof(how), "signal %d", WTERMSIG(status));
+		    (void)LogProgEnded(pid, how);
+		}
 	    }
 
 	    if (pid < 0 && errno != ECHILD)
@@ -2345,6 +2356,9 @@ DoSession(int fd, int count)
 	if (bytes <= 0 || buf[bytes - 1] != '\n') {
 	    /* the buffer is full without a newline */
 	    logit(LOG_ERR, "Line buffer overflow fd %d", nfd);
+	    /* what follows is the rest of the line: end here (RFC 3977 3.2.1) */
+	    xfprintf(fo, "400 Line too long\r\n");
+	    fflush(fo);
 	    break;
 	}
 	buf[bytes - 1] = 0;
@@ -3520,6 +3534,7 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	int hdrXref = 0;
 	int hdrNewsgroups = 0;
 	int hdrMessageId = 0;
+	int hdrDouble = 0;	/* none of them is missing, but one is there twice */
 	int haveApproved = 0;
 	int ngFolded = 0;	/* the header line before was Newsgroups: or its continuation (D-208) */
 	int xrefFolded = 0;	/* xrefdata takes the rest of Xref: (a piece of its line or a continuation line) */
@@ -4312,6 +4327,8 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 					hdrPath, hdrXref, hdrNewsgroups, HAddr
 	    );
 	    artError |= LAERR_HEADER;
+	    hdrDouble = (hdrDate && hdrSubject && hdrMessageId && hdrPath &&
+							hdrNewsgroups);
 	}
 
 	/*
@@ -4636,8 +4653,8 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	    } else if (artError & LAERR_HEADER){
 		(void)PreCommit(msgid, PC_DELCOMM);
 		DoArtStats(STATS_REJECTED, STATS_REJ_HDRERROR, size);
-		DEBUGLOG(msgid, "MissingHeader");
-		SETREJECT("MissingHeader");
+		DEBUGLOG(msgid, hdrDouble ? "DuplicateHeader" : "MissingHeader");
+		SETREJECT(hdrDouble ? "DuplicateHeader" : "MissingHeader");
 	    } else if (artError & LAERR_NOGROUPS) {
 		(void)PreCommit(msgid, PC_DELCOMM);
 		DoArtStats(STATS_REJECTED, STATS_REJ_MISSHDRS, size);
@@ -6252,8 +6269,8 @@ ArticleFile(History *h, off_t *pbpos)
 	     */
 
 	    sleep(1);
-	    if (openErr == ENOSPC || openErr == EIO || openErr == EMFILE ||
-		openErr == ENFILE
+	    if (openErr == ENOSPC || openErr == EDQUOT || openErr == EIO ||
+		openErr == EMFILE || openErr == ENFILE
 	    ) {
 		break;
 	    }
