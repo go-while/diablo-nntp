@@ -37,12 +37,11 @@ func waitSpoolClosedFor(tb testing.TB, s *Site, args []string) {
 	}
 }
 
-// heldDcancel starts dcancel -a for ids. A shim stops it before a rename, so before it puts a
-// rewritten spool file in place. heldDcancel returns once it is there (held true) or has ended.
-// finish lets it go on and returns its output and exit status.
-func heldDcancel(t *testing.T, s *Site, ids ...string) (held bool, finish func() (string, int)) {
+// heldDcancel starts dcancel -a for ids. The shim so (renameHoldSource) stops it before a rename,
+// so before it puts a rewritten spool file in place. heldDcancel returns once it is there (held
+// true) or has ended. finish lets it go on and returns its output and exit status.
+func heldDcancel(t *testing.T, s *Site, so string, ids ...string) (held bool, finish func() (string, int)) {
 	t.Helper()
-	so := preloadShim(t, "renamehold", renameHoldSource)
 	hold := t.TempDir()
 	_, in, out, done := histCmd(t, s, []string{lockFaultEnv(so), "RENAMEHOLD=" + hold}, "dcancel", "-a")
 	if _, err := io.WriteString(in, strings.Join(ids, "\n")+"\n"); err != nil {
@@ -100,6 +99,8 @@ func expectBodies(t *testing.T, s *Site, ids ...string) {
 // are readable. Fails before the fix: dcancel puts its copy, made before the third article came,
 // in the place of the file, so the third is lost although the peer was told 235.
 func TestDcancelSpoolFileInUse(t *testing.T) {
+	// Built here: the feeder closes the spool file after 10 quiet seconds, so dcancel has to start soon.
+	so := preloadShim(t, "renamehold", renameHoldSource)
 	s := NewSite(t, SiteOptions{})
 	idle := s.Inject(t, "e2e.test", 1)[0]
 	waitSpoolClosed(t, s)
@@ -114,7 +115,7 @@ func TestDcancelSpoolFileInUse(t *testing.T) {
 		t.Fatal("fixture needs the first two articles in one spool file and the other in another")
 	}
 
-	_, finish := heldDcancel(t, s, second, idle)
+	_, finish := heldDcancel(t, s, so, second, idle)
 	spoolIhave(t, p, late, "body of "+late)
 	out, code := finish()
 	t.Logf("dcancel -a (exit %d):\n%s", code, out)
@@ -140,6 +141,7 @@ func TestDcancelSpoolFileInUse(t *testing.T) {
 // article and exits 0; the first and the third are readable. Fails before the fix: the feeder
 // opens the file again and appends the third article, and the rename drops it.
 func TestDcancelSpoolFileLetGo(t *testing.T) {
+	so := preloadShim(t, "renamehold", renameHoldSource)
 	s := NewSite(t, SiteOptions{})
 	p := s.Peer(t)
 	first, second, late := msgID(t), msgID(t), msgID(t)
@@ -150,7 +152,7 @@ func TestDcancelSpoolFileLetGo(t *testing.T) {
 	}
 	waitSpoolClosed(t, s)
 
-	held, finish := heldDcancel(t, s, second)
+	held, finish := heldDcancel(t, s, so, second)
 	spoolIhave(t, p, late, "body of "+late)
 	out, code := finish()
 	t.Logf("dcancel -a (exit %d):\n%s", code, out)
