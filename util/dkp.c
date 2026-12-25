@@ -52,6 +52,43 @@ readLine(FILE *fi, char **pbuf, size_t *psize)
     return(1);
 }
 
+/*
+ * If root runs dkp, change to the user that owns the database and to the group
+ * of the database (not to group 0), so that the trimmed file keeps both.  The
+ * primary group of the user is kept too: only that one may be able to write to
+ * the directory.  For a symbolic link this is the owner of the link, not of the
+ * file it leads to.  A database that is owned
+ * by root is opened as root, but not if it has more than one hard link.  A
+ * database that does not exist (-w creates it) is created as root.  Returns
+ * -1 when dkp must not go on.
+ */
+static int
+BecomeOwner(const char *fileName)
+{
+    struct stat st;
+    struct passwd *pw;
+    gid_t gids[2];
+
+    if (geteuid() != 0 || lstat(fileName, &st) < 0)
+	return(0);
+    if (st.st_uid == 0) {
+	if (S_ISREG(st.st_mode) && st.st_nlink > 1) {
+	    fprintf(stderr, "%s is owned by root and has more than one hard link; dkp does not open it\n",
+		fileName);
+	    return(-1);
+	}
+	return(0);
+    }
+    gids[1] = ((pw = getpwuid(st.st_uid)) != NULL) ? pw->pw_gid : st.st_gid;
+    gids[0] = (st.st_gid != 0) ? st.st_gid : gids[1];
+    if (setgroups(2, gids) < 0 || setgid(gids[0]) < 0 || setuid(st.st_uid) < 0) {
+	fprintf(stderr, "Unable to become uid %lu, the owner of %s: %s\n",
+		(unsigned long)st.st_uid, fileName, strerror(errno));
+	return(-1);
+    }
+    return(0);
+}
+
 int
 main(int ac, char **av)
 {
@@ -121,6 +158,9 @@ main(int ac, char **av)
 	exit(0);
     }
 
+    if (BecomeOwner(fileName) < 0)
+	return(1);
+
     if (trimMode == 1) {
 	/*
 	 * trim file, remove dead entries.  Only works if there are no other
@@ -131,7 +171,7 @@ main(int ac, char **av)
 	forceSort = 1;
 
 	if (fd >= 0) {
-	    struct stat st;
+	    struct stat st, nst;
 	    char *buf = malloc(strlen(fileName) + 32);
 	    FILE *fi;
 	    FILE *fo;
@@ -182,6 +222,23 @@ main(int ac, char **av)
 		close(tfd);
 		unlink(buf);
 		errno = error;
+	    }
+	    /*
+	     * The new file keeps the group.  If this user cannot give it that
+	     * group, the old file stays as it is; only group 0 may be lost.
+	     */
+	    if (fo && (fstat(tfd, &nst) < 0 || (nst.st_gid != st.st_gid &&
+			fchown(tfd, (uid_t)-1, st.st_gid) < 0 && st.st_gid != 0))) {
+		if (errno == EPERM)
+		    fprintf(stderr, "%s was not trimmed.  Its group ID is %lu, and this user is not in that group.  To trim it, run as root: dkp -t %s\n",
+			fileName, (unsigned long)st.st_gid, fileName);
+		else
+		    fprintf(stderr, "Unable to set the group of %s: %s\n", buf, strerror(errno));
+		fclose(fo);
+		unlink(buf);
+		fclose(fi);
+		free(buf);
+		return(1);
 	    }
 	    if (fo) {
 		int c;
@@ -249,7 +306,7 @@ main(int ac, char **av)
 
     if (db == NULL) {
 	fprintf(stderr, "Unable to open KPDB %s\n", fileName);
-	exit(0);
+	exit(writeMode ? 1 : 0);
     }
 
     /* after a trim the first open has sorted, ours or another program's */

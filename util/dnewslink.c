@@ -4491,17 +4491,6 @@ readline(int fd, char *buf, int size, time_t t)
 	return(-1);
     }
     
-    /*
-     * Ensure there is enough room for a full line
-     */
-
-    if (rbs->rb_Base > 0 && rbs->rb_Len > MAXCLINE / 2) {
-	memmove(rbs->rb_Buf, rbs->rb_Buf + rbs->rb_Base, rbs->rb_Len - rbs->rb_Base);
-	rbs->rb_Len -= rbs->rb_Base;
-	rbs->rb_Index -= rbs->rb_Base;
-	rbs->rb_Base = 0;
-    }
-
     for (;;) {
 	int n;
 
@@ -4548,14 +4537,22 @@ readline(int fd, char *buf, int size, time_t t)
 		}
 		if (*buf != '#')
 		    return(0);
+		n = rbs->rb_Index - 1;	/* the next line begins after it */
 	    }
 	}
 	rbs->rb_Index = n;
 
 	/*
-	 * None found, read and loop
+	 * None found, read and loop.  Ensure there is enough room for a
+	 * full line, also behind the # lines skipped above.
 	 */
 
+	if (rbs->rb_Base > 0 && rbs->rb_Len > MAXCLINE / 2) {
+	    memmove(rbs->rb_Buf, rbs->rb_Buf + rbs->rb_Base, rbs->rb_Len - rbs->rb_Base);
+	    rbs->rb_Len -= rbs->rb_Base;
+	    rbs->rb_Index -= rbs->rb_Base;
+	    rbs->rb_Base = 0;
+	}
 	if (rbs->rb_Len == sizeof(rbs->rb_Buf)) {
 	    /* Skip the line and keep reading, the entries behind it are valid */
 	    dl_logit("Line too long in batchfile, skipping it");
@@ -5062,11 +5059,12 @@ headersSuffice(const char *buf, int n, int wire, int lines)
 /*
  * headerFeedRead() - SpoolRead() for a header-only feed: the buffer has room
  * for the article of size bytes and, with multi, its \0 terminator, but the
- * body is read only when it is needed (headersSuffice()); otherwise it is
- * zeros in the buffer.  The terminator is always read.
+ * body is read only when it is needed (headersSuffice()); otherwise what was
+ * not read of it is zeros in the buffer, and *headOnly is set when that is
+ * the end of the article.  The terminator is always read.
  */
 static char *
-headerFeedRead(int fd, off_t off, int size, int multi, int lines)
+headerFeedRead(int fd, off_t off, int size, int multi, int lines, int *headOnly)
 {
     SpoolArtHdr ah;
     size_t len = (size_t)size + multi;
@@ -5098,6 +5096,7 @@ headerFeedRead(int fd, off_t off, int size, int multi, int lines)
 			(ah.StoreType & STORETYPE_WIRE) != 0, lines)) {
 	    if (multi && SpoolReadBuf(fd, off + size, buf + size, 1) < 0)
 		goto failed;
+	    *headOnly = (have < (size_t)size);
 	    return(buf);
 	}
     }
@@ -5154,6 +5153,8 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int lines, int *multiA
     XCache *mc;
     char *ptr = NULL;
     int oldText = 0;
+    int headOnly = 0;	/* the end was not read */
+    static const SpoolArtHdr zeros = { 0 };
 
     *multiArtFile = 0;
     if (*psize || off) {
@@ -5293,7 +5294,7 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int lines, int *multiA
 	    }
 	}
 	if (HeaderOnlyFeed)
-	    ptr = headerFeedRead(mc->mc_Fd, off, *psize, *multiArtFile, lines);
+	    ptr = headerFeedRead(mc->mc_Fd, off, *psize, *multiArtFile, lines, &headOnly);
 	else
 	    ptr = SpoolRead(mc->mc_Fd, off, (size_t)*psize + *multiArtFile);
 	if (ptr == NULL) {
@@ -5312,6 +5313,14 @@ cdmap(const char *path, off_t off, int *psize, int cSize, int lines, int *multiA
 	    cdfault(SPOOL_BAD, 0);
 	    ptr = NULL;
 	}
+    }
+    /* an entry of zeros still goes out, unlike in diablo and dreadart */
+    if (ptr != NULL && !SpoolFormatOk(ptr, *psize, headOnly) &&
+		memcmp(ptr, &zeros, sizeof(zeros)) != 0) {
+	logit(LOG_CRIT, "damaged article: %s @ %lld,%d", path, (long long)off, *psize);
+	free(ptr);
+	cdfault(SPOOL_BAD, 0);
+	ptr = NULL;
     }
     return(ptr);
 }

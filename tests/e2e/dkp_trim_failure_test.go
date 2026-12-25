@@ -18,6 +18,30 @@ func TestDKPTrimMissingFile(t *testing.T) {
 	}
 }
 
+// TestDKPOpenFails (D-660): "dkp -w" and "dkp -w -x" for a file that cannot be opened say so and
+// end with status 1. A lookup (-r) says the same and ends with 0, as before.
+func TestDKPOpenFails(t *testing.T) {
+	dkp := filepath.Join(bin(t), "dkp")
+	db := filepath.Join(t.TempDir(), "missing", "dactive.kp")
+	for _, c := range []struct {
+		want int
+		args []string
+	}{
+		{1, []string{"-w", db, "a.new", "NB=0000000001"}},
+		{1, []string{"-w", "-x", db, "a.new"}},
+		{0, []string{"-r", db, "a.new"}},
+	} {
+		cmd := exec.Command(dkp, c.args...)
+		out, err := cmd.CombinedOutput()
+		if cmd.ProcessState == nil {
+			t.Fatal(err)
+		}
+		if got := cmd.ProcessState.ExitCode(); got != c.want || !strings.Contains(string(out), "Unable to open KPDB "+db) {
+			t.Errorf("dkp %s: exit status %d, %q, want %d and the message", strings.Join(c.args, " "), got, out, c.want)
+		}
+	}
+}
+
 // An installation failure must leave the original database untouched and be
 // reported, rather than silently sorting the old file and returning success.
 func TestDKPTrimRenameFailure(t *testing.T) {
@@ -95,7 +119,46 @@ int fclose(FILE *stream) {
 `)
 }
 
-func testDKPTrimFailure(t *testing.T, source string) {
+// The look at the temporary file, for its group, fails with EIO: the file is not trimmed.
+func TestDKPTrimStatFailure(t *testing.T) {
+	if glibcBefore(2, 33) {
+		t.Skip("the shim interposes fstat(), which glibc before 2.33 does not export")
+	}
+	out := testDKPTrimFailure(t, `#define _GNU_SOURCE
+#if defined(__NetBSD__)
+#define REAL_FSTAT "__fstat50"	/* <sys/stat.h> renames fstat() to this */
+#else
+#define REAL_FSTAT "fstat"
+#endif
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+/*FDPATH*/
+#define SHIM(NAME, REAL, ST)							\
+int										\
+NAME(int fd, struct ST *st)							\
+{										\
+    char path[4096];								\
+    fdpath(fd, path, sizeof(path));						\
+    if (strstr(path, "active.kp.tmp") != NULL) { errno = EIO; return -1; }	\
+    return ((int (*)(int, struct ST *))dlsym(RTLD_NEXT, REAL))(fd, st);		\
+}
+SHIM(fstat, REAL_FSTAT, stat)
+#ifdef __GLIBC__	/* the name it has with _FILE_OFFSET_BITS=64 */
+SHIM(fstat64, "fstat64", stat64)
+#endif
+`)
+	if !strings.Contains(out, "Unable to set the group of ") || !strings.Contains(out, "/active.kp.tmp") {
+		t.Errorf("no message about the group: %q", out)
+	}
+}
+
+// testDKPTrimFailure trims with the fault injector and returns the output of dkp.
+func testDKPTrimFailure(t *testing.T, source string) string {
 	t.Helper()
 	if !preloadHost(false) {
 		t.Skip("the local fault injector uses LD_PRELOAD on Linux, FreeBSD and NetBSD")
@@ -137,4 +200,5 @@ func testDKPTrimFailure(t *testing.T, source string) {
 	if err != nil || len(leftovers) != 0 {
 		t.Errorf("temporary files left after failure: %q (%v)", leftovers, err)
 	}
+	return string(out)
 }
