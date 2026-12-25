@@ -3332,7 +3332,12 @@ StreamTransact(int cfd, const char *relPath, char *msgId, off_t off, int size, i
 	 * one when a lost connection made it a retry (again).
 	 */
 	s->st_Defers = defers || again;
-	if (NoCheckOpt) {
+	/*
+	 * An older Diablo refuses an id of MAXMSGIDLEN octets (D-385): its
+	 * 438 to CHECK names the id, its 501 to TAKETHIS does not and would
+	 * fail the connection on every run.
+	 */
+	if (NoCheckOpt && strlen(msgId) < MAXMSGIDLEN) {
 	    ArtMap am;
 
 	    if (MapArticle(s->st_RelPath, s->st_Off, s->st_Size,

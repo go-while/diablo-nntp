@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	testkit "github.com/go-while/nntp-testkit"
 	"github.com/go-while/nntp-testkit/client"
+	"github.com/go-while/nntp-testkit/fakeserver"
 )
 
 // longID is a new Message-ID of n octets.
@@ -128,6 +130,59 @@ func msgid250Served(t *testing.T, c *client.Conn, num, id string) {
 			if headerValue(l, "Message-ID") != id || cmd == "ARTICLE" && l[len(l)-1] != "body of "+id {
 				t.Errorf("%s %s: not that article: %q", cmd, arg, l)
 			}
+		}
+	}
+}
+
+// TestMessageID250NoCheckOldPeer: dnewslink -I (check off: TAKETHIS without CHECK) and a peer that
+// answers as the feeder of 7.0-REL does for a Message-ID of 250 octets: 438 with the id to CHECK,
+// 501 without it to TAKETHIS. Input: a queue file with an article of 249 octets, one of 250 and a
+// short one, and a second queue file behind it. Expected: CHECK for the one of 250 octets only,
+// TAKETHIS once for each of the others, both queue files done. With a TAKETHIS for the long one
+// the 501 fails the connection, on every run: its line stays, and the second file is not reached.
+func TestMessageID250NoCheckOldPeer(t *testing.T) {
+	s := NewSite(t, SiteOptions{NoStart: true})
+	dnlSpool(t, s)
+	long := longID(t, 250)
+	others := []string{longID(t, 249), msgID(t), msgID(t)}
+	srv := fakeserver.New(t, fakeserver.Options{Greeting: "200 fake", Handler: fakeserver.LineHandler(
+		func(_ *fakeserver.Conn, line string) ([]string, bool) {
+			cmd, id, _ := strings.Cut(line, " ")
+			switch strings.ToLower(cmd) {
+			case "mode":
+				return []string{"203 stream ok"}, false
+			case "quit":
+				return []string{"205 bye"}, true
+			case "check":
+				if id == long {
+					return []string{"438 " + id + " Bad Message-ID"}, false
+				}
+				return []string{"238 " + id}, false
+			case "takethis":
+				if id == long {
+					return []string{"501 Syntax error: message-id required"}, false
+				}
+				return []string{"239 " + id}, false
+			}
+			return nil, false // a line of an article
+		})})
+	const entry = "D.00000001/B.0001 %s %d,100\n"
+	s.WriteFile(t, "dqueue/out.S00000", fmt.Sprintf(entry+entry+entry, others[0], 0, long, 100, others[1], 200))
+	s.WriteFile(t, "dqueue/out.S00001", fmt.Sprintf(entry, others[2], 300))
+	out, err := s.TryRun("dnewslink", "-I", "-N", "2", "-S", "0", "-b", "out.S%05d", "-h", "127.0.0.1",
+		"-P", strconv.Itoa(srv.Port()), "-t", "20", "-w", "1")
+	t.Logf("dnewslink: err=%v\n%s", err, out)
+	sent := map[string][]string{}
+	for _, l := range srv.Lines() {
+		cmd, id, _ := strings.Cut(l, " ")
+		sent[strings.ToLower(cmd)] = append(sent[strings.ToLower(cmd)], id)
+	}
+	if !slices.Equal(sent["check"], []string{long}) || !slices.Equal(sent["takethis"], others) {
+		t.Errorf("CHECK for %q, want only %q; TAKETHIS for %q, want %q", sent["check"], long, sent["takethis"], others)
+	}
+	for _, id := range append(others, long) {
+		if f := outqFilesWith(t, s, id); f != nil {
+			t.Errorf("%s is still in the queue files %q", id, f)
 		}
 	}
 }
