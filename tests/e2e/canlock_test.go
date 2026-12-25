@@ -300,9 +300,9 @@ func skipWithCanLock(tb testing.TB) {
 // and the safe modes stay safe: the default (require-auth), require-auth and none execute no
 // cancel (not even one with a matching key), auth withdraws only an article without a
 // Cancel-Lock, and all executes everything, as before readercanlock existed. Every mode is
-// accepted in diablo.config. A refused cancel with a matching key for an article with a
-// Cancel-Lock is logged as not checked, with the build as the reason (D-417); 7.0-REL logs
-// "Cancel-Key does not match".
+// accepted in diablo.config. With require-auth or auth, a cancel with a matching key for an
+// article with a Cancel-Lock is logged as refused, not checked, with the build as the reason
+// (D-417); 7.0-REL logs "Cancel-Key does not match".
 func TestCancelLockWithoutLibcanlock(t *testing.T) {
 	skipWithCanLock(t)
 	sha256Lock := func(mid string) string {
