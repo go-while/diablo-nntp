@@ -1006,7 +1006,7 @@ func closedLetGo(t *testing.T, s *Site, c *client.Conn) time.Duration {
 //
 //   - list: the client reads the 215 of a LIST ACTIVE over 3002 groups and closes with the
 //     rest unread; its system answers with a reset, and the next write fails.
-//   - over: e2e.test has one article, number 1, and NE 100,000,000, so OVER 2- walks 10,000
+//   - over: e2e.test has one article, number 1, and NE 400,000,000, so OVER 2- walks 40,000
 //     passes without writing anything before its final ".". A client that waits for that "."
 //     shows how long the walk takes. A client that sends OVER 2- and closes before the
 //     224 is written (the reader is stopped until then; the client's system answers the 224
@@ -1017,13 +1017,17 @@ func closedLetGo(t *testing.T, s *Site, c *client.Conn) time.Duration {
 //     reset before the final ".", which is the next thing written to it; until
 //     then it looks like a half-closed client, which is owed that "."; it is let go after it.
 //     Before, the peek let it go on its EOF within 50 passes. Without the SO_ERROR look of
-//     peekGone() the client that closed before the 224 was let go after 2.08 s of a 2.34 s walk.
+//     peekGone() the client that closed before the 224 was let go only at the end of the walk.
 //     The bound is relative to the walk on the same host, not a fixed time: a slow or loaded
 //     host makes both slower. It tells "at the next peek" (a few passes) from "at the end of
 //     the walk" only while the walk is long against the time from the close to the log line
-//     (polled every 50 ms): with 100,000,000 numbers it took 2.34 s, so the bound was 585 ms.
-//     A host that walks it in less than about 0.4 s cannot tell the two apart; the test then
-//     fails with the fix in place rather than passing without it.
+//     (polled every 50 ms). That time is 50 ms as a rule, but on Linux the reset comes about
+//     210 ms late when the kernel has to send the 224 again (a few times in a million, also
+//     between two sockets without dreaderd). With 100,000,000 numbers fast CI hosts took 0.39
+//     to 0.87 s for the walk, and a client let go after 251 ms was over the bound of 193 ms;
+//     with 400,000,000 the bound is four times as long, about 0.4 s or more there.
+//     On a host that walks it in less than about 1 s a late reset fails the test with the
+//     fix in place; below about 0.2 s every run does.
 func TestReaderClosedClientLetGo(t *testing.T) {
 	access := strings.Replace(DefaultReaderAccess, "readerdef rp\n", "readerdef rp\n    maxconnperhost 1\n", 1)
 	t.Run("list", func(t *testing.T) {
@@ -1033,7 +1037,7 @@ func TestReaderClosedClientLetGo(t *testing.T) {
 		t.Logf("closed during LIST ACTIVE: let go within %v", closedLetGo(t, s, c))
 	})
 	t.Run("over", func(t *testing.T) {
-		s := wideOverSite(t, access, 100000000)
+		s := wideOverSite(t, access, 400000000)
 		dial := func() *client.Conn {
 			// the client before must be off the count first (maxconnperhost 1)
 			c := client.DialUntil(t, s.Addr, "200", 20*time.Second)
