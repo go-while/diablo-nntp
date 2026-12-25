@@ -1120,6 +1120,17 @@ DiabloServer(int lfd)
 			bzero(&PidAry[i], sizeof(PidAry[0]));
 		    }
 		}
+
+		/* the program of a "|prog" log that ended on its own (D-445) */
+		{
+		    char how[32];
+
+		    if (WIFEXITED(status))
+			snprintf(how, sizeof(how), "exit status %d", WEXITSTATUS(status));
+		    else
+			snprintf(how, sizeof(how), "signal %d", WTERMSIG(status));
+		    (void)LogProgEnded(pid, how);
+		}
 	    }
 
 	    if (pid < 0 && errno != ECHILD)
@@ -2351,6 +2362,9 @@ DoSession(int fd, int count)
 	if (bytes <= 0 || buf[bytes - 1] != '\n') {
 	    /* the buffer is full without a newline */
 	    logit(LOG_ERR, "Line buffer overflow fd %d", nfd);
+	    /* what follows is the rest of the line: end here (RFC 3977 3.2.1) */
+	    xfprintf(fo, "400 Line too long\r\n");
+	    fflush(fo);
 	    break;
 	}
 	buf[bytes - 1] = 0;
@@ -3529,6 +3543,7 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	int hdrXref = 0;
 	int hdrNewsgroups = 0;
 	int hdrMessageId = 0;
+	int hdrDouble = 0;	/* none of them is missing, but one is there twice */
 	int haveApproved = 0;
 	int ngFolded = 0;	/* the header line before was Newsgroups: or its continuation (D-208) */
 	int xrefFolded = 0;	/* xrefdata takes the rest of Xref: (a piece of its line or a continuation line) */
@@ -3546,6 +3561,7 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 #endif
 	int responded = 0;
 	int headerEndLine;
+	int emptyLine;		/* this line ends the headers, see below */
 	int artLines = 0;	/* body lines, for the queue's L<lines> and the spam filter */
 	int addRejectToHistory = 0;
 	int hdrReferences = 0;	/* a References: header (no NoCeM notice) */
@@ -3747,8 +3763,16 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		--bytes;
 	    }
 
-	    if (artError != 0)
+	    emptyLine = (inHeader && lastNl && thisNl && bytes <= 2 &&
+			(p[0] == '\n' || (DOpts.WireFormat &&
+					p[0] == '\r' && p[1] == '\n')));
+
+	    if (artError != 0) {
+		/* a header that is too big still has its end (D-624) */
+		if (emptyLine)
+		    inHeader = 0;
 		continue;
+	    }
 
 	    /*
 	     * See if we can categorise the article type
@@ -3846,6 +3870,8 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		if (DOpts.FeederMaxHeaderSize > 0 &&
 				bsize(buffer) > DOpts.FeederMaxHeaderSize) {
 		    artError |= LAERR_HEADERTOOBIG;
+		    if (emptyLine)
+			inHeader = 0;
 		    continue;
 		}
 
@@ -3898,9 +3924,7 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		 * wireformat on, and the headers end at the real empty
 		 * line, where SendArticle() and dnewslink find their end.
 		 */
-		if (bytes <= 2 && thisNl &&
-			(p[0] == '\n' || (DOpts.WireFormat &&
-					p[0] == '\r' && p[1] == '\n'))) {
+		if (emptyLine) {
 		    /*
 		     * We have reached the end of the headers
 		     * Do a bunch of checks on what we have so that we
@@ -4321,6 +4345,8 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 					hdrPath, hdrXref, hdrNewsgroups, HAddr
 	    );
 	    artError |= LAERR_HEADER;
+	    hdrDouble = (hdrDate && hdrSubject && hdrMessageId && hdrPath &&
+							hdrNewsgroups);
 	}
 
 	/*
@@ -4331,9 +4357,10 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	    artError |= LAERR_MSGID;
 
 	/*
-	 * A header-only feed must supply a Bytes: header
+	 * A header-only feed must supply a Bytes: header (dnewslink sends
+	 * it as the last one, which is not read when they are too big)
 	 */
-	if (headerOnly && haveBytes == 0)
+	if (headerOnly && haveBytes == 0 && !(artError & LAERR_HEADERTOOBIG))
 	    artError |= LAERR_NOBYTES;
 
 	/*
@@ -4651,8 +4678,8 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	    } else if (artError & LAERR_HEADER){
 		(void)PreCommit(msgid, PC_DELCOMM);
 		DoArtStats(STATS_REJECTED, STATS_REJ_HDRERROR, size);
-		DEBUGLOG(msgid, "MissingHeader");
-		SETREJECT("MissingHeader");
+		DEBUGLOG(msgid, hdrDouble ? "DuplicateHeader" : "MissingHeader");
+		SETREJECT(hdrDouble ? "DuplicateHeader" : "MissingHeader");
 	    } else if (artError & LAERR_NOGROUPS) {
 		(void)PreCommit(msgid, PC_DELCOMM);
 		DoArtStats(STATS_REJECTED, STATS_REJ_MISSHDRS, size);
@@ -4768,10 +4795,10 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		DEBUGLOG(msgid, "No end of header");
 		SETREJECT("NoHdrEnd");
 	    } else if (artError & LAERR_HEADERTOOBIG) {
+		(void)PreCommit(msgid, PC_DELCOMM);
 		DoArtStats(STATS_REJECTED, STATS_REJ_BIGHEADER, size);
 		DEBUGLOG(msgid, "Header too big");
 		SETREJECT("HeaderTooBig");
-		addRejectToHistory = 1;
 	    }
 	    responded = 1;
 	    retcode = tryAgain ? RCTRYAGAIN : RCREJECT;
@@ -6267,8 +6294,8 @@ ArticleFile(History *h, off_t *pbpos)
 	     */
 
 	    sleep(1);
-	    if (openErr == ENOSPC || openErr == EIO || openErr == EMFILE ||
-		openErr == ENFILE
+	    if (openErr == ENOSPC || openErr == EDQUOT || openErr == EIO ||
+		openErr == EMFILE || openErr == ENFILE
 	    ) {
 		break;
 	    }

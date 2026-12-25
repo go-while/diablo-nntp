@@ -392,7 +392,9 @@ CloseLog(LogInfo *LI, int killit)
  *		    by then be another process's.  The end is reported with
  *		    syslog(), and the log goes to syslog until openLog()
  *		    starts the program again at its next check, ten seconds
- *		    on, as when the program cannot be started.  Returns 1
+ *		    on, as when the program cannot be started (the path
+ *		    and article logs never go to syslog: their lines are
+ *		    dropped until then).  Returns 1
  *		    for such a pid, else 0.
  */
 int
@@ -406,8 +408,9 @@ LogProgEnded(pid_t pid, const char *how)
 
 	if (LI->Pid != pid || LI->Fd == NULL)
 	    continue;		/* not the program this log writes to */
-	syslog(LOG_ERR, "log program %s (pid %d) ended (%s), logging to syslog until it is started again",
-	    LI->Fname + 1, (int)pid, how);
+	syslog(LOG_ERR, "log program %s (pid %d) ended (%s), %s until it is started again",
+	    LI->Fname + 1, (int)pid, how,
+	    (LI == &PathLog || LI == &ArtLog) ? "its lines are dropped" : "logging to syslog");
 	LI->Pid = -1;
 	fclose(LI->Fd);
 	LI->Fd = NULL;
