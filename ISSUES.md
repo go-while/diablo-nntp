@@ -582,6 +582,10 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-576](#d-576-maxsize-counts-for-each-nxx-directory-of-a-spool-object-with-spooldirs) | Medium | maxsize counts for each N.xx directory of a spool object with spooldirs | fixed (this PR) |
 | [D-582](#d-582-a-spool-server-that-closes-inside-a-line-the-last-octet-that-came-is-lost) | Low | A spool server that closes inside a line: the last octet that came is lost | fixed (this PR) |
 | [D-583](#d-583-article-by-number-whose-overview-record-goes-meanwhile-a-wrong-reply-and-a-part-in-the-cache) | Low | ARTICLE by number whose overview record goes meanwhile: a wrong reply, and a part in the cache | fixed (this PR) |
+| [D-591](#d-591-doverctl-clean-can-remove-the-overview-of-a-late-article) | Medium | doverctl clean can remove the overview of a late article | open |
+| [D-592](#d-592-doverctl-clean-can-interrupt-the-restore-of-a-compressed-overview-block) | Low | doverctl clean can interrupt the restore of a compressed overview block | open |
+| [D-593](#d-593-a-second-dexpireover-can-remove-a-compression-temporary-file) | Low | A second dexpireover can remove a compression temporary file | open |
+| [D-594](#d-594-interrupted-overview-compression-can-block-later-compression-runs) | Low | Interrupted overview compression can block later compression runs | open |
 | [D-602](#d-602-a-423-for-an-article-number-changes-the-current-article-number) | Low | A 423 for an article number changes the current article number | open |
 
 Feature requests are at the end: [F-01 Cancel-Lock](#f-01-cancel-lock-rfc-8315), [F-02 configure script](#f-02-configure-script-for-the-build-options), [F-03 refeed a whole spool](#f-03-refeed-a-whole-spool-to-another-server), [F-04 NoCeM notices](#f-04-nocem-notices), [F-05 init scripts](#f-05-init-scripts-and-adm-script-replacements), [F-06 Perl authentication](#f-06-perl-authentication-for-dreaderd), [F-07 POST as an injecting agent](#f-07-dreaderd-post-as-an-rfc-55365537-injecting-agent), [F-08 smaller overview](#f-08-smaller-overview-overview-fields-only-one-copy-per-article).
@@ -3321,6 +3325,26 @@ For ARTICLE by number, `NNSpoolResponse1()` (`dreaderd/spool.c:592` at main 86ca
 Plan: answer 423 at once, take the client off the request, and read the article as for a client that has gone: all of it then goes into the cache file.
 Fixed (this PR): `NNSpoolResponseScrap()` does this. BODY by number has its status line and needs no record any more, so it gives the body. HEAD, STAT and HDR by number are answered from the overview at once and never wait for a spool server. When the headers have gone to the client before the record goes, the client gets the rest of the article. Test: `TestReaderOverviewRecordGone` (`tests/e2e/interrupted_reply_test.go`).
 Not changed: ARTICLE without a number gets a 423 here too, as when no spool server has the article; RFC 3977 6.2.1.1 has 420 for it.
+
+### D-591 doverctl clean can remove the overview of a late article
+When checking whether a data block is stale, `util/doverctl.c` rereads the high article number (`NE`) from the active file but uses the low article number (`NB`) from the initial scan. At a site that takes article numbers from its upstream feed in Xref slave mode, a late article can lower `NB` and create an older overview data block while the admin runs `doverctl clean`. In a test the feed got `235` and `OVER` listed the article before clean removed its block as stale. The article was still missing from `OVER` after a restart.
+
+Plan to check both current article bounds and keep that check valid through removal. A regression test should deliver a late article after the initial active file scan and verify that clean keeps the block and `OVER` still lists the article after a restart.
+
+### D-592 doverctl clean can interrupt the restore of a compressed overview block
+When a late article belongs to a compressed overview block, `RestoreOverviewData()` in `lib/dgzip.c` unpacks the block to `.over-restore.XXXXXX` before linking it under its plain name. `ProcessFile()` in `util/doverctl.c` can delete that temporary file as unknown while the restore is running. In a test the admin's clean succeeded, the feed got `400 Error writing data`, and the late article stayed out of `OVER`. The compressed block remained and the article could be sent again.
+
+Plan to coordinate cleanup with restoration so it removes only abandoned restore files. A regression test should run clean while a restore is about to publish its plain file and verify that the feed gets `235` and `OVER` retains the original rows and includes the late article.
+
+### D-593 A second dexpireover can remove a compression temporary file
+`scanFiles()` in `util/dexpireover.c` can remove the temporary gzip file of a running `dexpireover -z`. The cleanup pass takes a shared lock on the group's index, while `diablo_minigzip()` in `lib/dgzip.c` locks the plain data file. This affects an admin whose expiry runs overlap. In a test a second `dexpireover -y` removed the temporary file before the first run could rename it. The first run reported `Unable to compress` and exited 1. The plain data and its overview rows remained.
+
+Plan to coordinate temporary file cleanup between expiry processes. A regression test should run a second expiry while the first is about to publish a compressed file and verify that compression finishes successfully and all overview rows remain readable.
+
+### D-594 Interrupted overview compression can block later compression runs
+`compressOverviewData()` in `lib/dgzip.c` publishes the compressed file before removing the plain one. An interrupted `dexpireover -z` can leave both copies. When the admin runs compression again, `gzipNameFree()` refuses the occupied destination. In a test three later compression attempts reported `Unable to compress` and exited 1 for that file. No overview rows were lost, and compression succeeded after a `dexpireover -a -R` rewrite.
+
+Plan to recover from an interrupted compression only after verifying that the two names belong to the same block and their contents agree. A regression test should interrupt compression between publication and removal, then verify that a retry succeeds and all overview rows remain readable. Include a different file at the destination and verify that it is preserved.
 
 ### D-602 A 423 for an article number changes the current article number
 `NNArticleRetrieveByArtNo()` (`dreaderd/nntp.c:687` at main 1e4fd845) sets the current article number before it looks whether there is an article with that number. Triggering input: ARTICLE, HEAD, BODY or STAT with a number that the group has no article for. Who: a client that goes on with a command without a number, or with NEXT or LAST. Crash: none. Effect: shown in a run in a group with the articles 1 to 3: after `STAT 2` and `STAT 9` (423), `STAT` answers `420 No current article selected`, not article 2; NEXT and LAST also answer 420. RFC 3977 6.2.1.2 has the number set when there is such an article. Effort: S.
