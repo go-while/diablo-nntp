@@ -190,6 +190,7 @@ TestDcancelHistoryRemember 0.10
 TestDcancelInputReadError 1
 TestDcancelKeepsNewerCopy 0.07
 TestDcancelOffsetStatus 0.22
+TestDcancelOtherFile 0.50
 TestDcancelOverviewLockFailure 0.28
 TestDcancelPreservesQueuedOffsets 1.24
 TestDcancelPrivateRewriteCopy 0.24
