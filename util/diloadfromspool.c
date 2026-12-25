@@ -1168,8 +1168,8 @@ ScanSpoolFileOld(const char *base, int bytes, int gmt, int iter, char *dpath, ui
 }
 
 /*
- * articleThere() - is the article of the history entry e, with the Message-ID
- *		    id, at its place, whole and with its length?  It is not
+ * articleThere() - would the feeder find the article of the history entry e,
+ *		    with the Message-ID id, at its place?  It is not there
  *		    when it came from two peers at the same time and this is
  *		    the entry of the copy that the feeder has taken back: the
  *		    next article is written over that one, or it is cut off.
@@ -1192,21 +1192,30 @@ articleThere(History *e, const char *id)
     } else if (ah.Magic1 == STORE_MAGIC1 && ah.Magic2 == STORE_MAGIC2 &&
 		ah.HeadLen == sizeof(ah) && ah.ArtHdrLen <= ah.ArtLen &&
 		(int64_t)ah.ArtLen + ah.HeadLen == e->bsize) {
+	off_t off = (off_t)e->boffset + ah.HeadLen;
 	int r = -1;
 
-	if ((art = calloc(1, (size_t)ah.ArtLen + 1)) != NULL)
-	    r = SpoolGunzip(fd, (off_t)e->boffset + ah.HeadLen, &ah, art, NULL);
-	there = (r == -1);
-	if (r == 0) {
-	    char *p;
+	art = calloc(1, (size_t)ah.ArtLen + 2);
+	if (art != NULL && (ah.StoreType & STORETYPE_GZIP) != 0)
+	    r = SpoolGunzip(fd, off, &ah, art, NULL);
+	else if (art != NULL)
+	    r = SpoolReadBuf(fd, off, art, (size_t)ah.ArtLen + 1);
+	there = (r == -1 && errno != EINVAL);
+	/* as ArticleOpen() in diablo: no NUL at the end, but one behind it */
+	if (r == 0 && ah.ArtHdrLen > 0 && art[ah.ArtLen - 1] != 0 &&
+							art[ah.ArtLen] == 0) {
+	    char *p = art;
+	    char *end = art + ah.ArtHdrLen;
 
-	    art[ah.ArtHdrLen] = 0;
-	    for (p = art; *p != 0; p += strcspn(p, "\n"), p += (*p != 0)) {
-		if (strncasecmp(p, "Message-ID:", 11) != 0)
-		    continue;
-		p += 11;
-		p += strspn(p, " \t\r\n");
-		there = (strncmp(p, id, strlen(id)) == 0);
+	    *end = 0;
+	    while (p != NULL) {		/* a header line can have a NUL too */
+		if (strncasecmp(p, "Message-ID:", 11) == 0) {
+		    p += 11;
+		    p += strspn(p, " \t\r\n");
+		    there |= (strncmp(p, id, strlen(id)) == 0);
+		}
+		if ((p = memchr(p, '\n', end - p)) != NULL)
+		    ++p;
 	    }
 	}
     }
