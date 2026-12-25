@@ -111,7 +111,7 @@ func TestDsyncgroupsPeerClosesAtQuit(t *testing.T) {
 // TestDsyncgroupsShortActiveLine (D-109): a blank or short LIST ACTIVE line ("", "alpha",
 // "alpha 10") left the group name or an article number NULL after strtok() and dsyncgroups
 // dereferenced it (with -w, WildCmp() read the NULL name). Such lines are skipped, with and
-// without -w, and the complete line after them is still read.
+// without -w, and the complete line after them is still read. The exit status is 1 (D-351).
 func TestDsyncgroupsShortActiveLine(t *testing.T) {
 	for _, wild := range []string{"", "a*"} {
 		wild := wild
@@ -125,10 +125,7 @@ func TestDsyncgroupsShortActiveLine(t *testing.T) {
 			if wild != "" {
 				args = append(args, "-w", wild)
 			}
-			out, err := s.TryRun("dsyncgroups", args...)
-			if err != nil {
-				t.Errorf("dsyncgroups failed (%v) on short LIST ACTIVE lines:\n%s", err, out)
-			}
+			out := dsyncRun(t, s, 1, args...)
 			if !strings.Contains(out, "1 groups returned by list active") {
 				t.Errorf("want 1 group (alpha) from list active in:\n%s", out)
 			}

@@ -231,6 +231,40 @@ Use this diablo.config instead of the default.
 .PP
 Print the version and exit.
 
+.SH "EXIT STATUS"
+0 when dsyncgroups did what it was asked, also when there was nothing to do: a
+group that is there already, a group that \-w leaves out, or a new group on the
+list when \-g is not given.
+A line of the list whose group name is invalid does not change the status:
+dsyncgroups does not make such a group, and the list of a large server can name
+some at every run.  Neither does an end number that \-n takes out of range (below 0
+with a negative \-n); the group keeps its number.
+.PP
+1 when dsyncgroups refused something or could not do it.  The reason is one of
+the lines it prints.  It stops, and the active file is not updated, when an
+argument is wrong, a file cannot be opened, the remote host cannot be reached or
+refuses the login, or a list or the answer to MODE READER or QUIT is missing,
+unexpected or cut short.
+It does the rest, and the status is 1 at the end, after:
+.PP
+.RS
+an unknown option;
+.br
+a line of the list that was skipped for another reason than its name: over
+4095 bytes, with a NUL, with a missing or extra field, or with a negative,
+malformed or too large article number;
+.br
+a local group whose article number is too large, which is left as it is;
+.br
+a new group whose name is too long ("Not creating");
+.br
+a read error in the \-G file;
+.br
+"not deleting groups (\-D)", when there is a local group that the lists do not
+name.  When the remote lists invalid names, this is so at every run until that
+group is gone: \-D with \-w and its name deletes it.
+.RE
+
 .SH "SEE ALSO"
 dcancel(8),
 dclient(8),

@@ -140,8 +140,8 @@ groups that match the pattern are shown.
 displays the hash code that diablo creates for each group name.
 If a \fIwildmat\fR pattern is provided, all groups that match
 the pattern are displayed, along with their hash value.
-If a hash value is provided, if a group name matches that
-hash value, that group name is displayed.  For example:
+If \fIhash\fR is provided, a method as for \fBreadergrouphash\fR in
+diablo.config, it is used instead of the configured one.  For example:
 .in +0.5i
 .nf
 
@@ -228,6 +228,27 @@ reader's dactive.kp.
 .B \-V
 .PP
 Print the version and exit.
+
+.SH "EXIT STATUS"
+0 when the command did what it was asked, also when there was nothing to do:
+\fBnewgroup\fR of a group that exists, \fBrmgroup\fR of a group that does not
+exist, a \fBcheckgroups\fR list without a valid group or with lines that are not
+taken as a group (such as an illegal name, or one without a dot), a pattern that
+matches no group, or a message-id for \fBmasscancel\fR that is not in the group.
+.PP
+1 when dgrpctl refused something or could not do it.  The reason is one of the
+lines it prints: an illegal newsgroup name, flag or field, a missing argument, an
+unknown command or option (with the option left out the command still runs), a
+new group whose name is too long, a group that
+\fBadjust\fR, \fBgroupinfo\fR or \fBmasscancel\fR does not find, an invalid
+message-id, or a list that cannot be opened or read.  When \fBmasscancel\fR
+cannot open the overview of the group, the reason can be in the general log only.
+\fBlistgrouphash\fR with an unknown hash method prints its lines without a hash.
+\fBcheckgroups\fR and \fBmasscancel\fR still do the rest of their list,
+but a read error ends it; \fBcheckgroups\fR deletes no group then.
+.PP
+What \fBgroupinfo\fR says about the overview file does not change the status: a
+group without articles may have none.
 
 .SH "SEE ALSO"
 dcancel(8),

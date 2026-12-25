@@ -352,8 +352,8 @@ func TestDcancelOverviewLockFailure(t *testing.T) {
 
 // TestDgrpctlMasscancelLockFailure: dgrpctl masscancel skips the group when its over.*
 // file cannot be locked for reading, and skips an article whose exclusive lock for the
-// cancel fails (LOCKFAULT_SKIP=1); it says so, exits 0 and leaves the file unchanged.
-// Fails before #260: the result was ignored and the article was cancelled without the
+// cancel fails (LOCKFAULT_SKIP=1); it says so, exits 1 (D-351; before 0) and leaves the file
+// unchanged. Fails before #260: the result was ignored and the article was cancelled without the
 // lock.
 func TestDgrpctlMasscancelLockFailure(t *testing.T) {
 	so := lockFaultShim(t)
@@ -372,8 +372,8 @@ func TestDgrpctlMasscancelLockFailure(t *testing.T) {
 			out, err := runWith(t, s, id+"\n",
 				[]string{lockFaultEnv(so), "LOCKFAULT=enolck", "LOCKFAULT_FILE=/o.0.e2e.test", "LOCKFAULT_SKIP=" + tc.skip},
 				"dgrpctl", "masscancel", "e2e.test")
-			if err != nil {
-				t.Errorf("dgrpctl masscancel: %v", err)
+			if dgrpctlStatus(t, err) != 1 {
+				t.Errorf("dgrpctl masscancel: %v, want exit status 1", err)
 			}
 			if !strings.Contains(out, tc.want) || strings.Contains(out, ">> cancelled") {
 				t.Errorf("dgrpctl masscancel with the over.* lock failing, want %q and no cancel:\n%s", tc.want, out)

@@ -15,7 +15,7 @@ import (
 // show that it is whole too: its last line that is not blank must be a "." line (LF, CR LF or no
 // line end; empty lines and lines of blanks after it do not matter), and it must have been read
 // to its end without an error. Otherwise a note is printed, nothing is deleted, and the creates
-// and updates go on; the exit status is 0.
+// and updates go on; the exit status is then 1, because -D kept a group (D-351; before 0).
 // The whole file is read in every case, as before, and a "." line is no group: a "." in the
 // middle does not end the read (without -D nothing differs from main), but any line that is not
 // blank after it means the file does not end there, so with -D nothing is deleted. A "." in the
@@ -66,9 +66,11 @@ func TestDsyncgroupsFileDelete(t *testing.T) {
 		}
 		a := append([]string{"-G", list, "-f", db}, args...)
 		out, err := s.TryRun("dsyncgroups", a...)
-		if err != nil {
-			t.Fatalf("dsyncgroups %v: %v\n%s", a, err, out)
+		want := 0
+		if strings.Contains(out, "not deleting groups (-D)") {
+			want = 1
 		}
+		dsyncStatus(t, want, out, err)
 		return out
 	}
 	have := func(t *testing.T, db, out string, present, absent []string) {
@@ -348,10 +350,7 @@ func TestDsyncgroupsFileDelete(t *testing.T) {
 		if _, err := os.ReadFile(dir); err == nil {
 			t.Skip("read(2) of a directory does not fail on this platform")
 		}
-		out, err := s.TryRun("dsyncgroups", "-G", dir, "-f", db, "-D")
-		if err != nil {
-			t.Fatalf("dsyncgroups -G <dir>: %v\n%s", err, out)
-		}
+		out := dsyncRun(t, s, 1, "-G", dir, "-f", db, "-D")
 		have(t, db, out, local, nil)
 		if !strings.Contains(out, "read error") || !strings.Contains(out, "not deleting groups (-D)") {
 			t.Errorf("want a read error note:\n%s", out)
