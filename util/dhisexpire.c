@@ -64,7 +64,8 @@ setFileName(char *buf, size_t size, const char *name, const char *suffix)
 /*
  * Are a and b the same name in the same directory?  Only links to directories
  * are followed: rename() replaces a link at the name itself, and what it leads
- * to stays.
+ * to stays.  A directory that cannot be looked at ends the run: taken for
+ * another one, a history could be removed as a backup.
  */
 static int
 sameName(const char *a, const char *b)
@@ -88,8 +89,13 @@ sameName(const char *a, const char *b)
 	    base[i] = path[i] + (p - dir) + 1;
 	    p[(p == dir) ? 1 : 0] = 0;
 	}
-	if (stat(dir, &st[i]) < 0)
-	    return(0);
+	if (stat(dir, &st[i]) < 0) {
+	    char emsg[PATH_MAX + 256];
+
+	    snprintf(emsg, sizeof(emsg), "Unable to look at the directory of %s: %s",
+		path[i], strerror(errno));
+	    Fail(NULL, emsg);
+	}
     }
     return(st[0].st_dev == st[1].st_dev && st[0].st_ino == st[1].st_ino &&
 	strcmp(base[0], base[1]) == 0);
@@ -104,7 +110,9 @@ static void
 checkBackupName(void)
 {
     char tmpName[PATH_MAX + 8];
+    char emsg[PATH_MAX + 256];
     const char *used[3];
+    struct stat st;
     int i;
 
     snprintf(BackupTmp, sizeof(BackupTmp), "%s.tmp", OldFileName);
@@ -119,6 +127,12 @@ checkBackupName(void)
 		OldFileName, BackupTmp, used[i]);
 	    exit(1);
 	}
+    }
+    /* no file can be renamed over a directory */
+    if (lstat(OldFileName, &st) == 0 && S_ISDIR(st.st_mode)) {
+	snprintf(emsg, sizeof(emsg), "Unable to make the history backup %s: %s",
+	    OldFileName, strerror(EISDIR));
+	Fail(NULL, emsg);
     }
 }
 
@@ -342,8 +356,6 @@ main(int ac, char **av)
 	setFileName(OldFileName, sizeof(OldFileName), FileName, ".bak");
     if (strcmp(OldFileName, "0") == 0)
 	OldFileName[0] = 0;
-    if (UseNewHistory && !UnDead && OldFileName[0])
-	checkBackupName();
 
     if ((fd = open(FileName, O_RDWR)) >= 0 && fstat(fd, &st) == 0) {
 	/*
@@ -405,6 +417,8 @@ main(int ac, char **av)
 	    rsize
 	);
 
+	if (UseNewHistory && OldFileName[0])
+	    checkBackupName();
 	DoExpire(fd, hsize, rsize);
 	if (BackupFd >= 0)
 	    CopyBackup(fd);
