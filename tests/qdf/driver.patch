@@ -1,0 +1,1781 @@
+--- /dev/null
++++ b/cmd/nntp-server/abc_driver_test.go
+@@ -0,0 +1,1230 @@
++package main
++
++import (
++	"bufio"
++	"bytes"
++	"database/sql"
++	"encoding/json"
++	"fmt"
++	testkit "github.com/go-while/nntp-testkit"
++	"github.com/go-while/nntp-testkit/proc"
++	"golang.org/x/sys/unix"
++	"io"
++	"net"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"runtime"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++)
++
++type threadSplit struct{ u, s atomic.Int64 }
++
++func threadSample() [2]int64 {
++	var r syscall.Rusage
++	if err := syscall.Getrusage(syscall.RUSAGE_THREAD, &r); err != nil {
++		panic(err)
++	}
++	return [2]int64{r.Utime.Sec*1000000 + r.Utime.Usec, r.Stime.Sec*1000000 + r.Stime.Usec}
++}
++func (s *threadSplit) add(prev [2]int64) [2]int64 {
++	now := threadSample()
++	if now[0] < prev[0] || now[1] < prev[1] {
++		panic("thread CPU")
++	}
++	s.u.Add(now[0] - prev[0])
++	s.s.Add(now[1] - prev[1])
++	return now
++}
++
++// A lane never owns a connection that another lane can use. Rotate only
++// after the previous article has a matching 239. The multiplier permutes
++// the socket numbers of each 150/200-session pool across groups of 50.
++func poolIndex(j, lanes, open, quantum int) int {
++	lane := j % lanes
++	width := 1 + (open-1-lane)/lanes
++	cycle := j / lanes / quantum
++	return lane + lanes*((cycle+lane*5)%width)
++}
++func provider(i, open int) int { return (73 * i % open) / 50 }
++
++type offerTotals struct{ wins, dupes, octets int64 }
++type deliveryTotals struct{ wins, octets atomic.Int64 }
++type wbTrial struct {
++	routed                        []int
++	delivered                     []deliveryTotals
++	indices                       map[string]int
++	tx, rx, ack                   threadSplit
++	verifiedBytes                 atomic.Int64
++	pct, delay, total, seq, which int
++	seen                          []atomic.Int32
++	checks, got, finished         atomic.Int64
++	active                        sync.Map
++	waits                         []int64
++	next                          atomic.Int64
++}
++type wbReply struct {
++	tr   *wbTrial
++	c    net.Conn
++	id   string
++	code int
++	st   time.Time
++}
++
++func cgData(file string) map[string]float64 {
++	b, err := os.ReadFile(file)
++	if err != nil {
++		panic(err)
++	}
++	ret := map[string]float64{}
++	for _, line := range strings.Split(string(b), "\n") {
++		f := strings.Fields(line)
++		if len(f) == 2 {
++			v, _ := strconv.ParseFloat(f[1], 64)
++			ret[f[0]] = v
++		}
++	}
++	return ret
++}
++func cgVal(file string) float64 {
++	b, e := os.ReadFile(file)
++	if e != nil {
++		panic(e)
++	}
++	n, e := strconv.ParseFloat(strings.TrimSpace(string(b)), 64)
++	if e != nil {
++		panic(e)
++	}
++	return n
++}
++func usage(t *testing.T, cg string, m map[string]float64, final bool) {
++	stat := cgData(cg + "/memory.stat")
++	for _, key := range []string{"anon", "file", "shmem", "kernel", "sock", "file_mapped"} {
++		m[key] = max(m[key], stat[key])
++	}
++	// Functional guests have no dedicated relay cgroup. Exercise the
++	// real ticker and memory.stat map writes, then omit per-process data.
++	if os.Getenv("OH_FUNCTIONAL") == "1" {
++		m["samples"]++
++		return
++	}
++	b, e := os.ReadFile(cg + "/cgroup.procs")
++	if e != nil {
++		t.Error(e)
++		return
++	}
++	var rss, pss float64
++	pids := strings.Fields(string(b))
++	if len(pids) == 0 {
++		t.Error("empty relay cgroup")
++		return
++	}
++	for _, pid := range pids {
++		path := "/proc/" + pid
++		st, e := os.ReadFile(path + "/statm")
++		if e != nil {
++			continue
++		}
++		f := strings.Fields(string(st))
++		if len(f) < 2 {
++			continue
++		}
++		pages, _ := strconv.ParseFloat(f[1], 64)
++		rss += pages * float64(os.Getpagesize())
++		if final {
++			b, e := os.ReadFile(path + "/smaps_rollup")
++			if e != nil {
++				t.Error(e)
++				return
++			}
++			for _, line := range strings.Split(string(b), "\n") {
++				if strings.HasPrefix(line, "Pss:") {
++					n, _ := strconv.ParseFloat(strings.Fields(line)[1], 64)
++					pss += 1024 * n
++				}
++			}
++		}
++	}
++	m["rss"] = max(m["rss"], rss)
++	m["samples"]++
++	if final {
++		m["pss"] = pss
++		m["procs"] = float64(len(pids))
++		m["peak"] = cgVal(cg + "/memory.peak")
++		m["current"] = cgVal(cg + "/memory.current")
++	}
++}
++
++func appendCheck(b []byte, id string) []byte {
++	b = append(b, "CHECK "...)
++	b = append(b, id...)
++	return append(b, '\r', '\n')
++}
++
++// Each lane owns its record until the window joins. These are elapsed
++// intervals for concurrent lanes, never a substitute for the scoring clock.
++type phaseTimes struct {
++	writeChecks, priorAck, decisions, credit, article, finalAck int64
++	calls, again, joined                                        int64
++}
++
++func setSource(sc syscall.RawConn, level, opt, n int) (actual int, err error) {
++	var op error
++	err = sc.Control(func(fd uintptr) {
++		op = unix.SetsockoptInt(int(fd), level, opt, n)
++		if op == nil && opt == unix.SO_SNDBUF && level == unix.SOL_SOCKET {
++			actual, op = unix.GetsockoptInt(int(fd), level, opt)
++		}
++	})
++	if err != nil {
++		return 0, err
++	}
++	return actual, op
++}
++
++func TestWindows65536(t *testing.T) {
++	host, err := xrefHostname()
++	if err != nil {
++		t.Fatal(err)
++	}
++	param := func(k string) int { v, _ := strconv.Atoi(os.Getenv(k)); return v }
++	split := param("SPLIT") != 0
++	shared := param("SHARED") != 0
++	verifyK := param("VERIFY_K")
++	if verifyK < 4 || verifyK > 1024 {
++		t.Fatal("buffer")
++	}
++	fmt.Printf("COST %d %d %d\n", param("SPLIT"), param("SHARED"), verifyK)
++	direct := param("DIRECT") != 0
++	in := param("CONNS")
++	out := param("OUT")
++	isD := os.Getenv("APP") == "D"
++	peers, lanes := param("OH_PEERS"), param("OH_LANES")
++	if peers == 0 && lanes == 0 {
++		lanes = in
++	}
++	if peers == 0 {
++		if in < 4 || in > 24 || lanes != in {
++			t.Fatal("baseline connections")
++		}
++	} else if (peers != 3 && peers != 4) || in != peers*50 || lanes < 4 || lanes > 32 || lanes > in {
++		t.Fatal("provider connections")
++	}
++	if out != in && (os.Getenv("APP") != "P" || out < 4 || out > in) {
++		t.Fatal("output count")
++	}
++	txK := param("OH_TX_K")
++	if txK < 0 || txK > 4096 {
++		t.Fatal("sender buffer")
++	}
++	pairTail := param("OH_TAIL") == 1
++	effective := 0
++	size := param("MIB")
++	total := param("TOTAL")
++	corpus := os.Getenv("OH_CORPUS")
++	packed := corpus != ""
++	type template struct{ before, after, body []byte }
++	var set []template
++	if !shared || param("SENDFILE") != 3 || !direct {
++		t.Fatal("compact requires shared direct and sendfile=3")
++	}
++	var images []*os.File
++	freeze := func(f template) template {
++		flags := unix.MFD_CLOEXEC
++		if shared {
++			flags |= unix.MFD_ALLOW_SEALING
++		}
++		fd, e := unix.MemfdCreate("staticbody", flags)
++		if e != nil {
++			t.Fatal(e)
++		}
++		file := os.NewFile(uintptr(fd), "body")
++		t.Cleanup(func() { file.Close() })
++		if n, e := file.Write(f.body); e != nil || n != len(f.body) {
++			t.Fatal(n, e)
++		}
++		if n, e := file.Write([]byte(".\r\n")); e != nil || n != 3 {
++			t.Fatal(n, e)
++		}
++		if shared {
++			seals := unix.F_SEAL_WRITE | unix.F_SEAL_GROW | unix.F_SEAL_SHRINK | unix.F_SEAL_SEAL
++			if _, e := unix.FcntlInt(file.Fd(), unix.F_ADD_SEALS, seals); e != nil {
++				t.Fatal(e)
++			}
++			if got, e := unix.FcntlInt(file.Fd(), unix.F_GET_SEALS, 0); e != nil || got&seals != seals {
++				t.Fatal("missing seals", got, e)
++			}
++			image, e := unix.Mmap(fd, 0, len(f.body)+3, unix.PROT_READ, unix.MAP_SHARED)
++			if e != nil || !bytes.Equal(image[:len(f.body)], f.body) || !bytes.Equal(image[len(f.body):], []byte(".\r\n")) {
++				t.Fatal("wrong image", e)
++			}
++			// Retain these 101 immutable mappings until the one-shot test process exits.
++			f.body = image[:len(f.body):len(f.body)]
++		}
++
++		images = append(images, file)
++		return f
++	}
++	var offsets []int64
++	groups := map[string]bool{}
++	add := func(raw []byte, source *os.File, pos int64) {
++		head, body, ok := bytes.Cut(raw, []byte("\r\n\r\n"))
++		if !ok || !bytes.HasSuffix(body, []byte("\r\n")) || bytes.Contains(raw, []byte("\r\n.\r\n")) {
++			t.Fatal("wire framing")
++		}
++		idStart, idEnd := 0, 0
++		offset := 0
++		special := false
++		haveGroup := false
++		if len(head) > 64512 {
++			t.Fatal("header limit")
++		}
++		for _, ln := range bytes.Split(head, []byte("\r\n")) {
++			if special && (len(ln) > 0 && (ln[0] == 32 || ln[0] == 9)) {
++				t.Fatal("folded ID or groups")
++			}
++			special = false
++			k, v, _ := bytes.Cut(ln, []byte(":"))
++			switch strings.ToLower(string(k)) {
++			case "message-id":
++				special = true
++				start := bytes.IndexByte(ln, '<')
++				end := bytes.IndexByte(ln, '>')
++				if start < 1 || end <= start || !bytes.Equal(bytes.TrimSpace(v), ln[start:end+1]) {
++					t.Fatal("invalid message id header")
++				}
++				if idStart != 0 || start < 1 || end <= start {
++					t.Fatal("ID framing")
++				}
++				idStart = offset + start
++				idEnd = offset + end + 1
++			case "newsgroups":
++				if haveGroup {
++					t.Fatal("repeated groups")
++				}
++				haveGroup = true
++				special = true
++				for _, g := range strings.Split(string(v), ",") {
++					groups[strings.TrimSpace(g)] = true
++				}
++			}
++			offset += len(ln) + 2
++		}
++		if idStart == 0 {
++			t.Fatal("no id")
++		}
++		if !haveGroup {
++			t.Fatal("missing groups")
++		}
++		bodyAt := len(raw) - len(body)
++		entry := template{bytes.Clone(head[:idStart]), bytes.Clone(raw[idEnd:bodyAt]), body}
++		if source == nil {
++			offsets = append(offsets, 0)
++			set = append(set, freeze(entry))
++		} else {
++			offsets = append(offsets, pos+int64(bodyAt))
++			images = append(images, source)
++			set = append(set, entry)
++		}
++	}
++	if packed {
++		loadPack(t, corpus, param("SHARD"), add)
++		fmt.Printf("PACK shard=%d records=%d\n", param("SHARD"), len(set))
++	} else {
++		files, err := filepath.Glob(filepath.Join(os.Getenv("BIN"), "wire", "*.wire"))
++		if err != nil || len(files) != 100 {
++			t.Fatal("need 100 articles")
++		}
++		for _, f := range files {
++			raw, e := os.ReadFile(f)
++			if e != nil {
++				t.Fatal("wire read failed")
++			}
++			add(raw, nil, 0)
++		}
++	}
++	binaryN := len(set)
++	if binaryN == 0 {
++		t.Fatal("empty pack")
++	}
++	mixed := param("MIXED") != 0
++	seconds := param("DURATION")
++	if mixed {
++		if total%10000 != 0 || param("SENDFILE") != 3 || param("WARM") >= 10000 {
++			t.Fatal("mixed block size or sender")
++		}
++		set = append(set, freeze(template{
++			[]byte("Path: source.invalid!not-for-mail\r\nFrom: test <test@test.invalid>\r\nSubject: transit text control\r\nNewsgroups: bench.test\r\nDate: " + time.Now().UTC().Format(time.RFC1123Z) + "\r\nMessage-ID: "),
++			[]byte("\r\nLines: 16\r\n\r\n"),
++			bytes.Repeat(append(bytes.Repeat([]byte("x"), 126), '\r', '\n'), 16)}))
++		offsets = append(offsets, 0)
++		groups["bench.test"] = true
++	}
++	index := func(round, i int) int {
++		if i%10000 == 9999 {
++			return binaryN
++		}
++		if !packed {
++			return (i * 37) % 100
++		}
++		if round > 0 {
++			i += (round - 1) * total
++		}
++		return (i - i/10000) % binaryN
++	}
++	pick := func(round, i int) []byte { return set[index(round, i)].body }
++	if seconds < 0 || seconds > 610 || seconds > 0 && (os.Getenv("CASES") != "0" || !direct || !mixed) {
++		t.Fatal("continuous mode requires direct mixed case 0")
++	}
++	limit := 940 * time.Second
++	if seconds == 4 {
++		limit = 210 * time.Second
++	}
++	if total%100 != 0 {
++		t.Fatal("incomplete corpus")
++	}
++	if lanes < 4 || lanes > 32 {
++		t.Fatal("size")
++	}
++	server := os.Getenv("BENCH_SERVER")
++	mgr := os.Getenv("BIN") + "/mgr"
++	run := t.TempDir()
++	data := filepath.Join(run, "data-test-transit-load")
++	if err := os.MkdirAll(data, 0755); err != nil {
++		t.Fatal(err)
++	}
++	if !isD {
++		if out, code := proc.Run(t, proc.RunOptions{Path: mgr, Args: []string{"-data", data, "-list"}, Dir: run, Timeout: testWait}); code != 0 {
++			t.Fatalf("mgr: %s", e2eTail(out, 8))
++		}
++
++	}
++	var current atomic.Pointer[wbTrial]
++	var slots = make(chan struct{}, param("SLOTS"))
++	answer := func(r wbReply) {
++		until := r.st.Add(time.Duration(r.tr.delay) * time.Microsecond)
++		if r.tr.delay != 0 {
++			for time.Now().Before(until) {
++			}
++		}
++		n := r.tr.next.Add(1) - 1
++		r.tr.waits[n] = time.Since(r.st).Microseconds()
++		var line [64]byte
++		reply := strconv.AppendInt(line[:0], int64(r.code), 10)
++		reply = append(reply, ' ')
++		reply = append(reply, r.id...)
++		reply = append(reply, '\r', '\n')
++		if wrote, e := r.c.Write(reply); e != nil || wrote != len(reply) {
++			t.Errorf("sink reply %d/%d: %v", wrote, len(reply), e)
++			return
++		}
++		if r.code != 238 {
++			<-slots
++			r.tr.finished.Add(1)
++		}
++	}
++	replies := make(chan wbReply, 4096)
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		for r := range replies {
++			answer(r)
++		}
++	}()
++	defer func() { close(replies); <-done }()
++	respond := func(tr *wbTrial, c net.Conn, id string, code int) {
++		r := wbReply{tr, c, id, code, time.Now()}
++		if tr.delay == 0 {
++			answer(r)
++		} else {
++			replies <- r
++		}
++	}
++	sink, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var receivers sync.WaitGroup
++
++	receivers.Go(func() {
++		for {
++			c, e := sink.Accept()
++			if e != nil {
++				return
++			}
++			receivers.Go(func() {
++				defer c.Close()
++				var sample [2]int64
++				if split {
++					runtime.LockOSThread()
++					defer runtime.UnlockOSThread()
++					sample = threadSample()
++				}
++				known := map[string]bool{}
++				c.SetDeadline(time.Now().Add(limit))
++				r := bufio.NewReaderSize(c, verifyK<<10)
++				fmt.Fprint(c, "200 flow ready\r\n")
++				for {
++					cmd, e := r.ReadString('\n')
++					if e != nil {
++						return
++					}
++					op, id, _ := strings.Cut(strings.TrimSpace(cmd), " ")
++					switch strings.ToUpper(op) {
++					case "CAPABILITIES":
++						fmt.Fprint(c, "101 capabilities\r\nVERSION 2\r\nSTREAMING\r\n.\r\n")
++					case "MODE":
++						fmt.Fprint(c, "203 OK\r\n")
++
++					case "CHECK":
++						if direct {
++							t.Error("unexpected CHECK")
++							return
++						}
++						tr := current.Load()
++						var seq, i int
++						if _, e := fmt.Sscanf(id, "<w%d-%d@test.invalid>", &seq, &i); e != nil || seq != tr.seq || i < 0 || i >= tr.total || id != fmt.Sprintf("<w%d-%d@test.invalid>", seq, i) || !tr.seen[i].CompareAndSwap(0, 1) {
++							t.Errorf("bad CHECK %q", id)
++							return
++						}
++						tr.active.Store(c, true)
++						tr.checks.Add(1)
++						if (i*37+3)%100 < tr.pct {
++							known[id] = true
++							respond(tr, c, id, 238)
++						} else {
++							respond(tr, c, id, 438)
++						}
++					case "TAKETHIS":
++						tr := current.Load()
++						i, ok := tr.indices[id]
++						if !ok || !tr.seen[i].CompareAndSwap(0, 1) {
++							t.Error("bad direct offer", id)
++							return
++						}
++						body := pick(tr.which, i)
++						tr.active.Store(c, true)
++						delete(known, id)
++						var octets int64
++						headerID := false
++						for {
++							line, e := r.ReadSlice('\n')
++							if e == bufio.ErrBufferFull {
++								// Retain full-line support at small reader sizes.
++								prefix := bytes.Clone(line)
++								var rest []byte
++								rest, e = r.ReadBytes('\n')
++								line = append(prefix, rest...)
++							}
++							if e != nil {
++								t.Error(e)
++								return
++							}
++							octets += int64(len(line))
++							if k, v, ok := bytes.Cut(line, []byte(":")); ok && bytes.EqualFold(k, []byte("Message-ID")) {
++								if headerID || !bytes.Equal(bytes.TrimSpace(v), []byte(id)) {
++									t.Error("wrong or repeated ID")
++									return
++								}
++								headerID = true
++							}
++							if bytes.Equal(line, []byte("\r\n")) {
++								break
++							}
++							if octets > 65536 {
++								t.Error("headers")
++								return
++							}
++						}
++						if !headerID {
++							t.Error("ID mismatch")
++							return
++						}
++						for pos := 0; pos < len(body); {
++							if r.Buffered() == 0 {
++								if _, e := r.Peek(1); e != nil {
++									t.Errorf("body at offset %d: %v", pos, e)
++									return
++								}
++							}
++							n := min(r.Buffered(), len(body)-pos)
++							part, e := r.Peek(n)
++							if e != nil || n == 0 || !bytes.Equal(part, body[pos:pos+n]) {
++								t.Errorf("article %s corrupted at offset %d: %v", id, pos, e)
++								return
++							}
++							if _, e = r.Discard(n); e != nil {
++								t.Error(e)
++								return
++							}
++							pos += n
++						}
++						if line, e := r.ReadString('\n'); e != nil || line != ".\r\n" {
++							t.Errorf("terminator %s: %v", id, e)
++							return
++						}
++
++						if split {
++							sample = tr.rx.add(sample)
++						}
++						if tr.routed != nil {
++							d := &tr.delivered[tr.routed[i]]
++							d.wins.Add(1)
++							d.octets.Add(int64(len(body)))
++						}
++						tr.verifiedBytes.Add(int64(len(body)))
++						tr.got.Add(1)
++						respond(tr, c, id, 239)
++					case "QUIT":
++						fmt.Fprint(c, "205 bye\r\n")
++						return
++					default:
++						t.Errorf("op %s", op)
++						return
++					}
++				}
++			})
++		}
++	})
++	defer func() { sink.Close(); receivers.Wait() }()
++	cg := os.Getenv("RELAY_CG")
++	dcg := os.Getenv("DRIVER_CG")
++	var addr string
++	noLoop := func() bool { return true }
++	if isD {
++		cmd := exec.Command("python3", "-u", os.Getenv("BIN")+"/start.py", strconv.Itoa(sink.Addr().(*net.TCPAddr).Port))
++		cmd.Stderr = os.Stderr
++		stdout, e := cmd.StdoutPipe()
++		if e != nil {
++			t.Fatal(e)
++		}
++		input, e := cmd.StdinPipe()
++		if e != nil {
++			t.Fatal(e)
++		}
++		if e = cmd.Start(); e != nil {
++			t.Fatal(e)
++		}
++		defer func() {
++			input.Close()
++			if e := cmd.Wait(); e != nil {
++				t.Error(e)
++			}
++		}()
++		line, e := bufio.NewReader(stdout).ReadString('\n')
++		if e != nil {
++			t.Fatal(e)
++		}
++		addr = "127.0.0.1:" + strings.TrimSpace(line)
++	} else {
++		srvA, recA := relayFakePeer(t, nil, nil)
++		noLoop = func() bool { return len(recA.ids()) == 0 }
++		idA, idB := relaySeed(t, data, srvA.Port(), sink.Addr().(*net.TCPAddr).Port, "")
++		db, err := sql.Open("sqlite3", filepath.Join(data, "cfg", "pugleaf.sq3"))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if _, err = db.Exec("UPDATE peers SET out_enabled=0,max_conns_in=? WHERE id=?", max(64, in), idA); err != nil {
++			t.Fatal(err)
++		}
++		if _, err = db.Exec("UPDATE peers SET max_conns=? WHERE id=?", out, idB); err != nil {
++			t.Fatal(err)
++		}
++		for g := range groups {
++			if _, e := db.Exec("INSERT OR REPLACE INTO newsgroups(name,description,last_article,message_count,active,hierarchy,status,low_water,high_water,max_art_size) VALUES(?,'',0,0,1,'alt','y',1,0,11534336)", g); e != nil {
++				t.Fatal(e)
++			}
++		}
++		if _, e := db.Exec("INSERT OR REPLACE INTO config(key,value) VALUES ('PeerArticleMaxAgeHours','0'),('MaxCrossPosts','99')"); e != nil {
++			t.Fatal(e)
++		}
++		if err = db.Close(); err != nil {
++			t.Fatal(err)
++		}
++		port := testkit.FreePort(t)
++		addr = fmt.Sprintf("127.0.0.1:%d", port)
++
++		p := proc.StartTCP(t, proc.Options{Path: server, Dir: run, Deadline: testWait, StopTimeout: testWait,
++			Args: []string{"-data", data, "-pure-transit", "-transit-send-buffer", "0", "-transit-direct=" + strconv.FormatBool(direct), "-transit-id-minutes", "1", "-maxartsize", "11534336", "-transit-peer-bytes", "1610612736", "-transit-max-bytes", "1610612736", "-transit-peer-articles", "131072", "-transit-max-articles", "131072", "-transit-check-window", "128", "-transit-takethis-window", "32", "-transit-window-bytes", strconv.Itoa(size << 20),
++				"-nntphostname", host, "-nntpbind", "127.0.0.1", "-nntptcpport", strconv.Itoa(port), "-nntptlsport", "0", "-errordelay", "0"}}, addr)
++
++		defer p.Stop()
++	}
++	snap := func() [4]float64 {
++		a, b := cgData(cg+"/cpu.stat"), cgData(dcg+"/cpu.stat")
++		return [4]float64{a["user_usec"] / 1e6, a["system_usec"] / 1e6, b["user_usec"] / 1e6, b["system_usec"] / 1e6}
++	}
++	type input struct {
++		net.Conn
++		socket syscall.RawConn
++		r      *bufio.Reader
++		w      *bufio.Writer
++	}
++	inputs := make([]input, in)
++	for i := range in {
++		d := net.Dialer{Timeout: 5 * time.Second}
++		if isD {
++			d.LocalAddr = &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2)}
++		}
++		c, e := d.Dial("tcp", addr)
++		if e != nil {
++			t.Fatal(e)
++		}
++		defer c.Close()
++		c.SetDeadline(time.Now().Add(limit))
++		sc, err := c.(*net.TCPConn).SyscallConn()
++		if err != nil {
++			t.Fatal(err)
++		}
++		if txK > 0 {
++			size, err := setSource(sc, unix.SOL_SOCKET, unix.SO_SNDBUF, txK<<10)
++			if err != nil || size <= 0 || (i > 0 && effective != size) {
++				t.Fatalf("send buffer %d %v", size, err)
++			}
++			effective = size
++		}
++		inputs[i] = input{c, sc, bufio.NewReader(c), bufio.NewWriterSize(c, 65536)}
++		if l, e := inputs[i].r.ReadString('\n'); e != nil || !strings.HasPrefix(l, "20") {
++			t.Fatalf("greet %q %v", l, e)
++		}
++		fmt.Fprint(c, "MODE STREAM\r\n")
++		if l, e := inputs[i].r.ReadString('\n'); e != nil || !strings.HasPrefix(l, "203") {
++			t.Fatalf("mode %q %v", l, e)
++		}
++	}
++
++	if len(images) != binaryN+1 || len(offsets) != len(images) {
++		t.Fatal("source count")
++	}
++	runtime.GC()
++	if !packed {
++		fmt.Printf("SEALED %d\n", len(images))
++	}
++	side := param("SHARD")
++	smoke := seconds == 4 && total == 10000
++	screen := seconds == 60 && total == 100000
++	capacity := seconds == 600 && total == 100000
++	if os.Getenv("OH_CAPACITY") != "1" || os.Getenv("OH_QUICK") != "" || (capacity && os.Getenv("OH_FUNCTIONAL") != "") || lanes < 4 || lanes > 32 {
++		t.Fatal("unpaced capacity parameters")
++	}
++	if (!capacity && !smoke && !screen) || side < 0 || side > 1 || param("REPLICAS") != 2 || param("SLOTS") < 1 || param("SLOTS") > 128 || param("WARM") != 400 || param("OV") != 0 || !mixed || split || os.Getenv("HIST_SOCKET") == "" {
++		t.Fatal("combined parameters")
++	}
++	ctl, e := net.DialTimeout("unix", os.Getenv("HIST_SOCKET"), 5*time.Second)
++	if e != nil {
++		t.Fatal(e)
++	}
++	defer ctl.Close()
++	ctl.SetDeadline(time.Now().Add(limit))
++	a := ohTrace{side: side, total: total, edge: (total * 95 / 100) / lanes * lanes, lanes: lanes, rounds: 160, chunk: uint64(total * 9 / 5 / 16), conn: ctl, read: bufio.NewReader(ctl)}
++	population := uint64(14000000000)
++	if smoke {
++		population = 1408000
++		a.rounds = 8
++	}
++	if screen {
++		population = 140800000
++		a.rounds = 32
++	}
++	fmt.Printf("TRACE live=%d rounds=%d seconds=%d guest=%q\n", population, a.rounds, seconds, os.Getenv("OH_FUNCTIONAL"))
++	base := population - uint64(a.rounds)*a.chunk*16
++	a.per = base / 176
++	a.stride = (base + 175) / 176
++	a.hot = min(uint64(109672), a.per/2)
++	a.barrier("K")
++	probe := ohName(0, 1<<55)
++	if _, e := fmt.Fprintf(inputs[0].Conn, "CHECK %s\r\n", probe); e != nil {
++		t.Fatal(e)
++	}
++	verdict := ohReply(inputs[0].r, probe)
++	if verdict != "238" && verdict != "431" {
++		t.Fatal("invalid pending race", verdict)
++	}
++	a.barrier("J")
++	fmt.Println("RACE", side, verdict)
++	var stopCapacity bool
++	var firstStart time.Time
++	var delivered int64
++	var initial [4]float64
++	var last [4]float64
++	var lastTime time.Time
++	var floor uint64 = ^uint64(0)
++	runCase := func(seq, pct, delay, count, which int) {
++		measured := seq > 0
++		round := seq
++		if seq > 0 {
++			seq = 1 + 100*(seq-1)
++		}
++		seq += param("SHARD") * 10
++		tr := &wbTrial{which: which, pct: pct, delay: delay, seq: seq, total: count, seen: make([]atomic.Int32, count), waits: make([]int64, 2*count)}
++		ids := make([]string, count)
++		quantum := 32
++		if opt := os.Getenv("OH_QUANTUM"); opt != "" && opt != "32" {
++			if peers == 0 || opt != "128" || total != 100000 {
++				t.Fatal("turn size")
++			}
++			quantum = 128
++		}
++		if !measured {
++			quantum = 1
++		}
++		offered := make([]offerTotals, in)
++		if peers > 0 {
++			tr.routed = make([]int, count)
++			tr.delivered = make([]deliveryTotals, in)
++			for j := range count {
++				tr.routed[j] = poolIndex(j, lanes, in, quantum)
++			}
++		}
++		tr.indices = make(map[string]int, count)
++		for j := range count {
++			id := a.winner(side, round, j)
++			if !measured && j == 0 && verdict == "238" {
++				id = probe
++			}
++			ids[j] = id
++			tr.indices[id] = j
++		}
++		if len(tr.indices) != count {
++			t.Fatal("nonunique expected IDs")
++		}
++		var checks atomic.Int64
++		current.Store(tr)
++		var stalled atomic.Int64
++		var wg sync.WaitGroup
++		joinSampler := startUsageSampler(10*time.Millisecond, func(samples map[string]float64) {
++			usage(t, cg, samples, false)
++		})
++		defer joinSampler()
++		if measured && seq%100 == 1+10*param("SHARD") && seq < 100 && os.Getenv("PAIR") != "" {
++			root := os.Getenv("PAIR")
++			if err := os.WriteFile(root+"/ready"+strconv.Itoa(param("SHARD")), []byte("ready"), 0600); err != nil {
++				t.Fatal(err)
++			}
++			until := time.Now().Add(20 * time.Second)
++			width := param("REPLICAS")
++			if width == 0 {
++				width = 2
++			}
++			for {
++				ready := 0
++				for i := 0; i < width; i++ {
++					if _, err := os.Stat(root + "/ready" + strconv.Itoa(i)); err == nil {
++						ready++
++					}
++				}
++				if ready == width {
++					break
++				}
++				if time.Now().After(until) {
++					t.Fatal("pair start timeout")
++				}
++				time.Sleep(100 * time.Microsecond)
++			}
++		}
++		faults := cgData(cg + "/memory.stat")
++		if measured && round == 1 {
++			a.barrier("S")
++		}
++		begin := snap()
++		start := time.Now()
++		if measured && firstStart.IsZero() {
++			firstStart = start
++			initial = begin
++		}
++		phases := make([]phaseTimes, lanes)
++		for s := range lanes {
++			wg.Go(func() {
++				connIndex := s
++				if peers > 0 {
++					connIndex = tr.routed[s]
++				}
++				c := inputs[connIndex]
++				if split {
++					runtime.LockOSThread()
++					defer runtime.UnlockOSThread()
++					defer tr.tx.add(threadSample())
++				}
++				w := c.w
++				var prev string
++				var times phaseTimes
++				var since time.Time
++				corked := false
++				for j := s; j < count; j += lanes {
++					if peers > 0 && tr.routed[j] != connIndex {
++						if corked || prev == "" {
++							t.Error("invalid handover")
++							return
++						}
++						since = time.Now()
++						if ohReply(c.r, prev) != "239" {
++							t.Error("previous connection not drained")
++							return
++						}
++						times.priorAck += time.Since(since).Nanoseconds()
++						prev = ""
++						connIndex = tr.routed[j]
++						c = inputs[connIndex]
++						w = c.w
++					}
++					id := ids[j]
++					if measured {
++						if j == a.edge {
++							a.barrier("E")
++						}
++						since = time.Now()
++						var others [4]string
++						burst := w.AvailableBuffer()
++						for k := range others {
++							others[k] = a.duplicate(round, j, k)
++							burst = appendCheck(burst, others[k])
++						}
++						burst = appendCheck(burst, id)
++						if _, e := w.Write(burst); e != nil {
++							t.Error(e)
++							return
++						}
++						if e := w.Flush(); e != nil {
++							t.Error(e)
++							return
++						}
++						if corked {
++							if _, err := setSource(c.socket, unix.IPPROTO_TCP, unix.TCP_CORK, 0); err != nil {
++								t.Error(err)
++								return
++							}
++							corked = false
++							times.joined++
++						}
++						now := time.Now()
++						times.writeChecks += now.Sub(since).Nanoseconds()
++						since = now
++						if prev != "" && ohReply(c.r, prev) != "239" {
++							t.Error("source offer failed")
++							return
++						}
++						now = time.Now()
++						times.priorAck += now.Sub(since).Nanoseconds()
++						since = now
++						for _, dupe := range others {
++							if got := ohReply(c.r, dupe); got != "438" {
++								t.Errorf("duplicate %s got %s j=%d", dupe, got, j)
++								return
++							}
++						}
++						if got := ohReply(c.r, id); got != "238" {
++							t.Errorf("new %s got %s j=%d", id, got, j)
++							return
++						}
++						if peers > 0 {
++							offered[connIndex].dupes += 4
++						}
++						checks.Add(5)
++						now = time.Now()
++						times.decisions += now.Sub(since).Nanoseconds()
++						since = now
++					} else if prev != "" && ohReply(c.r, prev) != "239" {
++						t.Error("warm source offer failed")
++						return
++					}
++					prev = id
++					select {
++					case slots <- struct{}{}:
++					default:
++						stalled.Add(1)
++						select {
++						case slots <- struct{}{}:
++						case <-time.After(15 * time.Second):
++							t.Error("backlog")
++							c.Close()
++							return
++						}
++					}
++					if measured {
++						now := time.Now()
++						times.credit += now.Sub(since).Nanoseconds()
++						since = now
++					}
++					k := index(round, j)
++					f := set[k]
++					head := append(w.AvailableBuffer(), "TAKETHIS "...)
++					head = append(head, id...)
++					head = append(head, "\r\n"...)
++					head = append(head, f.before...)
++					head = append(head, id...)
++					head = append(head, f.after...)
++					source := images[k]
++					left := len(f.body) + 3
++					off := offsets[k]
++					// Only join a tail to an immediately following CHECK burst.
++					// Never hold data across a control barrier or the lane drain.
++					if pairTail && measured && j+lanes < count && j+lanes != a.edge && (peers == 0 || connIndex == tr.routed[j+lanes]) {
++						if _, err := setSource(c.socket, unix.IPPROTO_TCP, unix.TCP_CORK, 1); err != nil {
++							t.Error(err)
++							return
++						}
++						corked = true
++					}
++					var sendErr error
++					flags := syscall.MSG_MORE
++					e := c.socket.Write(func(fd uintptr) bool {
++						for len(head) > 0 || left > 0 {
++							var n int
++							var err error
++							if len(head) > 0 {
++								n, err = syscall.SendmsgN(int(fd), head, nil, nil, flags)
++								if n > 0 {
++									head = head[n:]
++								}
++							} else {
++								times.calls++
++								n, err = syscall.Sendfile(int(fd), int(source.Fd()), &off, left)
++								if n > 0 {
++									left -= n
++								}
++							}
++							if err == syscall.EINTR {
++								continue
++							}
++							if err == syscall.EAGAIN {
++								times.again++
++								return false
++							}
++							if err != nil {
++								sendErr = err
++								return true
++							}
++							if n == 0 {
++								sendErr = io.ErrUnexpectedEOF
++								return true
++							}
++						}
++						return true
++					})
++					if e != nil || sendErr != nil || left != 0 || off != offsets[k]+int64(len(f.body)+3) {
++						t.Errorf("body send %v %v %d", e, sendErr, left)
++						return
++					}
++					if measured {
++						times.article += time.Since(since).Nanoseconds()
++						if peers > 0 {
++							offered[connIndex].wins++
++							offered[connIndex].octets += int64(len(f.body))
++						}
++					}
++				}
++				if corked {
++					t.Error("corked final article")
++					return
++				}
++				since = time.Now()
++				if prev == "" || ohReply(c.r, prev) != "239" {
++					t.Error("missing final ack")
++				}
++				times.finalAck = time.Since(since).Nanoseconds()
++				phases[s] = times
++			})
++		}
++		wg.Wait()
++		limitDrain := time.Now().Add(20 * time.Second)
++		for tr.finished.Load() != int64(count) && time.Now().Before(limitDrain) && !t.Failed() {
++			time.Sleep(time.Millisecond)
++		}
++		bodyDone := time.Since(start).Seconds()
++		if measured {
++			if checks.Load() != int64(5*count) || t.Failed() || tr.finished.Load() != int64(count) {
++				t.Fatal("bad history stream")
++			}
++			stopCapacity = a.finishWindow(round)
++			if !stopCapacity && round >= a.rounds {
++				t.Fatal("expiry budget exhausted")
++			}
++		}
++		lastTime = time.Now()
++		dur := lastTime.Sub(start).Seconds()
++		end := snap()
++		last = end
++		m := joinSampler()
++		if measured {
++			m["sourceChecks"] = float64(checks.Load())
++			m["sourceDupes"] = float64(4 * count)
++		}
++		if t.Failed() {
++			t.Fatal("delivery check failed")
++		}
++		usage(t, cg, m, true)
++		after := cgData(cg + "/memory.stat")
++		for _, k := range []string{"pgfault", "pgmajfault", "thp_file_alloc", "thp_file_fallback"} {
++			m[k] = after[k] - faults[k]
++		}
++		m["shmem_thp"] = after["shmem_thp"]
++		m["bodySec"] = bodyDone
++		m["ov"] = float64(param("OV"))
++		for i := range end {
++			end[i] -= begin[i]
++		}
++		active := 0
++		tr.active.Range(func(k, v any) bool { active++; return true })
++		want := 0
++		for i := range count {
++			if (i*37+3)%100 < pct {
++				want++
++			}
++		}
++		expected := count
++		if direct {
++			expected = 0
++		}
++		if tr.checks.Load() != int64(expected) || tr.got.Load() != int64(want) || tr.finished.Load() != int64(count) || len(slots) != 0 || !noLoop() || int(tr.next.Load()) != expected+want {
++			t.Fatalf("incomplete %d/%d/%d want %d/%d %+v", tr.checks.Load(), tr.got.Load(), tr.finished.Load(), count, want, m)
++		}
++		if measured && active != out {
++			t.Fatalf("active streams %d want %d", active, out)
++		}
++		if measured {
++			for _, p := range phases {
++				m["checkNS"] += float64(p.writeChecks)
++				m["ackNS"] += float64(p.priorAck + p.finalAck)
++				m["decideNS"] += float64(p.decisions)
++				m["creditNS"] += float64(p.credit)
++				m["articleNS"] += float64(p.article)
++				m["sendfileCalls"] += float64(p.calls)
++				m["sendAgain"] += float64(p.again)
++				m["pairedTails"] += float64(p.joined)
++			}
++			m["txBuffer"] = float64(effective)
++			pairs := 0
++			if pairTail {
++				pairs = count - lanes - 1
++				if peers > 0 {
++					for j := lanes; j < count; j++ {
++						if j != a.edge && tr.routed[j] != tr.routed[j-lanes] {
++							pairs--
++						}
++					}
++				}
++			}
++			if m["pairedTails"] != float64(pairs) || m["sendfileCalls"] < float64(count) {
++				t.Fatal("sender accounting")
++			}
++		}
++		m["accepted"] = float64(tr.finished.Load())
++		m["checks"] = float64(tr.checks.Load())
++		waits := tr.waits[:tr.next.Load()]
++		sort.Slice(waits, func(i, j int) bool { return waits[i] < waits[j] })
++		m["p50"] = float64(waits[len(waits)/2])
++		m["p95"] = float64(waits[len(waits)*95/100])
++		m["direct"] = float64(param("DIRECT"))
++		m["streams"] = float64(active)
++		m["n"] = float64(in)
++		if measured && peers > 0 {
++			var groups [4]offerTotals
++			var used [4]int
++			minimum := int64(count)
++			for i, src := range offered {
++				dst := &tr.delivered[i]
++				if src.wins == 0 || src.dupes != 4*src.wins || dst.wins.Load() != src.wins || dst.octets.Load() != src.octets {
++					t.Fatalf("unverified connection %d %+v", i, src)
++				}
++				k := provider(i, in)
++				used[k]++
++				groups[k].wins += src.wins
++				groups[k].dupes += src.dupes
++				groups[k].octets += src.octets
++				minimum = min(minimum, src.wins)
++			}
++			m["minPerConn"] = float64(minimum)
++			m["lanes"] = float64(lanes)
++			m["quantum"] = float64(quantum)
++			m["providers"] = float64(peers)
++			for k := range peers {
++				if used[k] != 50 {
++					t.Fatal("incomplete cohort")
++				}
++				key := "peer" + strconv.Itoa(k)
++				m[key+"Used"] = float64(used[k])
++				m[key+"Wins"] = float64(groups[k].wins)
++				m[key+"Dupes"] = float64(groups[k].dupes)
++				m[key+"Bytes"] = float64(groups[k].octets)
++			}
++		}
++		m["mb"] = float64(size)
++		m["pct"] = float64(pct)
++		m["delay"] = float64(delay)
++		m["stalls"] = float64(stalled.Load())
++		m["sec"] = dur
++		m["t0"] = float64(start.UnixMicro())
++		m["t1"] = m["t0"] + dur*1e6
++		m["user"] = end[0]
++		m["sys"] = end[1]
++		m["driver"] = end[2] + end[3]
++		m["driverU"] = end[2]
++		m["driverS"] = end[3]
++		for label, s := range map[string]*threadSplit{"tx": &tr.tx, "rx": &tr.rx, "ack": &tr.ack} {
++			m[label+"U"] = float64(s.u.Load()) / 1e6
++			m[label+"S"] = float64(s.s.Load()) / 1e6
++		}
++		m["cores"] = (end[0] + end[1]) / dur
++		var octets int64
++		for i := range count {
++			octets += int64(len(pick(which, i)))
++		}
++		if tr.verifiedBytes.Load() != octets || tr.checks.Load() != int64(expected) {
++			t.Fatal("verified body bytes or CHECK total mismatch")
++		}
++		m["verified"] = float64(tr.verifiedBytes.Load())
++		m["octets"] = float64(octets)
++		m["in"] = float64(octets) * 8 / dur / 1e9
++		m["out"] = m["in"]
++		m["which"] = 0
++		m["round"] = float64(which)
++		m["count"] = float64(count)
++		m["seq"] = float64(seq)
++		if mixed && measured {
++			delivered += tr.verifiedBytes.Load()
++			m["textCount"] = float64(count / 10000)
++			if !packed && octets != int64(count/10000)*7915037363 {
++				t.Fatal("mixed octets", octets)
++			}
++		}
++		if measured {
++			b, _ := json.Marshal(m)
++			fmt.Printf("ROW %s\n", b)
++		} else {
++			fmt.Printf("WARM %d/%d\n", active, in)
++		}
++	}
++	runCase(0, 100, 0, param("WARM"), 0)
++	if seconds > 0 {
++		for round := 1; ; round++ {
++			runCase(round, 100, 0, total, round)
++			if t.Failed() {
++				t.FailNow()
++			}
++			var free unix.Statfs_t
++			if err := unix.Statfs(os.Getenv("TMPDIR"), &free); err != nil {
++				t.Fatal(err)
++			}
++			avail := free.Bavail * uint64(free.Bsize)
++			floor = min(floor, avail)
++			if avail < 1024<<20 || os.Getenv("OH_FUNCTIONAL") != "1" && cgVal(filepath.Dir(cg)+"/memory.current") > 7<<30 {
++				t.Fatal("scratch low-water stop", avail)
++			}
++			if stopCapacity {
++				report := map[string]any{"t0": firstStart.UnixMicro(), "t1": lastTime.UnixMicro(), "shard": param("SHARD"), "count": total * round, "rounds": round, "text": total / 10000 * round, "verified": delivered, "user": last[0] - initial[0], "sys": last[1] - initial[1], "driver": last[2] + last[3] - initial[2] - initial[3], "freeMin": floor}
++				b, _ := json.Marshal(report)
++				fmt.Printf("WHOLE %s\n", b)
++				break
++			}
++		}
++		return
++	}
++	t.Fatal("invalid duration")
++}
+--- /dev/null
++++ b/cmd/nntp-server/oh_correct_test.go
+@@ -0,0 +1,42 @@
++package main
++
++import (
++	"bufio"
++	"fmt"
++	"strings"
++	"testing"
++)
++
++func TestExactTrace(t *testing.T) {
++	for s := 0; s < 16; s++ {
++		for j := 0; j < 6000; j++ {
++			i := ohMix(uint64(j))
++			// Original encoder, independently formatted.
++			const m = 1<<60 - 1
++			x := (i + 0x9e3779b97f4a7c15*uint64(s+1)) & m
++			x = ((x ^ (x >> 28)) * 0xbf58476d1ce4e5b9) & m
++			x = ((x ^ (x >> 27)) * 0x94d049bb133111eb) & m
++			key := uint64(s)<<60 | (x ^ (x >> 29))
++			want := fmt.Sprintf("<%016x%016x@peer.domain>", key, ohMix(key))
++			if ohName(s, i) != want || string(appendCheck(nil, want)) != "CHECK "+want+"\r\n" {
++				t.Fatal("wire name")
++			}
++		}
++	}
++	id := ohName(5, 125)
++	for _, line := range []string{"238 " + id + "\r\n", "239 " + id + " ok\r\n", "438 " + id + " dup\r\n", "431 " + id + "\r\n"} {
++		if ohReply(bufio.NewReader(strings.NewReader(line)), id) != line[:3] {
++			t.Fatal(line)
++		}
++	}
++	for _, line := range []string{"238 " + id + "x\r\n", "239 " + id + "\n", "238 " + id[:40] + "\r\n", "239 " + id + " \rxx\r\n", "239 " + ohName(5, 126) + "\r\n", "200 " + id + "\r\n", ""} {
++		func() {
++			defer func() {
++				if recover() == nil {
++					t.Fatal("accepted bad reply")
++				}
++			}()
++			ohReply(bufio.NewReader(strings.NewReader(line)), id)
++		}()
++	}
++}
+--- /dev/null
++++ b/cmd/nntp-server/oh_pack_test.go
+@@ -0,0 +1,58 @@
++package main
++
++import (
++	"bytes"
++	"encoding/binary"
++	"golang.org/x/sys/unix"
++	"os"
++	"path/filepath"
++	"strconv"
++	"testing"
++)
++
++// Files are frozen by the operator before launch. The same read-only
++// descriptor backs validation, explicit-offset sendfile and sink checks.
++func loadPack(t *testing.T, dir string, side int, add func([]byte, *os.File, int64)) {
++	t.Helper()
++	if !filepath.IsAbs(dir) || (side != 0 && side != 1) {
++		t.Fatal("pack arguments")
++	}
++	f, e := os.Open(filepath.Join(dir, strconv.Itoa(side)+".pack"))
++	if e != nil {
++		t.Fatal("cannot open corpus")
++	}
++	t.Cleanup(func() { f.Close() })
++	st, e := f.Stat()
++	if e != nil || !st.Mode().IsRegular() || st.Size() < 8 || int64(int(st.Size())) != st.Size() {
++		t.Fatal("corpus size or mode")
++	}
++	data, e := unix.Mmap(int(f.Fd()), 0, int(st.Size()), unix.PROT_READ, unix.MAP_SHARED)
++	if e != nil {
++		t.Fatal("map corpus failed")
++	}
++	t.Cleanup(func() {
++		after, e := f.Stat()
++		if e != nil || st.Size() != after.Size() || !st.ModTime().Equal(after.ModTime()) {
++			t.Error("corpus changed during replay")
++		}
++		if unix.Munmap(data) != nil {
++			t.Error("corpus munmap")
++		}
++	})
++	for pos := 0; pos < len(data); {
++		if len(data)-pos < 7 {
++			t.Fatal("short corpus record")
++		}
++		size := int(binary.BigEndian.Uint32(data[pos : pos+4]))
++		pos += 4
++		if size < 1 || size > 11<<20 || size > len(data)-pos-3 {
++			t.Fatal("invalid corpus record size")
++		}
++		end := pos + size
++		if !bytes.Equal(data[end:end+3], []byte(".\r\n")) {
++			t.Fatal("missing corpus trailer")
++		}
++		add(data[pos:end:end], f, int64(pos))
++		pos = end + 3
++	}
++}
+--- /dev/null
++++ b/cmd/nntp-server/oh_pool_test.go
+@@ -0,0 +1,65 @@
++package main
++
++import "testing"
++
++func TestPoolRotation(t *testing.T) {
++	for _, open := range []int{150, 200} {
++		for _, n := range []int{400, 10000, 100000} {
++			for lanes := 4; lanes <= 32; lanes++ {
++				q := 32
++				if n == 400 {
++					q = 1
++				}
++				hits := make([]int, open)
++				var peers [4]int
++				for j := 0; j < n; j++ {
++					i := poolIndex(j, lanes, open, q)
++					if i < 0 || i >= open || i%lanes != j%lanes {
++						t.Fatal("unsafe lane", j, i)
++					}
++					hits[i]++
++				}
++				for i, x := range hits {
++					if x == 0 {
++						t.Fatal("idle", open, n, lanes, i)
++					}
++					peers[provider(i, open)]++
++				}
++				for k := range open / 50 {
++					if peers[k] != 50 {
++						t.Fatal(peers)
++					}
++				}
++			}
++		}
++	}
++}
++
++func TestLongTurn(t *testing.T) {
++	for _, open := range []int{150, 200} {
++		for lanes := 4; lanes <= 32; lanes++ {
++			hits := make([]int, open)
++			for s := 0; s < lanes; s++ {
++				var order []int
++				for c := s; c < open; c += lanes {
++					order = append(order, c)
++				}
++				for turn, j := s*5, s; j < 100000; turn++ {
++					for k := 0; k < 128 && j < 100000; k++ {
++						i := poolIndex(j, lanes, open, 128)
++						if i != order[turn%len(order)] {
++							t.Fatal("rotation", open, lanes, j)
++						}
++						hits[i]++
++						j += lanes
++					}
++				}
++			}
++			for i, n := range hits {
++				if n == 0 {
++					t.Fatal(open, lanes, i)
++				}
++			}
++		}
++	}
++}
+--- /dev/null
++++ b/cmd/nntp-server/oh_sample_test.go
+@@ -0,0 +1,35 @@
++package main
++
++import (
++	"sync"
++	"time"
++)
++
++// Only the sampler can access the map until the terminating receive.
++// The explicit join hands it to the report. The deferred join covers
++// early returns and failures, and is harmless after a successful join.
++func startUsageSampler(interval time.Duration, sample func(map[string]float64)) func() map[string]float64 {
++	stop := make(chan struct{})
++	stopped := make(chan struct{})
++	var result map[string]float64
++	go func() {
++		defer close(stopped)
++		ticker := time.NewTicker(interval)
++		defer ticker.Stop()
++		values := make(map[string]float64)
++		for {
++			select {
++			case <-stop:
++				result = values
++				return
++			case <-ticker.C:
++				sample(values)
++			}
++		}
++	}()
++	return sync.OnceValue(func() map[string]float64 {
++		close(stop)
++		<-stopped
++		return result
++	})
++}
+--- /dev/null
++++ b/cmd/nntp-server/oh_trace_test.go
+@@ -0,0 +1,128 @@
++package main
++
++import (
++	"bufio"
++	"bytes"
++	"fmt"
++	"net"
++)
++
++// Independent fixture encoder. Only names in this canonical namespace count.
++func ohMix(x uint64) uint64 {
++	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
++	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
++	return x ^ (x >> 31)
++}
++func ohName(s int, i uint64) string {
++	const m = 1<<60 - 1
++	x := (i + 0x9e3779b97f4a7c15*uint64(s+1)) & m
++	x = ((x ^ (x >> 28)) * 0xbf58476d1ce4e5b9) & m
++	x = ((x ^ (x >> 27)) * 0x94d049bb133111eb) & m
++	key := uint64(s)<<60 | (x ^ (x >> 29))
++	const digits = "0123456789abcdef"
++	var b [46]byte
++	b[0] = '<'
++	copy(b[33:], "@peer.domain>")
++	for j, h := 16, ohMix(key); j > 0; j-- {
++		b[j], b[j+16] = digits[key&15], digits[h&15]
++		key >>= 4
++		h >>= 4
++	}
++	return string(b[:])
++}
++
++type ohTrace struct {
++	side, total, rounds, edge, lanes int
++	per, stride, hot, chunk          uint64
++	conn                             net.Conn
++	read                             *bufio.Reader
++}
++
++func (a *ohTrace) barrier(op string) {
++	if _, e := fmt.Fprintf(a.conn, "%s %d\n", op, a.side); e != nil {
++		panic(e)
++	}
++	if s, e := a.read.ReadString('\n'); e != nil || s != "OK\n" {
++		panic(fmt.Sprintf("history %s %q %v", op, s, e))
++	}
++}
++func (a *ohTrace) old(side, round int) string {
++	return ohName(side, (1<<42)+uint64(round-1)*a.chunk)
++}
++func (a *ohTrace) winner(side, round, j int) string {
++	if round == 0 {
++		return ohName(j%16, 1<<52+uint64(2*j+side))
++	}
++	if j == a.edge {
++		return a.old(side, round)
++	}
++	i := uint64(2*((round-1)*a.total+j) + side)
++	return ohName(int(ohMix(i)%16), 1<<48+i)
++}
++func (a *ohTrace) duplicate(round, j, k int) string {
++	// One cold offer per ten duplicates. Probe before the cut and across
++	// sockets after the cut. The new winner immediately repeats on the same lane.
++	if j == 0 && k == 0 {
++		return a.old(1-a.side, round)
++	}
++	if j == a.edge && k == 1 {
++		return a.winner(1-a.side, round, 0)
++	}
++	if j == a.edge+a.lanes && k == 1 {
++		return a.old(a.side, round)
++	}
++	h := ohMix(uint64((((round*2+a.side)*a.total+j)*4 + k) + 1))
++	shard := int(h % 16)
++	if (4*j+k)%10 == 0 {
++		day := 1 + (h>>8)%10
++		return ohName(shard, day*a.stride+ohMix(h)%a.per)
++	}
++	if k == 1 && j >= a.lanes {
++		return a.winner(a.side, round, j-a.lanes)
++	}
++	if k == 2 && round > 1 {
++		return a.winner(1-a.side, round-1, int((h>>8)%uint64(a.total)))
++	}
++	return ohName(shard, (h>>8)%a.hot)
++}
++func ohReply(r *bufio.Reader, id string) string {
++	// Each adapter emits a three digit code, one space and the complete ID.
++	// The slice belongs to r only until the next read.
++	line, err := r.ReadSlice('\n')
++	end := 4 + len(id)
++	if err != nil || len(line) < end+2 || line[3] != ' ' || !bytes.HasSuffix(line, []byte("\r\n")) ||
++		!bytes.Equal(line[4:end], []byte(id)) || (len(line) != end+2 && line[end] != ' ') ||
++		bytes.IndexByte(line[:len(line)-2], '\r') >= 0 {
++		panic(fmt.Sprintf("reply expected %s got %.100q err %v", id, line, err))
++	}
++	switch string(line[:3]) {
++	case "238":
++		return "238"
++	case "239":
++		return "239"
++	case "438":
++		return "438"
++	case "431":
++		return "431"
++	}
++	panic("unexpected history status")
++}
++
++// Require an explicit, round-bound decision from the common history clock.
++func (a *ohTrace) finishWindow(round int) bool {
++	if _, err := fmt.Fprintf(a.conn, "B %d\n", a.side); err != nil {
++		panic(err)
++	}
++	line, err := a.read.ReadString('\n')
++	if err != nil {
++		panic(err)
++	}
++	switch line {
++	case fmt.Sprintf("NEXT %d\n", round):
++		return false
++	case fmt.Sprintf("STOP %d\n", round):
++		return true
++	default:
++		panic("invalid capacity decision")
++	}
++}
+--- a/internal/feed/transit.go
++++ b/internal/feed/transit.go
+@@ -7,0 +8 @@
++	"os"
+@@ -386 +387 @@
+-	if s.known(id) {
++	if s.articles[id] != nil || (os.Getenv("HIST_SOCKET") == "" && s.known(id)) {
+--- a/internal/nntp/nntp-cmd-posting.go
++++ b/internal/nntp/nntp-cmd-posting.go
+@@ -369 +369 @@
+-	switch c.server.Processor.CheckMessageID(id) {
++	switch c.ohDecision(id, true) {
+@@ -427,0 +428,6 @@
++	if c.oh.sock != nil {
++		if r != 239 || c.oh.id != id {
++			return c.closeAfterReply(400, "history admission failed")
++		}
++		c.oh.finish()
++	}
+--- a/internal/nntp/nntp-cmd-stream.go
++++ b/internal/nntp/nntp-cmd-stream.go
+@@ -4,0 +5 @@
++	"os"
+@@ -80 +81,4 @@
+-	switch c.server.Processor.CheckMessageID(messageID) {
++	if c.server.PureTransit && os.Getenv("HIST_SOCKET") != "" {
++		return c.ohQueue(messageID, offer)
++	}
++	switch c.ohDecision(messageID, false) {
+--- a/internal/nntp/nntp-server-cliconns.go
++++ b/internal/nntp/nntp-server-cliconns.go
+@@ -21,0 +22 @@
++	oh             ohHistory
+@@ -72,0 +74 @@
++	defer c.oh.close()
+@@ -267,0 +270,6 @@
++	// A buffered CHECK may have failed a normal gate before ohQueue.
++	if c.oh.count != 0 {
++		if err := c.ohFlush(); err != nil {
++			return err
++		}
++	}
+--- /dev/null
++++ b/internal/nntp/oh_history.go
+@@ -0,0 +1,160 @@
++package nntp
++
++import (
++	"bufio"
++	"bytes"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"os"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/go-while/go-pugleaf/internal/history"
++)
++
++// Test-only hook. A service fault invalidates the run, including any
++// ambiguous failure after queue submission. Never retry a pending claim.
++type ohHistory struct {
++	sock       net.Conn
++	in         *bufio.Reader
++	id, ticket string
++	checks     [8]string
++	offers     [8]bool
++	count      int
++}
++
++func (h *ohHistory) close() {
++	if h.sock != nil {
++		h.sock.Close()
++	}
++}
++func (h *ohHistory) call(s string) string {
++	if h.sock == nil {
++		conn, err := net.DialTimeout("unix", os.Getenv("HIST_SOCKET"), 5*time.Second)
++		if err != nil {
++			panic(err)
++		}
++		h.sock = conn
++		h.in = bufio.NewReaderSize(conn, 256)
++	}
++	if err := h.sock.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
++		panic(err)
++	}
++	if _, err := io.WriteString(h.sock, s+"\n"); err != nil {
++		panic(err)
++	}
++	l, err := h.in.ReadSlice('\n')
++	if err != nil {
++		panic(err)
++	}
++	return string(l[:len(l)-1])
++}
++func (c *ClientConnection) ohDecision(id string, take bool) int {
++	if !c.server.PureTransit || os.Getenv("HIST_SOCKET") == "" {
++		return c.server.Processor.CheckMessageID(id)
++	}
++	h := &c.oh
++	if take && h.id == id && h.ticket != "" {
++		return history.CasePass
++	}
++	return h.result(id, h.call("R "+id))
++}
++func (h *ohHistory) result(id, reply string) int {
++	switch reply {
++	case "P":
++		return history.CaseRetry
++	case "D":
++		return history.CaseDupes
++	}
++	ticket, ok := strings.CutPrefix(reply, "W ")
++	n, err := strconv.ParseUint(ticket, 10, 64)
++	if !ok || err != nil || n == 0 || h.ticket != "" {
++		panic("unexpected history reply or second wanted CHECK")
++	}
++	h.id, h.ticket = id, ticket
++	return history.CasePass
++}
++func (h *ohHistory) finish() {
++	if h.call("C "+h.ticket) != "OK" {
++		panic("history commit failed")
++	}
++	h.id, h.ticket = "", ""
++}
++
++// Look only at a complete buffered candidate. The normal command reader,
++// dispatch, permission and ID checks still run on every line.
++func (c *ClientConnection) ohBuffered() bool {
++	r := c.textConn.R
++	if r.Buffered() < 54 {
++		return false
++	}
++	p, err := r.Peek(54)
++	if err != nil || !bytes.Equal(p[:7], []byte("CHECK <")) || !bytes.Equal(p[51:], []byte(">\r\n")) {
++		return false
++	}
++	for _, b := range p[7:51] {
++		if b <= 32 || b >= 127 {
++			return false
++		}
++	}
++	return true
++}
++
++func (c *ClientConnection) ohQueue(id string, offer bool) error {
++	h := &c.oh
++	if len(id) != 46 {
++		return errors.New("unexpected fixture ID length")
++	}
++	h.checks[h.count] = id
++	h.offers[h.count] = offer
++	h.count++
++	if h.count < len(h.checks) && c.ohBuffered() {
++		return nil
++	}
++	return c.ohFlush()
++}
++
++func (c *ClientConnection) ohFlush() error {
++	h := &c.oh
++	if h.count == 0 {
++		return nil
++	}
++	var b strings.Builder
++	b.Grow(2 + 46*h.count)
++	b.WriteString("Q ")
++	for _, id := range h.checks[:h.count] {
++		b.WriteString(id)
++	}
++	rest := h.call(b.String())
++	c.setWriteDeadline()
++	w := c.textConn.W
++	for i, id := range h.checks[:h.count] {
++		part, tail, more := strings.Cut(rest, ",")
++		if more != (i+1 < h.count) {
++			return errors.New("invalid history result count")
++		}
++		rest = tail
++		var code int
++		var reason string
++		switch h.result(id, part) {
++		case history.CasePass:
++			code, reason = 238, "Send article"
++		case history.CaseDupes:
++			code, reason = 438, "Not wanted"
++		case history.CaseRetry:
++			code, reason = 431, "Retry later"
++		default:
++			return errors.New("invalid history status")
++		}
++		c.peerStatsAdd(peerFeedCounters(h.offers[i], code, 0, false))
++		if _, err := fmt.Fprintf(w, "%d %s %s\r\n", code, id, reason); err != nil {
++			return err
++		}
++		h.checks[i] = ""
++	}
++	h.count = 0
++	return w.Flush()
++}

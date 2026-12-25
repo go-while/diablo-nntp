@@ -925,6 +925,9 @@ typedef struct Buffer {
     int			bu_Fd;
     gzFile		bu_gzFile;
     int			bu_gzWrote;
+#if defined(DIABLO_BENCH_RELAY) && defined(__linux__)
+    int			bu_RefillMax;	/* zero means fill available space */
+#endif
     CompressBuffer	*bu_CBuf;
     int			bu_BufSize;
     int			bu_Error;

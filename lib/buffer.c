@@ -375,8 +375,13 @@ bgets(Buffer *b, int *pbytes)
 
 		} /* while (!n) */
 	    } else {               
+		int room = b->bu_DataMax - b->bu_End;
+#if defined(DIABLO_BENCH_RELAY) && defined(__linux__)
+		if (b->bu_RefillMax && room > b->bu_RefillMax)
+		    room = b->bu_RefillMax;
+#endif
 		errno = 0;
-		n = read(b->bu_Fd, b->bu_Data + b->bu_End, b->bu_DataMax - b->bu_End);
+		n = read(b->bu_Fd, b->bu_Data + b->bu_End, room);
 	    }
 
 err_or_eof:

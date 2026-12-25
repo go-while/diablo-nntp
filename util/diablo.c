@@ -46,9 +46,11 @@ static int BenchOvPort;
 static int BenchOvFd = -1;
 static int BenchArticle4M;
 static int BenchDirectLimit;
+#include "oh.inc"
 #ifdef DIABLO_LINUX_SPAN
 static int WireBodySpan(const char *, int, int *);
 #include "bench_splice.h"
+static int BenchRefill;
 #endif
 #endif
 
@@ -900,11 +902,27 @@ DiabloServer(int lfd)
 	    exit(1);
 	}
 	BenchSplice = 1;
+        if (SpanConfigure()) {
+            logit(LOG_ERR, "OH_LINES64 needs 0 or 1, OH_PEEK_K needs 0, 256 or 384");
+            exit(1);
+        }
 #else
 	logit(LOG_ERR, "DIABLO_BENCH_SPLICE requires Linux");
 	exit(1);
 #endif
     }
+#ifdef DIABLO_LINUX_SPAN
+    if (getenv("DIABLO_BENCH_REFILL")) {
+	const char *limit = getenv("DIABLO_BENCH_REFILL");
+
+	if (!BenchSplice || DOpts.FeederBufferSize != 128 * 1024 ||
+		(strcmp(limit, "16k") && strcmp(limit, "32k"))) {
+	    logit(LOG_ERR, "DIABLO_BENCH_REFILL needs 16k or 32k with splice and feederbuffersize 128k");
+	    exit(1);
+	}
+	BenchRefill = !strcmp(limit, "16k") ? 16 * 1024 : 32 * 1024;
+    }
+#endif
     if (getenv("DIABLO_BENCH_DIRECT_256K") != NULL) {
 	if (!BenchArticle4M || strcmp(getenv("DIABLO_BENCH_DIRECT_256K"), "1") ||
 		DOpts.FeederBufferSize != 1024 * 1024) {
@@ -1464,6 +1482,16 @@ DoAccept(int lfd)
 	}
 
 	if (ok == 0 && pipe(fds) == 0 && fds[0] < MAXFDS) {
+#ifdef DIABLO_LINUX_SPAN
+            /* On a large pure relay pool only, trim the empty parent
+             * notification pipe. Never enlarge or require a resize. */
+            if (BenchPort && BenchSplice && getenv("OH_PEERS")) {
+                StatusBefore = fcntl(fds[0], F_GETPIPE_SZ);
+                if (SmallStatus && StatusBefore > 8192)
+                    (void)fcntl(fds[0], F_SETPIPE_SZ, 8192);
+                StatusAfter = fcntl(fds[0], F_GETPIPE_SZ);
+            }
+#endif
 	    pid_t pid;
 	    sigset_t forkBlocked, forkSaved;
 	    int forkMasked;
@@ -2231,6 +2259,10 @@ DoSession(int fd, int count)
 	    logit(LOG_CRIT, "DoSession() bopen failure");
 	    exit(1);
 	}
+#ifdef DIABLO_LINUX_SPAN
+	/* Bound plain refills only. Keep full storage for lines and direct-read suffixes. */
+	bi->bu_RefillMax = BenchRefill;
+#endif
 	SessionFd = fd;		/* for sigHup() */
     }
     if (PausedCount) {
@@ -2553,14 +2585,23 @@ DoSession(int fd, int count)
 	     */
 
 	    if (msgarg == NULL || msgarg[strspn(msgarg, " \t")] == 0) {
+		if ((ohCount || ohPending) && ohFlush(fo)) break;
 		xfprintf(fo, "501 Syntax error: message-id required\r\n");
 	    } else if (strcmp(msgid, "<>") == 0) {
+		if ((ohCount || ohPending) && ohFlush(fo)) break;
 		xfprintf(fo, "438 %s Bad Message-ID\r\n", msgidbuf);
 		DoArtStats(STATS_REFUSED, STATS_REF_BADMSGID, 0);
 	    } else if (ArtHashIsFiltered(msgid)) {
+		if ((ohCount || ohPending) && ohFlush(fo)) break;
 		LogIncoming("%s - %s %s", HLabel, msgid, "IFILTER");
 		xfprintf(fo, "438 %s\r\n", msgid);
 		DoArtStats(STATS_REFUSED, STATS_REF_IFILTHASH, 0);
+	    } else if (BenchPort && getenv("HIST_SOCKET")) {
+		if (strlen(msgid) != 46) break;
+		memcpy(ohChecks[ohCount++], msgid, 47);
+		if (ohCount < OH_MAX && ohBuffered(bi))
+		    continue;
+		if (ohFlush(fo)) break;
 	    } else
 #if DO_PCOMMIT_POSTCACHE
 	    if ((pre = PreCommit(msgid, PC_PRECOMM)) < 0) {
@@ -2639,7 +2680,7 @@ DoSession(int fd, int count)
 		    LoadArticle(bi, msgid, 1, headerOnly, NULL, NULL);
 		    r = RCALREADY;
 		    alreadyResponded = 1;
-		} else if (HistoryLookup(msgid, NULL) == 0) {
+		} else if ((BenchPort && getenv("HIST_SOCKET")) ? ohReserve(msgid, 1) != 238 : HistoryLookup(msgid, NULL) == 0) {
 		    LogIncoming("%s - %s %s", HLabel, msgid, "Duplicate");
 		    xfprintf(fo, "439 %s\r\n", msgid);
 		    fflush(fo);
@@ -2654,6 +2695,22 @@ DoSession(int fd, int count)
 #ifdef DIABLO_BENCH_RELAY
 	    /* No temporary failure reply exists for TAKETHIS. Leave the
 	     * transfer unacknowledged, including on a failed history write. */
+            if (BenchPort && getenv("HIST_SOCKET") && !alreadyResponded) {
+                if (r != RCOK) break;
+                if (ohCanJoin(bi, msgid)) {
+                    ohPending = 1;
+                    continue;
+                }
+#ifdef DIABLO_LINUX_SPAN
+                /* A rotating source has no queued CHECK at handover.
+                 * Retain no idle pipe quota across the pool. */
+                if (getenv("OH_PEERS") && atoi(getenv("OH_PEERS")) > 0) {
+                    SpanClose();
+                    SpanDisabled = 0;
+                }
+#endif
+                if (ohFinish(msgid, 'C')) break;
+            }
 	    if (BenchPort && !alreadyResponded && r == RCTRYAGAIN) {
 		LogIncoming("%s - %s %s", HLabel, msgid, rejMsg);
 		break;
@@ -3418,6 +3475,7 @@ SendArticle(const char *data, int fsize, FILE *fo, int doHead, int doBody)
 #define	LAERR_BADDATE		0x2000000
 
 #ifdef DIABLO_BENCH_RELAY
+#include "fast_lines.h"
 /*
  * After a CRLF, count complete wire body lines. Leave a bare LF,
  * partial line or terminator to the normal loop.
@@ -3428,6 +3486,11 @@ WireBodySpan(const char *start, int bytes, int *lines)
     const char *p = start;
     const char *end = start + bytes;
 
+#if defined(DIABLO_LINUX_SPAN) && defined(__x86_64__)
+    if (BenchSplice && bytes >= 256 && __builtin_cpu_supports("avx2") &&
+        __builtin_cpu_supports("popcnt"))
+        p += FastLines(start, bytes, lines);
+#endif
     while (p < end) {
 	const char *nl = memchr(p, '\n', end - p);
 
@@ -3599,7 +3662,15 @@ BenchRelay(const char *msgid, Buffer *buffer, int headerLen, int lines)
     }
 #endif
     do {
-	n = writev(fd, vec, count);
+#ifdef DIABLO_LINUX_SPAN
+        if (!headfeed && SpanLength) {
+            struct msghdr m = { 0 };
+            m.msg_iov = vec;
+            m.msg_iovlen = count;
+            n = sendmsg(fd, &m, MSG_MORE);
+        } else
+#endif
+            n = writev(fd, vec, count);
     } while (n < 0 && errno == EINTR);
     if (n <= 0)
 	goto failed;
@@ -5024,7 +5095,7 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		h.exp |= EXPF_EXPIRED;
 	    }
 
-	    rhist = HistoryAdd(msgid, &h);
+	    rhist = (BenchPort && getenv("HIST_SOCKET")) ? RCOK : HistoryAdd(msgid, &h);
 #ifdef DIABLO_BENCH_RELAY
 	    if (BenchPort && rhist != RCOK) {
 		(void)PreCommit(msgid, PC_DELCOMM);
@@ -5035,7 +5106,7 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		goto restoreCommitSignals;
 	    }
 #endif
-	    (void)PreCommit(msgid, PC_POSTCOMM);
+	    if (!(BenchPort && getenv("HIST_SOCKET"))) (void)PreCommit(msgid, PC_POSTCOMM);
 
 	    if (artFd == -1) {
 		SETREJECT("DontStore");
