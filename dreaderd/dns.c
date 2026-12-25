@@ -2696,6 +2696,10 @@ authtimeout:
 	dres->dr_Code = 0;
 	return;
     }
+
+    /* the readerdef of the line that matched, not of the last one looked at */
+    SetAuthDetails(dres, MatchedReader);
+
     if (!dres->dr_ReaderDef->rd_IgnoreAuthInfo && *dreq->dr_AuthPass &&
 						MatchedAuthenticated <= 0) {
 	if (DebugOpt)
@@ -2709,8 +2713,6 @@ authtimeout:
     strcpy(dreq->dr_AuthUser, MatchedUser);
     strcpy(dres->dr_AuthUser, MatchedUser);
     snprintf(dres->dr_ReaderName, sizeof(dres->dr_ReaderName), "%s", MatchedReader);
-
-    SetAuthDetails(dres, dres->dr_ReaderName);
 
     /*
      * Now we have checked against all the access lines and matchedalp
