@@ -997,8 +997,8 @@ func TestHistoryRebuildCutAndReadError(t *testing.T) {
 // the feeder takes the second copy back, and writes the next article over it or cuts the file off
 // there. A history that diloadfromspool makes before that can get the entry of this copy. The next
 // run finds the other copy and must put its place into the entry: the feeder does not find the article
-// at the old one. The same when another article is at the right place with the length of the copy.
-// An entry whose article is still at its place stays.
+// at the old one. The same when the length of an entry is wrong, or when the copy has lost its end.
+// An entry whose article is still at its place stays (it has a NUL in a line before its Message-ID).
 func TestHistoryRebuildArticleTakenBack(t *testing.T) {
 	for _, c := range []struct {
 		name          string
@@ -1009,17 +1009,20 @@ func TestHistoryRebuildArticleTakenBack(t *testing.T) {
 		{"cut off", []string{"first", "back"}, []string{"first"}},
 		{"file gone", []string{"first", "back"}, nil},
 		{"still there", []string{"first", "back"}, []string{"first", "back"}},
+		{"end lost", []string{"first", "back"}, []string{"first", "lost"}},
 		{"wrong length", []string{"first", "longer"}, []string{"first", "same"}},
 	} {
 		for _, gz := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/gzip %v", c.name, gz), func(t *testing.T) {
 				ids := rebuildIDs(t, 3)
-				id := map[string]string{"first": ids[0], "back": ids[1], "good": ids[1], "same": ids[2], "longer": ids[2]}
+				id := map[string]string{"first": ids[0], "back": ids[1], "good": ids[1], "same": ids[2], "longer": ids[2], "lost": ids[1]}
 				text := make(map[string]string)
 				for name, fill := range map[string]int{"first": 0, "back": 100, "good": 150, "longer": 200,
 					"same": 100 + 2*(len(ids[1])-len(ids[2]))} { // the id is in the text twice
 					text[name] = rebuildText(id[name], "X-Fill: "+strings.Repeat("x", fill))
 				}
+				text["lost"] = text["back"]
+				text["back"] = strings.Replace(text["back"], "Subject: r", "Subject: \x00", 1)
 				if len(text["same"]) != len(text["back"]) {
 					t.Fatal("setup: the lengths are not the same")
 				}
@@ -1031,13 +1034,20 @@ func TestHistoryRebuildArticleTakenBack(t *testing.T) {
 				run := func(loaded string, args []string, files ...[]string) {
 					t.Helper()
 					want = make(map[string]string)
+					lost := 0                              // articles without their end, reported with two lines
 					for i := len(files) - 1; i >= 0; i-- { // the entry of the first file counts
 						name, off := fmt.Sprintf("%sB.%04x", dir, i+1), 0
 						var arts [][]byte
 						for _, a := range files[i] {
-							arts = append(arts, rebuildArt(text[a], gz))
-							want[id[a]] = fmt.Sprintf("[%s off=%d len=%d", name, off, 24+len(text[a]))
-							off += len(arts[len(arts)-1])
+							b := rebuildArt(text[a], gz)
+							if a == "lost" {
+								clear(b[len(b)-20:])
+								lost++
+							} else {
+								want[id[a]] = fmt.Sprintf("[%s off=%d len=%d", name, off, 24+len(text[a]))
+							}
+							arts = append(arts, b)
+							off += len(b)
 						}
 						rebuildWrite(t, s, name, arts...)
 						if arts == nil {
@@ -1045,8 +1055,8 @@ func TestHistoryRebuildArticleTakenBack(t *testing.T) {
 						}
 					}
 					stdout, stderr, exit := rebuildRun(t, s, s.Dir, append(args, "-a", "-q", "-F", hist)...)
-					if exit != 0 || stderr != "" || !strings.Contains(stdout, "diload: "+loaded) {
-						t.Errorf("exit status %d, %q, %q, want %q", exit, stderr, stdout, loaded)
+					if exit != 0 || strings.Count(stderr, "\n") != 2*lost || !strings.Contains(stdout, "diload: "+loaded) {
+						t.Errorf("exit status %d, %q, %q, want %d lines and %q", exit, stderr, stdout, 2*lost, loaded)
 					}
 					for id, w := range want {
 						f := strings.Fields(rebuildLookup(s, hist, id) + " x x x x x x x")

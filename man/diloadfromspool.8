@@ -76,7 +76,8 @@ stays.  Only when the article is not at the place in its entry any more, the
 entry gets the place of the copy that is found.  This puts an entry right that
 was made for a copy that the feeder has taken back since, as the article
 came from two peers at the same time: the feeder then writes the next article
-over that copy.
+over that copy.  The entry of an expired or cancelled article always stays, and
+so does one whose place cannot be read.
 .PP
 .B -a
 Instruction DILoadFromSpool to scan the entire spool.  This could take
