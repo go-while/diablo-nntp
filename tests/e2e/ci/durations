@@ -148,6 +148,7 @@ TestCheckgroupsVerifyDgpBlocks 0.38
 TestCheckgroupsVerifySkipped 0.06
 TestCheckgroupsVerifyTakesGroups 1.86
 TestChecksumListNotRejectedAsBinary 0.05
+TestCompressLevelZero 0.20
 TestCompressedArticleBeforeBadBlock 0.05
 TestCompressedOverviewFullTempKeepsReader 10.06
 TestConfigLongLine 0.00
