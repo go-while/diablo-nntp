@@ -234,11 +234,12 @@ in diablo's home (with dnocem's
 .B \-C
 when one is given) with the Message-IDs whose history entry has a spool
 location on its standard input; its output goes to dnocem's.  Off unless
-given: rewriting spool files while diablo writes to them is not
-recommended (see
-.BR dcancel (8)).
-Articles stay in the spool until they expire there when removing them
-would move an article that is kept; with
+given.
+Articles stay in the spool until they expire there when diablo still
+writes to their spool file or removing them
+would move an article that is kept (see
+.BR dcancel (8));
+with
 .B \-h
 that is no error.
 .PP
