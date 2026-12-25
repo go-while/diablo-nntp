@@ -52,14 +52,15 @@ func takePost(c *fakeserver.Conn) bool {
 	return err == nil && c.WriteLines("235 ok") == nil
 }
 
-// cutReply sends part and nothing more, and counts what comes after it until dreaderd closes.
-func cutReply(c *fakeserver.Conn, part string, after *atomic.Int64) {
+// cutReply sends part and nothing more, and gives after the number of octets that come after it
+// until dreaderd closes.
+func cutReply(c *fakeserver.Conn, part string, after chan<- int64) {
 	_, _ = c.Raw().Write([]byte(part))
 	if tc, ok := c.Raw().(*net.TCPConn); ok {
 		_ = tc.CloseWrite()
 	}
 	n, _ := io.Copy(io.Discard, c.Raw())
-	after.Add(n)
+	after <- n
 }
 
 // standby is a post server (id 127.0.0.2) that is not in service before start is closed.
@@ -123,7 +124,7 @@ func TestPostServerClosesInsideReply(t *testing.T) {
 			t.Parallel()
 			two := strings.HasSuffix(tc.name, "two servers")
 			start, ready := make(chan struct{}), make(chan struct{})
-			var after atomic.Int64
+			after := make(chan int64, 100)
 			post, offers := offerServer(t, "127.0.0.1", func(c *fakeserver.Conn, n int32) bool {
 				switch {
 				case n == 0:
@@ -132,7 +133,7 @@ func TestPostServerClosesInsideReply(t *testing.T) {
 					if n == 2 && two {
 						waitClosed(ready)
 					}
-					cutReply(c, tc.part, &after)
+					cutReply(c, tc.part, after)
 					return false
 				case tc.then == "":
 					return takePost(c)
@@ -165,10 +166,23 @@ func TestPostServerClosesInsideReply(t *testing.T) {
 			if n, m := offers.Load(), other.Load(); n != 2 || m != 0 {
 				t.Errorf("the post server got %d IHAVE and the other one %d, want 2 and 0", n, m)
 			}
-			if n := after.Load(); n != 0 {
-				t.Errorf("the post server got %d octets after a cut reply, want none", n)
+			for i, cuts := 0, map[bool]int{false: 1, true: 2}[tc.each]; i < cuts; i++ {
+				select {
+				case n := <-after:
+					if n != 0 {
+						t.Errorf("the post server got %d octets after a cut reply, want none", n)
+					}
+				case <-time.After(15 * time.Second):
+					t.Fatalf("%d of %d connections with a cut reply were closed by dreaderd", i, cuts)
+				}
 			}
 			c.ExpectCmd(111, "DATE")
+			c.ExpectCmd(205, "QUIT")
+			if tc.each {
+				waitPostfail(t, s, 1)
+			} else if tc.want == "240 " {
+				waitPostfail(t, s, 0)
+			}
 		})
 	}
 }
@@ -264,9 +278,9 @@ func TestPostServerNeverAnswersArticle(t *testing.T) {
 			}
 			c.ExpectCmd(111, "DATE")
 			c.ExpectCmd(205, "QUIT")
-			if tc.want == refused {
+			if strings.HasPrefix(tc.want, "441") {
 				waitPostfail(t, s, 1)
-			} else if tc.want == "240 " {
+			} else {
 				waitPostfail(t, s, 0)
 			}
 			if line := "post refused " + id + " " + tc.want; strings.HasPrefix(tc.want, "441") {

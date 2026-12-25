@@ -1624,9 +1624,11 @@ NNPostResponse1(Connection *conn)
 	    errMsg[4+len] = '\r';
 	    errMsg[5+len] = '\n';
 	    errMsg[6+len] = 0;
-	    /* the server refused the IHAVE */
+	    /* the server refused the IHAVE, or its reply was cut again */
 	    if (conn->co_SReq != NULL)
 		PostLogRefused(conn->co_SReq->sr_CConn, conn->co_SReq->sr_MsgId, errMsg);
+	    if (cut && conn->co_SReq->sr_CConn != NULL)
+		conn->co_SReq->sr_CConn->co_Auth.dr_PostFailCount++;
 	    NNFinishSReq(conn, errMsg, 0);
 	}
     } else if (len < 0 || postServerTimedOut(conn)) {
