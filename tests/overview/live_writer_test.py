@@ -2,8 +2,9 @@
 """DOVS live writer, including a real dropped response and process restart."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, ExitStack, redirect_stderr
-from io import StringIO
+from contextlib import closing, contextmanager, ExitStack
+import struct
+import time
 import ast
 import os
 import signal
@@ -17,7 +18,10 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "util"))
 import doverstore as store
-import doverwriter as writer
+root = Path(__file__).resolve().parents[2]
+writer = root / "dbin" / "doverwriter"
+driver = root / "obj" / "writer-test"
+frame = struct.Struct("!4sQQI")
 
 
 def article(mid=b"<one@test.invalid>", groups=(b"G0 a", b"G0 b"), extra=b""):
@@ -37,24 +41,51 @@ class Live(unittest.TestCase):
             db.execute("INSERT INTO snapshot VALUES (1,0)")
             db.executemany("INSERT INTO newsgroup VALUES (?,?,1,0,1,0)", [(1, b"a"), (2, b"b")])
             db.commit()
-        writer.initialize(self.snapshot, self.path)
+        subprocess.run([writer, "init", self.snapshot, self.path], check=True, timeout=8)
+
+    def invoke(self, mode, now, limit=256, offers=()):
+        payload = b"".join(struct.pack("!I", len(o))+o for o in offers)
+        return subprocess.run([driver, self.path, mode, str(now), str(limit)],
+                              input=payload, capture_output=True, timeout=15)
+
+    def commit(self, offers, now=None, mode="batch"):
+        result = self.invoke(mode, int(time.time()) if now is None else now, offers=offers)
+        if mode == "crash":
+            self.assertEqual(result.returncode, -signal.SIGKILL)
+            return
+        self.assertEqual(result.returncode, 0, result.stderr)
+        if mode == "full":
+            self.assertIn(b"database or disk is full", result.stderr)
+        self.assertEqual(len(result.stdout), len(offers))
+        return [bytes([v]) for v in result.stdout]
+
+    def expire(self, cutoff, limit=256):
+        result = self.invoke("expire", cutoff, limit)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        n, more = map(int, result.stdout.split())
+        return n, bool(more)
+
+    def blocked(self, limit=64*1024*1024):
+        result = self.invoke("blocked", limit)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return bool(int(result.stdout))
 
     def test_owner_and_version(self):
-        with self.assertRaises(FileExistsError):
-            writer.initialize(self.snapshot, self.path)
-        with self.assertRaises(ValueError), writer.owner(self.snapshot):
-            pass
-        with writer.owner(self.path) as (db, _):
-            self.assertEqual(db.execute("PRAGMA synchronous").fetchone(), (2,))
-            with self.assertRaises(BlockingIOError), writer.owner(self.path):
-                pass
+        def refused(*args):
+            result = subprocess.run([writer, *args], capture_output=True, timeout=6)
+            self.assertNotEqual(result.returncode, 0)
+        refused("init", self.snapshot, self.path)
+        refused("serve", self.snapshot, "--keep-all")
+        with self.server():
+            refused("serve", self.path, "--keep-all")
+            self.assertEqual(self.request(b""), b"O")
 
     def test_atomic_batch(self):
         first = article()
-        with writer.owner(self.path) as (db, _):
+        with closing(sqlite3.connect(self.path)) as db:
             conflict = article(b"<two@test.invalid>", (b"G0 a", b"G1 b"))
             high = article(b"<wide@test.invalid>", (b"G2199023255784 a",))
-            self.assertEqual(writer.commit_batch(db, [
+            self.assertEqual(self.commit([
                 first, first, first + b"X: changed\r\n", conflict, b"F", high,
                 article(b"<bad@test.invalid>", (b"G0 b", b"G0 unknown"))
             ]), [b"O", b"O", b"R", b"R", b"R", b"O", b"T"])
@@ -66,70 +97,70 @@ class Live(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_cancel_races_and_partial_crosspost(self):
-        with writer.owner(self.path) as (db, _):
-            self.assertEqual(writer.commit_batch(db, [article()]), [b"O"])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(self.commit([article()]), [b"O"])
             def replace(spec):
                 return article(b"<replace@test.invalid>", (b"G0 a", spec))
             target = b"<one@test.invalid>"
             stale = replace(b"C1 a " + b"0"*64 + b" " + target)
             missed = replace(b"Na " + target)
-            self.assertEqual(writer.commit_batch(db, [stale, missed]), [b"T", b"T"])
+            self.assertEqual(self.commit([stale, missed]), [b"T", b"T"])
             self.assertEqual(db.execute("SELECT sum(high) FROM newsgroup").fetchone(), (2,))
             digest = db.execute("SELECT hex(digest) FROM article").fetchone()[0].encode()
             good = replace(b"C1 a " + digest + b" " + target)
-            self.assertEqual(writer.commit_batch(db, [good, good, article()]), [b"O", b"O", b"R"])
+            self.assertEqual(self.commit([good, good, article()]), [b"O", b"O", b"R"])
             self.assertEqual(db.execute("SELECT low,high,first FROM newsgroup ORDER BY id").fetchall(),
                              [(2, 2, 2), (1, 1, 1)])
             self.assertEqual(db.execute("SELECT group_id,number FROM membership ORDER BY group_id")
                              .fetchall(), [(1, 2), (2, 1)])
             early = article(b"<cancel@test.invalid>", (b"Na <later@test.invalid>",
                                                         b"P<later@test.invalid>"))
-            self.assertEqual(writer.commit_batch(db, [early, article(b"<later@test.invalid>")]),
+            self.assertEqual(self.commit([early, article(b"<later@test.invalid>")]),
                              [b"O", b"R"])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_empty_slave_bounds(self):
-        with writer.owner(self.path) as (db, _):
+        with closing(sqlite3.connect(self.path)) as db:
             for i, n in enumerate((2199023255784, 3199023255784)):
                 mid = b"<%d@test.invalid>" % i
-                writer.apply(db, article(mid, (b"G%d a" % n,)), 100)
+                self.assertEqual(self.commit([article(mid, (b"G%d a" % n,))], 100), [b"O"])
                 self.assertEqual(db.execute("SELECT low,high,first FROM newsgroup WHERE id=1")
                                  .fetchone(), (n, n, n))
-                self.assertEqual(writer.expire_batch(db, 101), (1, False))
+                self.assertEqual(self.expire(101), (1, False))
                 self.assertEqual(db.execute("SELECT low,high,first FROM newsgroup WHERE id=1")
                                  .fetchone(), (n + 1, n, n + 1))
-            writer.apply(db, article(), 102)
+            self.assertEqual(self.commit([article()], 102), [b"O"])
             self.assertEqual(db.execute("SELECT low,high,first FROM newsgroup WHERE id=1")
                              .fetchone(), (n + 1, n + 1, n + 1))
 
     def test_pinned_wal(self):
-        with writer.owner(self.path) as (db, _), closing(sqlite3.connect(self.path)) as reader:
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(self.path)) as reader:
             reader.execute("BEGIN")
             reader.execute("SELECT count(*) FROM membership").fetchone()
-            self.assertEqual(writer.commit_batch(db, [article()]), [b"O"])
-            self.assertTrue(writer.wal_blocked(db, 1))
-            self.assertFalse(writer.wal_blocked(db))
+            self.assertEqual(self.commit([article()]), [b"O"])
+            self.assertTrue(self.blocked(1))
+            self.assertFalse(self.blocked())
             reader.rollback()
-            self.assertFalse(writer.wal_blocked(db, 1))
+            self.assertFalse(self.blocked(1))
             self.assertEqual(reader.execute("SELECT count(*) FROM membership").fetchone(), (2,))
 
     def test_expire_while_reading(self):
-        with writer.owner(self.path) as (db, _), closing(sqlite3.connect(self.path)) as reader:
-            writer.apply(db, article(), 100)
-            writer.apply(db, article(b"<live@test.invalid>", (b"G0 a",)), 101)
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(self.path)) as reader:
+            self.assertEqual(self.commit([article()], 100), [b"O"])
+            self.assertEqual(self.commit([article(b"<live@test.invalid>", (b"G0 a",))], 101), [b"O"])
             reader.execute("BEGIN")
             self.assertEqual(reader.execute("SELECT count(*) FROM membership").fetchone(), (3,))
-            self.assertEqual(writer.expire_batch(db, 100), (0, False))
-            self.assertEqual(writer.expire_batch(db, 101, 1), (1, True))
+            self.assertEqual(self.expire(100), (0, False))
+            self.assertEqual(self.expire(101, 1), (1, True))
             self.assertEqual(db.execute("SELECT count(*) FROM article").fetchone(), (2,))
-            self.assertEqual(writer.expire_batch(db, 101), (1, False))
+            self.assertEqual(self.expire(101), (1, False))
             self.assertEqual(db.execute("SELECT count(*) FROM article").fetchone(), (1,))
             self.assertEqual(reader.execute("SELECT count(*) FROM membership").fetchone(), (3,))
             reader.rollback()
             self.assertEqual(reader.execute("SELECT low,high,first FROM newsgroup ORDER BY id")
                              .fetchall(), [(2, 2, 2), (2, 1, 2)])
             self.assertEqual(reader.execute("SELECT count(*) FROM receipt").fetchone(), (1,))
-            self.assertEqual(writer.commit_batch(db, [article()]), [b"O"])
+            self.assertEqual(self.commit([article()]), [b"O"])
             self.assertEqual(reader.execute("SELECT high FROM newsgroup ORDER BY id").fetchall(),
                              [(3,), (2,)])
             self.assertEqual(reader.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
@@ -142,7 +173,7 @@ class Live(unittest.TestCase):
                 article(b"<large@test.invalid>", extra=(b"X-Test: " + b"a"*800 + b"\r\n") * 500)]
 
     def check_recovery(self):
-        with writer.owner(self.path) as (db, _):
+        with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT high FROM newsgroup ORDER BY id").fetchall(),
                              [(1,), (1,)])
             self.assertEqual(db.execute("SELECT message_id FROM receipt").fetchall(),
@@ -150,7 +181,7 @@ class Live(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(), (2,))
             self.assertEqual(db.execute("SELECT count(*) FROM article").fetchone(), (1,))
             for _ in range(2):
-                self.assertEqual(writer.commit_batch(db, self.recovery_batch()), [b"O", b"O"])
+                self.assertEqual(self.commit(self.recovery_batch()), [b"O", b"O"])
             self.assertEqual(db.execute("SELECT high FROM newsgroup ORDER BY id").fetchall(),
                              [(3,), (3,)])
             self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(), (6,))
@@ -159,59 +190,26 @@ class Live(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_full_during_batch(self):
-        with writer.owner(self.path) as (db, _):
-            self.assertEqual(writer.commit_batch(db, [article()]), [b"O"])
-            cap = db.execute("PRAGMA page_count").fetchone()[0] + 4
-            self.assertEqual(db.execute(f"PRAGMA max_page_count={cap}").fetchone(), (cap,))
-            trace = []
-            db.set_trace_callback(lambda s: trace.append(s) if s == "RELEASE offer" else None)
-            errors = StringIO()
-            with redirect_stderr(errors):
-                self.assertEqual(writer.commit_batch(db, self.recovery_batch()), [b"T", b"T"])
-            self.assertIn("database or disk is full", errors.getvalue())
-            self.assertEqual(trace, ["RELEASE offer"])
-            self.assertFalse(db.in_transaction)
+        self.assertEqual(self.commit([article()]), [b"O"])
+        self.assertEqual(self.commit(self.recovery_batch(), mode="full"), [b"T", b"T"])
         self.check_recovery()
 
     def test_crash_before_commit(self):
-        with writer.owner(self.path) as (db, _):
-            self.assertEqual(writer.commit_batch(db, [article()]), [b"O"])
-        # The child uses the real transaction routine. Stop at COMMIT
-        # preparation after both savepoints have been released. A small
-        # page cache ensures uncommitted pages reach the WAL first.
-        child = """
-import os, signal, sqlite3, sys
-from pathlib import Path
-from live_writer_test import writer, Live
-with writer.owner(Path(sys.argv[1])) as (db, _):
-    db.execute("PRAGMA cache_size=8")
-    def gate(op, name, *rest):
-        if op == sqlite3.SQLITE_TRANSACTION and name == "COMMIT":
-            os.kill(os.getpid(), signal.SIGKILL)
-        return sqlite3.SQLITE_OK
-    db.set_authorizer(gate)
-    writer.commit_batch(db, Live().recovery_batch())
-"""
-        proc = subprocess.run([sys.executable, "-B", "-c", child, self.path],
-                              cwd=Path(__file__).parent, timeout=15)
-        self.assertEqual(proc.returncode, -signal.SIGKILL)
+        self.assertEqual(self.commit([article()]), [b"O"])
+        self.commit(self.recovery_batch(), mode="crash")
         self.assertGreater(Path(str(self.path) + "-wal").stat().st_size, 32)
         self.check_recovery()
 
     def test_commit_failure(self):
-        with writer.owner(self.path) as (db, _):
-            db.set_authorizer(lambda op, arg, *rest: sqlite3.SQLITE_DENY
-                              if op == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT"
-                              else sqlite3.SQLITE_OK)
-            self.assertEqual(writer.commit_batch(db, [article()]), [b"T"])
-            self.assertFalse(db.in_transaction)
+        self.assertEqual(self.commit([article()], mode="deny"), [b"T"])
+        with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT sum(high) FROM newsgroup").fetchone(), (0,))
             for table in ("membership", "receipt", "article"):
                 self.assertEqual(db.execute("SELECT count(*) FROM " + table).fetchone(), (0,))
 
     @contextmanager
     def server(self):
-        proc = subprocess.Popen([sys.executable, writer.__file__, "serve", self.path, "--retention-days", "30"],
+        proc = subprocess.Popen([writer, "serve", self.path, "--retention-days", "30"],
                                 stdout=subprocess.PIPE)
         try:
             self.assertEqual(proc.stdout.readline(), b"READY DOVS 2 WAL FULL\n")
@@ -223,7 +221,7 @@ with writer.owner(Path(sys.argv[1])) as (db, _):
 
     def request(self, body, lost=False, wrong=False):
         st = self.path.stat()
-        prefix = writer.FRAME.pack(b"DOW2", st.st_dev, st.st_ino + int(wrong), len(body))
+        prefix = frame.pack(b"DOW2", st.st_dev, st.st_ino + int(wrong), len(body))
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(8)
             client.connect(str(self.path) + ".sock")
@@ -231,6 +229,29 @@ with writer.owner(Path(sys.argv[1])) as (db, _):
             client.sendall(prefix[6:] + body)
             if not lost:
                 return client.recv(1)
+
+    def test_protocol_limits(self):
+        st = self.path.stat()
+        with self.server():
+            for n in (1024*1024+1, 0xffffffff):
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(8)
+                    client.connect(str(self.path) + ".sock")
+                    client.sendall(frame.pack(b"DOW2", st.st_dev, st.st_ino, n))
+                    self.assertEqual(client.recv(1), b"T")
+            for bad in (b"F\0", b"F\0\0", article(extra=b"\0"),
+                        article(groups=(b"G1 a", b"G2 a")),
+                        article(groups=(b"G9223372036854775808 a",)),
+                        article(groups=(b"C1",)),
+                        article(groups=tuple(b"G0 g%d" % i for i in range(4097))),
+                        article(extra=b"X: " + b"a"*524288)):
+                self.assertEqual(self.request(bad), b"R")
+            line = b"X: " + b"z"*470000 + b"\r\n"
+            self.assertEqual(self.request(article(extra=line)), b"O")
+            with closing(sqlite3.connect(self.path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(), (2,))
+                self.assertEqual(db.execute("SELECT header FROM article").fetchone()[0],
+                                 b"Message-ID: <one@test.invalid>\r\n"+line+b"Xref: news a:1 b:1\r\n")
 
     def test_backlog_batches_without_waiting(self):
         # Stage a real burst while the process is parked. No timing guesses
@@ -242,13 +263,13 @@ with writer.owner(Path(sys.argv[1])) as (db, _):
             try:
                 _, status = os.waitpid(proc.pid, os.WUNTRACED)
                 self.assertTrue(os.WIFSTOPPED(status))
-                for i in range(2 * writer.MAX_BATCH + 1):
+                for i in range(2 * 16 + 1):
                     client = stack.enter_context(socket.socket(socket.AF_UNIX))
                     clients.append(client)
                     client.settimeout(8)
                     client.connect(str(self.path) + ".sock")
                     body = article(b"<burst%d@test.invalid>" % i)
-                    client.sendall(writer.FRAME.pack(b"DOW2", st.st_dev, st.st_ino, len(body)) + body)
+                    client.sendall(frame.pack(b"DOW2", st.st_dev, st.st_ino, len(body)) + body)
             finally:
                 proc.send_signal(signal.SIGCONT)
             for client in clients:

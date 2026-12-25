@@ -38,6 +38,15 @@ ${LIB_OBJS} ${FILTER_OBJS} ${DR_OBJS} ${UTIL_OBJS} ${SUP_OBJS}: build-version.mk
 .MAIN: all
 .PHONY: all clean distclean install bininstall uninstall show-owners set-owners help
 all: ${BINS} obj/libdreader.a
+.if defined(SQLITE_READER_LIBS)
+all: dbin/doverwriter
+dbin/doverwriter: util/doverwriter.c
+	@mkdir -p dbin
+	${CC} ${CPPFLAGS} ${CFLAGS} ${LDFLAGS} -o ${.TARGET} util/doverwriter.c ${SQLITE_READER_LIBS} -lcrypto
+obj/writer-test: tests/overview/writer_driver.c util/doverwriter.c
+	@mkdir -p obj
+	${CC} ${CPPFLAGS} ${CFLAGS} ${LDFLAGS} -o ${.TARGET} tests/overview/writer_driver.c ${SQLITE_READER_LIBS} -lcrypto
+.endif
 obj/lib-protos.h: ${LIB_SRCS}
 	@mkdir -p obj
 	@grep -h 'Prototype' ${LIB_SRCS} > ${.TARGET}.tmp || test $$? -eq 1

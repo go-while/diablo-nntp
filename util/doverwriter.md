@@ -1,12 +1,12 @@
 # Operating the DOVS v2 online writer
 
-This is an opt-in staging configuration. It requires local storage with SQLite locking, Unix sockets and WAL support, Python 3.9 or later with sqlite3, and a reader built with `./configure --with-sqlite`. Keep the Python tools together. Standard builds continue to use the native overview.
+This is an opt-in staging configuration. It requires local storage with SQLite locking, Unix sockets and WAL support, Python 3.9 or later with sqlite3 for offline conversion, and the reader and writer built with `./configure --with-sqlite`. Standard builds continue to use the native overview.
 
 ## Cutover
 
 1. Stop the feeds, reader, group administration and native expiry on this site. Freeze and back up the matching active file, expire policy and group tree. Retain the upstream feed queue for replay. Follow doverstore.md to convert and verify a closed v1 snapshot. Do not ignore missing indexes.
 2. As the account running the reader, create a private 0700 directory on local storage. Budget for the converted database, the live copy, the additional indexes, the WAL and free space for recovery. Use an absolute short path with room for .sock in a Unix socket address. No shared writable path, aliases, hard links or live replacements.
-3. Run `python3 util/doverwriter.py init /snapshot/overview.sqlite /var/lib/news/private/live.db` once. The original snapshot stays unchanged. The live copy uses user_version 2. A snapshot reader rejects this file. A live reader rejects a v1 snapshot.
+3. Run `dbin/doverwriter init /snapshot/overview.sqlite /var/lib/news/private/live.db` once. The original snapshot stays unchanged. The live copy uses user_version 2. A snapshot reader rejects this file. A live reader rejects a v1 snapshot.
 4. Configure the service manager to run the writer in the foreground as news, with a restrictive umask, standard output and error captured, and restart on failure with backoff. Wait for READY DOVS 2 WAL FULL before starting dreaderd. The service owns the database, its adjacent lock file and the .sock endpoint. A second writer must fail to acquire the lock. Never unlink the lock.
 5. Give dreaderd a private working copy of the exact corresponding dactive.kp and dexpire.ctl. The active file supplies the frozen group names, moderation and access policy. Startup compares original bounds with the migration catalog. Use the same news account and set
 
@@ -23,6 +23,12 @@ Keep at least one separate reader fork. Run the normal configuration check befor
 ## Authority and failure handling
 
 The writer allocates local numbers and commits headers, crosspost membership, authorized cancellations, receipts and each group's bounds together with synchronous FULL. Each feed worker sends one bounded request per article and waits up to four seconds. Slow storage can delay other feeds on that same worker. CHECK probes the writer and defers with 431 when unavailable. After a lost commit reply, IHAVE returns 436. TAKETHIS ends the session with 400 so that the peer can retry. A successful response requires confirmation of the commit. Reoffer the identical article after reconnect. A conflicting retry is refused. Readers continue using committed data if the writer stops. Existing readers reload the range on GROUP. Each read page sees a committed state, so a long scan can span commits.
+
+Local numbering deliberately differs from the native group files. Independent
+feeders can each get 239 and a new number for the same article in native
+mode. SQLite keeps a single copy per Message-ID. A byte-identical retry
+gets 239 again without a new number. A different Path changes the offer
+and gets 439. This comparison covers local numbering only.
 
 GROUP, LIST ACTIVE, NEWGROUPS, NEWNEWS, navigation and overview access use SQL watermarks. Native dactive.kp NB and NE remain at conversion. With this configuration dexpireover, dgrpctl, doverctl, dcancel, dsyncgroups and dreadover refuse to run. Do not use another configuration to modify the files. drcmd status and shutdown remain available, runtime configuration changes require a restart. Posting and group-changing controls are disabled. The reader evaluates feed policy and Cancel-Lock, the writer applies authorized cancels and Supersedes after checking the exact target. Operators needing changing catalogs or native administration should retain legacy mode.
 
@@ -51,7 +57,7 @@ Restore to a separate private directory and keep ordinary feeds and public reade
 Example service command for a site retaining thirty days globally
 
 ```
-python3 util/doverwriter.py serve /var/lib/news/private/live.db --retention-days 30
+dbin/doverwriter serve /var/lib/news/private/live.db --retention-days 30
 ```
 
 Choose the number deliberately. Expiry applies immediately, including to imported records, and cannot be undone. The service uses receipt time in UTC seconds and a strict older-than test. It retires at most 256 memberships and up to 256 entries from each auxiliary table per transaction. Shared headers survive until the last reference is removed. Low bounds advance past removed records without lowering high bounds. A partial cancel invalidates the original successful receipt. A retry of that article cannot restore the removed group. Once all memberships and the receipt have aged out, offering it again can create a new article number.

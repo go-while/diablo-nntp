@@ -18,9 +18,9 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	if os.Getenv("E2E_SQLITE_READER") != "1" || tool == "" {
 		t.Skip("requires SQLite and offline converter")
 	}
-	writer := filepath.Join(filepath.Dir(tool), "doverwriter.py")
 	st, spool := spoolStore(t)
 	s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", "e2e.other", "e2e.wide", "e2e.limit"}, Config: map[string]string{"readercanlock": "all", "readerfeedforks": "2", "readergrouphash": "crc", "hash": "crc", "readerautoaddtoactive": "off"}, Files: map[string]string{"dcontrol.ctl": "cancel:*:*:doit,break\n"}})
+	writer := filepath.Join(s.Bin, "doverwriter")
 	seed := msgID(t)
 	feedReader(t, s, st, "e2e.test", newArticle(seed, "e2e.test", "seed", "hello"))
 	s.Proc.Stop()
@@ -46,7 +46,9 @@ func TestSQLiteLiveOverview(t *testing.T) {
 		}
 	}
 	py(tool, "convert", "--layout", "crc", "--hash", "crc", "--active", active, "--group-root", filepath.Join(s.Dir, "spool", "group"), "--expire-ctl", filepath.Join(s.Dir, "dexpire.ctl"), "--exporter", filepath.Join(s.Bin, "doverstore-export"), snap)
-	py(writer, "init", snap, db)
+	if out, err := exec.Command(writer, "init", snap, db).CombinedOutput(); err != nil {
+		t.Fatalf("init: %v %s", err, out)
+	}
 	config := string(read(filepath.Join(s.Dir, "diablo.config")))
 	snapshotConfig(t, s, db)
 	rejectSnapshot(t, s, "readeroverdb")
@@ -60,7 +62,7 @@ func TestSQLiteLiveOverview(t *testing.T) {
 		}
 	}
 	start := func() func() {
-		cmd := exec.Command("python3", writer, "serve", db, "--retention-days", "30")
+		cmd := exec.Command(writer, "serve", db, "--retention-days", "30")
 		cmd.Stderr = os.Stderr
 		out, err := cmd.StdoutPipe()
 		if err != nil {

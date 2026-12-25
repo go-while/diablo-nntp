@@ -214,6 +214,15 @@ endef
 
 $(foreach prog,$(UTIL_PROGS),$(eval $(call util_rule,$(prog))))
 
+ifneq ($(strip $(SQLITE_READER_LIBS)),)
+all: dbin/doverwriter
+dbin/doverwriter: util/doverwriter.c | dbin
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(SQLITE_READER_LIBS) -lcrypto
+
+obj/writer-test: tests/overview/writer_driver.c util/doverwriter.c | obj
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(SQLITE_READER_LIBS) -lcrypto
+endif
+
 # Native source reader for the opt-in offline SQLite tool.
 $(eval $(call util_rule,doverstore-export))
 
