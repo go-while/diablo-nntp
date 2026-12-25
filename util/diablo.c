@@ -6807,7 +6807,9 @@ int
 ArticleWhere(History *h, long long *off, long long *len, const char **why)
 {
     char path[PATH_MAX];
-    SpoolArtHdr tah = { 0 };
+    SpoolArtHdr tah;
+    char buf[sizeof(tah) + 2];	/* and how the article begins */
+    char end[2] = { 0 };	/* its last octet, and the NUL behind it */
     ssize_t n;
     int fd;
     int keepfd = 0;
@@ -6830,16 +6832,20 @@ ArticleWhere(History *h, long long *off, long long *len, const char **why)
 	*why = "the spool file cannot be opened";
 	return(-1);
     }
-    n = pread(fd, &tah, sizeof(tah), h->boffset);
+    n = pread(fd, buf, sizeof(buf), h->boffset);
+    if (h->bsize > 0 &&
+		pread(fd, end, sizeof(end), (off_t)h->boffset + h->bsize - 1) != (ssize_t)sizeof(end))
+	end[0] = 0;
     if (!keepfd)
 	close(fd);
-    if (n != (ssize_t)sizeof(tah) || h->bsize <= 0) {
+    if (n != (ssize_t)sizeof(buf) || h->bsize <= 0) {
 	*why = "the record cannot be read";
 	return(-1);
     }
+    bcopy(buf, &tah, sizeof(tah));
 
-    /* this looks only at the header in tah */
-    if (!SpoolFormatOk((const char *)&tah, h->bsize, 1)) {
+    /* headOnly: this looks at no more than buf */
+    if (!SpoolFormatOk(buf, h->bsize, 1)) {
 	*why = "the record header is corrupt";
 	return(-1);
     }
@@ -6867,6 +6873,10 @@ ArticleWhere(History *h, long long *off, long long *len, const char **why)
 	}
 	*off = (long long)h->boffset;
 	*len = (long long)h->bsize;
+    }
+    if (end[0] == 0 || end[1] != 0) {
+	*why = "the end of the record is damaged";
+	return(-1);
     }
     return(0);
 }
