@@ -76,7 +76,6 @@ main(int ac, char **av)
 
     DebugOpt = 1;
     LoadDiabloConfig(ac, av);
-    RequireNativeOverview();
 
     for (n = 1; n < ac; ++n) {
 	char *ptr = av[n];
@@ -134,6 +133,9 @@ main(int ac, char **av)
 	    exit(1);
 	}
     }
+
+    if (ReaderCancel)
+	RequireNativeOverview();
 
     /*
      * this isn't an error, but a request to list 

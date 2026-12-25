@@ -82,7 +82,25 @@ func TestSQLiteLiveOverview(t *testing.T) {
 			t.Fatalf("dnocem feeder mode: %v %s", err, out)
 		}
 	})
-	for _, name := range []string{"dgrpctl", "dexpireover", "dcancel", "doverctl", "dsyncgroups", "dreadover"} {
+	t.Run("dcancel", func(t *testing.T) {
+		// Feeder NoCeM uses dcancel -s with the same live reader settings.
+		feed := NewSite(t, SiteOptions{Config: map[string]string{
+			"readeroverstore": "sqlite-live", "readeroverdb": db,
+		}})
+		ids := feed.Inject(t, "e2e.test", 2)
+		if out, err := runWith(t, feed, ids[1]+"\n", nil, "dcancel", "-r"); err == nil || !strings.Contains(out, "sqlite-live") {
+			t.Fatalf("dcancel -r not guarded: %v %s", err, out)
+		}
+		dcancelRun(t, feed, ids[1]+"\n", "-s")
+		peer := feed.Peer(t)
+		peer.ExpectCmd(430, "STAT %s", ids[1])
+		peer.ExpectCmd(220, "ARTICLE %s", ids[0])
+		if !strings.Contains(strings.Join(peer.ReadDotLines(), "\n"), ids[0]) {
+			t.Fatal("wrong surviving spool article")
+		}
+		peer.ExpectCmd(205, "QUIT")
+	})
+	for _, name := range []string{"dgrpctl", "dexpireover", "doverctl", "dsyncgroups", "dreadover"} {
 		if out, err := runWith(t, s, "", nil, name, "-h"); err == nil || !strings.Contains(out, "sqlite-live") {
 			t.Fatalf("%s not guarded: %v %s", name, err, out)
 		}
