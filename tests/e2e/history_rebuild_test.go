@@ -951,10 +951,9 @@ func TestHistoryRebuildFileCut(t *testing.T) {
 	}
 }
 
-// TestHistoryRebuildCutAndReadError (D-565, D-570): an article lacks 1 to 24 bytes at its end, so its
-// length leads into the spool header of the next one, and a read over that place fails, once or each
-// time (spoolReadSource). As without the error (TestHistoryRebuildCutByFewBytes) neither is loaded, one
-// line says so, and the exit status is 0. The article of the next file is found.
+// TestHistoryRebuildCutAndReadError (D-565, D-570): the length of an article that lacks 1 to 24 bytes leads
+// into the spool header of the next one, and a read there fails, once or each time (spoolReadSource). As
+// without the error (TestHistoryRebuildCutByFewBytes) neither is loaded, which one line says; exit status 0.
 func TestHistoryRebuildCutAndReadError(t *testing.T) {
 	so := preloadShim(t, "spoolread", withMark(spoolReadSource))
 	for _, how := range []string{"SHIM_ONCE", "SHIM_ALWAYS"} {
