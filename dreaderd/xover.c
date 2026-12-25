@@ -723,6 +723,11 @@ OutputOverview(Connection *conn, const char *res, int resLen, int artSize, int l
 {
     const char *hdr = conn->co_ListHdrs;
     int didIndex = 0;
+    /* HDR :bytes is the Bytes field of OVER (RFC 3977 8.1.1, D-383) */
+    int bytes = (conn->co_ArtMode == COM_XHDR && strcasecmp(hdr, ":bytes") == 0);
+
+    if (bytes)
+	hdr = "Bytes";
 
     while (*hdr) {
 	int hlen;
@@ -974,7 +979,7 @@ OutputOverview(Connection *conn, const char *res, int resLen, int artSize, int l
 	    rline += rlen;
 	} /* while */
 	if (printHdr == 0 && (conn->co_ArtMode == COM_XOVER ||
-			      conn->co_ArtMode == COM_XZVER)) {
+			      conn->co_ArtMode == COM_XZVER || bytes)) {
 	    if (didIndex == 0) {
 		OutputListIndex(conn);
 		didIndex = 1;
@@ -983,7 +988,7 @@ OutputOverview(Connection *conn, const char *res, int resLen, int artSize, int l
 		if (conn->co_ArtMode == COM_XZVER) {
 		    MZPrintf(conn, "\t%d", artSize + 1);
 		} else {
-		    MBPrintf(&conn->co_TMBuf, "\t%d", artSize + 1);
+		    MBPrintf(&conn->co_TMBuf, "%c%d", bytes ? ' ' : '\t', artSize + 1);
 		}
 	    } else {
 		if (conn->co_ArtMode == COM_XZVER) {
