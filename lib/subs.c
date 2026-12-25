@@ -64,6 +64,7 @@ Prototype int NntpCode(const char *line);
 Prototype int WireBareLF(const char *art, int b, int e, int dot);
 Prototype int WireLoneDot(const char *art, int i);
 Prototype int WireTerminator(const char *art, int b, int e);
+Prototype int SpoolFormatOk(const char *data, int size, int headOnly);
 
 u_long ascToAddr(const char *str);
 u_long ascToMask(const char *str);
@@ -1843,4 +1844,32 @@ WireTerminator(const char *art, int b, int e)
 	    (e - 3 == 0 || art[e - 4] == '\n'))
 	return(e - 3);
     return(e);
+}
+
+/*
+ * SpoolFormatOk() - is the spool entry in data[..size) in the format its
+ *		     spool header names: text, or wire format with its
+ *		     terminator (WireTerminator())?  Without that line the
+ *		     receiver would take what comes next for the rest of
+ *		     the article.  headOnly: the body was left out (a
+ *		     header-only feed), so the end is not looked at.  An
+ *		     article without a spool header is text.
+ */
+int
+SpoolFormatOk(const char *data, int size, int headOnly)
+{
+    SpoolArtHdr ah;
+
+    if (size <= (int)sizeof(ah))
+	return(1);
+    bcopy(data, &ah, sizeof(ah));
+    if (ah.Magic1 != STORE_MAGIC1 || ah.Magic2 != STORE_MAGIC2)
+	return(1);
+    switch (ah.StoreType & ~STORETYPE_GZIP) {
+    case STORETYPE_TEXT:
+	return(1);
+    case STORETYPE_WIRE:
+	return(headOnly || WireTerminator(data, ah.HeadLen, size) < size);
+    }
+    return(0);
 }
