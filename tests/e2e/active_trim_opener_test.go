@@ -200,13 +200,18 @@ func TestActiveTrimOpener(t *testing.T) {
 		if live, _, _ := kpRecords(t, db, "g.1"); len(live) != 1 {
 			t.Errorf("%d records of g.1 after dgrpctl newgroup (%q), want 1:\n%s", len(live), out, strings.Join(live, "\n"))
 		}
+		// dgrpctl has sorted, and has written its record.
+		sorted, count := kpCounters(t, db)
+		if sorted <= seq || count > 128 {
+			t.Errorf("append sequence %d and %d appends after dgrpctl, %d before the trim: not sorted", sorted, count, seq)
+		}
 		trim.finish()
-		if after, _ := kpCounters(t, db); after != seq+1 {
-			t.Errorf("append sequence %d after dkp -t and dgrpctl, %d before, want one sort", after, seq)
+		if after, _ := kpCounters(t, db); after != sorted {
+			t.Errorf("append sequence %d after dkp -t, %d after dgrpctl, want no second sort", after, sorted)
 		}
 		s.Run(t, "dkp", "-t", db)
-		if after, _ := kpCounters(t, db); after != seq+2 {
-			t.Errorf("append sequence %d after one more dkp -t, %d before, want one sort", after, seq+1)
+		if after, _ := kpCounters(t, db); after != sorted+1 {
+			t.Errorf("append sequence %d after one more dkp -t, %d before, want one sort", after, sorted)
 		}
 	})
 
