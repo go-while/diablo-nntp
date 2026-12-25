@@ -849,6 +849,13 @@ NNTPListGroup(Connection *conn, char **pptr)
 	if (!openEnd && hi < end)
 	    end = hi;
     }
+    if (conn->co_Numbering == CON_RFC3977) {
+	/* the last article with a number of its own; those after it repeat it */
+	artno_t top = artno_input(conn->co_ArtBeg, conn->co_ArtEnd, 0x7FFFFFFFLL, CON_RFC3977);
+
+	if (end > top)
+	    end = top;
+    }
 
     {
 	artno_t nb = artno_nb(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_Numbering);
