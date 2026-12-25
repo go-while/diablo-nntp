@@ -6,6 +6,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -60,7 +62,7 @@ func TestBenchRelay(t *testing.T) {
 			}
 			c, err := l.Accept()
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("waiting for relay sink connection: %v", err)
 			}
 			t.Cleanup(func() { c.Close() })
 			if err := c.SetDeadline(deadline); err != nil {
@@ -138,13 +140,32 @@ func TestBenchRelayOverview(t *testing.T) {
 	if os.Getenv("E2E_BENCH_RELAY") != "1" {
 		t.Skip("set E2E_BENCH_RELAY=1 for the loopback relay build")
 	}
+	testRelayOverview(t, false)
+}
+
+func TestBenchRelaySpliceOverview(t *testing.T) {
+	if runtime.GOOS != "linux" || os.Getenv("E2E_BENCH_RELAY") != "1" {
+		t.Skip("Linux loopback relay only")
+	}
+	testRelayOverview(t, true)
+}
+
+func testRelayOverview(t *testing.T, splice bool) {
 	full, head := listenFree(t), listenFree(t)
+	env := []string{
+		fmt.Sprintf("DIABLO_BENCH_PORT=%d", full.Addr().(*net.TCPAddr).Port),
+		fmt.Sprintf("DIABLO_BENCH_OV_PORT=%d", head.Addr().(*net.TCPAddr).Port),
+	}
+	input := "4m"
+	dir := t.TempDir()
+	if splice {
+		input = "128k"
+		env = append(env, "DIABLO_BENCH_ARTICLE_4M=1", "DIABLO_BENCH_SPLICE=1",
+			"DIABLO_BENCH_REFILL=16k", "DIABLO_BENCH_SPAN_DIR="+dir)
+	}
 	s := NewSite(t, SiteOptions{
-		Config: map[string]string{"wireformat": "on", "feederarttypes": "off", "feederbuffersize": "4m"},
-		Env: []string{
-			fmt.Sprintf("DIABLO_BENCH_PORT=%d", full.Addr().(*net.TCPAddr).Port),
-			fmt.Sprintf("DIABLO_BENCH_OV_PORT=%d", head.Addr().(*net.TCPAddr).Port),
-		},
+		Config: map[string]string{"wireformat": "on", "feederarttypes": "off", "feederbuffersize": input},
+		Env:    env,
 	})
 	expect := func(c *client.Conn, want string) {
 		t.Helper()
@@ -178,6 +199,11 @@ func TestBenchRelayOverview(t *testing.T) {
 	for _, outcome := range []string{"sink-reject", "ok", "empty", "ov-reject", "wrong-id"} {
 		id := msgID(t)
 		body := []string{"binary\x80", ".", "", "..end"}
+		if splice && outcome == "ok" {
+			for i := 0; i < 15000; i++ {
+				body = append(body, strings.Repeat("x", 111+i%19))
+			}
+		}
 		if outcome == "empty" {
 			body = nil
 		}
@@ -204,6 +230,12 @@ func TestBenchRelayOverview(t *testing.T) {
 			ov = accept(head)
 		}
 		expect(ov, "TAKETHIS "+id)
+		if splice && outcome == "ok" {
+			paths, err := filepath.Glob(filepath.Join(dir, "dspan.*"))
+			if err != nil || len(paths) != 1 {
+				t.Fatalf("expected a spliced article, got %v (%v)", paths, err)
+			}
+		}
 		want := fmt.Sprintf("%s\r\nBytes: %d %d\r\n\r\n.\r\n", headers, len(wire), len(body))
 		if got := string(ov.RawUntilDot()); got != want {
 			t.Fatalf("%s: headfeed %q, want %q", outcome, got, want)
@@ -245,6 +277,9 @@ func TestBenchRelaySplitBuffer(t *testing.T) {
 	for i := range large {
 		large[i] = fmt.Sprintf(".%05d", i) + strings.Repeat("\x80", 117+i%7)
 	}
+	// A single leading dot is removed by the ordinary feeder. Put one
+	// beyond the smaller input buffers and one in the next article.
+	large[5000] = "unstuffed"
 	for _, tc := range []struct {
 		name, input string
 		capRead     bool
@@ -252,12 +287,38 @@ func TestBenchRelaySplitBuffer(t *testing.T) {
 		{"1m", "1m", false},
 		{"256k", "256k", false},
 		{"1m-capped", "1m", true},
+		{"splice", "256k", false},
+		{"splice-128k", "128k", false},
+		{"splice-partial", "256k", false},
+		{"splice-unsupported", "256k", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := listenFree(t)
 			env := []string{
 				fmt.Sprintf("DIABLO_BENCH_PORT=%d", l.Addr().(*net.TCPAddr).Port),
 				"DIABLO_BENCH_ARTICLE_4M=1",
+			}
+			dir := t.TempDir()
+			marker := filepath.Join(dir, "splice-einval")
+			splice := strings.HasPrefix(tc.name, "splice")
+			if splice {
+				if runtime.GOOS != "linux" {
+					t.Skip("Linux pipes only")
+				}
+				env = append(env, "DIABLO_BENCH_SPLICE=1", "DIABLO_BENCH_SPAN_DIR="+dir)
+				if tc.input == "128k" {
+					env = append(env, "DIABLO_BENCH_REFILL=16k")
+				}
+				if tc.name == "splice-partial" || tc.name == "splice-unsupported" {
+					so := os.Getenv("E2E_SPLICE_FAULT")
+					if so == "" {
+						t.Skip("set E2E_SPLICE_FAULT to the guest fault shim")
+					}
+					env = append(env, "LD_PRELOAD="+so)
+					if tc.name == "splice-unsupported" {
+						env = append(env, "E2E_SPLICE_UNSUPPORTED="+marker)
+					}
+				}
 			}
 			if tc.capRead {
 				env = append(env, "DIABLO_BENCH_DIRECT_256K=1")
@@ -272,10 +333,11 @@ func TestBenchRelaySplitBuffer(t *testing.T) {
 			p := s.Peer(t)
 			p.ExpectCmd(203, "MODE STREAM")
 			ids := []string{msgID(t), msgID(t)}
-			bodies := [][]string{large, {"after", ".", "", "..last"}}
+			bodies := [][]string{large, {"after", "unstuffed", ".", "", "..last"}}
 			offer := func(i int) string {
 				a := newArticle(ids[i], "e2e.test", "split", bodies[i]...)
-				return "TAKETHIS " + ids[i] + "\r\n" + client.Stuff(a)
+				wire := strings.Replace(client.Stuff(a), "\r\nunstuffed\r\n", "\r\n.unstuffed\r\n", 1)
+				return "TAKETHIS " + ids[i] + "\r\n" + wire
 			}
 			first := offer(0)
 			p.MustSend(first[:len(first)-1])
@@ -308,6 +370,35 @@ func TestBenchRelaySplitBuffer(t *testing.T) {
 				}
 			}
 			p.ExpectCmd(205, "QUIT")
+			if splice {
+				paths, err := filepath.Glob(filepath.Join(dir, "dspan.*"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.name == "splice-unsupported" {
+					if raw, err := os.ReadFile(marker); err != nil || string(raw) != "EINVAL\n" {
+						t.Fatalf("missing splice EINVAL evidence: %q (%v)", raw, err)
+					}
+					if len(paths) != 0 {
+						t.Fatal("unexpected splice")
+					}
+					return
+				}
+				if len(paths) != 1 {
+					t.Fatalf("expected one active span log, got %d", len(paths))
+				}
+				raw, err := os.ReadFile(paths[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				var calls, n, falls int
+				if _, err := fmt.Sscanf(string(raw), "SPAN %d %d %d", &calls, &n, &falls); err != nil || calls != 1 || n <= 0 || n > len(first) {
+					t.Fatalf("bad splice counters %q", raw)
+				}
+				if tc.name == "splice-partial" && (n != 1021 || falls != 1) {
+					t.Fatalf("expected partial send, got %q", raw)
+				}
+			}
 		})
 	}
 }

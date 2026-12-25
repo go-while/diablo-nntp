@@ -30,6 +30,12 @@
  * notice is included without modification.
  */
 
+#if defined(DIABLO_BENCH_RELAY) && defined(__linux__)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#define DIABLO_LINUX_SPAN 1
+#endif
 #include "defs.h"
 #include <poll.h>	/* lib/defs.h includes it only when USE_POLL is set */
 #ifdef DIABLO_BENCH_RELAY
@@ -39,6 +45,11 @@ static int BenchFd = -1;	/* opened by the feeder child, one per session */
 static int BenchOvPort;
 static int BenchOvFd = -1;
 static int BenchArticle4M;
+#ifdef DIABLO_LINUX_SPAN
+static int WireBodySpan(const char *, int, int *);
+#include "bench_splice.h"
+static int BenchRefill;
+#endif
 static int BenchDirectLimit;
 #endif
 
@@ -884,12 +895,37 @@ DiabloServer(int lfd)
     if (getenv("DIABLO_BENCH_ARTICLE_4M") != NULL) {
 	if (!BenchPort || strcmp(getenv("DIABLO_BENCH_ARTICLE_4M"), "1") ||
 		(DOpts.FeederBufferSize != 1024 * 1024 &&
-		 DOpts.FeederBufferSize != 256 * 1024)) {
-	    logit(LOG_ERR, "DIABLO_BENCH_ARTICLE_4M=1 requires DIABLO_BENCH_PORT and feederbuffersize 1m or 256k");
+		 DOpts.FeederBufferSize != 256 * 1024 &&
+		 !(DOpts.FeederBufferSize == 128 * 1024 && getenv("DIABLO_BENCH_SPLICE")))) {
+	    logit(LOG_ERR, "DIABLO_BENCH_ARTICLE_4M=1 requires DIABLO_BENCH_PORT and feederbuffersize 1m or 256k (128k with splice)");
 	    exit(1);
 	}
 	BenchArticle4M = 1;
     }
+    if (getenv("DIABLO_BENCH_SPLICE")) {
+#ifdef DIABLO_LINUX_SPAN
+	if (!BenchArticle4M || strcmp(getenv("DIABLO_BENCH_SPLICE"), "1")) {
+	    logit(LOG_ERR, "DIABLO_BENCH_SPLICE=1 requires the 4m loopback relay");
+	    exit(1);
+	}
+	BenchSplice = 1;
+#else
+	logit(LOG_ERR, "DIABLO_BENCH_SPLICE requires Linux");
+	exit(1);
+#endif
+    }
+#ifdef DIABLO_LINUX_SPAN
+    if (getenv("DIABLO_BENCH_REFILL")) {
+	const char *limit = getenv("DIABLO_BENCH_REFILL");
+
+	if (!BenchSplice || DOpts.FeederBufferSize != 128 * 1024 ||
+		(strcmp(limit, "16k") && strcmp(limit, "32k"))) {
+	    logit(LOG_ERR, "DIABLO_BENCH_REFILL needs 16k or 32k with splice and feederbuffersize 128k");
+	    exit(1);
+	}
+	BenchRefill = !strcmp(limit, "16k") ? 16 * 1024 : 32 * 1024;
+    }
+#endif
     if (getenv("DIABLO_BENCH_DIRECT_256K") != NULL) {
 	if (!BenchArticle4M || strcmp(getenv("DIABLO_BENCH_DIRECT_256K"), "1") ||
 		DOpts.FeederBufferSize != 1024 * 1024) {
@@ -1478,6 +1514,11 @@ DoAccept(int lfd)
 	}
 
 	if (ok == 0 && pipe(fds) == 0 && fds[0] < MAXFDS) {
+#ifdef DIABLO_LINUX_SPAN
+	    /* Leave more of the pipe quota available to active connections. */
+	    if (BenchSplice && fcntl(fds[0], F_GETPIPE_SZ) > 8192)
+		(void)fcntl(fds[0], F_SETPIPE_SZ, 8192);
+#endif
 	    pid_t pid;
 	    sigset_t forkBlocked, forkSaved;
 	    int forkMasked;
@@ -2266,6 +2307,9 @@ DoSession(int fd, int count)
 	    logit(LOG_CRIT, "DoSession() bopen failure");
 	    exit(1);
 	}
+#ifdef DIABLO_LINUX_SPAN
+	bi->bu_RefillMax = BenchRefill;
+#endif
 	SessionFd = fd;		/* for sigHup() */
     }
     if (PausedCount) {
@@ -3226,6 +3270,10 @@ DoSession(int fd, int count)
 	    HName, strerror(ReadOnlyNotifyErr), HAddr);
     SessionFd = -1;		/* before the descriptor is closed */
 #ifdef DIABLO_BENCH_RELAY
+#ifdef DIABLO_LINUX_SPAN
+    SpanReport();
+    SpanClose();
+#endif
     if (BenchFd >= 0) {
 	close(BenchFd);
 	BenchFd = -1;
@@ -3477,6 +3525,11 @@ WireBodySpan(const char *p, int bytes, int *lines)
     const char *end = p + bytes;
     const char *nl;
 
+#ifdef BENCH_VECTOR_LINES
+    if (BenchSplice && bytes >= 256 && __builtin_cpu_supports("avx2") &&
+	    __builtin_cpu_supports("popcnt"))
+	p += PairedLines(p, bytes, lines);
+#endif
     while ((nl = memchr(p, '\n', end - p)) != NULL) {
 	if (nl == p || nl[-1] != '\r' || (*p == '.' && p[1] != '.'))
 	    break;
@@ -3516,6 +3569,17 @@ WireBody(Buffer *bi, Buffer *buffer, int *size, int *lines)
 
 	if (room > DOpts.FeederMaxArtSize - *size)
 	    room = DOpts.FeederMaxArtSize - *size;
+#ifdef DIABLO_LINUX_SPAN
+	if (BenchSplice && tailLen <= 1024 && !memchr(tail, '\n', tailLen)) {
+	    n = SpanReceive(bi, buffer, room, tailLen, lines);
+	    if (n < 0)
+		return(-1);
+	    if (n) {
+		*size += n;
+		continue;
+	    }
+	}
+#endif
 	if (room > bi->bu_DataMax)
 	    room = bi->bu_DataMax;	/* all of it may have to go back */
 #ifdef DIABLO_BENCH_RELAY
@@ -3640,8 +3704,24 @@ BenchRelay(const char *msgid, Buffer *buffer, int headerLen, int lines)
 	vec[2].iov_len = len;
 	count = 3;
     }
+#ifdef DIABLO_LINUX_SPAN
+    if (!headfeed && SpanLength) {
+	if (SpanOffset < 0 || SpanOffset > bsize(buffer) ||
+		SpanLength > bsize(buffer) - SpanOffset)
+	    goto failed;
+	vec[1].iov_len = SpanOffset;
+    }
+#endif
     do {
-	n = writev(fd, vec, count);
+#ifdef DIABLO_LINUX_SPAN
+        if (!headfeed && SpanLength) {
+            struct msghdr m = { 0 };
+            m.msg_iov = vec;
+            m.msg_iovlen = count;
+            n = sendmsg(fd, &m, MSG_MORE);
+        } else
+#endif
+            n = writev(fd, vec, count);
     } while (n < 0 && errno == EINTR);
     if (n <= 0)
 	goto failed;
@@ -3654,6 +3734,10 @@ BenchRelay(const char *msgid, Buffer *buffer, int headerLen, int lines)
 	    n = 0;
 	}
     }
+#ifdef DIABLO_LINUX_SPAN
+    if (!headfeed && SpanLength && SpanSend(fd, buffer) < 0)
+	goto failed;
+#endif
     code = BenchReply(fd, msgid);
     if (code == 239)
 	return(RCOK);
@@ -3694,6 +3778,10 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 
     errno = 0;	/* in case noWrite is true */
 
+#ifdef DIABLO_LINUX_SPAN
+    if (SpanLength)
+	SpanClose();	/* abandoned or rejected prior article */
+#endif
     h.boffset = 1;	/* force new queue file format in ArticleFileName */
     h.bsize = 1;
 

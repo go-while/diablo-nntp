@@ -1474,3 +1474,34 @@ func TestSomething(t *testing.T) {
 `SiteOptions` adds or replaces `diablo.config` directives, replaces
 `dnewsfeeds` or `dspool.ctl`, writes further files, and runs a `Setup`
 function before `diablo` starts (e.g. `PrimeHostCache`).
+
+### Linux loopback relay with peek and splice
+
+Build the whole tree cleanly with `CPPFLAGS=-DDIABLO_BENCH_RELAY`.
+Use the loopback sink above with wireformat on, feederarttypes off,
+feederbuffersize 128k and a finite article limit. Set
+`DIABLO_BENCH_ARTICLE_4M=1 DIABLO_BENCH_SPLICE=1 DIABLO_BENCH_REFILL=16k`.
+The optional refill limit (16k or 32k) only bounds ordinary reads into a
+128k input buffer. Optional DIABLO_BENCH_OV_PORT still requires a matching
+headfeed acknowledgement after the body sink accepts the article.
+
+A child peeks at most 384 KiB per receive, keeps a parsed copy and uses up
+to six 1 MiB pipes for one contiguous range. It retains at most one empty
+pipe between articles. The parent attempts to shrink the child status pipe
+to 8 KiB. Unsupported operations and short transfers use the buffered path
+for remaining bytes. The 64-byte AVX2/POPCNT scan on capable x86-64 CPUs
+defers suspect lines to the normal parser. The ordinary history and Message-ID
+rules apply. Retained feeds do not use the socket relay.
+
+For diagnostics set DIABLO_BENCH_SPAN_DIR to an existing private writable
+directory. Each dspan.PID reports SPAN (completed writes using splice,
+spliced body bytes excluding the terminator, buffered output fallbacks)
+and MULTI (writes using more than the first pipe). Counts precede sink
+acknowledgement. They update on the first such write, every 10000 and at
+session shutdown. Use independent receipt counts for delivery.
+
+To include partial and unsupported splice tests from tests/e2e on Linux,
+build the fault shim on the test guest and run as the test account:
+
+    cc -shared -fPIC -o "$PWD/fault.so" testdata/splice_fault.c -ldl
+    DIABLO_BIN="$PWD/../../dbin" E2E_BENCH_RELAY=1 E2E_SPLICE_FAULT="$PWD/fault.so" go test -count=1 -run '^TestBenchRelay' .
