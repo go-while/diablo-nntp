@@ -145,6 +145,7 @@ TestCheckgroupsVerifyDgpBlocks 0.38
 TestCheckgroupsVerifySkipped 0.06
 TestCheckgroupsVerifyTakesGroups 1.86
 TestChecksumListNotRejectedAsBinary 0.05
+TestCompressedArticleBeforeBadBlock 0.05
 TestCompressedOverviewFullTempKeepsReader 10.06
 TestConfigLongLine 0.00
 TestConfigPathPercent 0.01
@@ -161,6 +162,7 @@ TestControlMailRuleTempFile 0.59
 TestControlWithoutFromNoFdLeak 1.59
 TestCtypeHighByteInCacheHeader 0.06
 TestCtypeHighByteInGroupDesc 0.01
+TestD359GzipMagicError 0.01
 TestD371DgrpctlListGroupHashFileIter 0.16
 TestD371DreadoverIter 0.21
 TestD371DreadoverIterZeroControl 0.14
