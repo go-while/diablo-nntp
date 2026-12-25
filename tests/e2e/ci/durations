@@ -31,6 +31,8 @@ TestAccessNoLineNoStart 0.94
 TestAccessStopOtherRealm 0.07
 TestAccessUndefinedNames 0.10
 TestActiveSortKilled 3.30
+TestActiveSortAfterKilledWrite 0.18
+TestActiveTrimOpener 0.48
 TestAdmActsync 0.04
 TestAdmBiweeklyAtrim 0.15
 TestAdmBiweeklyAtrimBusy 0.12
@@ -505,6 +507,7 @@ TestDjoblogLogsLines 0.03
 TestDjoblogRotation 3.04
 TestDjoblogSyslog 0.03
 TestDjoblogUsage 0.06
+TestDKPOpenFails 0.01
 TestDKPStdinLongLine 0.13
 TestDKPTrimCloseFailure 0.13
 TestDKPTrimLongDeletedRecord 0.12
