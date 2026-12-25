@@ -18,6 +18,9 @@ import (
 // ctlFixture runs the real script with isolated stand-in control clients and
 // daemon launchers. No command here opens a service socket or discovers a host
 // daemon. Only the named-master case starts a process with a daemon's name.
+// The script ends its wait for a stop when the stand-in for the exit request is
+// done, which can take more than a second on a busy machine: DIABLO_STOP_WAIT is
+// short only in the tests that wait it out.
 type ctlFixture struct{ dir, script, conf string }
 
 func newCtlFixture(t *testing.T) *ctlFixture {
@@ -78,7 +81,7 @@ esac
 	}
 	f.put(t, "bin/pgrep", "#!/bin/sh\nexit 1\n", 0700)
 	f.conf = filepath.Join(f.dir, "ctl.conf")
-	f.put(t, "ctl.conf", "export CTL_FIXTURE="+ctlShellQuote(f.dir)+"\nDIABLO_BIN="+ctlShellQuote(filepath.Join(f.dir, "bin"))+"\nexport PATH="+ctlShellQuote(filepath.Join(f.dir, "bin"))+":$PATH\nDIABLO_USER=$(id -un)\nDIABLO_DAEMONS='diablo dreaderd'\nDIABLO_START_WAIT=2\nDIABLO_STOP_WAIT=2\n", 0600)
+	f.put(t, "ctl.conf", "export CTL_FIXTURE="+ctlShellQuote(f.dir)+"\nDIABLO_BIN="+ctlShellQuote(filepath.Join(f.dir, "bin"))+"\nexport PATH="+ctlShellQuote(filepath.Join(f.dir, "bin"))+":$PATH\nDIABLO_USER=$(id -un)\nDIABLO_DAEMONS='diablo dreaderd'\nDIABLO_START_WAIT=2\nDIABLO_STOP_WAIT=8\n", 0600)
 	t.Cleanup(func() {
 		// A deliberately opaque wrapper leaves a child. We own its recorded
 		// PID and remove it here; script cleanup must not signal descendants
@@ -448,6 +451,7 @@ func TestDiabloCtlStopDoesNotWaitForControlClient(t *testing.T) {
 	for _, daemon := range []string{"diablo", "dreaderd"} {
 		t.Run(daemon, func(t *testing.T) {
 			f := newCtlFixture(t)
+			f.extra(t, "DIABLO_STOP_WAIT=2\n")
 			master, done := startSleeper(t, f.dir, daemon)
 			f.put(t, "log/"+daemon+".pid", strconv.Itoa(master.Process.Pid), 0600)
 			release := f.holdExitClient(t, daemon)
@@ -480,6 +484,7 @@ func TestDiabloCtlStopWithoutPIDExitClient(t *testing.T) {
 			f := newCtlFixture(t)
 			release := f.holdExitClient(t, "dreaderd")
 			if tc.keep {
+				f.extra(t, "DIABLO_STOP_WAIT=2\n")
 				f.put(t, "keep.dreaderd", "", 0600)
 			}
 			out, code := f.run(t, tc.args...)
