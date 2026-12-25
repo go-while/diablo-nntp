@@ -1488,7 +1488,7 @@ scanFiles(const char *path, int *level, int noLinks, const DirFrame *dirs,
 		if ((fd = lockTempIndex(live)) < 0)
 		    continue;
 		/*
-		 * A running -z does not lock the index.  diablo_minigzip()
+		 * A running -z has the index locked shared.  diablo_minigzip()
 		 * keeps the plain data file locked until its copy has the
 		 * final name (D-593).  Without a plain file no -z runs.
 		 * The -z of before can have ended meanwhile and a new one
@@ -2585,6 +2585,18 @@ again:
 	 */
 	if (CompressDataOpt && strcmp(path + strlen(path) - 3, ".gz")) {
 	    OverExpire save;
+	    /*
+	     * -R replaces the data files under the exclusive lock of the index
+	     * and does not lock them: hold it shared until the compressed file
+	     * is in place and the plain one is gone (D-608).
+	     */
+	    int ovFd = openGroupOverview(group, &oh);
+
+	    if (ovFd < 0) {
+		if (VerboseOpt > 0)
+		    printf("Overview %s not compressed: over file replaced or not usable\n", path);
+		return;
+	    }
 	    (void)GetOverExpire(group->gr_GroupName, &save);
 	    if (DebugOpt)
 		printf("No .gz on %s artBase %lld\n", path, artBase);
@@ -2642,6 +2654,7 @@ again:
 		    }
 		}
 	    }
+	    close(ovFd);
 	}
     }
 }

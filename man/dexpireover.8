@@ -309,6 +309,10 @@ Like every run with \-a, it also expires and resizes.
 Do not run it while a run with \-z is active.
 A group that dreaderd has open is not rewritten.
 Run the command again later.
+.PP
+While a file is compressed, the index of its group is locked for \-R and
+\-s: such a run waits for the time of \-l and then leaves the group for a
+later run ("file in use", with \-v).  Its exit status stays 0.
 
 .SH INTERRUPTING
 Generally speaking, you should not interrupt a running dexpireover.  Doing
