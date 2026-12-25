@@ -1477,6 +1477,10 @@ TestReaderListDeletedRowsYield 10
 TestReaderListDeletedRowsMixed 4
 TestSpoolReadNotMapped 1
 TestDexpireoverCleanupNextCompression 0.15
+TestDexpireoverCompressAlone 1.49
+TestDexpireoverCompressDryRunNameTaken 0.05
 TestDexpireoverCompressShortFile 0.08
 TestDexpireoverCompressLargeFile 1.50
 TestDexpireoverCompressGrownFile 0.50
+TestDexpireoverRewriteBesideCompress 2.21
+TestFeedBesideCompress 1.16
