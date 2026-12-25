@@ -146,10 +146,10 @@ func lheSpool(t *testing.T, addr, dir string, offset int) *fakeserver.Server {
 
 // lheFileReader starts a reader with localspool=local and lheSpool as its spool server, with the
 // files of dir. The two directories are the same but for a file that the reader cannot read.
-func lheFileReader(t *testing.T, dir, local string, offset int) (*Site, *fakeserver.Server) {
+func lheFileReader(t *testing.T, dir, local string, offset int, env ...string) (*Site, *fakeserver.Server) {
 	t.Helper()
 	sp := lheSpool(t, "127.0.0.1:0", dir, offset)
-	return NewReaderSite(t, ReaderOptions{SpoolAddr: sp.Addr(), Access: lheAccess,
+	return NewReaderSite(t, ReaderOptions{SpoolAddr: sp.Addr(), Access: lheAccess, Env: env,
 		Files: map[string]string{"dserver.hosts": "127.0.0.1\ts1p" + strconv.Itoa(sp.Port()) + " localspool=" + local + "\n"}}), sp
 }
 
@@ -271,14 +271,42 @@ func TestLocalspoolHeaderEndPastFile(t *testing.T) {
 	}
 }
 
+// lheDirReadSource: pread() of a directory fails, for systems where it gives the entries (NetBSD).
+const lheDirReadSource = `#include <sys/types.h>
+#include <sys/stat.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <unistd.h>
+
+ssize_t
+pread(int fd, void *buf, size_t n, off_t off)
+{
+    static ssize_t (*real)(int, void *, size_t, off_t);
+    struct stat st;
+
+    if (real == NULL)
+	real = (ssize_t (*)(int, void *, size_t, off_t))dlsym(RTLD_NEXT, "pread");
+    if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+	errno = EISDIR;
+	return -1;
+    }
+    return real(fd, buf, n, off);
+}
+`
+
 // TestLocalspoolHeaderEndReadError: the reader can open what the spool server names, but not read
 // it (a directory). Nothing is decided from it: dreaderd asks for the article with ARTICLE, and
 // ARTICLE, HEAD, BODY and STAT give it when it is in a group the reader may read, and 480 for
 // another. The log names the file and the error. Fails on main: 480 for both, without a request
-// for the article and without a line in the log.
+// for the article and without a line in the log. Where a directory can be read (NetBSD), a
+// preloaded library makes that fail: its bytes can hold what looks like the end of a header.
 func TestLocalspoolHeaderEndReadError(t *testing.T) {
 	dir, local := t.TempDir(), t.TempDir()
-	s, sp := lheFileReader(t, dir, local, 0)
+	var env []string
+	if !dirReadFails(t) {
+		env = append(env, lockFaultEnv(preloadShim(t, "dirread", lheDirReadSource)))
+	}
+	s, sp := lheFileReader(t, dir, local, 0, env...)
 	for n, group := range []string{"e2e.test", "e2e.other"} {
 		id := msgID(t)
 		lheStore(t, dir, id, strings.Join(lheHeader(t, id, nil, []string{"Newsgroups: " + group}, 0), "\n")+"\n\nbody\n")
@@ -298,8 +326,7 @@ func TestLocalspoolHeaderEndReadError(t *testing.T) {
 			t.Errorf("the reader sent %d whereis and %d article, want %d of each", w, a, 4*(n+1))
 		}
 	}
-	// where read() of a directory works (NetBSD), no end of the header is found in what it gives
-	if l := generalLog(s); dirReadFails(t) && (strings.Count(l, "cannot read the header of ") != 8 || strings.Contains(l, " bytes read of ")) {
+	if l := generalLog(s); strings.Count(l, "cannot read the header of ") != 8 || strings.Contains(l, " bytes read of ") {
 		t.Errorf("general.log, want 8 lines \"cannot read the header of\":\n%s", l)
 	}
 }
