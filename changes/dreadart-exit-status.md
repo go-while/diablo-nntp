@@ -1,0 +1,1 @@
+- `dreadart` ends with exit status 1 in three more cases: when `dreadart <file>:<offset>,<size>` gives no article, when it does not understand its argument, and when it cannot open the file of `-f`. Before, it printed the reason and ended with 0, so a script took this for success (D-665).
