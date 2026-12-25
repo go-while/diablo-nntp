@@ -125,8 +125,8 @@ While Diablo waits for the filter, it queues no article for the outgoing
 feeds.  New connections and dicmd get no answer in that time.  The filter has
 60 seconds to read an article and to answer.  After that Diablo logs an error
 and goes on.  It kills the filter program and all processes in its process
-group (SIGKILL).  If the filter program had ended before, a program that it
-left may go on running.  If the filter is on a TCP port, Diablo closes the
+group (SIGKILL).  If the filter program has already ended, a program that
+it started may go on running.  If the filter is on a TCP port, Diablo closes the
 connection.  The time to connect to a TCP port is not part of the 60 seconds.
 An article that the filter did not answer in time is not judged.  Feeds with
 nospam and feeds with onlyspam both get it.  Diablo starts the filter again
