@@ -141,6 +141,7 @@ main(int ac, char **av)
 	    }
 	    default:
 		Usage();
+		ExitStatus = 1;
 	}
 	i++;
     }
@@ -184,9 +185,9 @@ main(int ac, char **av)
 	GrpCtlListGroupHash(av[i+1], av[i+1] ? av[i+2] : NULL, 1);
     else if (av[i] && strcmp(av[i], "listnewsgroups") == 0)
 	GrpCtlListNewsgroups(av[i+1]);
-    else if (av[i] && strcmp(av[i], "masscancel") == 0)
+    else if (av[i] && av[i+1] && strcmp(av[i], "masscancel") == 0)
 	GrpCtlMassCancel(av[i+1]);
-    else if (av[i] && strcmp(av[i], "groupinfo") == 0)
+    else if (av[i] && av[i+1] && strcmp(av[i], "groupinfo") == 0)
 	GrpCtlGroupInfo(av[i+1]);
     else if (av[i] && strcmp(av[i], "adjust") == 0)
 	GrpCtlAdjust(ac, av, i+1);
@@ -628,8 +629,11 @@ GrpCtlListGroupHash(char *match, char *hash, int dir)
     int recOff;
     int wild = 1;
 
-    if (hash != NULL)
+    if (hash != NULL) {
 	SetGroupHashMethod(hash,  &DOpts.ReaderGroupHashMethod);
+	if (DOpts.ReaderGroupHashMethod.gh_type == HASHGRP_NONE)
+	    ExitStatus = 1;		/* no such method: the lines have no hash */
+    }
 
     if (match != NULL && index(match, '?') == NULL && index(match, '*') == NULL)
 	wild = 0;
@@ -1003,7 +1007,7 @@ GrpCtlCheckGroups(int ac, char **av, int pos)
 	    return(NULL);
 	}
     }
-    while (free(buf), (buf = ReadWholeLine(f)) != NULL) {
+    while (free(buf), (buf = ReadWholeLine(f)) != NULL && !ferror(f)) {
 	char *newsgroup;
 	char *description = NULL;
 	char *flags = "y";
@@ -1183,6 +1187,12 @@ GrpCtlCheckGroups(int ac, char **av, int pos)
 		printf("dgrpctl modgroup %s\n",
 				DgrpctlArgs(newsgroup, flags[0], description));
 	}
+    }
+    if (ferror(f)) {
+	/* the groups not read would count as not in the list */
+	printf(">> checkgroups: cannot read %s, not checked for deleted groups\n", filename);
+	ExitStatus = 1;
+	return(NULL);
     }
     if (hierarchy == NULL) {
 	/* no usable group in the list: nothing to check for deleted groups */

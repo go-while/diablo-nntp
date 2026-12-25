@@ -3,12 +3,13 @@ package e2e
 import (
 	"errors"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
 // dgrpctlStatus returns the exit status that err of a run stands for; a run that did not end by
-// itself (a signal) fails the test.
+// itself (a signal) fails the test and gives -1.
 func dgrpctlStatus(t *testing.T, err error) int {
 	t.Helper()
 	var ee *exec.ExitError
@@ -16,14 +17,16 @@ func dgrpctlStatus(t *testing.T, err error) int {
 	case err == nil:
 		return 0
 	case !errors.As(err, &ee) || !ee.Exited():
-		t.Fatalf("dgrpctl did not exit by itself: %v", err)
+		t.Errorf("dgrpctl did not exit by itself: %v", err)
+		return -1
 	}
 	return ee.ExitCode()
 }
 
 // TestDgrpctlRefusalExitStatus (D-351): commands that dgrpctl refuses, on a reader site with
 // the group e2e.test. Each prints the line it printed before, the exit status is 1, and the
-// active file stays as it was. The status was 0.
+// active file stays as it was. The status was 0; groupinfo and masscancel without a group
+// ended in SIGSEGV.
 func TestDgrpctlRefusalExitStatus(t *testing.T) {
 	s := dgrpctlReaderSite(t)
 	before := s.Run(t, "dgrpctl", "listactive")
@@ -46,6 +49,10 @@ func TestDgrpctlRefusalExitStatus(t *testing.T) {
 		{"<a@b.example>\r\n", "masscancel e2e.test", ">> masscancel: invalid message-id: <a@b.example>\r\n"},
 		{"", "newgroup", "Usage:\n"}, // no newsgroup
 		{"", "rmgruop e2e.test", "Usage:\n"},
+		{"", "-S listactive", "Usage:\n"},                 // no such option
+		{"", "listgrouphash e2e.test md4", " e2e.test\n"}, // no such method: no hash
+		{"", "groupinfo", "Usage:\n"},
+		{"<a@b.example>\n", "masscancel", "Usage:\n"},
 	} {
 		out, err := runWith(t, s, tc.stdin, nil, "dgrpctl", strings.Fields(tc.args)...)
 		if st := dgrpctlStatus(t, err); st != 1 || !strings.Contains(out, tc.want) {
@@ -97,5 +104,33 @@ func TestDgrpctlMasscancelRestAfterRefusal(t *testing.T) {
 	}
 	if out, err := runWith(t, s, id+"\n", nil, "dgrpctl", "masscancel", "e2e.test"); dgrpctlStatus(t, err) != 0 {
 		t.Errorf("dgrpctl masscancel again: %v and %q, want exit status 0", err, out)
+	}
+}
+
+// TestDgrpctlCheckgroupsReadError (D-351): `dgrpctl checkgroups exec` with a list of three groups
+// of the active file; the read of the list fails in the long second line. The exit status is 1
+// and the text says it, the second group does not get the part of its description that was
+// read, and the third, which was not read, is not deleted. A read error was taken for the end
+// of the list.
+func TestDgrpctlCheckgroupsReadError(t *testing.T) {
+	so := preloadShim(t, "listreadfault", withMark(installFaultSource))
+	s := dgrpctlReaderSite(t)
+	s.Run(t, "dgrpctl", "newgroup", "e2e.second", "y")
+	s.Run(t, "dgrpctl", "newgroup", "e2e.third", "y")
+	before := s.Run(t, "dgrpctl", "listnewsgroups", "e2e.*d")
+	s.WriteFile(t, "list.txt", "e2e.test\tThe test group.\ne2e.second\t"+strings.Repeat("d", 400)+"\ne2e.third\tThird.\n")
+	list, dir := filepath.Join(s.Dir, "list.txt"), t.TempDir()
+	mark, flag := filepath.Join(dir, "mark"), filepath.Join(dir, "fail")
+	touch(t, flag)
+	out, err := runWith(t, s, "", []string{lockFaultEnv(so), "SHIM_MARK=" + mark, "ACFAULT_FLAG=" + flag,
+		"ACFAULT_FGETS=/list.txt", "ACFAULT_FGETS_AFTER=2"}, "dgrpctl", "checkgroups", "exec", list)
+	if len(shimMarked(mark, "refused fgets")) == 0 {
+		t.Fatalf("the read of the list did not fail: %v\n%s", err, out)
+	}
+	if st := dgrpctlStatus(t, err); st != 1 || !strings.Contains(out, ">> checkgroups: cannot read "+list) {
+		t.Errorf("dgrpctl checkgroups exec: exit status %d and %q, want 1 and a line that names the list", st, out)
+	}
+	if after := s.Run(t, "dgrpctl", "listnewsgroups", "e2e.*d"); after != before {
+		t.Errorf("the second and third group are\n%s\nthey were\n%s\n%s", after, before, out)
 	}
 }
