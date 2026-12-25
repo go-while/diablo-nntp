@@ -4657,7 +4657,7 @@ ValidMsgId(char *msgid)
     int i;
     int l = strlen(msgid);
 
-    if (l >= MAXMSGIDLEN)
+    if (l > MAXMSGIDLEN)
 	return(0);
     if (msgid[0] == '<') {
 	for (i = 1; i < l; ++i) {
