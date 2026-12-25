@@ -1,0 +1,112 @@
+.\" $Revision: 1.7 $
+.TH DREADOVER 8
+.SH NAME
+dreadover \- Extract overview information, usually from /news/spool/group, given a newsgroup name and article number.
+.PP
+.SH SYNOPSIS
+.B dreadover
+[
+.B \-f
+]
+[
+.B \-v
+]
+[
+.B \-a
+]
+.B groupname:artno[\-artend]
+
+.SH DESCRIPTION
+.IR DReadOver 
+will attempt to retrieve the overview information relating to an article
+in a specific group.  It will print out various technical information such
+as the files, data offsets, and sizes used to access the information.  This
+command is typically used to debug Diablo.
+The over file (a group's overview index) and the data files (its overview
+lines) are described in diablo-files(5), OVERVIEW FILES.
+The article number may be anything up to 9223372036854775807.
+The overview record keeps only the low 31 bits of the number: a slot that
+holds another article is reported as artNoMismatch (\fB\-f\fP shows it
+anyway), but an article whose number differs by a multiple of 2147483648
+cannot be told apart.
+An exception applies to new live records written with readerxover trackonly
+above article number 2147483648.
+These keep the full number.
+When only the low 31 bits match, dreadover reports (Article not found)
+unless you use \-f.
+It shows (trackonly) instead of article counts for these records.
+.PP
+.B \-f
+Forces retrieval of more information if there is an article numer mismatch.
+.PP
+.B \-v
+Retrieve the actual article header and display it after the information.
+.PP
+.B \-a
+List all newsgroups in the active file with the maximum number of articles
+permitted in that group. The MaxArts value is adjusted by dexpireover(8).
+.PP
+
+.PP
+.B \-h
+.PP
+Print the overview header details.
+.PP
+.B \-H overfile
+.PP
+Print the header of this overview file and exit.
+.PP
+.B \-C diablo.config
+.PP
+Use this diablo.config instead of the default.
+.PP
+.B \-d[n]
+.PP
+Set the debug level.
+.PP
+.B \-V
+.PP
+Print the version and exit.
+
+.SH "SEE ALSO"
+dcancel(8),
+dclient(8),
+dexpire(8),
+dexpirecache(8),
+dexpireover(8),
+dexpirescoring(8),
+dfeedinfo(8),
+dfeedtest(8),
+dgrpctl(8),
+dhisbench(8),
+dhisctl(8),
+dhisexpire(8),
+diablo(8),
+dicmd(8),
+didate(8),
+didump(8),
+diload(8),
+diloadfromspool(8),
+dilookup(8),
+dkp(8),
+dlockhistory(8),
+dnewslink(8),
+doutq(8),
+doverctl(8),
+dpath(8),
+dprimehostcache(8),
+drcmd(8),
+dreadart(8),
+dreaderd(8),
+drequeue(8),
+dspaminfo(8),
+dspoolout(8),
+dstart(8),
+dsyncgroups(8),
+pgpverify(8),
+plock(8),
+showlocks(8),
+diablo-files(5),
+diablo-kp(5)
+.PP
+

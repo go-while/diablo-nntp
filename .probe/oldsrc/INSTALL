@@ -1,0 +1,466 @@
+				INSTALLATION
+
+Diablo builds with GNU Make (Linux, illumos/SmartOS/OmniOS, optionally
+FreeBSD) or with FreeBSD's own make.  XMake is no longer needed.
+OpenBSD builds with gmake but is not supported: the readers' MAP_SHARED
+maps do not see pwrite() there (ISSUES.md D-171).
+README.md lists the build requirements and the packages to install.
+Run ./configure first, then make (gmake on illumos and on FreeBSD with GNU
+Make).  ./configure looks for the optional libraries (libcanlock for
+Cancel-Lock, Berkeley DB, cdb, PAM, Perl, and the RADIUS libraries
+libradius or radcli), sets the matching options in lib/vendor.h, which are
+all #undef as shipped, and writes config.mk with the compiler and linker
+flags.  Install the libraries you want first; ./configure --help lists the
+options (--without-NAME, --with-NAME).  README.md has the table of options
+and packages.
+zlib (its development package) is required: ./configure stops with an
+error when it is not found.
+./configure owns these options in lib/vendor.h and sets them on every run, so
+choose them with --with-NAME/--without-NAME rather than by editing the file.
+make stops with an error until ./configure has been run.
+
+Files that hold private data are created for the news user and group only:
+the reader's cache files (cache.*, which copy the passwords and secrets of
+dreader.access) are 0600, logs and dreaderd.status 0640, and the log and run
+directories are 0750.  These are the modes of new files: the umask of the
+process can only make them stricter (umask 077 makes the logs 0600), and a
+file that already exists, such as a log from an earlier run, keeps its mode
+(the 0750 directory covers it; chmod it if you want it narrower).  Keep
+dreader.access and the other configuration files 0640 as the installer makes
+them.  If another account (monitoring, a log reader) needs a file, put it in
+the news group or relax that one file.
+
+Starting the daemons at boot: samples/init/ has a systemd unit, FreeBSD rc.d
+scripts, an SMF manifest for illumos/SmartOS and SysV init scripts; they only
+call adm/diablo-ctl, whose settings (diablo-ctl.conf) also switch on checks
+before a start (mounts, history, active file, unclean shutdown) and an
+optional dkp trim of the active file.  The checks are on by default and a start
+is refused when one fails, for example dreaderd without an active file at a
+site set up by hand: create it (README.READER) or start once with
+"diablo-ctl -F start dreaderd".  See samples/init/README.
+
+Please read the README.READER and README.SERVER files if you haven't
+already.
+
+RELEASE_NOTES contains details on the revision history of Diablo.
+
+TUNING_NOTES contains general information on tuning of your new Diablo
+system.  It is somewhat dated, though.  The information is still valid
+but some of the configurations have changed over the years.
+
+Edit lib/vendor.h if required.
+
+	You may wish to set certain options or just read the file.
+	Most people shouldn't have to change anything, however.  Note
+	that many things can be set in diablo.config and need not be
+	hardwired in lib/vendor.h
+
+	#define POST_CKADDRESS if you wish to check the validity of
+	the From: address of a users post.
+
+	#define POST_CKPATHLOOP if you have users that suck news from
+	you and then repost them back upstream through your servers.
+	This will disallow such activity and reject the article.
+
+	#define POST_FORCEMSGID if you wish to be facist and force new
+	posts from your users to follow a specific message-ID format.
+	This is considered extremely controversial, DO NOT ENABLE THIS
+	UNLESS YOU ABSOLUTELY HAVE A NEED TO.  You must also enable
+	POST_CKPATHLOOP as well.
+
+	#define POST_BOFHCLEANUP to remove old and obsolete headers
+	from newly posted articles.
+
+	#define POST_RESTRICTCANCEL to verify that the message being
+	cancelled originated on this server/cluster.  Requires
+	POST_FORCEMSGID as well to operate.
+
+	#define POST_CRYPTXTRACE to encryupted the X-Trace: header
+	line.  This is highly recommended.
+
+	RADIUS_ENABLED (RADIUS authentication) is set by ./configure
+	where a RADIUS library is found.  It needs an operational RADIUS
+	server and understanding of how to update and maintain RADIUS
+	configurations.
+	Every Access-Request carries a Message-Authenticator and an
+	Access-Accept without one is refused (Blast-RADIUS, CVE-2024-3596),
+	so the server must send it: FreeRADIUS 3.2.5 or later does.  This is
+	a change for older servers, or ones with it turned off: their users
+	can no longer log in.  With radcli it needs radcli 1.5.0 or later;
+	with libradius one built with OpenSSL that has
+	rad_put_message_authentic() (./configure checks).  A build with a
+	libradius without it refuses every RADIUS login.  ./configure
+	leaves RADIUS off when it finds only an older radcli.  On SmartOS the
+	pkgsrc libradius lacks it, so RADIUS there needs radcli 1.5 or
+	later, built from source (pkgsrc has no radcli), or a newer
+	libradius.
+
+Edit lib/config.h
+
+	You shouldn't need to modify anything in here, but this is
+	where the port-specific defaults reside.
+
+Build:
+
+	make -j4		(Linux, where make is GNU Make)
+	gmake -j4		(illumos; FreeBSD with GNU Make)
+	make -j4		(FreeBSD's own make)
+
+Create the news user and group, and decide whether this machine runs
+the feeder (diablo), the reader (dreaderd) or both.
+
+	groupadd news				(Linux, illumos)
+	useradd -g news -d /news -s /bin/sh news
+	pw groupadd news			(FreeBSD)
+	pw useradd news -g news -d /news -s /bin/sh
+
+	On SmartOS, new accounts are locked and cron refuses their jobs;
+	run "passwd -N news" (no password, no logins).
+
+Create the installation prefix and make it owned by the installation
+user and group before installing:
+
+	mkdir /news
+	chown news:news /news
+
+Install as root:
+
+	make install		(gmake install on illumos)
+
+The installer creates dbin, adm, log, run, dqueue, spool, spool/news,
+spool/group, spool/cache, man and samples under /news, owned by news.
+The home is /news; another PREFIX doesn't change where the programs
+look for their files at run time (use -C or DIABLO_CONFIG_PATH).
+"make bininstall" also updates samples and manual pages and installs the
+maintenance scripts. A differing existing adm file is kept and the new
+version written alongside it as .new. Unlike install, bininstall does not
+create missing configuration files or dactive.kp; both modes migrate old
+configuration symlinks to real copies where applicable.
+
+Directories that should be separately mounted partitions for a real
+feed: /news/spool/news (feeder articles), /news/spool/group (reader
+overview), /news/spool/cache (reader cache), and /news/dqueue
+(outgoing queues).  Mount them before installing, or make sure the
+mount points are owned by news.
+
+The configuration files are read from /news itself (not /news/etc).
+The install puts a default copy of each one there and never overwrites
+an existing one:
+
+	diablo.config	(reader and feeder)
+	dhistory	(feeder only, created on startup of diablo)
+	dspool.ctl	(feeder only)
+	dnewsfeeds	(feeder only)
+	dactive.kp	(required for reader, optional for feeder (1))
+	dcontrol.ctl	(reader only)
+	dexpire.ctl	(reader only)
+	moderators	(reader only)
+	dreader.access	(reader only)
+	dserver.hosts	(reader only)
+
+	/news/samples/feeder, /news/samples/reader and
+	/news/samples/feeder+reader hold complete example sets for the
+	three setups; copy the one that matches over the defaults and
+	edit it.  On a feeder+reader machine the feeder listens on port
+	120 and the reader on 119 (see samples/feeder+reader/README).
+
+	(1): The dsyncgroups program can be used to generate an initial
+	  dactive.kp database, see the manual page for dsyncgroups.
+	  You can configure either the Diablo feeder OR the Diablo
+	  reader to master the article numbering.  If you want the
+	  feeder to master article numbering in order to then push out
+	  a slave feed to one or more readers, dactive.kp must be
+	  maintained on the machine running the feeder.  Otherwise the
+	  feeder does not need to use dactive.kp.  See diablo.config
+	  for more information.
+
+Install the crontab for the news user from /news/samples/adm/crontab.sample
+(crontab -u news, or "crontab file" as news); uncomment the reader lines on
+a reader.  It runs dspoolout, the expire and the log and history trims.
+
+Start and stop the daemons with /news/adm/diablo-ctl. To customize its
+settings, copy /news/samples/adm/diablo-ctl.conf to /news/diablo-ctl.conf
+and edit it; the script reads that optional file from the Diablo home.
+
+The sample controller options contain example hostnames and ports. Replace
+them for your site: in particular, its feeder -P 435 overrides the combined
+sample's feederbindport 120. Ensure the reader's dserver.hosts and the
+actual feeder and reader ports agree.
+
+For example:
+
+	/news/adm/diablo-ctl start
+	/news/adm/diablo-ctl status
+
+And you are off.
+
+			WHEN UPGRADING FROM AN EARLIER RELEASE
+
+We now recommend that if you are upgrading from 1.13 or earlier, that
+you completely wipe and reinstall diablo including wiping the history
+file and spool.  Large changes were done to the Diablo codebase since
+1.13 and starting fresh will save you a lot of headaches going
+forward.
+
+If upgrading from a later release you should be able to simply install
+over the previous release (though making a backup is highly
+recommended).  Do remember that since the 1.x days, dreader.hosts file
+is no longer valid as the configuration has changed significantly and
+is now read from the dreader.access file instead.
+
+Read the Upgrade notes in CHANGELOG.md first; they are written for
+5.1-REL and the original 6-CUR.
+
+			LOGGING AND SYSLOG
+
+Diablo writes its messages either to syslog or to log files of its own.
+Which one is set per log in diablo.config.  The value is SYSLOG, NONE
+(no log), "|program" (lines are written to that program), or a file
+name, where %s stands for path_log (by default /news/log):
+
+    path_generallog	the general log of diablo, dreaderd and the tools,
+			with the per-connection statistics and the
+			"DIABLO uptime=... arts=..." lines.
+			Default: SYSLOG.
+    path_incominglog	one line per article transfer the feeder refused,
+			with the reason, and per article taken the feeds
+			it goes to; offers refused as duplicates are only
+			counted in the per-connection statistics.
+			Default: %s/incoming.log (a file).
+    path_drincominglog	dreaderd's results per newsgroup when it takes a
+			feed (a crossposted article gives one line per
+			group) and its refusals; when set, dreaderd uses
+			it instead of path_incominglog.
+			Default: NONE.
+    path_postlog	dreaderd's "post ok" and "post refused" lines.
+			Default: in the general log.
+
+path_pathlog and path_artlog cannot use syslog (see samples/diablo.config).
+
+The daemons and most tools send their syslog messages with the "news"
+facility.  A few tools (such as drequeue) and errors at startup, before
+a program has set up its log, use syslog's default facility (user)
+instead.  The facility is the category syslog sorts messages by; each
+message also has a level (debug, info, notice, warning, err, crit, ...).
+The syslog tag is the program's name: diablo, newslink (dnewslink),
+dspoolout and others; most of dreaderd's lines carry the tag of its
+worker processes: reader, feed, reader-dns or reader-sdns.
+
+Two ways to set it up:
+
+1. Log files of Diablo's own.  Set, in diablo.config,
+
+	path_generallog		%s/general.log
+
+   (and the others as wanted).  adm/daily.atrim, run daily from
+   adm/crontab.sample, rotates the logs in path_log under their default
+   names (general.log, incoming.log, drincoming.log, path.log,
+   article.log, post.log); a log set to another name or directory is not
+   rotated.  Nothing needs to be set up in syslog for these logs;
+   pgpverify still logs to syslog only (see below).
+
+2. Syslog.  Tell the system's syslog daemon to write the news facility
+   to files, and rotate those files with the system's tool.  Three files
+   are used.  news.crit and news.err follow INN's layout, so that the
+   messages that are not commonly expected are easy to find; news.log
+   has everything else as well:
+
+	news.crit	the most serious errors (crit, alert, emerg)
+	news.err	errors (err) and the above
+	news.log	all of Diablo's lines from the info level up:
+			the feeder's per-connection statistics and
+			"DIABLO uptime=... arts=..." lines, the reader's
+			"connect to" and "closed from" lines with the
+			session counters, "post ok"/"post refused" lines,
+			the incoming log's per-article lines when
+			path_incominglog is SYSLOG, and the errors
+
+   Each selector takes its level and every higher one, so a crit
+   message is in all three files and an err message in news.err and
+   news.log.  INN's news.notice is not used: Diablo logs many routine
+   lines at info, below notice, and news.log keeps both.
+
+   Do not select news.debug or news.*: Diablo also sends debug-level
+   lines to syslog.
+
+   Keep the news messages out of the system's general logs, since
+   Diablo logs a lot: in the configuration file of the syslog daemon
+   that runs (see below), on every line whose selector starts with "*",
+   add ";news.none" to the selector, for example
+
+	*.err;news.none		/dev/console
+
+   (You can leave this out for the levels above err, if you want those
+   messages in the system's logs as well.)
+
+   The examples write to /var/log/news.  syslog does not create the
+   files on FreeBSD or illumos, so create them, owned by news:
+
+	mkdir -p /var/log/news
+	cd /var/log/news || exit 1
+	touch news.crit news.err news.log
+	chown news:news news.crit news.err news.log
+
+   FreeBSD: add to /etc/syslog.conf
+
+	news.crit		/var/log/news/news.crit
+	news.err		/var/log/news/news.err
+	news.info		/var/log/news/news.log
+
+   and reload syslogd:
+
+	service syslogd reload
+
+   Rotate them daily at midnight, keeping 7 compressed copies, with
+   lines in /etc/newsyslog.conf (fields: file, owner:group, mode, count,
+   size, when, flags):
+
+	/var/log/news/news.crit		news:news	640	7	*	$D0	Z
+	/var/log/news/news.err		news:news	640	7	*	$D0	Z
+	/var/log/news/news.log		news:news	640	7	*	$D0	Z
+
+   illumos (OmniOS, SmartOS zones): the system-log service runs either
+   the classic syslogd, configured in /etc/syslog.conf, or rsyslogd,
+   configured in /etc/rsyslog.conf.  See which one runs with
+
+	pgrep -l -x 'r?syslogd'
+
+   and change only that daemon's file.  On SmartOS, system-log runs
+   rsyslogd only while the lines of /etc/syslog.conf (other than
+   comments) are those it was installed with: any change there makes
+   it run the classic syslogd at its next start.  So with rsyslogd,
+   leave /etc/syslog.conf alone.
+
+   With syslogd, add the same three lines to /etc/syslog.conf, with a
+   TAB (not spaces) between the two fields; syslogd writes only to files
+   that exist.  With rsyslogd, add them to /etc/rsyslog.conf, with the
+   traditional time stamp for news.log (see below):
+
+	news.crit		/var/log/news/news.crit
+	news.err		/var/log/news/news.err
+	news.info		/var/log/news/news.log;RSYSLOG_TraditionalFileFormat
+
+   Then make the daemon reread its configuration:
+
+	svcadm restart system/system-log
+
+   and rotate each file daily, keeping 7 compressed copies.  The -a
+   command is the one SmartOS's own /etc/logadm.conf uses; it finds the
+   process id file of either daemon:
+
+	for f in news.crit news.err news.log; do
+	    logadm -w /var/log/news/$f -C 7 -p 1d -z 0 \
+		-a 'kill -HUP `cat /var/run/*syslog*.pid`'
+	done
+
+   This does not cover the SmartOS global zone, whose /etc is rebuilt
+   at every boot: changes there, and the logadm entries in
+   /etc/logadm.conf, are lost at the next boot.
+
+   Linux with rsyslog: put the three rsyslogd lines above (with
+   ;RSYSLOG_TraditionalFileFormat for news.log) in a file
+   /etc/rsyslog.d/news.conf and restart rsyslog (systemctl restart
+   rsyslog).  Where rsyslog runs as a user of its own (on Ubuntu,
+   syslog), that user must be able to write the files: create them
+   owned by it.  To rotate them, make a file /etc/logrotate.d/news:
+
+	/var/log/news/news.crit /var/log/news/news.err /var/log/news/news.log {
+	    daily
+	    rotate 7
+	    compress
+	    missingok
+	    notifempty
+	    sharedscripts
+	    postrotate
+		<the postrotate command of /etc/logrotate.d/rsyslog>
+	    endscript
+	}
+
+   using the same postrotate command as the rsyslog file your
+   distribution installs, so that rsyslog reopens the files.  Where
+   rsyslog runs as its own user, add a "create" line (create <mode>
+   <owner> <group>), so that each new file gets an owner rsyslog can
+   write to.
+
+   Linux with only the systemd journal (such as a Debian 13 install
+   without rsyslog): the messages are kept in the journal; show them
+   with
+
+	journalctl --facility=news
+
+   and only errors and above with "journalctl --facility=news -p err".
+   The journal rotates itself (see journald.conf(5)).
+
+pgpverify, run by dreaderd to check the signature of a control message,
+logs to syslog only, whatever path_generallog says, and only the
+messages from reading diablo.config.  dreaderd writes the reason a
+signature was refused, taken from pgpverify's exit status, to the
+control log, if dcontrol.ctl names one (see its description of "=log");
+without one, the reason is not kept.  To find out more, run pgpverify by
+hand on the article and check its exit status (see pgpverify(8)); with
+gpgv, its -d option shows gpgv's command and status lines.
+
+The checklist below looks for the "DIABLO uptime=" lines in
+/var/log/news/news.notice.  Those lines have the info level: look in
+/var/log/news/news.log with the syslog setup above, or in
+path_log/general.log with log files of Diablo's own.
+
+contrib/feeder-stats reads /var/log/news/news.notice by default: name
+news.log with its -l option (in diablo-stats.sh, the LOGFILE line).
+
+The log files Diablo writes itself use a time stamp of their own by
+default (logformat diablo, "2026-12-16 05:03:07.123 newslink: ..."),
+not the traditional syslog form ("Dec 16 05:03:07 host newslink[123]:
+...").  Some tools expect the syslog form: for them, set logformat
+syslog in diablo.config, or log through syslog, and with rsyslog use
+;RSYSLOG_TraditionalFileFormat as above (rsyslog on current Debian
+writes another format by default).  contrib/feeder-stats reads both
+forms, rsyslog's default (RFC 3339) and each logformat of diablo.config
+(see contrib/feeder-stats/00README).
+
+			CHECKLIST ONCE IT IS RUNNING
+
+Here's a checklist for once you have Diablo running:
+
+* Make sure syslog is logging news.  Read your /etc/syslog.conf file
+  to determine if you are logging news related syslog message, and to
+  figure out the location of your log files.  Usually located in
+  /var/log/news/*.
+
+* If you are running a feeder system:
+  'grep DIABLO /var/log/news/news.notice' (or wherever your syslog
+  puts the log) and use the uptime and 'arts' numbers to calculate
+  the articles per minute.  The uptime is in HH:MM, so calculate:
+  arts / (HH * 60 + MM) .  For a full feed as of March 2001, you
+  should wind up with between 500 and 800 articles/min if you
+  properly primed the history file.  If you have not primed the
+  history file and are taking multiple feeds, you may see a higher
+  article rate for several days until the history file stabilizes.
+
+* After Diablo has been running for a day, check the logs generated by
+  the cron scripts.  Make sure that the expire is being run every four
+  hours.  These logs are located in /news/log/.  Ensure that your
+  cronjobs are rotating these logs as they can grow very large.
+
+* After Diablo has been running for a few days, check the logs again.
+  Make sure that expire is still running properly, and that the 
+  history rewrite (biweekly.atrim) is running properly.
+
+* After a few weeks of operation, double check that biweekly.atrim has
+  been running properly and that the dhistory file has stabilized to a
+  reasonable size (as of July 1997, between 200 and 300 MBytes).  This
+  size will vary greatly depending on your diablo.config setting of
+  'remember'.
+
+  If you have a lot of feeds and a lot of memory, it may be worthwhile 
+  increasing the dhistory table hash size from 4 million entries to 
+  8 or 16 million, see adm/biweekly.atrim and the manual page to diload for
+  more information.
+
+* Periodically trim the active file. The sample biweekly.atrim runs dkp -t
+  on the server active file while holding the same lock as hourly.expire;
+  review its schedule and whether that file is used by your site. The
+  optional DIABLO_DKP_TRIM=yes setting in diablo-ctl trims and sorts the
+  site's active file before start only when neither site daemon is running.
+  See samples/adm/diablo-ctl.conf for its conditions.
+

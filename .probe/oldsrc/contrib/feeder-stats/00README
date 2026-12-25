@@ -1,0 +1,90 @@
+$Id: 00README,v 1.3 2002/04/10 21:54:25 rv Exp $
+---------------------------------------------------------
+NOTE: feeder-stats was originally written by Iain Lea <iain@bricbrac.de>
+      and was maintained by Brad Knowles <brad@shub-internet.org> up till
+      version v3.101
+
+NOTE: This is a modified version of v3.101 that is shipped with Diablo.
+      Comments, patches etc. should be sent to the maintainers of Diablo.
+
+---------------------------------------------------------
+To use:
+
+1. copy feeder-stats.pl & diablo-stats.sh (or cyclone-stats.sh if you are
+   running Cyclone) to your bin directory
+2. edit diablo-stats.sh (or cyclone-stats.sh) to match your site requirements
+3. the scripts start with '#!/usr/bin/env perl', so perl (5) must be in the
+   PATH; diablo-stats.sh and cyclone-stats.sh add /usr/local/bin and
+   /opt/local/bin to it for cron
+4. if you want graphs (PNG-format) you'll need the Chart and GD perl modules:
+   http://www.perl.com/CPAN/modules/by-module/GD/
+   http://www.perl.com/CPAN/modules/by-module/Chart/
+   (or get them at the nearest CPAN mirror)
+5. copy the feeder-stats.conf to your /news directory
+6. copy the logo.gif file to your $HtmlDir directory or put your own
+   (not too big) logo.gif there.
+7. install a crontab job to run diablo-stats.sh (or cyclone-stats.sh):
+   ie.  59 * * * * /usr/local/bin/diablo-stats.sh > /dev/null 2>&1
+
+Top1000 rank:
+
+   feeder-stats shows the position of a feed in the Top1000 list
+   (https://top1000.anthologeek.net/) next to its name.  The list is the
+   file 'current' in the directory given with -T (default /news/top1000).
+   diablo-stats.sh fetches it daily with top1000-fetch.sh (needs curl,
+   fetch or wget; set TOP1000URL empty in diablo-stats.sh to turn this
+   off), so copy top1000-fetch.sh to your bin directory as well.  A feed
+   gets the best rank among the path names in the list that match its host
+   name or one of the 'alias' lines of its label in dnewsfeeds: put the
+   path name the peer uses in a Path: header there.  Hosts that are not in
+   the list are left blank; -v tells which ones.  'sh test-top1000.sh' in
+   this directory checks all of this on made-up data.
+Grouping by label (Diablo log files only):
+
+   Add -L to the feeder-stats.pl command line in diablo-stats.sh to report
+   incoming and outgoing feeds per dnewsfeeds label instead of per host
+   name.  This helps when peers have no PTR record (the tables then show
+   bare IP addresses) or feed from several addresses.  The label of an
+   incoming host is taken from the inhost, host and hostname lines of
+   dnewsfeeds and from diablo.hosts, including wildcards and CIDR ranges
+   (read from the directory given with -C).  A host that matches no label
+   is reported under its own name, as before; alias: lines in
+   feeder-stats.conf still apply to such hosts.  Where ranges overlap, the first
+   matching line wins, not the longest prefix.  Outgoing feeds use the
+   label in the name of the queue file.  Run 'sh test-label.sh' in this
+   directory to check the option on made-up log lines.
+
+Log formats (Diablo log files only):
+
+   The log file given with -l may have any of three kinds of time stamp:
+
+     traditional syslog   Dec 16 05:03:07 host diablo[123]: ...
+     RFC 3339             2026-12-16T05:03:07.123456-06:00 host diablo[123]: ...
+     Diablo's own log     2026-12-16 05:03:07.123 diablo: ...
+
+   RFC 3339 is the default file format of current rsyslog (Debian and
+   others); 'journalctl -o short-iso' writes the same form, but systemd
+   before v255 writes its offset without the colon (-0600); both are read.
+   Diablo's own log is the file that path_generallog in diablo.config names
+   when it is set to a file instead of SYSLOG (the default); Diablo writes
+   it itself, and its lines have no host and no process id.
+   That is logformat diablo, the default; with logformat syslog or
+   logformat rfc3339 in diablo.config, Diablo writes its own log in the
+   traditional syslog or the RFC 3339 form instead, which are read as above.
+   The time is used as written, in the time zone of the log: an RFC 3339
+   offset (-06:00, Z) is not converted.  The two formats with a year give
+   the date of a line in full; for traditional syslog lines the year is
+   the current one, as before.  Run 'sh test-timestamps.sh' in this
+   directory to check all three on made-up log lines.
+
+Original additional notes from Iain kept for historical sake ;-)
+-----------------------------------------------------------
+8. send me money/pizza/your wife or anything you have handy
+
+Comments & patches to me but please 'Be brief, be blunt, be gone'.
+
+Enjoy
+
+Iain
+
+PS. please give credit where credit is due ie. don't say you wrote it!

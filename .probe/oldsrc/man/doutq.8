@@ -1,0 +1,83 @@
+.\" $Revision: 1.4 $
+.TH DOUTQ 8
+.SH NAME
+doutq \- Show summary of outgoing Diablo feeds
+.PP
+.SH SYNOPSIS
+.B doutq
+[
+label
+]
+
+.SH DESCRIPTION
+.IR DOutq 
+will scan the
+.B dnewsfeeds
+file and then calculate and display the range of sequence numbers for each 
+outgoing feed.  By default, DOutq displays the status of every outgoing
+feed.  You can display the status of a particular feed by supplying that
+feed's label as an argument.  DOutq also scans the queue files for active
+locks, displaying the sequence numbers on which active locks exist.  Active
+locks usually denote a \fIdnewslink\fR process running on the given queue
+file.
+
+.PP
+.B \-h
+.PP
+Only list each queue's label and host, without the queue sizes.
+.PP
+.B \-v
+.PP
+List every busy queue file of a label, not only the first 25.
+
+.PP
+.B \-C diablo.config
+.PP
+Use this diablo.config instead of the default.
+.PP
+.B \-V
+.PP
+Print the version and exit.
+
+.SH "SEE ALSO"
+dcancel(8),
+dclient(8),
+dexpire(8),
+dexpirecache(8),
+dexpireover(8),
+dexpirescoring(8),
+dfeedinfo(8),
+dfeedtest(8),
+dgrpctl(8),
+dhisbench(8),
+dhisctl(8),
+dhisexpire(8),
+diablo(8),
+dicmd(8),
+didate(8),
+didump(8),
+diload(8),
+diloadfromspool(8),
+dilookup(8),
+dkp(8),
+dlockhistory(8),
+dnewslink(8),
+doverctl(8),
+dpath(8),
+dprimehostcache(8),
+drcmd(8),
+dreadart(8),
+dreaderd(8),
+dreadover(8),
+drequeue(8),
+dspaminfo(8),
+dspoolout(8),
+dstart(8),
+dsyncgroups(8),
+pgpverify(8),
+plock(8),
+showlocks(8),
+diablo-files(5),
+diablo-kp(5)
+.PP
+

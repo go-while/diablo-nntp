@@ -1,0 +1,593 @@
+#
+# Diablo dreaderd authentication control file
+#
+# Some options are required, others are optional
+#
+# Last match wins
+#
+# MOST THINGS IN THIS FILE ARE CASE SENSITIVE
+#
+# The format of this file is:
+#definition	name
+#  option   value
+#end
+#
+# RULES:
+#  - Lines starting with a '#' are skipped
+#  - Multiple of all definitions are allowed.
+#  - If you use 2 of the same name, the first one will be used.
+#  - A maximum of 127 characters is allowed for the name of each definition.
+#    The name is the whole rest of the line, so put no note after it.
+#  - A name of DEFAULT is reserved for each definition and using it
+#    will override the defaults. Use with caution.
+#
+###################################################
+# This defines a virtual server. A virtual server allows you set
+# different strings that are seen by the client or added to local
+# postings.
+#
+# hostname	 : The visible hostname - this defaults to the current hostname
+#		   (dreaderd -h sets another)
+# clustername	 : The name of this cluster - used in various posting headers
+#		   Defaults to the same as the hostname
+#
+# postpath	 : The Path: entry to add to posts ("Path: path.host!not-for-mail").
+#		   With rfc5537 it is followed by the ".POSTED" diagnostic
+#		   (RFC 5537 3.2.1): "Path: path.host!.POSTED!not-for-mail".
+#		   With several elements ("a!b") the last one is the
+#		   injecting agent that Injection-Info names. Without a
+#		   postpath there is no ".POSTED", and Injection-Info names
+#		   the hostname. (Default: None)
+#
+# newsadmin	 : News Admin contact address added to connect banners
+#		   Defaults to news@hostname.
+#		   (dreaderd -A for a vserverdef without hostname)
+#		   "newsadmin none" for no address.
+# organisation	 : Organisation: line added to local posts (the US spelling
+#		   with a 'z' can be used too). (Default: None)
+# abuseto	 : The X-Complaints-To: line (with rfc5537 the
+#		   mail-complaints-to of Injection-Info:). (Default: None)
+#
+# cryptpw	 : The password used to encrypt the X-Trace: line (with
+#		   rfc5537 the posting-host and posting-account of
+#		   Injection-Info:), if set in vendor.h (POST_CRYPTXTRACE).
+#		   Each becomes "C=<base64>" ("G=gen,C=..." with a
+#		   "G=gen,P=password" cryptpw), which the admin reads back
+#		   with the password, with no log needed (as news, it
+#		   takes the cryptpw from this file):
+#		     contrib/xtrace/decrypt-aes.sh -m '<message-id>'
+#		     contrib/xtrace/decrypt-aes.sh pass:<password> < article
+#		   or for one value
+#		     echo '<base64>' | openssl enc -d -aes-256-cbc -md sha256 -a -A -pass pass:<password>
+#		   NNTP-Posting-Host: (without rfc5537) is an hourly hash.
+#		   Default: No crypting.
+#
+# showposthost	 : 'no' leaves posting-host out of Injection-Info:
+#		   (rfc5537; RFC 5536 3.2.8 makes it optional). Default: yes.
+#
+# showposter	 : 'yes' adds posting-account="<user>" to Injection-Info:
+#		   (rfc5537) for a post by a logged-in user, encrypted with
+#		   a cryptpw. Off by default, as the name is then public.
+#		   Default: no.
+#
+# rfc5537	 : 'yes' makes dreaderd post as an injecting agent of RFC
+#		   5537 3.5, with the article format of RFC 5536:
+#		   - Injection-Info: (RFC 5536 3.2.8) in place of
+#		     NNTP-Posting-Host:, X-Trace: and X-Complaints-To: (and
+#		     NNTP-Posting-Date: where built in): posting-host
+#		     (unless showposthost no), mail-complaints-to, and
+#		     posting-account with showposter yes (no logging-data:
+#		     the "post ok" log line names the Message-ID); and
+#		     Injection-Date: when dreaderd supplied the Message-ID or
+#		     Date;
+#		   - ".POSTED" in the Path (see postpath);
+#		   - a Date: or Injection-Date: that cannot be read, is more
+#		     than 24 hours ahead or older than feedermaxacceptage
+#		     (at least 72 hours) is refused with 441;
+#		   - a Message-ID: must have the syntax of RFC 5536 3.1.3:
+#		     "<" dot-atom "@" dot-atom or [literal] ">", at most 250
+#		     octets, no comment. Refused with 441 otherwise; with
+#		     'no', some posters' ids with "..", two "@" or a
+#		     comment are taken.
+#		   - a physical header line over 998 octets, excluding CRLF,
+#		     is refused with 441; folded fields may be longer in total.
+#		     With 'no', longer header lines are still accepted.
+#		   - reserved Newsgroups: names/components are refused with 441,
+#		     even when present in active: example.*, poster, junk,
+#		     all/ctl components, to.* and control.* for ordinary posts.
+#		     Control articles may use control.*; ihave/sendme Control
+#		     articles may use to.* (controlpost permission still applies).
+#		     'no' permits the old behavior for local agreements.
+#		   - a supplied Lines: must be one decimal number, with no
+#		     folding or duplicate field; otherwise it is refused with 441.
+#		   - an empty Distribution: is refused with 441, rather than
+#		     removed or replaced. Valid supplied headers keep their text,
+#		     order and folding, except for the Path changes above.
+#		   'no' posts as dreaderd always did. Either
+#		   way a post with Injection-Info:, Xref: or ".POSTED" in its
+#		   Path is refused, and a Date: dreaderd adds ends in
+#		   "+0000 (UTC)".
+#		   Default: yes. A supplied Lines: header is kept. With 'yes'
+#		   none is generated; 'no' adds one only when it is missing.
+#
+# posttrailer	 : Obsolete: ignored in every mode, with one warning per
+#		   access-file read. POST bodies are not changed (RFC 5537 3.5).
+#
+# canlockadmin	 : A secret for Cancel-Lock (RFC 8315), the same as INN's
+#		   canlockadmin in inn-secrets.conf. With it, every local post
+#		   gets a Cancel-Lock that only the holder of the secret can
+#		   answer with a Cancel-Key (the admin key, made with dcanlock,
+#		   for withdrawing any article). Up to 4 lines; each one makes
+#		   its locks. Default: none.
+# canlockuser	 : A secret for the user locks, as INN's canlockuser. A post
+#		   by an identified user (see 'addcanlockuser' in the readerdef)
+#		   gets a lock from this secret and that user, and the user's
+#		   own cancel or supersede gets the matching Cancel-Key added.
+#		   Up to 4 lines; each one makes locks and keys. To replace a
+#		   secret add the new one and keep the old one, so that older
+#		   articles can still be withdrawn. It must differ from every
+#		   canlockadmin secret. Make the secrets random and at least 32
+#		   characters long, for example 'openssl rand -base64 33' (up to
+#		   127). Default: none.
+#		   The secrets are kept in clear in this file and in the
+#		   vserver cache next to it in the db directory: keep both
+#		   readable by root and news only.
+# canlocksha1	 : 'no' leaves out the sha1 locks and keys; by default
+#		   sha256 and sha1 are made, as INN does. sha1 is deprecated by
+#		   RFC 8315 and kept for readers and servers that only check it.
+# interface	 : IP address for which we accept connections for this vserver
+#		   May be a cidr ip/mask. Max 4 per vserver.
+#		   Default: All interfaces
+#		   This option is more useful when used in addition to the
+#		   'accessfile' directive and can effectively allow true
+#		   virtual server capability.
+# accessfile	 : Which access file to use if we matched on an interface
+#		   Note that the file only accepts 'access' lines - see below
+#		   An 'access' line that can't be used is logged and left
+#		   out. Any other line, except a comment or an empty line,
+#		   refuses every client that gets as far as it.
+#		   All the definitions must exist in %s/dreader.access
+#		   If '%s' is used, the file is relative to PathLib
+#		   Default: %s/dreader.access
+#		   See also the 'interface' directive above.
+# noxrefhostupdate : Don't update the Xref: host to be the
+#		     clustername/hostname. Some clients get upset if the
+#		     last entry in the Path: doesn't match the Xref: host
+#		     so be careful about enabling this option. With it
+#		     enabled, you preserve where the Xref: was last
+#		     generated.
+# noreadpath	 : Don't include this hostname in the Path: header. This
+#		   is useful for a caching only dreaderd that doesn't
+#		   handle normal clients. Same conditions as noxrefhostupdate
+#		   apply.
+# welcome	 : Set the welcome banner for this vserver. Various options
+#		   can be specified and will be replaced by their corresponding
+#		   value (they must be defined in the vserver, otherwise
+#		   a blank will be displayed):
+#			%a : Show newsadmin
+#			%c : Show clustername
+#			%h : Show hostname
+#			%o : Show organisation
+#			%t : Show servertype (NNRP or NNTP-FEED)
+#			%v : Show diablo version
+#		   Default is: %h %t Service Ready - %a
+# postcomments	: Include the following string as an "X-Comments:" header on
+#		  outgoing posts.  Multiple-line comments are possible by
+#		  including a backslash-n character sequence, i.e.
+#		  postcomments	First\nLast
+#		  would result in
+#		  X-Comments-1:	First
+#		  X-Comments-2: Last
+#
+#
+#vserverdef ahost
+#  hostname	current.host.name
+#  clustername	cluster.host.name
+#  postpath	path.host
+#  newsadmin	news@current.host.name
+#  organisation	An Organisation
+#  abuseto	abuse@current.host.name
+#  cryptpw	apassword
+#  rfc5537	yes
+#  canlockadmin	a-random-secret-of-at-least-32-characters
+#  canlockuser	another-random-secret-of-at-least-32-characters
+#  interface	1.2.3.4
+#  accessfile	%s/access.ahost
+#end
+#
+###################################################
+# This defines a group access list.
+# - A default of !* is implied at the beginning of the list if it has a
+#   'group' option. A groupdef without one allows every group.
+# - The value is a wildmat pattern.
+# - Use a single wildmat value per 'group' option.
+#
+#groupdef grouplist
+#  group		alt.*
+#  group		!alt.binaries*
+#end
+#
+###################################################
+# This defines a type of authentication. Any number of options
+# can be used, but the usage is currently undefined in such a case.
+# Rather use a single option per authdef definition.
+#
+# The user and pass options are a special case and both must be
+# used to allow a user to authenticate with AUTHINFO
+#
+# The user option can be used alone with ident to allow only
+# a specific user to match this definition based on the response
+# from the ident lookup. Note that you can specify an ident user
+# in the access line.
+#
+# The ident option is an integer to specify the timeout to be
+# used when doing ident lookups for this authdef. The default of
+# zero, disables ident lookups. This option also accepts an
+# option of 'y', which uses the default timeout specified by
+# "readeridenttimeout" in diablo.config
+#
+# The realm is used to match the 'domain' part of an AUTHINFO user
+# specified as 'user@domain'.
+# 
+# The addrealm option is used to add a 'domain' part onto any unqualified
+# AUTHINFO user info; 'user' becomes 'user@domain'.
+# 
+# The radius option specifies a radius configuration file. This option
+# needs to be enabled at compile time - see lib/vendor.h
+# Its timeout and tries per server come from that file, not from
+# "readerauthtimeout" in diablo.config, which bounds the netremote,
+# pam and perl options below.  A login whose backend runs out of time is
+# refused, and no later access line is tried for it.
+#
+# The cdb option specifies a CDB database for username/pass lookup. This
+# option needs to be enabled at compile time - see lib/vendor.h.
+#
+# The db option specifies a Berkeley DB database for username/pass lookup.
+# This option needs to be enabled at compile time - see lib/vendor.h
+# The username is used a key lookup, with the password as the data
+# returned from a lookup. An optional readerdef option can be added
+# to the password (separated by and terminated by a nul character)
+# and will be used for access rights. The value for this option specifies
+# the path/name of the database and can be prefixed with the db type.
+# Currently supported types are 'hash_', 'btree_' and 'recno_'.
+#
+# The netremote option specifies a NetRemote server for username/pass
+# authentication.  This option needs to be enabled at compile time - see
+# lib/vendor.h
+#
+# The pam option specifies a PAM service for username/pass authentication.
+# This option needs to be enabled at compile time - see lib/vendor.h
+# A login must pass the service's auth and account phases, so the service
+# needs an account line (without one the login is refused: Linux-PAM uses
+# 'other', often pam_deny; OpenPAM fails the account phase).
+#
+# The perl option specifies a perl script to be executed for username
+# and password authentication.
+# This option needs to be enabled at compile time - see lib/vendor.h
+#
+# The file option specifies the filename of a text file consisting of
+# colon (':') separated pairs of username and password, where each
+# username:password is on a different line. Comments are not recognised.
+# The passwords are in plaintext and not encrypted.
+#
+#authdef anauth
+#  file		/news/etc/userpass
+#  radius	/news/etc/radius.conf
+#  cdb		/news/db/users.cdb
+#  db		/news/db/users.db
+#  netremote	password@host.dom.ain
+#  user		username
+#  pass		password
+#  addrealm	domain
+#  realm	domain
+#  ident	yes
+#  pam		nntp
+#  perl		/news/dbin/ckpasswd.pl
+#end
+#
+###################################################
+# This is the basic authentication for an access line (see access below)
+# 
+# The groups, auth and vserver options refer to previous definitions.
+# If none of them is specified, suitable defaults are used. The vserver
+# defaults are the current hostname. The group defaults are '*'. The
+# auth defaults are empty (i.e: no authentication required)
+#
+# read   : connections can read articles (default is 'no')
+#          Without it, GROUP, the group lists and article, overview
+#          and header data are refused (480, or 502 after a login).
+#          Add 'read yes' to a readerdef whose clients or peers must read:
+#          post-only newsreaders that send GROUP or LIST before POST, and
+#          a feed+post readerdef that a frontend uses as its spool server.
+# post   : connections can post articles (default is 'no')
+# feed   : connections can feed articles to this server (default is 'no')
+# status : connections are given a short status report and disconnected.
+# quiet  : connects/disconnects are not logged
+#
+# groups	: name of a groupdef which indicates which groups the
+#		  client is permitted to access. Default is all groups.
+#		  Note that there can be severe performance implications
+#		  with the group options and they should be used sparingly.
+#		  It also limits ARTICLE, HEAD, BODY, STAT and HDR/XHDR by
+#		  message-id: an article in none of these groups (from its
+#		  Xref, else Newsgroups) is answered 480, or 502 after
+#		  a login (D-195).
+# listgroups	: name of a groupdef which restricts which groups are
+#		  listed for the client with the LIST commands. Defaults
+#		  to the groups option above.
+# postgroups	: name of a groupdef which restricts which groups a client
+#		  is allowed to post articles to. Defaults to the groups
+#		  option above.
+# controlpost	 : client is allowed to post non-cancel Control: messages
+#		   (default is 'yes')
+# maxconn:         Max connections (counted globally)
+# maxconnpervs:    Max connections to the current vserver
+# maxconnperhost : Maximum connections from a specific IP address (per vserver).
+#                  Default 20 for readers; 0 = no limit.  A client over it
+#                  gets "400 <host>: Too many connections from your host".
+#                  Connections that go to the feed-only processes (feed
+#                  yes without read or post) are counted apart, and have
+#                  no limit unless their readerdef sets one.  Clients that
+#                  reach dreaderd through a proxy or NAT that hides their
+#                  own address share one count: raise it there, or use
+#                  useproxied/haproxy.
+# maxconnpergroup: Max connections allowed for hosts matching this group
+#                  (readerdef, really) (per vserver).
+# maxconnperuser : Max connections for a specific user. This option is only
+#                  valid if the user name is available (via ident or
+#                  AUTHINFO - see authdef) (per vserver)
+#
+# ignoreauthinfo : Ignore any AUTHINFO data supplied by the client. This
+#		   allows clients to match an IP range even when they
+#		   supply unnecessary AUTHINFO data. Default: no
+# 
+# ratelimit    : A crude download rate limit in bytes/second. The option
+#		 takes an optional third parameter, which is a list of
+#		 commands for which the ratelimit applies. These commands
+#		 are a comma separated list of:
+#			article	: complete articles
+#			head	: article headers
+#			body	: article bodies
+#			list	: all commands that produce a list
+#			xover	: XOVER output
+#			xhdr	: XHDR output
+#			other	: All other commands
+#		 This option can be specified multiple times to set
+#		 different rate limits for different commands.
+#		 The default is no limit. A value of zero disables the
+#		 limit.
+# ratelimittax : A tax imposed on the ratelimit for each subsequent
+#                connection from a user/host. The ratelimit is decreased
+#                by (ratelimittax * number of existing connections) and
+#                only applied to the new connection, not to the old ones.
+# ratelimitrange: A way to randomly vary the rate limit on this session.
+#		  Set a range, like "80-120", and the otherwise applicable
+#		  rate limit will be varied from 80% to 120% of that number.
+#		  Minimum is 1%, maximum is 200%.
+# bytelimit    : Maximum bytes that can be transferred in a single session
+# idletimeout    : Time (in seconds) a connection is allowed to be idle
+#		   before being closed. Note that the check for idleness
+#		   is only done every minute + up to 20 seconds (depending
+#		   on machine load).
+#		   readerinitialtimeout (diablo.config, default 10
+#		   seconds) also ends a client that sent no command.
+# sessiontimeout : Time (in seconds) since the connection was established
+#		   before it is closed.
+#		   When either timeout ends a session, the client gets
+#		   the output already queued for it (such as the rest of
+#		   a reply held back by ratelimit, or of a reply still
+#		   being sent), then one 400 line, then the close. A
+#		   client that takes none of that output for idletimeout
+#		   seconds (sessiontimeout seconds without an
+#		   idletimeout) is closed without it.
+#
+# pathcomponents : The number of Path: components allowed in local postings
+#		   before the article is rejected. The default is '0',
+#		   which means don't check.
+#
+# grouplog : Log groups accessed by reader in dreaderd.status and via
+#            syslog
+#
+# checkpostgroups : Verify that all groups in the Newsgroups: header of
+#		    a post request are actually valid on this server.
+#
+# approve : Allow posting articles with an Approved: header, i.e.
+#	    approving articles for moderated groups (moderators, staff).
+#	    Default 'no': such a post is refused with 441.  Without an
+#	    Approved: header, posts to moderated groups are mailed to the
+#	    moderator as usual.  Like INN's readers.conf access "A".
+#
+# logcmd : Log every reader command issued (via syslog). Overrides the
+#	   global configuration option "readerdetaillog" for this reader.
+#
+# addcanlockuser : Who the user lock of a post is made for, when the vserverdef
+#		   has a canlockuser secret: 'username' (the default: the
+#		   AUTHINFO user; nobody is identified without one), 'ip'
+#		   (the client's IP address) or 'none' (only the admin lock).
+#
+# xzver : Specify zlib-compression level to support for xzver; 1 is fairly
+#         fast but is not as compressed as 9.  Typical compression tradeoff
+#	  rules apply.
+#
+# The following options are only really valid when matching against
+# an IP address/range or CIDR pattern. The defaults are 'no'.
+#
+# denymismatcheddns : Deny hosts that have a mismatched Fwd/Rev DNS entry
+#			When matching against a host/domain, the line
+#			does not apply to mismatched DNS entries.
+#
+# useverifieddns    : If the Fwd/Rev DNS entries match, then use the DNS
+#			entry in logging. Default is to log with IP, unless
+#			we are matching against a host/domain in which case
+#			we log the FQDN.
+#
+# allownewnews      : Allow use of the NEWNEWS command. This defaults to
+#			as some of the developers do not want it available.
+#
+# denynodns         : Deny hosts with no DNS entry.
+#
+# rxbufsize	    : Set receive buffer size value.
+#
+# txbufsize	    : Set transmit buffer size value.
+#
+#readerdef areader
+#  read			yes
+#  post			yes
+#  feed			yes
+#  status		no
+#  auth			anauth
+#  groups		grouplist
+#  vserver		ahost
+#  maxconnperhost	5
+#  maxconnpergroup	2
+#  maxconnperuser	1
+#  ratelimit		20000
+#  ratelimit		0 list,xover,other
+#  ratelimittax		10
+#  pathcomponents	3
+#  grouplog		yes
+#  checkpostgroups	yes
+#  approve		no
+#  logcmd		yes
+#  xzver		1-9,n
+#  settos		<integer>
+#end
+#
+# Some suitable basic options are:
+
+# Allow reading and posting with no authentication required
+readerdef rp
+  read			yes
+  post			yes
+end
+
+# Allow read-only with no authentication
+readerdef ro
+  read			yes
+end
+
+# Allow feed-only
+readerdef feed
+  feed			yes
+end
+
+# Allow read-only, but only if the total connections for the server is < 50
+readerdef rolimit
+  read			yes
+  maxconn		50
+end
+
+# Define fred as a user and allow fred to read and post
+authdef fred
+  user			fred
+  pass			fredspass
+end
+
+readerdef userfred
+  read			yes
+  post			yes
+  auth			fred
+end
+
+# NOTE about the feeder: If the read/post options are not used for a
+# feed definition, the incoming feed will be allocated one of the
+# feed-only processes which greatly improves the incoming article
+# rate on busy servers
+#
+###################################################
+###################################################
+#
+# The following lines are the actual access lines and each connecting host
+# is checked against ALL entries. The logic is as follows:
+# 
+# If the hostpattern consists only of '0'..'9', '.', '/', '*', '?' then
+# it is considered to be an IP address or CIDR block.
+# With a ':' in it, it can have the letters of an IPv6 address as well,
+# small or capital: 2001:db8::/32 or 2001:DB8::/32.
+#
+# If the hostpattern contains any other character, then it is
+# considered to be a hostname.
+# 
+# If the hostpattern is an IP/CIDR, then it is only compared against
+# the IP address of the incoming host
+#
+# If the hostpattern is a host/domain pattern, then it is only
+# compared to the DNS hostname of the incoming entry.
+# 
+# If the hostpattern is a host/domain pattern and the DNS Fwd/Rev don't
+# match, then the line does not apply. This is a security measure to
+# prevent DNS spoofing which could match certain patterns. An earlier
+# line with an IP hostpattern can still let the host in, unless its
+# readerdef has "denymismatcheddns yes". If you need
+# to allow hosts with mismatched Fwd/Rev DNS , then use an IP hostpattern.
+#
+# If the hostpattern is prefixed with 'db:', then the IP address is
+# used as the key for a lookup into a Berkeley DB (if enabled at
+# compile-time). The database file is specified as that for the db
+# authdef option above. The data value returned from the DB must be
+# a nul ('\0') terminated string and should be:
+#	0 : IP is not allowed
+#	1 : IP is allowed with the readerdef specified on the access line
+#	All other values are reserved for future use in specifying the
+#	readerdef to be used. This feature is not yet enabled.
+#
+# identuser refers to the username retrieved via ident. Using this
+#           field forces an ident lookup on the host.
+#
+# hostpattern refers to an IP address/wildcard/CIDR or a hostname/wildcard.
+#	      Multiple hostpatterns can be specified as a comma separated
+#             list. There must be no blanks in the list.
+#
+# readerdefname refers to a readerdef defined above.
+#
+# A '|' can be placed before a readerdefname to indicate that no further
+# pattern matching should be done if the pattern (and any auth, if used)
+# matches and that the matching readerdef must be used.
+#
+# The results are not cummulative.
+#
+# The following algorithm is used for matching:
+#
+# - If we are authenticating, then the first matching pattern and auth
+#   method applies
+# - Otherwise last matching pattern applies
+#
+#access [identuser@]hostpattern		areader
+#access [identuser@]db:[type_]dbfile	areader
+#
+# This host (localhost) can read and post
+access	127.0.0.0/8		rp
+# Example: hosts on your private network can connect readonly
+#access	10.0.0.0/8,172.16.0.0/12,192.168.0.0/16	ro
+# Anyone under example.com can read if there less than 50 total connections
+access	*.example.com		rolimit
+# Anyone under domain.example.com can read and post
+access	*.domain.example.com	rp
+# User fred an use AUTHINFO to read+post when coming from *.example.com
+access  *.example.com		userfred
+# Ident user jane from *.example.com can read+post
+access	jane@*.example.com	rp
+# Our feed machine gets a special process
+access	feed.example.com	feed
+
+# Readers behind a proxy: "useproxied yes" (first line "proxied ip:port") and "haproxy yes"
+# (PROXY protocol v1) take the client address from the first line the client sends. List
+# the proxy addresses with proxyfrom (an address or address/bits, repeated up to 8 times):
+# other peers are refused with 400. Without proxyfrom dreaderd does not start with this
+# file: it prints and logs the error. To accept the line
+# from any peer, as a readerdef without proxyfrom did before, list proxyfrom 0.0.0.0/0 and
+# proxyfrom ::/0: both are needed, because an IPv4-mapped IPv6 peer (::ffff:a.b.c.d) is
+# compared with the IPv4 entries only, and a proxyfrom ::ffff:... entry never matches any
+# peer; list the IPv4 address instead. If a proxyfrom entry is rejected (bad address or
+# /bits, an entry of 64 characters or more, more than 8 entries), dreaderd does not start
+# either.
+# The client's own access line and readerdef are checked before any command is run: a
+# command that dreaderd read together with the proxy's line is dropped without an answer.
+# Only the first line of a connection names a client. One readerdef can serve the proxy
+# and its clients: a client's lines are always commands.
+#
+# readerdef proxied
+#     useproxied yes
+#     proxyfrom 192.0.2.10
+#     proxyfrom 2001:db8::/32
+# end

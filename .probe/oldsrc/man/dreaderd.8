@@ -1,0 +1,586 @@
+.\" $Revision: 1.11 $
+.TH DREADERD 8
+.SH NAME
+dreaderd \- NNTP reader daemon for reader support
+.SH SYNOPSIS
+.B dreaderd
+[
+.BI \-d[#...]
+]
+[
+.BI \-f[0]
+]
+.BI \-p\  newspathname/0
+[
+.BI \-s\  argv-buffer-space-for-ps-status
+]
+[
+.BI \-ST\  txbufsize
+]
+[
+.BI \-SR\  rxbufsize
+]
+[
+.BI \-F\  maxfeedforks
+]
+[
+.BI \-D\  numdnsprocs
+]
+[
+.BI \-M\  numreaderprocs
+]
+[
+.BI \-N\  maxconnectperreaderproc
+]
+[
+.BI \-h\  reportedhostname
+]
+[
+.BI \-c\  delayedclosesecs
+]
+[
+.BI \-B\  bindhost[:port]
+]
+[
+.BI \-P\  port
+]
+[
+.BI \-x\  xrefhost
+]
+
+.SH DESCRIPTION
+.IR dreaderd
+is an internet NNTP newsreader system which normally sits on the
+NNTP port of a machine, port 119.  It is often run to sit on two
+ports via -P 119 -P 434 in order to handle inews implementations
+which connect to port 434.
+.IR dreaderd
+is extremely flexible and can operate with a number of different
+spool configurations.  It can generate local Xref:'s and maintain
+a local active file or it can slave off Xref:'s generated from
+another entity.  All leaf node dreaderd systems require either a
+header-only feed or a normal feed from which headers can be extracted.
+Since dreaderd does not maintain its own history file, the feed
+must be pre-filtered.  It is possible to take multiple feeds only
+in slave Xref: mode where the article numbers are synchronized
+between the multiple feeds.
+
+.PP
+dreaderd maintains overview information locally but expects to
+retrieve article bodies from remote spool sources via the 'article
+<message-id>' NNTP command.  It implements the entire NNTP command
+set including xover and xhdr extensions.  It is also able to maintain
+a local article cache though this feature is not always appropriate.
+You can create a multi-level cache by having the leaf dreaderd use
+another dreaderd for its spool access.  Several topologies are
+typical.
+
+.PP
+First, you run the Diablo feeder side (the diablo server) on the
+same machine as you run dreaderd.  This allows you to send multiple
+feeds to the diablo server and then have the server send a single
+header-only feed to dreaderd running on the same machine.  In this
+configuration you normally run dreaderd on ports 119 and 434 and
+run diablo on port 435 and you normally turn OFF article caching
+in dreaderd, instead using diablo's spool on the same box for your
+first level cache.  The diablo feeder side can be configured with
+a small spool or a huge spool depending on what kind of caching
+you want to do before dreaderd backs off to a remote spool.  If
+you configure a huge diablo feeder spool, it can act as the sole
+spool source to dreaderd.
+
+.PP
+Second, you run dreaderd standalone on a machine.  You must still
+supply a feed to dreaderd from which it can extract the headers
+and maintain its overview database (a 9G disk is recommended for
+/news/spool/group for overview storage).  Note that you should
+supply only a single feed to dreaderd because dreaderd itself does
+not maintain a history file.  dreaderd can take a header-only feed
+or a full-article feed depending on what you use to feed it.  You
+then configure dreaderd to obtain it's spool from one or more
+off-machine servers.
+
+.PP
+Third, you can run dreaderd as a mid-level cache for a leaf dreaderd.
+In this configuration dreaderd is used solely for 'article
+<message-id>' retrievals and not for news reading.  You do NOT have
+to supply a feed to dreaderd in this case so you do not need a 9G
+disk for overview information.  Your active file can be minimal
+since it is not really needed.  You need a disk sufficiently sized
+to handle the article cache you wish to maintain on the machine.
+In this configuration you use the intermediate dreaderd to cache
+articles from offsite spools and have your leaf dreaderd talk to
+the midlevel dreaderd (the leaf dreaderd still needs a feed in
+order to maintain overview information).
+
+.PP
+dreaderd maintains an active file,
+.IR dactive.kp ,
+which is a KP database.  That is, it is human-readable and
+machine-writable (human editable only if no processes have the file
+locked).  The
+
+.IR dsyncgroups
+program may be used to initially create dactive.kp from an INN box.
+There are several ways to maintain dactive.kp ... you can use
+dsyncgroups to maintain the article range from a remote server even
+if the remote server's article numbers are not synchronized with
+yours.  The expireover program will also adjust the beginning
+article number in an attempt to maintain sufficient free space in
+the overview partition.  The expireover program then deletes overview
+data files containing articles that are outside the article range.
+Both methods may be used together.  dreaderd maintains overview
+data files in blocks of 256 articles and can only delete whole
+blocks, so no less then a 4G disk should be used for the overview
+partition.
+
+.PP
+dreaderd requires dactive.kp, dreader.access, dserver.hosts, and
+diablo.config to be configured properly.  It also requires the
+/news/log directory to exist.  Realtime human-readable status
+information is stored in /news/log/dreaderd.status as well as on
+the process command line (i.e. via 'ps' on many systems).  See the
+sample files for more information.  The most critical configuration
+for dreaderd is dserver.hosts and the command line arguments given
+to dreaderd when it is run.
+With an error in dreader.access dreaderd does not start: it prints and
+logs what is wrong, with the line, and its exit status is 1.
+A running dreaderd that finds an error in a changed dreader.access logs
+it and keeps the rules it has.
+
+.PP
+The dreaderd cache is optional but usually used, even if only a
+small partition is available, to reduce the bandwidth required to
+pull articles from the spool machine.  However, if you are running
+the diablo feeder on the same machine you usually use that as
+dreaderd's first level cache and thus do not use dreaderd's own
+internal cache.  dreaderd's cache configuration is stored in
+diablo.config.  The default is for the cache to be turned on.
+
+.PP
+.B \-d[#]
+turns on debugging.
+
+.PP
+.B \-f[0]
+Turns on or off the fast-copy feature.  The default is ON.  -f0
+will turn it off.  The fast-copy feature allows Diablo to start
+sending data received from remote spools to requesting clients as
+it is received from the remote spool.  However, this means that if
+the remote spool dies in the middle of the transfer, the client
+will receive a truncated article.  If the fast-copy option is off,
+dreaderd buffers the entire article before sending it to the client
+and is able to transparently restart the request if the remote
+spool dies in the middle of the transfer.
+
+.PP
+.BI \-p " newspathname/0"
+specify host name for Path: header, '-p 0' for none. See also the
+``readerpath'' option in the sample diablo.config file.
+
+.PP
+.PP
+.B \-s argv-buffer-space-for-ps-status
+specify an argv buffer area that status can be stored into to show
+up in a ps.
+
+.PP
+.B \-F maxfeedforks
+specify the maximum number of non-NNTP forks from feeds.  4 is a
+good number.  Any connections which resolves to 'f' in dreader.access
+where the 'r' and 'p' flags are NOT also set will be routed to one
+of the feed-only forks.  This is desireable because an incoming
+feed is a high-load item and can slow down reader threads running
+on the same process.  This option will override its diablo.config
+counterpart.
+
+.PP
+.B \-D numdnsprocs
+dreaderd forks off a number of processes to handle DNS authentication,
+allowing several incoming connections to be resolved in parallel.
+They spend their time waiting for replies, so size them by lookup
+latency, not by CPUs: numdnsprocs = peak logins per second x lookups
+per login x latency.  A login does 2 lookups (1 without a reverse
+name), a client found in the DNS cache (below) none.  For
+example, 5 processes with 75 ms DNS serve about 33 logins per second
+(5 / (2 x 0.075)).  This option will override its diablo.config
+counterpart.
+.PP
+The main process caches the lookup results per client address, so a
+client that reconnects within the TTL costs no lookup.  The diablo.config
+options
+.B readerdnscachettl
+(seconds a forward-confirmed name is kept, default 300),
+.B readerdnscachenegttl
+(seconds an address without a name, or with an unconfirmed name, is kept,
+default 60) and
+.B readerdnscachesize
+(most entries, default 16384) control it; a TTL of 0 turns that kind of
+entry off.  A TTL changed at run time applies to the entries already
+kept.  Only definite answers are cached: "no such name" and a forward
+lookup that does not give the client's address; timeouts and other
+errors are not.  With every libc except glibc and illumos/Solaris the
+reverse lookup cannot tell "no name" from a timeout, so there an address
+without a reverse name is never cached.  Access rules, auth and accounting still
+run on every login, but a name-based dreader.access line can see a name
+up to
+.B readerdnscachettl
+seconds old.  An AUTHINFO login reuses the result of its own connection,
+whatever the TTLs and also after a flush, so it does no further lookups;
+only a lookup that failed temporarily is done again.
+.PP
+When every DNS process is busy, a new connection (or the first lookup
+of a client behind a PROXY or useproxied proxy) waits in a queue.  It
+is queued only while its expected wait (the worker time of the requests
+ahead of it and its own, over the number of DNS processes) is within
+half of
+.BR readerdnswait ,
+and only up to
+.B readerdnsqueue
+connections (default 256) and three quarters of the descriptor limit
+dreaderd uses (the smaller of MAXFDS and RLIMIT_NOFILE).
+Worker times are kept apart for requests with and without lookups, as
+the larger of a moving average and the median of the last three; a
+request with lookups counts at least 50 ms.  A queued connection that a
+new worker time shows can no longer be served within
+.B readerdnswait
+is refused at once.  Otherwise the client gets "400 Server too busy" at
+once and is disconnected, and so does a request still waiting after
+.B readerdnswait
+seconds (default 5, 1 to 300).
+.B readerdnsqueue 0
+queues no new connection.  A client the main process cannot pass to its
+reader at once (the reader does not read and its socket is full) waits
+for it at most
+.B readerdnswait
+seconds too, then gets the same 400.  dreaderd keeps accepting while the DNS
+processes are busy, so a login flood gets quick 400 replies instead of
+waiting in the kernel's listen backlog, which dreaderd asks to be as
+large as the kernel allows (net.core.somaxconn on Linux); past 200 refusals
+in 100 ms the listener pauses for the rest of those 100 ms.  AUTHINFO logins of connected clients wait in their own
+queue, ahead of the new connections.  There is at most one per
+connection, so it has no length limit, but it is queued only up to 32
+descriptors below the descriptor limit dreaderd uses (and never below
+the new-connection cap).  At startup dreaderd raises its
+soft descriptor limit to the hard limit, at most FD_SETSIZE.  Both
+options can be changed at run time with drcmd config.
+.PP
+A DNS process also runs the auth backends, one login at a time, so a
+backend that does not answer holds it.
+.B readerauthtimeout
+in diablo.config (default 10 seconds, 0 to 300, 0 for no limit) bounds
+each backend call.  NetRemote shares it out over the steps of
+its exchange (connect, read, write) as its
+own timeouts, and the DNS process goes on.  PAM and Perl, and
+NetRemote still running 2 seconds past the limit (for example in a name
+lookup), are cut off by the process's alarm: it sends the refusal and
+exits, and dreaderd starts a new DNS process (a Perl script is then
+loaded again on its next use).  A login that runs out of time is refused
+like a wrong password, and dreaderd logs it.  No further dreader.access
+lines are tried for it, even a later one that needs no backend: a
+timeout always refuses.  RADIUS keeps its own timeout and tries per
+server, which readerauthtimeout does not cut: keep them within what a
+login may wait.  Ident lookups (only in builds without INET6) and the
+NetRemote accounting at session exit stop at the limit too.
+.PP
+A new reader client has
+.B readerinitialtimeout
+seconds (diablo.config, default 10, 0 to 3600, 0 for no limit) to send
+its first command, as with INN's nnrpd initialtimeout.  Any command stops
+the clock, also where dreader.access needs AUTHINFO: the login itself is
+not timed.  A client that sends no command in time gets "400 <host>: No
+command within N seconds", dreaderd closes it and logs "timeout initial".
+Feed connections have no such limit.
+The time starts once dreaderd has sent the greeting, which a ratelimit
+can hold back for some seconds.
+.PP
+A readerdef without
+.B maxconnperhost
+lets at most 20 reader connections in from one client address (per
+vserver); the next one gets "400 <host>: Too many connections from your
+host (max 20)" at once (with \-c, after that delay) and is closed.
+The connections of the feed-only
+processes are counted apart and have no limit unless their readerdef sets
+one.  maxconnperhost 0 is no limit, for example for clients behind a proxy
+or NAT that hides their own addresses.
+.PP
+.B \-M numreaderprocs
+specify the number of reader processes, default is 10.  The value
+.B auto
+starts one per CPU that dreaderd may use (on Linux the affinity mask
+and a cgroup v2 CPU quota count), at most 64, and logs the number.
+On illumos and Solaris it is the CPUs online (in a zone with its own
+pool, the pool's CPUs), lowered to the processor set dreaderd is bound
+to (psrset, poolbind) and to the zone's CPU cap (zone.cpu-cap, in
+percent of one CPU, rounded up: a cap of 800 gives 8); dreaderd logs
+the three.
+Reader processes are CPU-bound, so more than the CPU count adds
+nothing.  Each reader
+process can handle several connections in parallel but opens a
+connection to each spool and post server, so be sure that the
+servers can handle the number of reader processes you fork (for
+example, if the diablo server is doing spool/post duty, make sure
+the maxconnect field in diablo.config and the maxconnect directive
+in dnewsfeeds is set high enough; with several reader machines, the
+number of processes times the number of machines).  This option will
+override its diablo.config counterpart.
+
+.PP
+.B \-N maxconnectperreaderproc
+specify the number of connections (threads) per reader process.
+Default is 40 (10x40 = 400 maximum reader connections by default).
+The connections of the feed-only processes (\-F) do not take any of them.
+You need to be careful of hitting file descriptor limits and I
+would not set it higher then 40.  It is usually a better idea to
+set this limit lower, to around 25, and to increase the number of
+forks (-M option) in order to increase I/O parallelism. This option
+will override its diablo.config counterpart.
+
+.PP
+.B \-c delayedclosesecs
+enable and specify the number of seconds to delay the closing of
+a failed connection attempt. This can help against clients that
+continually attempt to connect multiple times per second, even when
+rejected with a 500 error code. The number of seconds is not an
+absolute value and can vary up to an extra 10 seconds, depending
+on how often new connections are made to the server. The minimum
+value is 10 seconds if the server receives no new connections during
+that time.
+
+.PP
+.B \-h reportedhostname
+specify the reported host name, otherwise the hostname() system
+call is used. This option will override its diablo.config counterpart.
+
+
+.PP
+.B \-P [bindhost:]port
+specify the host (if not INADDR_ANY) and port to bind to.  Default
+is INADDR_ANY port 119.  If you specify this option once you override
+the default.  If you specify it a second time (third, fourth,
+etc...) you add additional bindings.  Normally one uses '-P 119 -P
+434' to support traditional inews/trn. See also the ``readerbindport''
+and ``readerbindhost'' options in diablo.config.
+
+.PP
+.B \-B bindhost:[port]
+This is a synonym for -P so that the same option is used by other
+diablo utils, although the bindhost is the default option if no
+\&':' is used.  See also the ``readerbindport'' and ``readerbindhost''
+options in diablo.config.
+
+.PP
+.B \-x xrefhost
+specify the hostname as it appears in the Xref: line of the host
+we accept Xref: headers from.  If this is not specified, the Xref:
+header is ignored and article numbers are assigned from the active
+file.  If it is specified, article numbers are taken from a matching
+Xref: entry; in this xref-slave mode an article with no Xref: entry
+for the host is dropped for that group.  See also the
+``readerxrefslavehost'' option in diablo.config.
+
+.PP
+.B \-X xrefhost
+the host name in the Xref: lines shown to clients (readerxrefhost in
+diablo.config).
+
+.PP
+.B \-A newsadmin
+the news administrator address shown in the banner.
+
+.PP
+.B \-S[T|R]size
+set the TCP buffer sizes: \-ST the send buffer, \-SR the receive
+buffer, \-S with only a number both.
+The default is 0, which keeps the size the operating system gives the
+sockets.
+
+.PP
+.B \-r rtstatusfile
+the file for the realtime status data (default
+path_log/dreaderd.status).
+
+.PP
+.B \-b fd
+listen on the already open socket fd instead of opening one.
+.IR dstart (8)
+uses this.
+
+.PP
+.B \-C diablo.config
+use this diablo.config instead of the default (path_home/diablo.config,
+or DIABLO_CONFIG_PATH).
+
+.PP
+.B \-Z
+for debugging: a reader or DNS process that crashes (SIGSEGV and the
+like) stays alive instead of exiting, so a debugger can be attached.
+
+.PP
+.B \-V
+print the version and exit.
+
+.PP
+dreaderd will assign article numbers based on the supplied Xref:
+header or, if the header does not exist, will assign article numbers
+in sequence.
+
+.PP
+With
+.B readernocem
+on in diablo.config, the feed copies a NoCeM notice it takes (an article
+of a group that
+.B nocemgroups
+matches, with a Subject that starts with "@@" and a letter, digit or
+underscore, no References header and a body line "@@BEGIN NCM
+HEADERS") into the queue
+.IR path_nocem /reader
+while it comes in, and once the article is accepted starts
+.B dnocem \-Q
+on the queue with
+.BR \-r ,
+without waiting for it; see
+.BR dnocem (8).
+The copy holds the body too, which the feed does not keep otherwise; it
+does not count towards
+.BR readermaxartsize ,
+but a copy larger than
+.B feedermaxartsize
+(256 MB when that is 0) is dropped, and that is logged; the article itself
+is still taken.
+.PP
+A header-only feed
+.RB ( headfeed
+in diablo's dnewsfeeds, the usual feed from a diablo feeder to
+dreaderd) sends no body, so a notice fed that way has no "@@BEGIN NCM
+HEADERS" line: the feed takes the article, but drops the copy and logs
+.PP
+.nf
+nocem: \fIcopy\fP: notice \fI<Message-ID>\fP dropped: no @@BEGIN NCM HEADERS line (header-only feed)
+.fi
+.PP
+There are two ways to have such notices acted on.
+One is to feed the
+.B nocemgroups
+groups to dreaderd whole, with a second dnewsfeeds label for dreaderd
+without
+.BR headfeed ,
+and to leave those groups out of the header-only label with
+.BR delgroupany ,
+so that dreaderd gets each notice once, whole (also one crossposted to
+other groups).
+For example, with the default
+.B nocemgroups
+and the
+.B reader
+label of samples/feeder+reader/dnewsfeeds, add the two
+.B delgroupany
+lines at the end of that label (after its
+.BR addgroup ),
+and a new label:
+.PP
+.nf
+label reader
+    ...
+    addgroup    *
+    headfeed    yes
+    delgroupany news.lists.filters
+    delgroupany alt.nocem.misc
+end
+
+label readernocem
+    hostname    localhost
+    alias       dummy
+    realtime    yes
+    rtflush
+    addgroup    news.lists.filters
+    addgroup    alt.nocem.misc
+end
+.fi
+.PP
+The other is
+.B readernocemfetch
+on in diablo.config (default off): dreaderd then fetches the body of a
+notice from a header-only feed from its spool servers (dserver.hosts),
+as for a reader's ARTICLE, and queues the notice when the body has the
+"@@BEGIN NCM HEADERS" line.
+The feed answers the article (235) first and reads the next one when the
+body is in.
+It drops the notice, and logs why, when no spool server has the article,
+when the body has no such line or is larger than
+.BR feedermaxartsize ,
+or when no body has come after 60 seconds (this is checked about every
+30 seconds, so the feed can wait up to about 100 seconds).
+A spool server connection that has not sent the whole article by then is
+closed and opened again, so that later notices are not fetched behind it.
+A notice it fetched is logged as
+"notice \fI<Message-ID>\fP: body fetched from \fIserver\fP".
+With
+.B readernocemfetch
+on, the feed-only processes
+.RB ( readerfeedforks )
+connect to the spool servers of dserver.hosts too, as the reader
+processes do (not to the post servers): on a diablo spool,
+.B maxconnect
+for dreaderd's host must allow for them as well.
+.PP
+When it starts, with
+.B readernocem
+on, dreaderd starts
+.B dnocem \-Q
+on its queue if notices wait there, for example ones left after an error
+or a stop.
+.SH "CRON JOBS"
+
+.PP
+dexpireover needs to be run at regular intervals, usually twice a
+day.  You also need to manage dreaderd's article cache if you have
+it enabled in diablo.config.. usually a cron job run once every
+few hours to keep the article cache from getting to big.  You need
+to clean the dactive.kp file once every few months and, for the
+moment, that requires shutting down dreaderd entirely and running
+\&'dkp -t dactive.kp' on it.
+
+.SH "SEE ALSO"
+dcancel(8),
+dclient(8),
+dexpire(8),
+dexpirecache(8),
+dexpireover(8),
+dexpirescoring(8),
+dfeedinfo(8),
+dfeedtest(8),
+dgrpctl(8),
+dhisbench(8),
+dhisctl(8),
+dhisexpire(8),
+diablo(8),
+dicmd(8),
+didate(8),
+didump(8),
+diload(8),
+diloadfromspool(8),
+dilookup(8),
+dkp(8),
+dlockhistory(8),
+dnewslink(8),
+dnocem(8),
+doutq(8),
+doverctl(8),
+dpath(8),
+dprimehostcache(8),
+drcmd(8),
+dreadart(8),
+dreadover(8),
+drequeue(8),
+dspaminfo(8),
+dspoolout(8),
+dstart(8),
+dsyncgroups(8),
+pgpverify(8),
+plock(8),
+showlocks(8),
+diablo-files(5),
+diablo-kp(5)
+.PP
+

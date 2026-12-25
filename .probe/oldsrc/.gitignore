@@ -1,0 +1,6 @@
+obj/
+dbin/
+patches/
+*.orig
+config.mk
+e2e-sanitize
