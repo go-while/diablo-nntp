@@ -27,9 +27,12 @@
 # The file is cached per worker and reloaded only when it changes, so a new
 # user, a changed password or a removed user still counts at once without
 # restarting dreaderd: every login stat()s the file and rebuilds the cache
-# when (mtime, size, inode) differ from the cached copy, or when the file was
-# touched within the last couple of seconds (to catch a same-second,
-# same-size edit).  The whole file is slurped and parsed from memory, so a
+# when (mtime, size, inode) differ from the cached copy, or when that copy was
+# loaded less than 2 seconds after the mtime (to catch a same-second,
+# same-size edit).  For that, the clock of a file server must not be more than
+# 1 second behind the one of this host.  A file with an mtime in the future
+# works, but every login reads it again until that time has passed.
+# The whole file is slurped and parsed from memory, so a
 # login never sees a half-written file during an htpasswd rewrite.  Because
 # the lookup is cached, an unauthenticated client looping AUTHINFO with an
 # unknown user no longer forces a full-file scan on every attempt.
@@ -69,7 +72,7 @@ our $SUCCESS = '100 Success';
 # interpreter, so these are naturally per -f file; workers are separate
 # single-threaded processes, so no locking is needed)
 our %USERS;			# user => stored hash, from the last load
-our $LOADED = 0;		# %USERS reflects a real file
+our $LOADED = 0;		# time of the load of %USERS from a real file, 0: none
 our ($MTIME, $SIZE, $INO) = (-1, -1, -1);	# stat of the cached copy
 
 # the arguments of the script (dreaderd gives it those of the authdef)
@@ -169,12 +172,13 @@ sub load_htpasswd {
     }
     my ($ino, $size, $mtime) = @st[1, 7, 9];
     my $now = time;
-    # Trust the cache only when identity is unchanged AND the file has been
-    # stable for a couple of seconds: within that window a same-second,
-    # same-size edit could be invisible to (mtime,size,ino), so reload.
+    # Trust the cache only when identity is unchanged AND the file had been
+    # stable for a couple of seconds when it was loaded: a same-second,
+    # same-size edit after an earlier load is invisible to (mtime,size,ino),
+    # so reload.  The test of $now is for a clock that was set back.
     return 1 if $LOADED
 	     && $ino == $INO && $size == $SIZE && $mtime == $MTIME
-	     && ($now - $mtime) >= 2;
+	     && ($LOADED - $mtime) >= 2 && ($now - $mtime) >= 2;
 
     my $fh;
     unless (open($fh, '<', $HTPASSWD)) {
@@ -200,7 +204,7 @@ sub load_htpasswd {
     }
     %USERS = %u;
     ($MTIME, $SIZE, $INO) = ($mtime, $size, $ino);
-    $LOADED = 1;
+    $LOADED = $now;
     return 1;
 }
 
