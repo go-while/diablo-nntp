@@ -108,9 +108,9 @@ func TestMaxParallelCountsBusy(t *testing.T) {
 		quiet      bool   // nothing new: the active file is empty and stays
 		busy       []int  // the queue files that are locked
 		seen       string // the pid of the realtime dnewslink before, and the number of its file
-		fail       bool   // F_GETLK fails
+		fail       bool   // F_GETLK fails; in the second run only the first one
 		j          string // "-J": the realtime one has retired, dspoolout is to start the next one
-		again      string // a second run: the realtime one "runs", still busy with the file, or has "ended"
+		again      string // a second run: the realtime one "runs", still busy with the file, "ends" between the passes, or has "ended"
 		want       string // what is started: the numbers of the queue files, and the realtime one
 	}{
 		{name: "maxparallel 2, two run", opts: "maxparallel 2", files: 6, busy: []int{1, 3}},
@@ -123,6 +123,8 @@ func TestMaxParallelCountsBusy(t *testing.T) {
 		{name: "control: realtime, maxparallel 1", opts: rt1, files: 6, busy: []int{5}, want: " 0"},
 		{name: "realtime, maxparallel 1, still at an older file", opts: rt1, files: 1, busy: []int{0}, again: "runs", want: " 1"},
 		{name: "realtime, maxparallel 2, still at an older file", opts: rt2, files: 1, busy: []int{0}, again: "runs", want: " 1"},
+		{name: "realtime, maxparallel 2, still at an older file, one look fails", opts: rt2, files: 1, busy: []int{0}, again: "runs", fail: true, want: " 1"},
+		{name: "realtime, maxparallel 2, at an older file, ends during the run", opts: rt2, files: 3, busy: []int{0, 2}, again: "then ends"},
 		{name: "control: realtime, maxparallel 1, ended", opts: rt1, files: 1, busy: []int{0}, again: "ended", want: " 0" + rt},
 		{name: "control: realtime, maxparallel 2, ended", opts: rt2, files: 1, busy: []int{0}, again: "ended", want: " 0" + rt},
 		{name: "quiet, maxparallel 1, the last one is no realtime one", opts: rt1, files: 6, quiet: true, busy: []int{5}},
@@ -157,16 +159,18 @@ func TestMaxParallelCountsBusy(t *testing.T) {
 				cmd, _, done := startDnewslink(t, s, nil, "-r", "-b"+OutLabel, "-h", "127.0.0.1", "-P", strconv.Itoa(peer.Port()))
 				testkit.WaitFor(t, 10*time.Second, "the realtime dnewslink", func() bool { return peer.Open() > 0 })
 				stop = func() { _ = cmd.Process.Kill(); <-done }
-				if c.again == "ends" { // instead of the flush between the two passes
+				if strings.HasSuffix(c.again, "ends") { // instead of the flush between the two passes
 					kill := fmt.Sprintf("kill -9 %d\nwhile kill -0 %[1]d 2>/dev/null; do :; done\n", cmd.Process.Pid)
 					dbin := filepath.Join(s.Dir, "dbin")
 					if err := errors.Join(os.Remove(dbin), os.Symlink(fakeBin(t, s, map[string]string{"dicmd": kill}), dbin)); err != nil {
 						t.Fatal(err)
 					}
-					args = args[:1]
+					if c.again == "ends" {
+						args = args[:1]
+					}
 				}
 			}
-			if c.fail {
+			if c.fail && c.again == "" {
 				s.Env = append(s.Env, lockFaultEnv(preloadShim(t, "getlkfail", getlkSleepSource)), "GETLKSLEEP=fail")
 			}
 			out := s.Run(t, "dspoolout", args...)
@@ -176,6 +180,12 @@ func TestMaxParallelCountsBusy(t *testing.T) {
 				hold(0)
 			}
 			if c.again != "" && c.again != "ends" {
+				if c.fail {
+					s.Env = append(s.Env, lockFaultEnv(preloadShim(t, "getlkfail", getlkSleepSource)), "GETLKSLEEP=once")
+				}
+				if c.again == "then ends" {
+					args = args[:1]
+				}
 				s.WriteFile(t, "dqueue/"+OutLabel, string(d425Entry(c.files)))
 				out = s.Run(t, "dspoolout", args...)
 			}
