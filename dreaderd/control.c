@@ -1088,9 +1088,11 @@ cancelGroupCmp(const void *a, const void *b)
 /*
  * cancelGroups() - the groups of the comma-separated Newsgroups list of a
  * cancel, in list order, each once (the first time it is named), in a
- * zalloc()ed array of *pn entries of which the first *png are used.  The
- * commas of groups are replaced by NULs (CtlCancel() puts them back); an
- * empty name is left out.  Names compare byte for byte, as the active file
+ * zalloc()ed array of *pn entries of which the first *png are used.  White
+ * space separates names as a comma does, as for the feed's own list
+ * (NormalizeNewsgroups(), D-621).  The separators after the names are
+ * replaced by NULs (CtlCancel() makes them commas); an empty name is left
+ * out.  Names compare byte for byte, as the active file
  * and the feed (ArtNumAssigned()) compare them.  A list may hold tens of
  * thousands of names, so the repeats are found by sorting (n log n), as
  * ListActiveGroups() does, not by comparing each name with all earlier ones.
@@ -1111,10 +1113,8 @@ cancelGroups(Connection *conn, char *groups, int *pn, int *png)
     if (groups == NULL)
 	return(NULL);
     for (p = groups; *p; ) {
-	char *e;
+	char *e = p + strcspn(p, ", \t");
 
-	for (e = p; *e && *e != ','; ++e)
-	    ;
 	if (e > p)
 	    ++n;
 	p = (*e) ? e + 1 : e;
@@ -1125,10 +1125,8 @@ cancelGroups(Connection *conn, char *groups, int *pn, int *png)
 	n = INT_MAX / (int)sizeof(CancelGroup);
     cg = zalloc(&conn->co_MemPool, n * sizeof(CancelGroup));
     for (i = 0, p = groups; *p && i < n; ) {
-	char *e;
+	char *e = p + strcspn(p, ", \t");
 
-	for (e = p; *e && *e != ','; ++e)
-	    ;
 	if (e > p)
 	    cg[i++].cg_Name = p;
 	if (*e) {
