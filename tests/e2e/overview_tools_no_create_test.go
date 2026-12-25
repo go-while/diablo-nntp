@@ -1,7 +1,9 @@
 package e2e
 
 import (
+	"encoding/binary"
 	"io/fs"
+	"math/bits"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -128,5 +130,42 @@ func TestOverviewToolsRootThenFeed(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestOverviewToolsHeaderNotWritten (D-410): dreaderd gives a new overview index its size and then
+// writes the header, so a tool that opens the index in between reads a header of zeros.
+// "dcancel -r" and "dgrpctl masscancel" must not log that as "Incorrect overview byte order" (at
+// LOG_CRIT). An index written with the other byte order is still logged. In both cases the tool
+// writes the header, as nobody holds the lock, and exits 0.
+func TestOverviewToolsHeaderNotWritten(t *testing.T) {
+	const msg = "Incorrect overview byte order for e2e.test "
+	swapped := overHead("e2e.test")
+	binary.NativeEndian.PutUint32(swapped[4:], bits.ReverseBytes32(0xF1E2D3C4))
+	for _, tc := range []struct {
+		name   string
+		head   []byte
+		logged int
+	}{{"zeros", make([]byte, len(swapped)), 0}, {"swapped", swapped, 1}} {
+		for prog, args := range map[string][]string{"dcancel": {"-r"}, "dgrpctl": {"masscancel", "e2e.test"}} {
+			t.Run(tc.name+"/"+prog, func(t *testing.T) {
+				s, home := overSite(t, map[string]string{"readergrouphash": "hierarchy"})
+				over := filepath.Join(home, "e2e", "o.0.e2e.test")
+				writeOver(t, over, append(slices.Clone(tc.head), make([]byte, 512*32)...))
+				in := "e2e.test:1\n"
+				if prog == "dgrpctl" {
+					in = "<none@e2e.test>\n"
+				}
+				if out, err := runWith(t, s, in, nil, prog, args...); err != nil {
+					t.Errorf("%s: %v\n%s", prog, err, out)
+				}
+				if l := generalLog(s); strings.Count(l, msg) != tc.logged {
+					t.Errorf("%q is logged %d times, want %d:\n%s", msg, strings.Count(l, msg), tc.logged, l)
+				}
+				if ok, why := overHeadOK(over, "e2e.test"); !ok {
+					t.Errorf("the index after %s: %s", prog, why)
+				}
+			})
+		}
 	}
 }

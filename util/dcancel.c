@@ -886,7 +886,8 @@ again:
 	     */
 	    r = (read(ov->ov_OFd, &oh, sizeof(oh)) != sizeof(oh));
 	    if (r == 0 && oh.oh_ByteOrder != OH_BYTEORDER) {
-		logit(LOG_CRIT, "Incorrect overview byte order for %s (%s)",
+		if (oh.oh_ByteOrder != 0)	/* 0: header not written yet */
+		    logit(LOG_CRIT, "Incorrect overview byte order for %s (%s)",
 								group, path);
 		r = -1;
 	    }
