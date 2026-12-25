@@ -13,7 +13,9 @@ give diablo-ctl "-C <prefix>/diablo.config" (put it into the ExecStart and
 ExecStop lines, the SMF exec attributes, diablo_flags in rc.conf, or
 DIABLO_CTL_OPTS): the programs read /news/diablo.config unless they are told
 another, and that file needs "path_home <prefix>".  Without -C a second site's
-wrapper would start, stop and check the site in /news.
+wrapper would start, stop and check the site in /news.  If root starts a second
+site with the diablo-ctl script of the first site, also give it
+"-f <prefix>/diablo-ctl.conf".
 
   systemd/diablo.service, dreaderd.service
 		Linux with systemd: copy to /etc/systemd/system, then
