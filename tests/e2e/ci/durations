@@ -1072,6 +1072,7 @@ TestPgpSignatureWithinSignedMessage 0.71
 TestPgpverify 0.05
 TestPgpverifySignedHeaderList 0.17
 TestPgpverifySignedHeaderListReader 0.55
+TestPgpverifyV3KeyMD5Refused 0.27
 TestPipeliningFeederStreaming 0.06
 TestPipeliningReaderAlternating 0.09
 TestPipeliningReaderLarge 1.13
