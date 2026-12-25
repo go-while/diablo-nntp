@@ -10,6 +10,7 @@
  */
 
 #include "defs.h"
+#include "overstore.h"
 
 Prototype void NNTPMode(Connection *conn, char **pptr);
 Prototype void NNTPIHave(Connection *conn, char **pptr);
@@ -137,6 +138,10 @@ NNTPCheck(Connection *conn, char **pptr)
     if (conn->co_Flags & COF_SERVER) {
 	if (strcmp(msgid, "<>") == 0)
 	    MBLogPrintf(conn, &conn->co_TMBuf, "438 %s\r\n", ReplyEcho(origmsgid));
+#ifdef SQLITE_READER_ENABLED
+	else if (DOpts.ReaderOverLive && !OvWriterReady())
+	    MBLogPrintf(conn, &conn->co_TMBuf, "431 %s\r\n", msgid);
+#endif
 	else
 	    MBLogPrintf(conn, &conn->co_TMBuf, "238 %s\r\n", msgid);
     } else {

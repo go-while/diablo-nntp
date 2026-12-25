@@ -15,6 +15,9 @@
 static sqlite3 *db;
 static sqlite3_stmt *bounds, *lookup, *findId, *adjacent[2];
 static char *pointHeader;
+static sqlite3_stmt *numbers;
+static dev_t device;
+static ino_t inode;
 
 static int
 scalar(const char *sql, const char *want)
@@ -85,7 +88,11 @@ out:
 static int
 openStatements(void)
 {
-    return prepare(&bounds, "SELECT first FROM newsgroup WHERE name=? AND low=? AND high=?") &&
+    return prepare(&bounds, DOpts.ReaderOverLive ?
+	    "SELECT low FROM origin WHERE name=? AND low=? AND high=?" :
+	    "SELECT first FROM newsgroup WHERE name=? AND low=? AND high=?") &&
+	(!DOpts.ReaderOverLive ||
+	 prepare(&numbers, "SELECT low,high,first FROM newsgroup WHERE name=?")) &&
 	prepare(&lookup,
 	    "SELECT m.number,m.received,m.article_size,m.lines,"
 	    "CASE WHEN m.received>=?4 THEN (SELECT header FROM article WHERE id=m.article_id) END,"
@@ -125,7 +132,9 @@ OvSqliteOpen(int checkOnly)
 	why = "expected a regular file";
 	goto out;
     }
-    for (i = 0; suffix[i]; ++i) {
+    device = st.st_dev;
+    inode = st.st_ino;
+    for (i = 0; !DOpts.ReaderOverLive && suffix[i]; ++i) {
 	char side[PATH_MAX];
 	int n = snprintf(side, sizeof(side), "%s%s", path, suffix[i]);
 
@@ -143,12 +152,17 @@ OvSqliteOpen(int checkOnly)
 	goto out;
     }
     if (!scalar("SELECT application_id=0x444f5653 FROM pragma_application_id", "1") ||
-	!scalar("PRAGMA user_version", "1") ||
-	!scalar("PRAGMA journal_mode", "delete") ||
+	!scalar("PRAGMA user_version", DOpts.ReaderOverLive ? "2" : "1") ||
+	!scalar("PRAGMA journal_mode", DOpts.ReaderOverLive ? "wal" : "delete") ||
 	!scalar("SELECT id=1 AND as_of>=0 FROM snapshot", "1") ||
 	!openStatements()) {
 	why = sqlite3_errcode(db) == SQLITE_OK ?
-	    "expected a complete DOVS v1 SQLite snapshot" : sqlite3_errmsg(db);
+	        (DOpts.ReaderOverLive ? "expected a DOVS v2 live database" :
+	     "expected a complete DOVS v1 SQLite snapshot") : sqlite3_errmsg(db);
+	goto out;
+    }
+    if (DOpts.ReaderOverLive && (stat(path, &st) || st.st_dev != device || st.st_ino != inode)) {
+	why = "live database changed during open";
 	goto out;
     }
     if (checkOnly && !catalogMatches()) {
@@ -169,6 +183,8 @@ out:
 	sqlite3_finalize(adjacent[0]);
 	sqlite3_finalize(adjacent[1]);
 	adjacent[0] = adjacent[1] = NULL;
+	sqlite3_finalize(numbers);
+	numbers = NULL;
 	sqlite3_finalize(bounds);
 	sqlite3_finalize(lookup);
 	sqlite3_finalize(findId);
@@ -194,6 +210,52 @@ finish(sqlite3_stmt *s)
     sqlite3_clear_bindings(s);
 }
 
+/* Fetch the exact target and its identity in a single snapshot. The writer
+ * checks that identity again before applying the authorization decision. */
+int
+OvSqliteCancelTarget(const char *group, const char *target, artno_t *number,
+		     char *digest, OverStorePoint *p)
+{
+    sqlite3_stmt *s = NULL;
+    int result = -1;
+    const char *hex, *data;
+    artno_t low, high;
+
+    if (!OvSqliteNumbers(group, &low, &high, 0))
+	return sqlite3_errcode(db) == SQLITE_OK ? 0 : -1;
+    if (prepare(&s, "SELECT m.number,hex(a.digest),a.header FROM newsgroup g "
+	    "CROSS JOIN article a INDEXED BY article_by_message_id "
+	    "CROSS JOIN membership m INDEXED BY membership_by_article "
+	    "WHERE g.name=? AND a.message_id=? AND m.article_id=a.id AND m.group_id=g.id "
+	    "ORDER BY m.number DESC LIMIT 1") && key(s, 1, group) && key(s, 2, target)) {
+	switch (sqlite3_step(s)) {
+	case SQLITE_DONE:
+	    result = 1;
+	    break;
+	case SQLITE_ROW:
+	    *number = sqlite3_column_int64(s, 0);
+	    hex = (const char *)sqlite3_column_text(s, 1);
+	    data = sqlite3_column_blob(s, 2);
+	    p->headerLen = sqlite3_column_bytes(s, 2);
+	    if (hex && strlen(hex) == 64 && data && p->headerLen > 0 &&
+		p->headerLen <= OVER_HMAPSIZE / 2) {
+		free(pointHeader);
+		pointHeader = malloc(p->headerLen + 1);
+		if (pointHeader) {
+		    memcpy(digest, hex, 65);
+		    memcpy(pointHeader, data, p->headerLen);
+		    pointHeader[p->headerLen] = 0;
+		    p->header = pointHeader;
+		    result = 2;
+		}
+	    }
+	    break;
+	}
+    }
+    sqlite3_finalize(s);
+    return result;
+}
+
 int
 OvSqliteBounds(const char *group, artno_t *low, artno_t high)
 {
@@ -206,6 +268,28 @@ OvSqliteBounds(const char *group, artno_t *low, artno_t high)
 	*low = sqlite3_column_int64(bounds, 0);
     finish(bounds);
     return found;
+}
+
+/* In live mode dactive.kp owns policy only. Read both watermarks from
+ * one committed SQLite row, including on an established NNTP connection. */
+int
+OvSqliteNumbers(const char *group, artno_t *low, artno_t *high, int selected)
+{
+    int found = key(numbers, 1, group) && sqlite3_step(numbers) == SQLITE_ROW;
+
+    if (found) {
+	*low = sqlite3_column_int64(numbers, selected ? 2 : 0);
+	*high = sqlite3_column_int64(numbers, 1);
+    }
+    finish(numbers);
+    return found;
+}
+
+void
+OvSqliteIdentity(uint64_t *dev, uint64_t *ino)
+{
+    *dev = device;
+    *ino = inode;
 }
 
 /* Rows already hidden at conversion stay absent. Apply the reader's

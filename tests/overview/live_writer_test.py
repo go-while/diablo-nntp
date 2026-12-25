@@ -61,6 +61,29 @@ class Live(unittest.TestCase):
                 "SELECT header FROM article WHERE id=1").fetchone()[0])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_cancel_races_and_partial_crosspost(self):
+        with writer.owner(self.path) as (db, _):
+            self.assertEqual(writer.commit_batch(db, [article()]), [b"O"])
+            def replace(spec):
+                return article(b"<replace@test.invalid>", (b"G0 a", spec))
+            target = b"<one@test.invalid>"
+            stale = replace(b"C1 a " + b"0"*64 + b" " + target)
+            missed = replace(b"Na " + target)
+            self.assertEqual(writer.commit_batch(db, [stale, missed]), [b"T", b"T"])
+            self.assertEqual(db.execute("SELECT sum(high) FROM newsgroup").fetchone(), (2,))
+            digest = db.execute("SELECT hex(digest) FROM article").fetchone()[0].encode()
+            good = replace(b"C1 a " + digest + b" " + target)
+            self.assertEqual(writer.commit_batch(db, [good, good, article()]), [b"O", b"O", b"R"])
+            self.assertEqual(db.execute("SELECT low,high,first FROM newsgroup ORDER BY id").fetchall(),
+                             [(2, 2, 2), (1, 1, 1)])
+            self.assertEqual(db.execute("SELECT group_id,number FROM membership ORDER BY group_id")
+                             .fetchall(), [(1, 2), (2, 1)])
+            early = article(b"<cancel@test.invalid>", (b"Na <later@test.invalid>",
+                                                        b"P<later@test.invalid>"))
+            self.assertEqual(writer.commit_batch(db, [early, article(b"<later@test.invalid>")]),
+                             [b"O", b"R"])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
     def test_commit_failure(self):
         with writer.owner(self.path) as (db, _):
             db.set_authorizer(lambda op, arg, *rest: sqlite3.SQLITE_DENY

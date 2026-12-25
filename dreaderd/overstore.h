@@ -85,6 +85,13 @@ artno_t OverStoreFindMessageId(const char *group, const char *msgid, artno_t max
 
 #ifdef SQLITE_READER_ENABLED
 int OvSqliteOpen(int checkOnly);
+int OvWriterReady(void);
+void OvWriterBegin(Connection *, ArtNumAss *, const char *, const char *);
+int OvWriterFinish(Connection *, const char *, int);
+void OvWriterCancel(Connection *, artno_t, const char *, const char *, const char *);
+int OvSqliteCancelTarget(const char *, const char *, artno_t *, char *, OverStorePoint *);
+void OvSqliteIdentity(uint64_t *dev, uint64_t *ino);
+int OvSqliteNumbers(const char *group, artno_t *low, artno_t *high, int selected);
 int OvSqliteSeek(const char *group, artno_t *cursor, artno_t limit, int forward);
 int OvSqliteBounds(const char *group, artno_t *low, artno_t high);
 int OvSqlitePoint(const char *group, artno_t number, OverStorePoint *point);

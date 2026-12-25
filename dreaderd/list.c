@@ -438,6 +438,13 @@ NNListActiveScan(Connection *conn)
 		    artno_t ne = strtoll(KPDBGetField(rec, conn->co_ListRecLen, "NE", NULL, "0"), NULL, 10);
 		    artno_t nb = strtoll(KPDBGetField(rec, conn->co_ListRecLen, "NB", NULL, "0"), NULL, 10);
 
+#ifdef SQLITE_READER_ENABLED
+		    if (DOpts.ReaderOverLive && !OvSqliteNumbers(grpbuf, &nb, &ne, 0)) {
+			if (lockrec)
+			    KPDBUnlock(KDBActive, rec);
+			goto next;
+		    }
+#endif
 		    /*
 		     * NOTE: we cannot use *.*s because it's broken on most
 		     * platforms... it will strlen() the string, and the string
@@ -468,6 +475,13 @@ NNListActiveScan(Connection *conn)
 			    const char *flags = KPDBGetField(rec, conn->co_ListRecLen, "S", &flen, "n");
 			    artno_t ne = strtoll(KPDBGetField(rec, conn->co_ListRecLen, "NE", NULL, "0"), NULL, 10);
 			    artno_t nb = strtoll(KPDBGetField(rec, conn->co_ListRecLen, "NB", NULL, "0"), NULL, 10);
+#ifdef SQLITE_READER_ENABLED
+			    if (DOpts.ReaderOverLive && !OvSqliteNumbers(grpbuf, &nb, &ne, 0)) {
+				if (lockrec)
+				    KPDBUnlock(KDBActive, rec);
+				goto next;
+			    }
+#endif
 			    MBPrintf(&conn->co_TMBuf, "%s %lld %lld ",
 				grpbuf,
 				artno_ne(nb, ne, conn->co_Numbering),

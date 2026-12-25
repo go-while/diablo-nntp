@@ -76,6 +76,7 @@ main(int ac, char **av)
 
     DebugOpt = 1;
     LoadDiabloConfig(ac, av);
+    RequireNativeOverview();
 
     for (n = 1; n < ac; ++n) {
 	char *ptr = av[n];

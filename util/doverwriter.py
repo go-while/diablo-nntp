@@ -167,6 +167,11 @@ def parse(payload):
                 raise Refused
             number, name, digest, target = items
             cancels.append((integer(number, 1), name, digest, target))
+        elif field.startswith(b"N"):
+            name, _, target = field[1:].partition(b" ")
+            if not name or not target:
+                raise Refused
+            cancels.append((0, name, None, target))
         elif field.startswith(b"P") and len(field) > 1:
             cancels.append((0, None, None, field[1:]))
         else:
@@ -179,22 +184,40 @@ def parse(payload):
     for part in parts[:5] + [f for f in fields if f.startswith(b"G")]:
         digest.update(part + b"\0")
     digest.update(header)
-    return (mid, groups, cancels, host, header, integer(size, 1, 2147483647),
+    return (mid, groups, cancels, host, header, integer(size, 1, 2147483646),
             integer(lines, -1, 2147483647), digest.digest())
 
 
+def refresh_low(db, group):
+    # Expiry and cancel remove memberships, never reset the allocation high.
+    row = db.execute("SELECT number FROM membership WHERE group_id=? "
+                     "ORDER BY number LIMIT 1", (group,)).fetchone()
+    low = row[0] if row else None
+    db.execute("UPDATE newsgroup SET low=coalesce(?,high+(high<?)), "
+               "first=max(first,coalesce(?,high+(high<?))) WHERE id=?",
+               (low, MAX_NUMBER, low, MAX_NUMBER, group))
+
+
 def release_article(db, article):
+    # Invalidate a previously successful receipt even on a partial cancel.
+    db.execute("UPDATE receipt SET request=x'' WHERE message_id="
+               "(SELECT message_id FROM article WHERE id=?)", (article,))
     db.execute("DELETE FROM article WHERE id=? AND NOT EXISTS "
                "(SELECT 1 FROM membership WHERE article_id=?)", (article, article))
 
 
 def cancel(db, operations, now):
     for number, name, digest, target in operations:
-        if not number:
-            # Only readercanlock all requests an early cancel. A target that
-            # arrived during policy evaluation must first be checked again.
-            if db.execute("SELECT 1 FROM article WHERE message_id=?", (target,)).fetchone():
+        if not number and name:
+            # One negative lookup per valid group. Re-evaluate policy if
+            # that group gained the target while the request was in flight.
+            if db.execute("SELECT 1 FROM article a JOIN membership m ON a.id=m.article_id "
+                          "JOIN newsgroup g ON m.group_id=g.id WHERE g.name=? "
+                          "AND a.message_id=?", (name, target)).fetchone():
                 raise Retry
+            continue
+        if not number:
+            # Only readercanlock all requests an early cancel.
             db.execute("INSERT OR IGNORE INTO suppressed VALUES (?,?)", (target, now))
             continue
         row = db.execute(
@@ -208,6 +231,7 @@ def cancel(db, operations, now):
                 raise Retry
             db.execute("DELETE FROM membership WHERE group_id=? AND number=?", (group, number))
             release_article(db, article)
+            refresh_low(db, group)
 
 
 def apply(db, payload, now):

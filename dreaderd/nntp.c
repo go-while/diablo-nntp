@@ -384,9 +384,20 @@ ArtNoWindow(const char *group, artno_t *pbeg, artno_t *pend)
 
     if ((rec = KPDBReadRecord(KDBActive, group, KP_LOCK_RO, &recLen)) == NULL)
 	return(-1);
+#ifdef SQLITE_READER_ENABLED
+    if (DOpts.ReaderOverLive) {
+	KPDBUnlock(KDBActive, rec);
+	if (!OvSqliteNumbers(group, &artBeg, &artEnd, 0))
+	    return -1;
+	goto clamp;
+    }
+#endif
     artBeg = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "0"), NULL, 10);
     artEnd = strtoll(KPDBGetField(rec, recLen, "NE", NULL, "0"), NULL, 10);
     KPDBUnlock(KDBActive, rec);
+#ifdef SQLITE_READER_ENABLED
+clamp:
+#endif
     if (artEnd > LLONG_MIN + 0x7FFFFFFFLL && artBeg < artEnd - 0x7FFFFFFFLL)
 	artBeg = artEnd - 0x7FFFFFFFLL;
     *pbeg = artBeg;
@@ -425,7 +436,8 @@ SelectGroup(Connection *conn, const char *group)
 
 #ifdef SQLITE_READER_ENABLED
     if (DOpts.ReaderOverSqlite) {
-	if (!OvSqliteBounds(group, &artBeg, artEnd))
+	if (DOpts.ReaderOverLive ? !OvSqliteNumbers(group, &artBeg, &artEnd, 1) :
+	    !OvSqliteBounds(group, &artBeg, artEnd))
 	    return(-1);
 	goto selected;
     }
