@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""DOVS live writer, including a real dropped response and process restart."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "util"))
+import doverstore as store
+import doverwriter as writer
+
+
+def article(mid=b"<one@test.invalid>", groups=(b"G0 a", b"G0 b"), extra=b""):
+    fields = [b"F", b"120", b"4", mid, b"+news", *groups]
+    return b"\0".join(fields) + b"\0\0Message-ID: " + mid + b"\r\n" + extra
+
+
+class Live(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.snapshot = root / "snapshot"
+        self.path = root / "live"
+        with closing(sqlite3.connect(self.snapshot)) as db:
+            db.executescript(store.SCHEMA)
+            db.execute("INSERT INTO snapshot VALUES (1,0)")
+            db.executemany("INSERT INTO newsgroup VALUES (?,?,1,0,1,0)", [(1, b"a"), (2, b"b")])
+            db.commit()
+        writer.initialize(self.snapshot, self.path)
+
+    def test_owner_and_version(self):
+        with self.assertRaises(FileExistsError):
+            writer.initialize(self.snapshot, self.path)
+        with self.assertRaises(ValueError), writer.owner(self.snapshot):
+            pass
+        with writer.owner(self.path) as (db, _):
+            self.assertEqual(db.execute("PRAGMA synchronous").fetchone(), (2,))
+            with self.assertRaises(BlockingIOError), writer.owner(self.path):
+                pass
+
+    def test_atomic_batch(self):
+        first = article()
+        with writer.owner(self.path) as (db, _):
+            conflict = article(b"<two@test.invalid>", (b"G0 a", b"G1 b"))
+            high = article(b"<wide@test.invalid>", (b"G2199023255784 a",))
+            self.assertEqual(writer.commit_batch(db, [
+                first, first, first + b"X: changed\r\n", conflict, b"F", high,
+                article(b"<bad@test.invalid>", (b"G0 b", b"G0 unknown"))
+            ]), [b"O", b"O", b"R", b"R", b"R", b"O", b"T"])
+            self.assertEqual(db.execute("SELECT high FROM newsgroup ORDER BY id").fetchall(),
+                             [(2199023255784,), (1,)])
+            self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(), (3,))
+            self.assertIn(b"Xref: news a:1 b:1\r\n", db.execute(
+                "SELECT header FROM article WHERE id=1").fetchone()[0])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_commit_failure(self):
+        with writer.owner(self.path) as (db, _):
+            db.set_authorizer(lambda op, arg, *rest: sqlite3.SQLITE_DENY
+                              if op == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT"
+                              else sqlite3.SQLITE_OK)
+            self.assertEqual(writer.commit_batch(db, [article()]), [b"T"])
+            self.assertFalse(db.in_transaction)
+            self.assertEqual(db.execute("SELECT sum(high) FROM newsgroup").fetchone(), (0,))
+            for table in ("membership", "receipt", "article"):
+                self.assertEqual(db.execute("SELECT count(*) FROM " + table).fetchone(), (0,))
+
+    @contextmanager
+    def server(self):
+        proc = subprocess.Popen([sys.executable, writer.__file__, "serve", self.path],
+                                stdout=subprocess.PIPE)
+        try:
+            self.assertEqual(proc.stdout.readline(), b"READY DOVS 2 WAL FULL\n")
+            yield proc
+        finally:
+            proc.terminate()
+            proc.wait(timeout=8)
+            proc.stdout.close()
+
+    def request(self, body, lost=False, wrong=False):
+        st = self.path.stat()
+        prefix = writer.FRAME.pack(b"DOW2", st.st_dev, st.st_ino + int(wrong), len(body))
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(8)
+            client.connect(str(self.path) + ".sock")
+            client.sendall(prefix[:6])
+            client.sendall(prefix[6:] + body)
+            if not lost:
+                return client.recv(1)
+
+    def test_lost_reply_and_recovery(self):
+        with self.server() as proc:
+            self.assertEqual(self.request(b"", wrong=True), b"T")
+            self.request(article(), lost=True)
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as reader:
+                for _ in range(50):
+                    if reader.execute("SELECT count(*) FROM membership").fetchone() == (2,):
+                        break
+                    self.request(b"")
+                else:
+                    self.fail("commit not visible before crash")
+            proc.kill()
+            proc.wait(timeout=8)
+        with self.server():
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(self.request, [article()] * 32))
+            self.assertEqual(results, [b"O"] * 32)
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(), (2,))
+                self.assertEqual(db.execute("SELECT sum(high) FROM newsgroup").fetchone(), (2,))
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
+
+if __name__ == "__main__":
+    unittest.main()
