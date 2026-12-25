@@ -1474,7 +1474,22 @@ main(int ac, char **av)
 	    }
 
 	    nfds = SlotQWatch(&rfds);
-	    select(nfds, &rfds, &wfds, NULL, &tv);
+	    {
+		double p0 = MonoMs(), p1;
+		long want = (long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+		struct timeval w0, w1;
+		int r, e;
+
+		gettimeofday(&w0, NULL);
+		r = select(nfds, &rfds, &wfds, NULL, &tv);
+		e = (r < 0) ? errno : 0;
+		p1 = MonoMs();
+		gettimeofday(&w1, NULL);
+		logit(LOG_INFO, "PROBE%s want %ld slept %.3f wall %.3f r %d errno %d retry %d",
+		    (p1 - p0 > want + 1000) ? " LONG" : "", want, p1 - p0,
+		    (w1.tv_sec - w0.tv_sec) * 1000.0 + (w1.tv_usec - w0.tv_usec) / 1000.0,
+		    r, e, AccessRetryMs(99999));
+	    }
 	    gettimeofday(&CurTime, NULL);
 	    SlotQGone(&rfds);
 
