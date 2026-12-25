@@ -10,8 +10,8 @@ import (
 	"github.com/go-while/nntp-testkit/client"
 )
 
-// TestTransitWireOutbound sends two large articles from different places in one spool file
-// (sendfile on Linux) with small ones between them, which go through the command buffer.
+// TestTransitWireOutbound sends two large articles from different places in one spool file with
+// small ones between them, which go through the command buffer.
 func TestTransitWireOutbound(t *testing.T) {
 	s := NewSite(t, SiteOptions{Newsfeeds: OutNewsfeeds, Config: transitConfig})
 	p := s.Peer(t)
