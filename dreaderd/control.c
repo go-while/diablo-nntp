@@ -995,7 +995,11 @@ canLockDecide(OverInfo *ov, artno_t artNo, const char *ckey, const char **why)
 	*why = "Cancel-Key verified";
 	return(1);
     }
+#ifdef	CANLOCK_ENABLED
     *why = "refused, Cancel-Key does not match";
+#else
+    *why = "refused, Cancel-Key not checked: this build has no libcanlock";
+#endif
     return(-1);
 }
 
