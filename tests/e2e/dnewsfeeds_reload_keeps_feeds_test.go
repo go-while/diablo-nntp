@@ -78,7 +78,15 @@ func TestNewsfeedsGoneNewConnection(t *testing.T) {
 				t.Fatal(err)
 			}
 			expectFiltered(t, s)
-			if out, err := s.TryRun("dprimehostcache", "-prime"); err == nil || !strings.Contains(out, "/"+gone) {
+			var out string
+			var err error
+			// diablo looks at dnewsfeeds every 10 s and may be making the host cache again at
+			// this moment: dprimehostcache then leaves the work to it and ends without an error
+			outqWithin(10*time.Second, func() bool {
+				out, err = s.TryRun("dprimehostcache", "-prime")
+				return !strings.Contains(out, "Rebuild already in progress")
+			})
+			if err == nil || !strings.Contains(out, "/"+gone) {
 				t.Errorf("dprimehostcache -prime: %v\n%s\nwant an error that names %s", err, out, gone)
 			}
 		})
