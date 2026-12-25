@@ -2,10 +2,8 @@ package e2e
 
 import (
 	"bytes"
-	"compress/gzip"
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"net"
 	"os"
@@ -135,54 +133,29 @@ func TestDcancelReaderNewArticle(t *testing.T) {
 func TestDcancelReaderStaleRecord(t *testing.T) {
 	s, g, _, idN := newStaleSite(t, staleOpts{})
 	home := strings.TrimSpace(s.Run(t, "dpath", "group"))
-	files := func() map[string]string {
-		m := map[string]string{}
-		if err := filepath.WalkDir(home, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || !d.Type().IsRegular() {
-				return err
-			}
-			b, err := os.ReadFile(p)
-			m[p] = string(b)
-			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
-		return m
-	}
-	cancel := func(n int64, want string) {
+	cancel := func(n int64, want string, change bool) {
 		t.Helper()
-		line := fmt.Sprintf("%s:%d\n", g, n)
-		if out, code := dcancelStatus(t, s, line, "-r"); code != 0 || !strings.Contains(out, fmt.Sprintf(want, n, g)) {
+		before := treeSnapshot(t, home)
+		out, code := dcancelStatus(t, s, fmt.Sprintf("%s:%d\n", g, n), "-r")
+		if code != 0 || !strings.Contains(out, fmt.Sprintf(want, n, g)) {
 			t.Errorf("dcancel -r %d: exit %d, want 0 and %q:\n%s", n, code, want, out)
 		}
-	}
-	refused := func(what string) {
-		t.Helper()
-		before := files()
-		cancel(staleS, "Unable to cancel %d in %s\n")
-		if !maps.Equal(before, files()) {
-			t.Errorf("%s: dcancel -r %d changed the overview files", what, staleS)
+		if maps.Equal(before, treeSnapshot(t, home)) == change {
+			t.Errorf("dcancel -r %d: overview files changed: %v, want %v", n, !change, change)
 		}
 	}
-	refused("plain data file")
-	found := false
-	for p, data := range files() {
-		if !strings.Contains(data, idN) {
-			continue
-		}
-		found = true
-		var z bytes.Buffer
-		w := gzip.NewWriter(&z)
-		_, err := w.Write([]byte(data))
-		if err := errors.Join(err, w.Close(), os.WriteFile(p+".gz", z.Bytes(), 0o644), os.Remove(p)); err != nil {
-			t.Fatal(err)
+	cancel(staleS, "Unable to cancel %d in %s\n", false)
+	gz := 0
+	for p, data := range treeSnapshot(t, home) {
+		if strings.Contains(data, idN) {
+			gz += gzipOverviewFixture(t, home+p)
 		}
 	}
-	if !found {
+	if gz == 0 {
 		t.Fatal("setup: no data file holds the new article")
 	}
-	refused("compressed data file")
-	cancel(staleN, "%d in %s cancelled\n")
+	cancel(staleS, "Unable to cancel %d in %s\n", false)
+	cancel(staleN, "%d in %s cancelled\n", true)
 }
 
 // TestDcancelInputReadError (D-345): the input is a connection that is reset after one whole line and a
@@ -192,55 +165,40 @@ func TestDcancelReaderStaleRecord(t *testing.T) {
 func TestDcancelInputReadError(t *testing.T) {
 	s, _, over := overReaderSite(t)
 	other := filepath.Join(filepath.Dir(over), "o.0.e2e.other")
-	read := func(p string) []byte {
+	before, beforeOther := mustRead(t, over), mustRead(t, other)
+	must := func(err error) {
 		t.Helper()
-		b, err := os.ReadFile(p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return b
 	}
-	before, beforeOther := read(over), read(other)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(err)
 	defer ln.Close()
 	peer, err := net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(err)
 	defer peer.Close()
 	c, err := ln.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(err)
+	defer c.Close()
 	in, err := c.(*net.TCPConn).File()
-	c.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(err)
 	defer in.Close()
 	var out bytes.Buffer
 	cmd := exec.Command(filepath.Join(s.Bin, "dcancel"), "-r")
 	cmd.Dir, cmd.Env = s.Dir, append(os.Environ(), s.Env...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, &out, &out
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := peer.Write([]byte("e2e.other:1\n")); err != nil {
-		t.Fatal(err)
-	}
-	testkit.WaitFor(t, 30*time.Second, "the first line to be done", func() bool { return !bytes.Equal(read(other), beforeOther) })
+	must(cmd.Start())
+	_, err = peer.Write([]byte("e2e.other:1\n"))
+	must(err)
+	testkit.WaitFor(t, 30*time.Second, "the first line to be done", func() bool { return mustRead(t, other) != beforeOther })
 	_, err = peer.Write([]byte("e2e.test:1"))
-	if err := errors.Join(err, peer.(*net.TCPConn).SetLinger(0), peer.Close()); err != nil {
-		t.Fatal(err)
-	}
+	must(errors.Join(err, peer.(*net.TCPConn).SetLinger(0), peer.Close()))
 	var ee *exec.ExitError
 	if err := cmd.Wait(); !errors.As(err, &ee) || ee.ExitCode() != 1 || !strings.Contains(out.String(), "Cannot read the input: ") {
 		t.Errorf("dcancel -r: %v, want exit status 1 and \"Cannot read the input\":\n%s", err, &out)
 	}
-	if !bytes.Equal(read(over), before) {
+	if mustRead(t, over) != before {
 		t.Errorf("the part of a line changed the index:\n%s", &out)
 	}
 }
