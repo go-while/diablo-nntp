@@ -3211,7 +3211,7 @@ NNRetrieveHead(Connection *conn, int *povlen, const char **pmsgid, int *TimeRcvd
 			strncasecmp(scan, "Message-ID:", 11) == 0) {
 	    int b = 11;
 	    int e;
-	    char buf[MAXMSGIDLEN];
+	    char buf[MAXMSGIDLEN + 1];
 
 	    while (b < scanLen && (scan[b] == ' ' || scan[b] == '\t'))
 		++b;
@@ -3220,7 +3220,7 @@ NNRetrieveHead(Connection *conn, int *povlen, const char **pmsgid, int *TimeRcvd
 		++e;
 	    if (e < scanLen)
 		++e;
-	    if (e - b < MAXMSGIDLEN) {
+	    if (e - b <= MAXMSGIDLEN) {
 		bcopy(scan + b, buf, e - b);
 		buf[e-b] = 0;
 		*pmsgid = MsgId(buf, NULL);
