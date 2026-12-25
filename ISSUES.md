@@ -286,7 +286,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-268](#d-268-a-failed-opendir-or-readdir-in-dexpire-marks-the-whole-spool-expired) | Low | A failed opendir or readdir in dexpire marks the whole spool expired | fixed (#437) |
 | [D-269](#d-269-record-updates-during-the-dhisexpire-copy-pass-are-lost) | Low | Record updates during the dhisexpire copy pass are lost | open |
 | [D-270](#d-270-an-unreadable-dexpirectl-at-its-reload-stops-every-reader-process) | Low | An unreadable dexpire.ctl at its reload stops every reader process | fixed (#458) |
-| [D-271](#d-271-compresslvl-0-stores-gzip-records-that-the-spool-reads-as-plain) | Low | compresslvl 0 stores gzip records that the spool reads as plain | open |
+| [D-271](#d-271-compresslvl-0-stores-gzip-records-that-the-spool-reads-as-plain) | Low | compresslvl 0 stores gzip records that the spool reads as plain | fixed (this PR) |
 | [D-272](#d-272-dirtime-is-one-global-for-all-metaspools) | Low | DirTime is one global for all metaspools | open |
 | [D-273](#d-273-minfreefiles-on-btrfs-removes-every-directory-but-the-newest) | Low | minfreefiles on btrfs removes every directory but the newest | fixed (#481) |
 | [D-274](#d-274-the-t-size-suffix-in-dspoolctl-multiplies-only-once) | Low | The t size suffix in dspool.ctl multiplies only once | fixed (#462) |
@@ -2053,7 +2053,7 @@ Fixed (#458): `LoadExpireCtl()` (`lib/expire.c`) keeps the loaded list, the stor
 ### D-271 compresslvl 0 stores gzip records that the spool reads as plain
 `util/diablo.c:4015` compresses for `compresslvl 0` (the sample's own line, `samples/dspool.ctl:32`), but `SpoolCompressed()` (`lib/spool.c:123-132`) says plain, so dspoolrefeed (`util/dspoolrefeed.c:226`, `:369`) and dreadart (`util/dreadart.c:233`) output is broken. Who: the local admin (config). Crash: none. Effect: wrong tool output. Conditions: `compresslvl 0`. Found in go-while's deep review round 2 of main 1c80d48f; shown from the code, not run. Effort: S.
 Shown by a run on Ubuntu 24.04 with `compresslvl 0`: ARTICLE, HEAD and BODY of the feeder, dnewslink with diablo's own queue, and diloadfromspool read these articles, as they go by the type in the spool header or the size in the queue line. dreadart (`missingPostNul`) and dspoolrefeed (all articles left out, `without Message-ID`) do not, as they ask `SpoolCompressed()`. With diablo compressing only for 1 to 9 all of them read the new articles (shown by a run), but dreadart and dspoolrefeed still not the ones stored before (from the code).
-Plan: compress only for levels 1 to 9, and let dreadart and dspoolrefeed also look at `StoreType` in the spool header, as diablo does, so that they read the articles stored before too.
+Fixed (this PR): diablo compresses for the levels 1 to 9 only, so with 0 it stores an article as it is. dreadart and dspoolrefeed look at `StoreType` in the spool header too, as diablo does. So they read the articles that were stored with `compresslvl 0` before, and those that were stored compressed before the level was set to 0. Test: `TestCompressLevelZero` (`tests/e2e/compresslvl_test.go`).
 
 ### D-272 DirTime is one global for all metaspools
 `lib/spool.c:57`, `:234-238` and `:296-299` keep one `DirTime`, so metaspools with different `reallocint` file articles by the last one's time slot. Who: the local admin (config). Crash: none. Effect: mild: wrong time slots, coarser expiry. Conditions: metaspools with different `reallocint`. Found in go-while's deep review round 2 of main 1c80d48f; shown from the code, not run. Effort: M.

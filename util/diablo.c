@@ -4625,7 +4625,7 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		h.bsize = bsize(buffer) + sizeof(artHdr);
 		artFd = ArticleFile(&h, &bpos);
 		if (artFd >= 0) {
-		    zstore = (CompressLvl >= 0 && CompressLvl <= 9);
+		    zstore = (CompressLvl >= 1 && CompressLvl <= 9);
 		    h.bsize = bsize(buffer) + sizeof(artHdr);
 		    /* all of it goes to disk, the padding too */
 		    memset(&artHdr, 0, sizeof(artHdr));
