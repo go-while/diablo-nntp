@@ -174,11 +174,22 @@ sigDead(int sigNo)
 #endif
 
 /*
- * Is the file open as BackupFd still the one at BackupTmp?  Another dhisexpire
- * can have begun with the new history while CopyBackup() copies.  With the same
- * backup name it has removed our file, and the one there is its own, perhaps
- * not complete yet.
+ * The run that writes the file at BackupTmp holds a lock on it until the file
+ * has its final name.  Another run can begin on the new history meanwhile: it
+ * may remove, and make again, only a file that it could lock.  Returns 0, or
+ * -1 when another run holds the lock.  On a filesystem without locks (ENOLCK)
+ * only backupIsOurs() is left.
  */
+static int
+lockBackup(int fd)
+{
+    if (hflock(fd, HDEADLOCK, XLOCK_EX|XLOCK_NB) < 0 &&
+					(errno == EAGAIN || errno == EACCES))
+	return(-1);
+    return(0);
+}
+
+/* Is the file open as BackupFd still the one at BackupTmp? */
 static int
 backupIsOurs(void)
 {
@@ -532,7 +543,7 @@ DoExpire(int fd, int hsize, int rsize)
 		struct stat st;
 
 		/* can a backup be made? */
-		if (FileCopy && OldFileName[0])
+		if (OldFileName[0])
 		    OpenBackup();
 		/* the new history is put in place by its name: is it still there? */
 		if (stat(NewFileName, &st) < 0 || st.st_dev != newSt.st_dev ||
@@ -803,8 +814,8 @@ syncDir(const char *path)
 }
 
 /*
- * -m, called before the old history is marked dead: can the backup be made?
- * On the filesystem of the history BackupOld() links it.  On another one it
+ * Called before the old history is marked dead: can the backup be made?  On
+ * the filesystem of the history BackupOld() links it.  On another one (-m) it
  * is a copy, which takes minutes for a big history or a slow disk: only its
  * file is opened here, and CopyBackup() fills it when the new history is
  * in use.  A link is tried because the device numbers do not always tell
@@ -814,17 +825,52 @@ void
 OpenBackup(void)
 {
     char emsg[PATH_MAX + 256];
+    const char *why = NULL;
+    struct stat a;
+    struct stat b;
 
-    remove(BackupTmp);	/* left by a run that was killed */
-    if (link(FileName, BackupTmp) == 0) {
+    /*
+     * A file at BackupTmp was left by a run that was killed, unless it is
+     * locked.  When it is a link to our history no copy is made there, and it
+     * must not be opened: the close would drop our locks on the history.
+     */
+    if (lstat(BackupTmp, &a) < 0) {
+	if (errno != ENOENT)
+	    why = strerror(errno);
+    } else if (stat(FileName, &b) < 0) {
+	why = strerror(errno);
+    } else if (!S_ISREG(a.st_mode) ||
+			(a.st_dev == b.st_dev && a.st_ino == b.st_ino)) {
 	remove(BackupTmp);
-	return;
+    } else if ((BackupFd = open(BackupTmp, O_WRONLY)) >= 0) {
+	if (lockBackup(BackupFd) < 0 || !backupIsOurs())
+	    why = "another dhisexpire is writing it";
+	else
+	    remove(BackupTmp);
+	close(BackupFd);
+	BackupFd = -1;
+    } else if (errno != ENOENT) {
+	why = strerror(errno);
     }
-    if (errno == EXDEV)
-	BackupFd = open(BackupTmp, O_CREAT|O_EXCL|O_WRONLY, 0644);
-    if (BackupFd < 0) {
+    if (why == NULL) {
+	if (link(FileName, BackupTmp) == 0) {
+	    remove(BackupTmp);
+	    return;
+	}
+	if (errno == EXDEV && FileCopy)
+	    BackupFd = open(BackupTmp, O_CREAT|O_EXCL|O_WRONLY, 0644);
+	if (BackupFd < 0) {
+	    why = strerror(errno);
+	} else if (lockBackup(BackupFd) < 0 || !backupIsOurs()) {
+	    /* it was faster and took our new file for one that was left */
+	    why = "another dhisexpire is writing it";
+	    close(BackupFd);
+	    BackupFd = -1;	/* not ours to remove in Fail() */
+	}
+    }
+    if (why != NULL) {
 	snprintf(emsg, sizeof(emsg), "Unable to make the history backup %s: %s",
-	    OldFileName, strerror(errno));
+	    OldFileName, why);
 	Fail(NewFileName, emsg);
     }
 }
@@ -833,12 +879,12 @@ OpenBackup(void)
  * Keep the old history as OldFileName: linked under a temporary name and
  * renamed over the previous backup, so that a failure keeps that one.  The
  * old file is never opened by name: closing such a descriptor would drop
- * all our locks on it, the dead marker too.
+ * all our locks on it, the dead marker too.  OpenBackup() has removed a file
+ * that was left at BackupTmp; one that is there now is another run's.
  */
 void
 BackupOld(void)
 {
-    remove(BackupTmp);
     if (link(FileName, BackupTmp) == -1)
 	Fail(NewFileName, "Unable to make the history backup");
     if (rename(BackupTmp, OldFileName) == -1) {
@@ -866,6 +912,7 @@ CopyBackup(int fd)
 {
     int error = 0;
     int ours;
+    int hold;
 
     if (!QuietOpt) {
 	printf("New history in use, copying the old one to %s\n", OldFileName);
@@ -883,9 +930,23 @@ CopyBackup(int fd)
 	rsignal(SIGINT, SIG_IGN);
 	rsignal(SIGHUP, SIG_IGN);
 	rsignal(SIGTERM, SIG_IGN);
-	if (rename(BackupTmp, OldFileName) == 0)
-	    return;
-	error = errno;
+	/*
+	 * A write error can also come with the close, so close the file before
+	 * it gets its name.  That drops our lock: take it again through a
+	 * second descriptor, and look whether another run was faster and has
+	 * removed the file as one that was left.
+	 */
+	if ((hold = open(BackupTmp, O_WRONLY)) < 0)
+	    error = errno;
+	if (close(BackupFd) < 0 && error == 0)
+	    error = errno;
+	BackupFd = hold;
+	ours = hold >= 0 && lockBackup(hold) == 0 && backupIsOurs();
+	if (error == 0 && ours) {
+	    if (rename(BackupTmp, OldFileName) == 0)
+		return;
+	    error = errno;
+	}
     }
     if (ours)
 	unlink(BackupTmp);
