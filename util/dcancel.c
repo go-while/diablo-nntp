@@ -1075,10 +1075,9 @@ GetOverArt(OverInfo *ov, artno_t artno, off_t *ppos)
 
 /*
  * RecordIsArticle() - whether the record oa, on the slot of artNo, is the
- *		       article artNo.  Above 2^31-1 it may be one of a
- *		       number k * 2^31 below; then dreaderd does not show it
- *		       (OverHeaderIsArticle(), D-344).  gzread() reads a
- *		       plain data file as well as a compressed one.
+ *		       article artNo.  Above 2^31 it may be one of a number
+ *		       k * 2^31 below (OverHeaderIsArticle(), D-344).  A
+ *		       trackonly one holds the number (WriteOverview()).
  */
 static int
 RecordIsArticle(OverInfo *ov, const OverArt *oa, artno_t artNo)
@@ -1091,7 +1090,10 @@ RecordIsArticle(OverInfo *ov, const OverArt *oa, artno_t artNo)
 
     if (!OA_ARTNOEQ(artNo, oa->oa_ArtNo) || !OA_ARTVALID(oa))
 	return(0);
-    if (artNo <= OA_ARTNOMASK)
+    if (oa->oa_SeekPos == -1 && oa->oa_Bytes == 0)
+	return(oa->oa_Lines == OA_ARTNOSET(artNo) &&
+	       oa->oa_ArtSize == (artNo >> 31) + INT_MIN);
+    if (artNo <= OA_ARTNOMASK + 1)
 	return(1);
     if (oa->oa_SeekPos < 0 || oa->oa_Bytes <= 0 ||
 	(buf = malloc(oa->oa_Bytes)) == NULL)

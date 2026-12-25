@@ -83,10 +83,9 @@ func TestDcancelReaderNumber(t *testing.T) {
 }
 
 // TestDcancelReaderNewArticle (D-345): e2e.test holds article 1, and NE is 2147483648. dcancel -r 1
-// has opened the group (the shim holds it at its first lock on the over.* file) when the next article
-// comes, gets the number 2147483649 and takes the record of article 1. Expected: dcancel refuses 1,
-// which is below the range now, and the new article can be read. Fails when dcancel goes by the range
-// that it read when it opened the group: it cancels the new article.
+// has opened the group (the shim holds it at its first lock on the over.* file) when the article
+// 2147483649 comes and takes the record of article 1. Expected: dcancel refuses 1, which is below the
+// range now. Fails when dcancel goes by the range of its first look: it cancels the new article.
 func TestDcancelReaderNewArticle(t *testing.T) {
 	s, _, over := overReaderSite(t)
 	s.Run(t, "dgrpctl", "adjust", "e2e.test", "NE", "=2147483648")
@@ -147,10 +146,9 @@ func TestDcancelReaderStaleRecord(t *testing.T) {
 	cancel(staleN, "%d in %s cancelled\n", true)
 }
 
-// TestDcancelInputReadError (D-345): the input is a connection that is reset after one whole line and a
-// part of the next one, "e2e.test:1", which could have been a longer number. Expected: the
-// first line is done, the part cancels nothing, and dcancel says why it stopped and exits 1. Fails when
-// a read error counts as the end of the input: exit 0, and with glibc the part cancels article 1.
+// TestDcancelInputReadError (D-345): the input is a connection that is reset after one whole line and
+// "e2e.test:1", which could be a part of a longer number. Expected: the first line is done, the part
+// cancels nothing, dcancel says why and exits 1. Fails when a read error counts as the end of the input.
 func TestDcancelInputReadError(t *testing.T) {
 	s, _, over := overReaderSite(t)
 	other := filepath.Join(filepath.Dir(over), "o.0.e2e.other")
