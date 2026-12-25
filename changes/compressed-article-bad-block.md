@@ -1,0 +1,1 @@
+- A block that the disk cannot read, right behind a compressed article (`compresslvl`), no longer costs that article too. `diablo`, `dnewslink`, `dreadart` and `dspoolrefeed` read up to 16 KB on behind it and gave it up when that failed. They now stop at its end.
