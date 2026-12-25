@@ -23,8 +23,8 @@ void OverDump(char *doGroup);
 
 int ForceOpt = 0;
 int ViewData = 0;
-int VerboseMode = 0;
 int DumpHeader = 0;
+int ExitCode = 0;	/* 1 after a damaged or unreadable file or record */
 
 char *
 allocTmpCopy(const char *buf, int bufLen)
@@ -120,14 +120,13 @@ main(int ac, char **av)
 		++i;
 	    break;
 	case 'd':
-	    VerboseMode = 1;
-	    break;
+	    break;		/* accepted, without an effect */
 	case 'f':
 	    ForceOpt = 1;
 	    break;
 	case 'H':
 	    ShowHeader((*ptr) ? ptr : av[++i]);
-	    exit(0);
+	    exit(ExitCode);
 	    break;
 	case 'h':
 	    DumpHeader = 1;
@@ -144,7 +143,7 @@ main(int ac, char **av)
     }
     if (!Doneone)
 	Usage();
-    return(0);
+    return(ExitCode);
 }
 
 void
@@ -172,25 +171,28 @@ ShowHeader(char *path)
 
 	if ((fd = open(path, O_RDONLY)) < 0) {
 	    fprintf(stderr, "Cannot open file: %s(%s)\n", path, strerror(errno));
+	    ExitCode = 1;
 	    return;
 	}
 
 	if (read(fd, &oh, sizeof(oh)) != sizeof(oh)) {
 	    fprintf(stderr, "(read header fail)\n");
 	    close(fd);
+	    ExitCode = 1;
 	    return;
 	}
 
 	if (oh.oh_Version > OH_VERSION) {
 	    fprintf(stderr, "(wrong overview header version)\n");
 	    close(fd);
+	    ExitCode = 1;
 	    return;
 	}
 
 	if (oh.oh_ByteOrder != OH_BYTEORDER) {
-	    if (VerboseMode)
 	    fprintf(stderr, "(wrong overview header byte order)\n");
 	    close(fd);
+	    ExitCode = 1;
 	    return;
 	}
 	if (oh.oh_Version < 3)
@@ -220,6 +222,7 @@ DReadOver(char *data)
     int maxarts;
     int more;
     int iter;
+    int own;
     char path[1024];
 
     if ((ptr = strrchr(data, ':')) != NULL) {
@@ -249,23 +252,28 @@ DReadOver(char *data)
 	printf("GROUPINFO:%s:%lld\t%s", data, artNo, gfname);
 
 	if ((fd1 = open(path, O_RDONLY)) < 0) {
+	    if (errno != ENOENT)	/* no article came yet */
+		ExitCode = 1;
 	    fprintf(stderr, "\t(array open fail)\n");
 	    return;
 	}
 
 	if (read(fd1, &oh, sizeof(oh)) != sizeof(oh)) {
 	    fprintf(stderr, "\t(read overview header fail)\n");
+	    ExitCode = 1;
 	    close(fd1);
 	    return;
 	}
 
 	if (oh.oh_Version > OH_VERSION) {
 		fprintf(stderr, "\t(wrong overview header version)\n");
+		ExitCode = 1;
 		close(fd1);
 		return;
 	}
 	if (oh.oh_ByteOrder != OH_BYTEORDER) {
 		fprintf(stderr, "\t(wrong overview byte order)\n");
+		ExitCode = 1;
 		close(fd1);
 		return;
 	}
@@ -284,6 +292,7 @@ DReadOver(char *data)
 
 	if (maxarts <= 0) {
 		printf("\t(over file has no article slots)\n");
+		ExitCode = 1;
 		close(fd1);
 		return;
 	}
@@ -294,6 +303,7 @@ DReadOver(char *data)
 	lseek(fd1, pos, 0);
 	if (read(fd1, &oa, sizeof(oa)) != sizeof(oa)) {
 		printf("\t(unable to read OverArt)");
+		ExitCode = 1;
 		close(fd1);
 		return;
 	}
@@ -331,6 +341,13 @@ DReadOver(char *data)
 	    continue;
 	}
 
+	/*
+	 * Not damaged if its data are not there: a record of readerxover
+	 * trackonly has none, and those of another article (-f) are in
+	 * another data file.
+	 */
+	own = (oa.oa_SeekPos != -1 && OA_ARTNOEQ(artNo, oa.oa_ArtNo));
+
         /*
 	 * Open the overview data file
 	 */
@@ -352,6 +369,7 @@ DReadOver(char *data)
 	    zfd2 = gzopen(path, "rG");
 	    if (! (zfd2)) {
 		printf("\t(data open fail)\n");
+		ExitCode |= own;
 	        close(fd1);
 	        return;
 	    }
@@ -369,6 +387,7 @@ DReadOver(char *data)
 
 	    if (oa.oa_Bytes < 0) {
 		fprintf(stderr, "Invalid overview data length: %d\n", oa.oa_Bytes);
+		ExitCode = 1;
 		close(fd1);
 		gzclose(zfd2);
 		return;
@@ -378,6 +397,7 @@ DReadOver(char *data)
 		char *newbuf = (char *)realloc(buf, n);
 		if (newbuf == NULL) {
 		    fprintf(stderr, "Unable to allocate %d bytes for overview data\n", n);
+		    ExitCode = 1;
 		    close(fd1);
 		    gzclose(zfd2);
 		    return;
@@ -387,6 +407,7 @@ DReadOver(char *data)
 	    }
 	    if (gzseek(zfd2, oa.oa_SeekPos, SEEK_SET) < 0) {
 		fprintf(stderr, "Unable to seek to overview data\n");
+		ExitCode |= own;
 		close(fd1);
 		gzclose(zfd2);
 		return;
@@ -411,6 +432,8 @@ DReadOver(char *data)
 		else if (n > 0)
 		    fprintf(stderr, "\nCannot read overview data: %s: "
 					"%d bytes missing\n", path, n);
+		if (zerr != Z_OK || n > 0)
+		    ExitCode |= own;
 	    }
 	}
 	close(fd1);
@@ -471,25 +494,29 @@ OverDump(char *doGroup)
 	snprintf(path, sizeof(path), "%s/%s", PatExpand(GroupHomePat), gfname);
 
 	if ((fd1 = open(path, O_RDONLY)) < 0) {
+	    if (errno != ENOENT)	/* no article came yet */
+		ExitCode = 1;
 	    fprintf(stderr, "%s (array open fail)\n", groupname);
 	    continue;
 	}
 
 	if (read(fd1, &oh, sizeof(oh)) != sizeof(oh)) {
 	    fprintf(stderr, "%s (read header fail)\n", groupname);
+	    ExitCode = 1;
 	    close(fd1);
 	    continue;
 	}
 
 	if (oh.oh_Version > OH_VERSION) {
 	    fprintf(stderr, "%s (wrong overview header version)\n", groupname);
+	    ExitCode = 1;
 	    close(fd1);
 	    continue;
 	}
 
 	if (oh.oh_ByteOrder != OH_BYTEORDER) {
-	    if (VerboseMode)
 	    fprintf(stderr, "%s (wrong overview header byte order)\n", groupname);
+	    ExitCode = 1;
 	    close(fd1);
 	    continue;
 	}
