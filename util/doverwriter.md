@@ -4,7 +4,7 @@ This is an opt-in staging configuration. It requires local storage with SQLite l
 
 ## Cutover
 
-1. Stop the feeds, reader, group administration and native expiry on this site. Freeze and back up the matching active file, expire policy and group tree. Retain the upstream feed queue for replay. Follow doverstore.md to convert and verify a closed v1 snapshot. Do not ignore missing indexes.
+1. Stop the feeds, reader, group administration and native expiry on this site. Freeze and back up the matching active file, expire policy and group tree. Retain the upstream feed queue for replay. Imported articles have no live receipt. While an imported Message-ID is present, even an identical replay gets 439 (TAKETHIS) or 437 (IHAVE). The imported article remains in place. Follow doverstore.md to convert and verify a closed v1 snapshot. Do not ignore missing indexes.
 2. As the account running the reader, create a private 0700 directory on local storage. Budget for the converted database, the live copy, the additional indexes, the WAL and free space for recovery. Use an absolute short path with room for .sock in a Unix socket address. No shared writable path, aliases, hard links or live replacements.
 3. Run `dbin/doverwriter init /snapshot/overview.sqlite /var/lib/news/private/live.db` once. The original snapshot stays unchanged. The live copy uses user_version 2. A snapshot reader rejects this file. A live reader rejects a v1 snapshot.
 4. Configure the service manager to run the writer in the foreground as news, with a restrictive umask, standard output and error captured, and restart on failure with backoff. Wait for READY DOVS 2 WAL FULL before starting dreaderd. The service owns the database, its adjacent lock file and the .sock endpoint. A second writer must fail to acquire the lock. Never unlink the lock.
@@ -16,6 +16,7 @@ readeroverdb /var/lib/news/private/live.db
 readerautoaddtoactive off
 readerxover on
 readerfeedforks 2
+readernocem off
 ```
 
 Keep at least one separate reader fork. Run the normal configuration check before admitting feeds. Spool access remains necessary to read bodies. Confirm a known crosspost with GROUP and OVER in both groups after its successful feed reply, then compare LIST ACTIVE and NEWNEWS. Monitor actual accepted, refused and retry counts, queue depth, commit latency, disk space and WAL growth.
@@ -24,19 +25,21 @@ Keep at least one separate reader fork. Run the normal configuration check befor
 
 The writer allocates local numbers and commits headers, crosspost membership, authorized cancellations, receipts and each group's bounds together with synchronous FULL. Each connection waits up to four seconds for a reply. The worker continues to serve other connections while a commit is pending. CHECK sends a fresh probe whenever there is room. It defers with 431 on failure or saturation. After a lost commit reply, IHAVE returns 436. TAKETHIS ends the session with 400 so that the peer can retry. A successful response requires confirmation of the commit. Reoffer the identical article after reconnect. A conflicting retry is refused. Readers continue using committed data if the writer stops. During startup only, a live worker allows SQLite up to one second of busy waiting for WAL recovery. A failed open logs the reason and the worker answers 400 instead of leaving clients waiting for a greeting. A new connection after five seconds can retry the same database. Replace a database only with all processes stopped. Existing readers reload the range on GROUP. Each read page sees a committed state, so a long scan can span commits.
 
+Check the queue files after delivery. A zero exit status from `dnewslink` can leave deferred offers queued.
+
 Local numbering deliberately differs from the native group files. Independent
 feeders can each get 239 and a new number for the same article in native
-mode. SQLite keeps a single copy per Message-ID. A byte-identical retry
-gets 239 again without a new number. A different Path changes the offer
-and gets 439. This comparison covers local numbering only.
+mode. SQLite keeps a single copy per Message-ID. While a live receipt is valid,
+a byte-identical retry gets 239 or 235 again without a new number.
+A different Path changes the offer and gets 439 or 437. This comparison covers local numbering only.
 
-GROUP, LIST ACTIVE, NEWGROUPS, NEWNEWS, navigation and overview access use SQL watermarks. Native dactive.kp NB and NE remain at conversion. With this configuration dexpireover, dgrpctl, doverctl, dcancel, dsyncgroups and dreadover refuse to run. Do not use another configuration to modify the files. drcmd status and shutdown remain available, runtime configuration changes require a restart. Posting and group-changing controls are disabled. The reader evaluates feed policy and Cancel-Lock, the writer applies authorized cancels and Supersedes after checking the exact target. Operators needing changing catalogs or native administration should retain legacy mode.
+GROUP, LIST ACTIVE, NEWGROUPS, NEWNEWS, navigation and overview access use SQL watermarks. Native dactive.kp NB and NE remain at conversion. With this configuration dexpireover, dgrpctl, doverctl, dcancel, dsyncgroups and dreadover refuse to run. Do not use another configuration to modify the files. drcmd status and shutdown remain available, runtime configuration changes require a restart. Posting is disabled. The feed refuses all Control messages except `cancel`. A self-cancel is ignored while the article itself can still be stored. Live mode rejects `readernocem on` at startup and refuses `dnocem -r` before it opens the queue. The feeder's history actions do not require `-r`. The reader evaluates feed policy and Cancel-Lock, the writer applies authorized cancels and Supersedes after checking the exact target. Operators needing changing catalogs or native administration should retain legacy mode.
 
 ## Sizing feed workers
 
 Each feed worker can have up to 32 writer requests in flight, one per
 connection, with at most 8 MiB of queued frame data. Budget separately
-for incoming NNTP buffers and any NoCeM copies. Admission requires room
+for incoming NNTP buffers. Admission requires room
 for a whole maximum frame. With no room the worker returns 431 for CHECK,
 436 for IHAVE or 400 and closes the TAKETHIS connection. It checks again
 after reading an article because other peers can use the remaining slots
@@ -62,7 +65,7 @@ Stop feeds first. Let active requests finish, stop dreaderd, then stop the write
 
 Restore to a separate private directory and keep ordinary feeds and public readers off the restored site while reconciling it. Use the same catalog and policy. Replay through the normal feed path in the original commit order where known. Local article numbers can change if the order changes. Replayed inserts receive new timestamps, which shifts their expiry. Replay cannot guarantee an exact point-in-time restore. Check group watermarks, Message-IDs, numbers, crosspost memberships and the effects of cancellations against independent records before reopening the site. Keep the original files until the checks pass.
 
-**Return to native overview.** Restore the matching native backup and replay subsequent traffic including controls. A configuration change alone loses access to all post-conversion updates. No reverse migration is provided.
+**Return to native overview.** Restore the matching native backup in isolation. Use an independent record of state changes in commit order to replay each change once, including partial cancels and Supersedes. Exclude refusals and identical retries. Counting 239 or 235 replies can duplicate articles in native mode, since one live insertion can produce several successful replies. A missing cancel can leave the watermarks unchanged and a different order can change crosspost numbers. Verify the surviving Message-IDs, group and number pairs in Xref, and BODY by number in each group before reopening. Without that record, plan for loss of post-conversion changes. There is no reverse migration.
 
 ## Retention and service command
 
