@@ -426,13 +426,34 @@ DReadOver(char *data)
 		 * trailer) and defers the error.
 		 */
 		int zerr = GzReadError(zfd2, &zmsg);
+		int end = Z_OK;
 
+		/*
+		 * With only the NUL or nothing behind the record it is the
+		 * last one, and what follows is the trailer of a .gz.  If
+		 * that is cut off, zlib says Z_BUF_ERROR as soon as it has
+		 * no more input: here, or already in the read above, and
+		 * zlib 1.3.2 forgets that in the next read.
+		 */
+		if (zerr == Z_OK && n == 0) {
+		    char rest[2];
+
+		    gzerror(zfd2, &end);
+		    if (gzread(zfd2, rest, 2) == 2)
+			end = Z_OK;
+		    else if ((zerr = GzReadError(zfd2, &zmsg)) == Z_OK &&
+				end == Z_OK)
+			gzerror(zfd2, &end);
+		}
 		if (zerr != Z_OK)	/* zlib's text names the file */
 		    fprintf(stderr, "\nCannot read overview data: %s\n", zmsg);
 		else if (n > 0)
 		    fprintf(stderr, "\nCannot read overview data: %s: "
 					"%d bytes missing\n", path, n);
-		if (zerr != Z_OK || n > 0)
+		else if (end != Z_OK)
+		    fprintf(stderr, "\nCannot read overview data: %s: "
+					"unexpected end of file\n", path);
+		if (zerr != Z_OK || n > 0 || end != Z_OK)
 		    ExitCode |= own;
 	    }
 	}

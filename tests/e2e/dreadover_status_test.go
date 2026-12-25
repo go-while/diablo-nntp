@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -41,6 +43,78 @@ func dreadoverCode(t *testing.T, s *Site, args ...string) (stdout, stderr string
 		t.Fatalf("dreadover %s: %v\n%s%s", strings.Join(args, " "), err, o.String(), e.String())
 	}
 	return o.String(), e.String(), cmd.ProcessState.ExitCode()
+}
+
+// TestDreadoverGzipCutInTrailer (D-359 f): a compressed overview data file that is cut off in its
+// gzip trailer (CRC32 and ISIZE, 8 bytes), so that every overview line in it is still whole.
+//
+// Input: e2e.test with the articles 1 and 2, compressed by `dexpireover -z`; the line of article 2,
+// the last one, is short or has more than 50 KB (zlib decodes that one straight into dreadover's buffer).
+// `dreadover -v` of each article with the whole .gz, and with 1 to 8 bytes cut off its end.
+// Expected: with the whole file both lines, nothing on standard error and exit 0. With a cut file
+// the same standard output; for article 2 "Cannot read overview data: <path>.gz: unexpected end of
+// file" on standard error and exit 1; for article 1, which is not the last line, nothing and
+// exit 0. **Fails** on main 84000688: nothing is reported for article 2 and the exit status is 0.
+func TestDreadoverGzipCutInTrailer(t *testing.T) {
+	rnd := rand.New(rand.NewSource(359))
+	long := make([]byte, 20000)
+	rnd.Read(long)
+	for _, tc := range []struct{ name, note string }{
+		{"short", "some header text"},
+		{"long", strings.Repeat("x", 100) + strconv.QuoteToASCII(string(long))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, home := overSite(t, map[string]string{"readergrouphash": "hierarchy"})
+			s.WriteFile(t, "dexpire.ctl", "e2e.*:x30:Z0:F0\n")
+			rec := []string{
+				"Subject: cut 1\r\nMessage-ID: <cut1@example.com>\r\n",
+				"Subject: cut 2\r\nMessage-ID: <cut2@example.com>\r\nX-Note: " + tc.note + "\r\n",
+			}
+			index := append(overHead("e2e.test"), make([]byte, 1000*32)...)
+			slots := index[len(overHead("e2e.test")):]
+			copy(slots[1*32:], overRow(1, 0, int32(len(rec[0]))))
+			copy(slots[2*32:], overRow(2, int32(len(rec[0])+1), int32(len(rec[1]))))
+			writeOver(t, filepath.Join(home, "e2e", "o.0.e2e.test"), index)
+			data := filepath.Join(home, "e2e", "d.0.e2e.test")
+			writeOver(t, data, []byte(rec[0]+"\x00"+rec[1]+"\x00"))
+			old := time.Now().Add(-48 * time.Hour)
+			if err := os.Chtimes(data, old, old); err != nil {
+				t.Fatal(err)
+			}
+			if out := s.Run(t, "dexpireover", "-a", "-z", "-v"); !strings.Contains(out, "Compressed 1 files") {
+				t.Fatalf("test setup: dexpireover -z did not compress the data file:\n%s", out)
+			}
+			gz, err := os.ReadFile(data + ".gz")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var whole [2]string
+			for i := range rec {
+				out, errOut, code := dreadoverCode(t, s, "-v", "e2e.test:"+strconv.Itoa(i+1))
+				if !strings.Contains(out, "\n"+rec[i]+"-----") || errOut != "" || code != 0 {
+					t.Fatalf("whole .gz, article %d: exit %d, standard error %q, want the line and 0:\n%.2000s", i+1, code, errOut, out)
+				}
+				whole[i] = out
+			}
+			for cut := 1; cut <= 8; cut++ {
+				writeOver(t, data+".gz", gz[:len(gz)-cut])
+				for i := range rec {
+					wantErr, wantCode := "", 0
+					if i == 1 {
+						wantErr, wantCode = "\nCannot read overview data: "+data+".gz: unexpected end of file\n", 1
+					}
+					out, errOut, code := dreadoverCode(t, s, "-v", "e2e.test:"+strconv.Itoa(i+1))
+					if errOut != wantErr || code != wantCode {
+						t.Errorf("%d bytes cut off, article %d: exit %d, standard error %q, want %d and %q", cut, i+1, code, errOut, wantCode, wantErr)
+					}
+					if out != whole[i] {
+						t.Errorf("%d bytes cut off, article %d: another standard output than with the whole .gz:\n%.2000s", cut, i+1, out)
+					}
+				}
+			}
+		})
+	}
 }
 
 // TestDreadoverExitStatus (D-359 e): dreadover exits 1 after it reported a damaged or unreadable
