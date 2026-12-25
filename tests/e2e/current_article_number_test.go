@@ -174,28 +174,33 @@ func TestReaderNextLastNoIndex(t *testing.T) {
 // TestReaderCurrentNumberNewArticle (D-631): an article that came after GROUP and was selected
 // by its number is the current article.
 //
-// Setup: one connection and four groups. When GROUP is sent, three of them have two articles
-// (the numbers 1 and 2; with XNUMBERING rfc3977 the two below 2147483647; with XNUMBERING
-// window 2999999998 and 2999999999, which the client sees as 1999999998 and 1999999999), and
-// e2e.empty has none: there each command without a number answers 420.
+// Setup: one connection and five groups. When GROUP is sent, four of them have two articles
+// (the numbers 1 and 2, in e2e.two and e2e.gap; with XNUMBERING rfc3977 the two below
+// 2147483647; with XNUMBERING window 2999999998 and 2999999999, which the client sees as
+// 1999999998 and 1999999999), and e2e.empty has none: there each command without a number
+// answers 420, also when the first article has come and the client has not chosen it.
 // Input: one more article is fed, and "STAT n" with its number answers 223. In the window group
-// n is 3000000000, where a new GROUP would begin to show other numbers.
+// n is 3000000000, where a new GROUP would begin to show other numbers. In e2e.gap NE is set
+// before (dgrpctl adjust), so that n is 2000000000, as when a numbering server jumps.
 // Expected, each after "STAT n": STAT, HEAD, BODY and ARTICLE without a number give article n,
 // OVER and HDR list it, NEXT answers 421, and LAST gives the article before it, or 422 in
 // e2e.empty. All numbers are counted as in the reply to GROUP.
 //
-// Before, each command without a number, NEXT and LAST answered 420.
+// Before, each command without a number, NEXT and LAST answered 420. A LAST that looks at each
+// number of the gap in e2e.gap does not answer in time.
 func TestReaderCurrentNumberNewArticle(t *testing.T) {
 	groups := []struct {
 		name, mode string
 		first      int64 // number of the first article
 		have       int64 // articles when GROUP is sent
 		minus      int64 // what the client sees less
+		gap        int64 // numbers left out before the new article
 	}{
-		{"e2e.two", "rfc977", 1, 2, 0},
-		{"e2e.empty", "rfc977", 1, 0, 0},
-		{"e2e.limit", "rfc3977", 2147483645, 2, 0},
-		{"e2e.window", "window", 2999999998, 2, 1000000000},
+		{"e2e.two", "rfc977", 1, 2, 0, 0},
+		{"e2e.empty", "rfc977", 1, 0, 0, 0},
+		{"e2e.limit", "rfc3977", 2147483645, 2, 0, 0},
+		{"e2e.window", "window", 2999999998, 2, 1000000000, 0},
+		{"e2e.gap", "rfc977", 1, 2, 0, 1999999997},
 	}
 	var names []string
 	for _, g := range groups {
@@ -226,13 +231,30 @@ func TestReaderCurrentNumberNewArticle(t *testing.T) {
 				_, line := c.Cmd("GROUP %s", g.name)
 				return line == want
 			})
-			if g.have == 0 {
+			noCurrent := func() {
+				t.Helper()
 				for _, cmd := range []string{"STAT", "HEAD", "BODY", "ARTICLE", "OVER", "HDR Subject", "NEXT", "LAST"} {
 					c.ExpectCmd(420, "%s", cmd)
 				}
 			}
+			before := n - 1 // the number of the article before it
+			if g.gap > 0 {
+				n += int(g.gap)
+				s.Run(t, "dgrpctl", "adjust", g.name, "NE", fmt.Sprintf("=%d", n-1))
+			}
+			if g.have == 0 {
+				noCurrent()
+			}
 
 			id := feed()
+			if g.have == 0 {
+				over := fmt.Sprintf("OVER %d", n)
+				testkit.WaitFor(t, testkit.Deadline(), over, func() bool {
+					code, _ := c.Cmd("%s", over)
+					return code == 224 && len(c.ReadDotLines()) == 1
+				})
+				noCurrent()
+			}
 			stat := fmt.Sprintf("STAT %d", n)
 			testkit.WaitFor(t, testkit.Deadline(), stat, func() bool {
 				code, _ := c.Cmd("%s", stat)
@@ -256,7 +278,7 @@ func TestReaderCurrentNumberNewArticle(t *testing.T) {
 				t.Errorf("NEXT: %q, want 421", line)
 			}
 			if g.have > 0 {
-				wantArticle(t, c, "LAST", 223, n-1, last, false)
+				wantArticle(t, c, "LAST", 223, before, last, false)
 			} else if code, line := c.Cmd("LAST"); code != 422 {
 				t.Errorf("LAST: %q, want 422", line)
 			}
