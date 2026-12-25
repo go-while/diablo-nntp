@@ -24,6 +24,10 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	feedReader(t, s, st, "e2e.test", newArticle(seed, "e2e.test", "seed", "hello"))
 	s.Proc.Stop()
 	dir := t.TempDir()
+	// Go's per-test subdirectory can inherit group or other permissions.
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	snap, db := filepath.Join(dir, "snapshot"), filepath.Join(dir, "live")
 	active := filepath.Join(s.Dir, "dactive.kp")
 	read := func(path string) []byte {

@@ -69,7 +69,8 @@ exchange(unsigned char *buf, size_t size)
 	return 'T';
     if ((fd = socket(AF_UNIX, SOCK_STREAM, 0)) < 0)
 	return 'T';
-    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
+	fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
 	goto out;
     if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0 &&
 	(errno != EINPROGRESS || !ready(fd, POLLOUT, end) ||
