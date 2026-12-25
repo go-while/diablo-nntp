@@ -294,6 +294,7 @@ func TestDexpireoverLockTimeoutKept(t *testing.T) {
 //	LOCKFAULT=unlocksleep  sleep 300 ms before and after unlocking bytes 0-3
 //	LOCKFAULT=holdlog      no fault; with LOCKFAULT_PIDLOG=f log "pid start" before each
 //	                       blocking lock, so a test can signal the process that waits
+//	LOCKFAULT=hold         no fault; wait before each blocking lock while LOCKFAULT_ON exists
 //	LOCKFAULT_FILE=s       eintr and enolck only for files whose path holds s
 //	LOCKFAULT_ON=f         eintr and enolck only while the file f exists
 //	LOCKFAULT_SKIP=n       eintr and enolck spare the first n locks they would fail
@@ -598,6 +599,11 @@ fault(int fd, int cmd, struct flock *fl)
     snprintf(line, sizeof(line), "%c %lld %lld\n", fl->l_type == F_WRLCK ? 'W' : 'R',
 	(long long)fl->l_start, (long long)fl->l_len);
     logline("LOCKFAULT_LOG", line);
+    if (strcmp(mode, "hold") == 0) {
+	while (on && access(on, F_OK) == 0)
+	    usleep(10000);
+	return 0;
+    }
     if (strcmp(mode, "holdlog") == 0) {
 	snprintf(line, sizeof(line), "%d %lld\n", (int)getpid(), (long long)fl->l_start);
 	logline("LOCKFAULT_PIDLOG", line);

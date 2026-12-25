@@ -32,6 +32,7 @@ HistoryList *CancelList = NULL;
 int CancelCount = 0;
 int HistoryFailed = 0;	/* a history update failed: exit 1 */
 int SpoolFailed = 0;	/* a spool operation failed: exit 1 */
+int InputFailed = 0;	/* the input was not read to its end: exit 1 */
 int SpoolRefused = 0;	/* a spool file is in use or a retained article would move:
 			   exit 2 unless an error wins */
 int RewriteCount = 0;
@@ -39,7 +40,7 @@ int RemoveCount = 0;
 int ReaderCount = 0;
 int UnExpire = 0;
 KPDB *KDBActive;
-artno_t GroupBegNo;	/* lowest number of the group GetOverInfo() opened last */
+artno_t GroupBegNo;	/* lowest number of the group, from CancelOverArt() */
 
 void
 Usage(void)
@@ -68,6 +69,7 @@ main(int ac, char **av)
     int n;
     char *buf = NULL;
     size_t bufSize = 0;
+    ssize_t len;
     char *msgid;
     FILE *inputFile = NULL;
     History h;
@@ -153,11 +155,17 @@ main(int ac, char **av)
     if (inputFile == NULL)
 	inputFile = stdin;
     /* a whole line, whatever its length: a part of it could name another article */
-    while (getline(&buf, &bufSize, inputFile) >= 0) {
+    while ((len = getline(&buf, &bufSize, inputFile)) > 0) {
+	if (buf[len - 1] == '\n')
+	    buf[--len] = 0;
+	else if (!feof(inputFile))
+	    break;			/* cut off by a read error */
+	if (len > 0 && buf[len - 1] == '\r')
+	    buf[--len] = 0;
 	msgid = buf;
 	while (isspace((unsigned char)*msgid))
 	    msgid++;
-	strtok(msgid, " \t\r\n");
+	strtok(msgid, " \t\n");
 	if (HistoryCancel && !ForReal) {
 	    /* -n: report only, leave history alone */
 	    if (HistoryLookup(msgid, &h) == 0) {
@@ -201,13 +209,17 @@ main(int ac, char **av)
 	if (ReaderCancel)
 	    CancelReader(msgid);
     }
+    if (!feof(inputFile)) {
+	fprintf(stderr, "Cannot read the input: %s\n", strerror(errno));
+	InputFailed = 1;
+    }
     PrintCancelList();
     if (SpoolCancel && ForReal)
 	RewriteFiles();
     if (VerboseOpt)
 	printf("Rewrote %d spool files with %d articles removed\n",
 						RewriteCount, RemoveCount);
-    if (HistoryFailed || SpoolFailed)
+    if (HistoryFailed || SpoolFailed || InputFailed)
 	exit(1);
     exit(SpoolRefused ? 2 : 0);
 }
@@ -311,6 +323,7 @@ CancelReader(char *grpinfo)
 	char *group;
 	char *end;
 	artno_t artno;
+	int r;
 
 	group = strchr(grpinfo, ':');
 	if (group == NULL) {
@@ -330,15 +343,12 @@ CancelReader(char *grpinfo)
 	    return;
 	}
 	ov = GetOverInfo(group);
-	/*
-	 * The index keeps 31 bits of a number, so one outside the range
-	 * that dreaderd reads can match the record of another article.
-	 */
-	if (ov != NULL && (artno < GroupBegNo || artno > ov->ov_endNo)) {
+	r = CancelOverArt(ov, artno);
+	if (r < 0) {
 		printf("Unable to cancel %lld in %s: not in the group's range %lld-%lld\n",
 		    (long long)artno, group, (long long)GroupBegNo,
 		    (long long)ov->ov_endNo);
-	} else if (CancelOverArt(ov, artno)) {
+	} else if (r > 0) {
 		printf("%lld in %s cancelled\n", artno, group);
 	} else {
 		printf("Unable to cancel %lld in %s\n", artno, group);
@@ -874,12 +884,8 @@ GetOverInfo(const char *group)
 		return(NULL);
 	    }
 	    iter = strtol(KPDBGetField(rec, recLen, "ITER", NULL, "0"), NULL, 10);
-	    GroupBegNo = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "-1"), NULL, 10);
 	    endNo = strtoll(KPDBGetField(rec, recLen, "NE", NULL, "-1"), NULL, 10);
 	    KPDBUnlock(KDBActive, rec);
-	    /* as ArtNoWindow() in dreaderd: no two numbers 2^31 apart */
-	    if (GroupBegNo < endNo - 0x7FFFFFFFLL)
-		GroupBegNo = endNo - 0x7FFFFFFFLL;
 	}
 
 again:
@@ -1064,7 +1070,56 @@ GetOverArt(OverInfo *ov, artno_t artno, off_t *ppos)
 }
 
 /*
- * CancelOverMsgId() - cancel overview by message-id given article number.
+ * RecordIsArticle() - whether the record oa, on the slot of artNo, is the
+ *		       article artNo.  Above 2^31-1 it may be one of a
+ *		       number k * 2^31 below; then dreaderd does not show it
+ *		       (OverHeaderIsArticle(), D-344).  gzread() reads a
+ *		       plain data file as well as a compressed one.
+ */
+static int
+RecordIsArticle(OverInfo *ov, const OverArt *oa, artno_t artNo)
+{
+    const char *gfname;
+    char *buf;
+    gzFile gz;
+    int fd;
+    int r = 0;
+
+    if (!OA_ARTNOEQ(artNo, oa->oa_ArtNo) || !OA_ARTVALID(oa))
+	return(0);
+    if (artNo <= OA_ARTNOMASK)
+	return(1);
+    if (oa->oa_SeekPos < 0 || oa->oa_Bytes <= 0 ||
+	(buf = malloc(oa->oa_Bytes)) == NULL)
+	return(0);
+    gfname = GFName(ov->ov_Group, GRPFTYPE_DATA,
+		    artNo & ~(artno_t)ov->ov_DataEntryMask, 1, ov->ov_Iter,
+		    &DOpts.ReaderGroupHashMethod);
+    if ((fd = xopen(O_RDONLY, 0, "%s/%s", PatExpand(GroupHomePat), gfname)) < 0)
+	fd = xopen(O_RDONLY, 0, "%s/%s.gz", PatExpand(GroupHomePat), gfname);
+    if (fd >= 0 && (gz = gzdopen(fd, "rb")) == NULL)
+	close(fd);
+    else if (fd >= 0) {
+	r = gzseek(gz, oa->oa_SeekPos, SEEK_SET) == oa->oa_SeekPos &&
+	    gzread(gz, buf, oa->oa_Bytes) == oa->oa_Bytes &&
+	    OverHeaderIsArticle(buf, oa->oa_Bytes, ov->ov_Group, artNo,
+							oa->oa_MsgHash);
+	gzclose(gz);
+    }
+    free(buf);
+    return(r);
+}
+
+/*
+ * CancelOverArt() - cancel overview by article number.  Returns 1 if it did,
+ *		     0 if there is no such article, -1 if artNo is not in the
+ *		     group's range, GroupBegNo to ov->ov_endNo.
+ *
+ * The index keeps 31 bits of a number, so one outside the range that
+ * dreaderd reads can match the record of another article.  The active
+ * record stays locked until the slot is written (its lock first, as in
+ * dreaderd): NE is raised before an article takes a slot, so none can
+ * take this one after the range was checked.
  */
 
 int 
@@ -1075,14 +1130,30 @@ CancelOverArt(OverInfo *ov, artno_t artNo)
     if (ov != NULL) { 
 	off_t ovpos = 0;
 	const OverArt *oa;
+	const char *rec;
+	int recLen;
 
+	if ((rec = KPDBReadRecord(KDBActive, ov->ov_Group, KP_LOCK, &recLen)) == NULL)
+	    return(0);
+	GroupBegNo = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "-1"), NULL, 10);
+	ov->ov_endNo = strtoll(KPDBGetField(rec, recLen, "NE", NULL, "-1"), NULL, 10);
+	/* as ArtNoWindow() in dreaderd: no two numbers 2^31 apart */
+	if (GroupBegNo < ov->ov_endNo - 0x7FFFFFFFLL)
+	    GroupBegNo = ov->ov_endNo - 0x7FFFFFFFLL;
+	if (artNo < GroupBegNo || artNo > ov->ov_endNo) {
+	    KPDBUnlock(KDBActive, rec);
+	    return(-1);
+	}
 	if (hflock(ov->ov_OFd, 0, XLOCK_EX) < 0) {
+	    int error = errno;
+
+	    KPDBUnlock(KDBActive, rec);
 	    fprintf(stderr, "%s: overview lock failed: %s\n",
-					ov->ov_Group, strerror(errno));
+					ov->ov_Group, strerror(error));
 	    return(0);
 	}
 	oa = GetOverArt(ov, artNo, &ovpos);
-	if (OA_ARTNOEQ(artNo, oa->oa_ArtNo) && OA_ARTVALID(oa)) {
+	if (RecordIsArticle(ov, oa, artNo)) {
 	    OverArt copy = *oa;
 
 	    copy.oa_ArtNo = -1;		/* CANCELED! */
@@ -1091,6 +1162,7 @@ CancelOverArt(OverInfo *ov, artno_t artNo)
 		r = 1;
 	}
 	hflock(ov->ov_OFd, 0, XLOCK_UN);
+	KPDBUnlock(KDBActive, rec);
     }
     return(r);
 }
