@@ -308,7 +308,7 @@ sigAlarm(int sigNo)
 void Usage(char *progname)
 {
     fprintf(stderr, "Expire the reader header database\n");
-    fprintf(stderr, "dexpireover [-a] [-e] [-f active] [-l#] [-NB] [-n] [-O#] [-o] [-p#] [-R[R]] [-s] [-U] [-v#] [-w wildmat] [-x] [-y] [-C diablo.config] [-d[n]] [-V]\n");
+    fprintf(stderr, "dexpireover [-a] [-e] [-f active] [-l#] [-NB] [-n] [-O#] [-o] [-p#] [-R[R]] [-s] [-U] [-v#] [-w wildmat] [-x] [-y] [-z] [-C diablo.config] [-d[n]] [-V]\n");
     fprintf(stderr, "\t-a\t\tDo a standard header expire run (-NB -U -s -y)\n");
     fprintf(stderr, "\t-e\t\tExpire by checking a local spool\n");
     fprintf(stderr, "\t-f file\t\tSpecify the name of the active file\n");
@@ -448,7 +448,8 @@ main(int ac, char **av)
     }
 
     if (!UseExpireByDays && ResizeOpt <= 0 && !RewriteDataOpt &&
-			!UseExpireFromFile && !UseExpireBySpool && !OldGroups)
+			!UseExpireFromFile && !UseExpireBySpool && !OldGroups &&
+			!CompressDataOpt)
 	Usage(av[0]);
     /*
      * Read in the list of expired msgid hashes, if we are using it
@@ -1471,7 +1472,8 @@ scanFiles(const char *path, int *level, int noLinks, const DirFrame *dirs,
 		temp = expanded;
 	    }
 	    if (tempRewriteName(path, temp, &live)) {
-		int fd;
+		int fd, dataFd = -1;
+		size_t len = strlen(temp);
 
 		/*
 		 * a symlink was reported by the first pass; a directory
@@ -1485,7 +1487,37 @@ scanFiles(const char *path, int *level, int noLinks, const DirFrame *dirs,
 		    continue;
 		if ((fd = lockTempIndex(live)) < 0)
 		    continue;
+		/*
+		 * A running -z has the index locked shared.  diablo_minigzip()
+		 * keeps the plain data file locked until its copy has the
+		 * final name (D-593).  Without a plain file no -z runs.
+		 * The -z of before can have ended meanwhile and a new one
+		 * begun, so the temporary file must still be the same one.
+		 */
+		if (strcmp(temp + len - 3, ".gz") == 0 &&
+		    overFileType(temp + 1) == 2) {
+		    char plain[PATH_MAX];
+		    struct stat now;
+
+		    snprintf(plain, sizeof(plain), "%.*s", (int)len - 4, temp + 1);
+		    if (lstat(den2->d_name, &st) < 0) {
+			close(fd);
+			continue;
+		    }
+		    dataFd = open(plain, O_RDONLY | O_NONBLOCK);
+		    if ((dataFd < 0 ? errno != ENOENT :
+			 hflock(dataFd, 0, XLOCK_SH | XLOCK_NB) < 0) ||
+			lstat(den2->d_name, &now) < 0 ||
+			now.st_dev != st.st_dev || now.st_ino != st.st_ino) {
+			if (dataFd >= 0)
+			    close(dataFd);
+			close(fd);
+			continue;
+		    }
+		}
 		DeleteJunkFile(path, den2->d_name);
+		if (dataFd >= 0)
+		    close(dataFd);
 		close(fd);
 		continue;
 	    }
@@ -2553,6 +2585,18 @@ again:
 	 */
 	if (CompressDataOpt && strcmp(path + strlen(path) - 3, ".gz")) {
 	    OverExpire save;
+	    /*
+	     * -R replaces the data files under the exclusive lock of the index
+	     * and does not lock them: hold it shared until the compressed file
+	     * is in place and the plain one is gone (D-608).
+	     */
+	    int ovFd = openGroupOverview(group, &oh);
+
+	    if (ovFd < 0) {
+		if (VerboseOpt > 0)
+		    printf("Overview %s not compressed: over file replaced or not usable\n", path);
+		return;
+	    }
 	    (void)GetOverExpire(group->gr_GroupName, &save);
 	    if (DebugOpt)
 		printf("No .gz on %s artBase %lld\n", path, artBase);
@@ -2574,6 +2618,11 @@ again:
 		        if (VerboseOpt > 0) {
 			    printf("Overview %s not eligible for compression: empty\n", path);
 		        }
+		    } else if (st.st_size > 64 * 1048576) {
+			/* dreaderd and -R refuse to unpack more than that */
+		        if (VerboseOpt > 0) {
+			    printf("Overview %s not eligible for compression: over 64 MiB\n", path);
+		        }
 		    } else if (gzNameTaken(group, path, artBase, hier, why, sizeof(why))) {
 			if (VerboseOpt > 0) {
 			    printf("Overview %s not compressed: %s\n", path, why);
@@ -2583,7 +2632,16 @@ again:
 			    printf("Overview %s compressing\n", path);
 		        }
 			if (!ForReal) {
-			    CompressEligible++;
+			    /* the check of the name that diablo_minigzip() makes */
+			    int rfd = open(path, O_RDONLY | O_NONBLOCK);
+
+			    snprintf(why, sizeof(why), "%s.gz", path);
+			    if (rfd < 0 || gzipNameFree(why, rfd, st.st_size) < 0)
+				printf("Unable to compress %s\n", path);
+			    else
+				CompressEligible++;
+			    if (rfd >= 0)
+				close(rfd);
 			} else {
 			    lockTempFiles();
 			    if (diablo_minigzip(path) == 0) {
@@ -2596,6 +2654,7 @@ again:
 		    }
 		}
 	    }
+	    close(ovFd);
 	}
     }
 }
@@ -4044,7 +4103,7 @@ RewriteData(Group *group, int fd, OverHead *oh, const char *dirPath, int oldData
 				     */
 				    xunmap((void *)zmap, st.st_size);
 				    close(tmpfd);
-				} else if (zlen < 256 || zlen > (64 * 1048576)) {
+				} else if (zlen == 0 || zlen > (64 * 1048576)) {
 				    printf("Bad zlen %d for gzcat %s\n",
 						(int)zlen, path);
 				    xunmap((void *)zmap, st.st_size);
