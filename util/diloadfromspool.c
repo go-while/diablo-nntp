@@ -1034,10 +1034,11 @@ ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spool
 	    /*
 	     * An article from a header-only feed always has a Bytes: line,
 	     * as diablo refuses it without one, and unless it is a control
-	     * message, nothing is behind the empty line (in wire format
-	     * only the "." line).
+	     * message with a body, nothing is behind the empty line (in
+	     * wire format only the "." line; older versions took a bare LF
+	     * for the empty line in front of it).
 	     */
-	    headOnly = haveBytes && ah.ArtLen - ah.ArtHdrLen ==
+	    headOnly = haveBytes && ah.ArtLen - ah.ArtHdrLen <=
 				((ah.StoreType & STORETYPE_WIRE) ? 5 : 1);
 	    if (headOnly)
 		h.exp |= EXPF_HEADONLY;
