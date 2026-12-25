@@ -993,6 +993,7 @@ TestLocalspoolHeaderEndPastFile 0.13
 TestLocalspoolHeaderEndReadError 0.20
 TestLocalspoolHeaderEndSameBytes 4.88
 TestLocalspoolHeaderedRecordFallsBack 0.05
+TestLocalspoolLongLine 0.50
 TestLocalspoolPathXrefWhole 3.00
 TestLocalspoolReadError 4.30
 TestLogNoBlankLines 0.33
@@ -1167,6 +1168,7 @@ TestReaderAccessCacheStampDiffers 2.58
 TestReaderAccessLongCommentIgnored 0.05
 TestReaderAccessLongLineRefused 0.26
 TestReaderAgeArgNarrowsPolicy 2.11
+TestReaderArticleLongLine 11.00
 TestReaderAuthinfoAfterLogin 0.06
 TestReaderAuthinfoCodes 0.06
 TestReaderAuthinfoNotLogged 0.10
@@ -1268,14 +1270,22 @@ TestReaderDNSQueueOptions 2.21
 TestReaderDNSQueueStreamIPC 0.24
 TestReaderEOFBeforeFirstCommand 0.20
 TestReaderFeedAndRead 0.06
+TestReaderFeedArticleLongLine 2.50
 TestReaderFeedBareLFControlInBody 0.06
 TestReaderFeedBareLFDotIsData 0.06
+TestReaderFeedControlLargeHeaders 2.00
+TestReaderFeedControlLongLine 0.40
 TestReaderFeedDroppedFoldedHeaderFromFeeder 6.21
 TestReaderFeedDroppedFoldedHeaderGroups 2.76
 TestReaderFeedDroppedFoldedHeaderMessageID 1.84
 TestReaderFeedDroppedHeaderAtPassEnd 1.47
 TestReaderFeedDroppedHeaderFreesSlot 1.66
 TestReaderFeedDroppedHeaderFromFeeder 3.36
+TestReaderFeedLargeHeaders 1.00
+TestReaderFeedLargeHeadersCrosspost 1.30
+TestReaderFeedLargeHeadersGroupAdded 0.60
+TestReaderFeedLargeHeadersTrackonly 0.20
+TestReaderFeedLongLineWriteError 0.50
 TestReaderFeedNulHeaderMemory 1.24
 TestReaderFeedRepeatedHeadersMemory 6.07
 TestReaderFileAuthRejectString 3.60
@@ -1291,6 +1301,7 @@ TestReaderFutureOverviewVersion 0.30
 TestReaderFutureOverviewVersionAfterLock 0.04
 TestReaderGroupNoIndexCreate 0.14
 TestReaderGroupsByMessageId 0.38
+TestReaderGrowingPostsMemory 2.00
 TestReaderHalfCloseWholeReply 5.13
 TestReaderHandbackFdLostReleased 0.53
 TestReaderHandbackFullTableKept 0.22
@@ -1315,6 +1326,7 @@ TestReaderInitialTimeoutNoCommand 4.59
 TestReaderInitialTimeoutProxyLine 3.00
 TestReaderInitialTimeoutRateLimitedGreeting 2.93
 TestReaderInitialTimeoutSessionTimeout 1.06
+TestReaderLineNeverEnds 11.00
 TestReaderListActiveAfterRecordRewrite 0.07
 TestReaderListenBacklog 0.22
 TestReaderListenLineIdent 0.26
@@ -1336,6 +1348,8 @@ TestReaderLoginBesideWaitingReaders 4
 TestReaderLoginsQueueForDNSWorker 0.06
 TestReaderLongLineAtLimit 0.11
 TestReaderLongLineClosed 0.06
+TestReaderLongLineLimitNamed 0.60
+TestReaderLongLineServerAddress 36
 TestReaderMaxConnPerVsAlone 0.84
 TestReaderModeratorGetsNoInjectionInfo 0.07
 TestReaderNewnewsKeepsSelectedGroup 0.07
@@ -1366,6 +1380,7 @@ TestReaderOverviewPointAndMessageIDBound 0.11
 TestReaderOverviewRangeContinuation 0.10
 TestReaderOverviewRecordGone 14.00
 TestReaderPathXrefBareLF 1.00
+TestReaderPathXrefSeveralMegabytes 3.00
 TestReaderPathXrefWhole 4.00
 TestReaderPerlAuth 0.13
 TestReaderPerlAuthFullCode 0.08
@@ -1376,6 +1391,7 @@ TestReaderLogProgramNoSocket 10.80
 TestReaderLogProgramNoPair 2.00
 TestReaderDetachedLogProgram 15.00
 TestReaderPost 0.05
+TestReaderPostArticleLongLine 3.00
 TestReaderPostBareLFHeaders 0.07
 TestReaderPostBytesCountedOnce 0.27
 TestReaderPostDate 0.08
