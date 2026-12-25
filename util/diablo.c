@@ -6596,7 +6596,8 @@ ArticleOpen(History *h, const char *msgid, char **pfi, int32 *rsize, int *pmart,
 			h->bsize == 0 ||
 			(*pfi)[0] == 0 ||
 			(*pfi)[*rsize-1] == 0 ||
-			(*pfi)[*rsize] != 0
+			(*pfi)[*rsize] != 0 ||
+			!SpoolFormatOk(*pfi, *rsize, 0)
 	    ) {
 		logit(LOG_ERR, "corrupt spool entry for %s@%d,%d %s",
 		    path,
@@ -6740,7 +6741,8 @@ ArticleWhere(History *h, long long *off, long long *len, const char **why)
 	    *why = "the record is in wire format";
 	    return(-1);
 	}
-	if (tah.HeadLen < 8 || tah.HeadLen > sizeof(SpoolArtHdr) ||
+	if (tah.StoreType != STORETYPE_TEXT ||
+		tah.HeadLen < 8 || tah.HeadLen > sizeof(SpoolArtHdr) ||
 		h->bsize <= (int32)tah.HeadLen ||
 		tah.ArtHdrLen > (uint32)h->bsize - tah.HeadLen) {
 	    *why = "the record header is corrupt";
