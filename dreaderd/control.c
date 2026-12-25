@@ -43,6 +43,7 @@ const char *CtlRmGroup(Connection *conn, Control *ctl, const char **cmd, const c
 const char *CgRun(Connection *conn, Control *ctl, const char *art, int artLen, const char *body, int bodyLen, const char *sender, const char *from, int hasPGP, const char *pgpUnlisted, int hasDGP, const char *ctlMsg);
 int CtlFromMatches(const char *pat, const char *from);
 static void CtlLogArticle(FILE *fo, const char *art, int artLen);
+static const char *CtlDateBad(const char *art, int artLen, char *date, int dateSize);
 #if DIABLO_PGP_SUPPORT
 static int SigListNames(const char *sig, int sigLen, const char *name);
 #endif
@@ -294,6 +295,22 @@ ExecuteControl(Connection *conn, const char *ctlMsg, const char *art, int artLen
 	    CtlLogArticle(ctl->ct_LogFo, art, artLen);
 
 	/*
+	 * With readercontrolagecheck a message that a line of dcontrol.ctl
+	 * would act on is not acted on when its Date is outside
+	 * feedermaxacceptage (D-396).  An article with a Supersedes: header
+	 * is not a control message: not checked.
+	 */
+	if (DOpts.ReaderControlAgeCheck && SupersedeBy == NULL &&
+	    ((ctl->ct_Flags & CTF_EXECUTE) || strcasecmp(cmd[0], "checkgroups") == 0)
+	) {
+	    char date[64];		/* the size of dateBuf in LoadArticle() */
+
+	    if ((badCmd = CtlDateBad(art, artLen, date, sizeof(date))) != NULL)
+		logit(LOG_NOTICE, "control %s %s refused: %s: %s", cmd[0],
+		    cmd[1] ? cmd[1] : "", badCmd, date);
+	}
+
+	/*
 	 * options
 	 */
 
@@ -507,6 +524,42 @@ CtlLogArticle(FILE *fo, const char *art, int artLen)
 	    phead = 1;
     }
     fprintf(fo, "\n");
+}
+
+/*
+ * CtlDateBad() - why a control message with this Date is not acted on, or NULL:
+ * feedermaxacceptage and strictdate, as the feeder applies them to every
+ * article (LoadArticle(), util/diablo.c).  The Date is copied to date as there,
+ * so that both decide the same: without the spaces before it, only the first
+ * line of a folded one, and cut when it is too long.
+ */
+static const char *
+CtlDateBad(const char *art, int artLen, char *date, int dateSize)
+{
+    time_t d;
+    long long dt;
+    int i;
+    int e;
+
+    *date = 0;
+    for (i = 0; i < artLen; i = e + 1) {
+	for (e = i; e < artLen && art[e] != '\n'; ++e)
+	    ;
+	if (e == i || (e == i + 1 && art[i] == '\r'))
+	    break;			/* empty line: end of headers */
+	if (e - i >= 5 && strncasecmp(art + i, "Date:", 5) == 0) {
+	    diablo_strlcpynl(date, art + i + 5, e - i - 5, dateSize);
+	    break;
+	}
+    }
+    if (DOpts.FeederMaxAcceptAge <= 0)
+	return(NULL);
+    if ((d = parsedate(date)) == (time_t)-1)
+	return(DOpts.FeederStrictDate ? "Date: cannot be read (strictdate)" : NULL);
+    dt = (long long)time(NULL) - (long long)d;
+    if (dt > DOpts.FeederMaxAcceptAge || dt < -(long long)DOpts.FeederMaxAcceptAge)
+	return("Date: outside feedermaxacceptage");
+    return(NULL);
 }
 
 /*

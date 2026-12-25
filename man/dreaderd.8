@@ -436,6 +436,50 @@ in sequence.
 
 .PP
 With
+.B readercontrolagecheck
+on in diablo.config (default off), dreaderd does not act on a control
+message (newgroup, rmgroup, checkgroups, cancel) whose Date: is more than
+.B feedermaxacceptage
+(the default is the
+.B remember
+time) in the past or the future.
+The message is stored as any other article.
+The general log has a line "control ... refused: Date: ..." for a newgroup,
+rmgroup or cancel that a line of dcontrol.ctl would carry out.
+It has one for every such checkgroups that a line matches, also when that is
+only a log, mail or drop line; the groups of that checkgroups are not
+reported.
+With
+.B "strictdate yes"
+a Date: that cannot be read is refused too.
+.B "feedermaxacceptage 0"
+turns this check off.
+The check does not apply to a
+.B Supersedes:
+header; the usual rules for those articles still apply.
+The limit is the one in the diablo.config that dreaderd reads;
+.B "diablo \-r"
+does not change it.
+.PP
+The age counts when the message reaches dreaderd, not when the feeder took
+it.
+When dreaderd was down for longer than the limit, or a new reader is filled
+from an old spool, the old cancels in the feeder's queue are not carried
+out, and the articles they withdraw stay readable.
+To let them act, set
+.B readercontrolagecheck
+to off in diablo.config before dreaderd is started.
+If dreaderd is already running, stop it first with
+.B "drcmd exit"
+(see drcmd(8)): the queue then waits at the feeder.
+dreaderd reads the option only when it starts, and
+.B "drcmd config"
+cannot change it.
+A message that was not acted on has been accepted (235 or 239).
+It is not carried out later when the option is changed.
+
+.PP
+With
 .B readernocem
 on in diablo.config, the feed copies a NoCeM notice it takes (an article
 of a group that
