@@ -567,8 +567,8 @@ NNTPListActiveTimes(Connection *conn, char **pptr)
 
 /*
  * list headers [msgid|range] (RFC 3977 8.6): the fields HDR can return.
- * HDR with a range works for any header in the stored article headers
- * (":"); HDR by message-id isn't implemented, so that list is empty.
+ * HDR works for any header (":"), and with a range for :bytes and :lines.  By
+ * message-id these two work only for an article of the selected group.
  */
 void
 NNTPListHeaders(Connection *conn, char **pptr)
@@ -581,8 +581,9 @@ NNTPListHeaders(Connection *conn, char **pptr)
 	return;
     }
     MBLogPrintf(conn, &conn->co_TMBuf, "215 Field list follows\r\n");
-    if (form == NULL || strcasecmp(form, "range") == 0)
-	MBPrintf(&conn->co_TMBuf, ":\r\n");
+    MBPrintf(&conn->co_TMBuf, ":\r\n");
+    if (form != NULL && strcasecmp(form, "range") == 0)
+	MBPrintf(&conn->co_TMBuf, ":bytes\r\n:lines\r\n");
     MBPrintf(&conn->co_TMBuf, ".\r\n");
     NNCommand(conn);
 }
@@ -805,7 +806,7 @@ NNTPListGroup(Connection *conn, char **pptr)
     }
 
     /* the range, in the client's numbering: n, n- or n-m */
-    beg = conn->co_ArtBeg;
+    beg = artno_low(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_Numbering);
     end = conn->co_ArtEnd;
     if (range != NULL) {
 	char *p;
