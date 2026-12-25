@@ -873,6 +873,7 @@ TestHistoryOpenWaitsForFastWriter 0.05
 TestHistoryReadOnlyWaitsForCreator 0.04
 TestHistoryRebuildArticleInText 5.00
 TestHistoryRebuildArticleTakenBack 0.90
+TestHistoryRebuildCommentBeforeID 0.10
 TestHistoryRebuildCutAndReadError 1.50
 TestHistoryRebuildCutByFewBytes 1.80
 TestHistoryRebuildCutLastArticle 13.80

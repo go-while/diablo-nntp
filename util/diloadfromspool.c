@@ -1220,16 +1220,25 @@ articleThere(History *e, const char *id)
 			art[ah.ArtLen - 1] != 0 && art[ah.ArtLen] == 0) {
 	    char *p = art;
 	    char *end = art + ah.ArtHdrLen;
+	    char *next;
 
+	    /*
+	     * Its header lines, up to the empty line: without a spool
+	     * header ArtHdrLen takes in the body.  As in LoadArticle() in
+	     * diablo the ID begins at the first '<' of the line, and a
+	     * line can have a NUL.
+	     */
 	    *end = 0;
-	    while (p != NULL) {		/* a header line can have a NUL too */
-		if (strncasecmp(p, "Message-ID:", 11) == 0) {
-		    p += 11;
-		    p += strspn(p, " \t\r\n");
+	    for (; p < end && *p != '\n' && (!(ah.StoreType & STORETYPE_WIRE) ||
+				p[0] != '\r' || p[1] != '\n'); p = next) {
+		next = p;
+		do {
+		    next = memchr(next, '\n', end - next);
+		    next = (next == NULL) ? end : next + 1;
+		} while (*next == ' ' || *next == '\t');
+		if (strncasecmp(p, "Message-ID:", 11) == 0 &&
+			(p = memchr(p + 11, '<', next - p - 11)) != NULL)
 		    there |= (strncmp(p, id, strlen(id)) == 0);
-		}
-		if ((p = memchr(p, '\n', end - p)) != NULL)
-		    ++p;
 	    }
 	}
     }

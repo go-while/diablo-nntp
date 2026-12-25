@@ -1018,7 +1018,8 @@ func TestHistoryRebuildCutAndReadError(t *testing.T) {
 // run finds the other copy and must put its place into the entry: the feeder does not find the article
 // at the old one. The same when the length of an entry is wrong, or when the copy has lost its end.
 // An entry whose article is still at its place stays (it has a NUL in a line before its Message-ID),
-// also in a file of the old format, without spool headers.
+// also in a file of the old format, without spool headers. The article is not at its place when
+// another one there has its Message-ID in a line of the body.
 func TestHistoryRebuildArticleTakenBack(t *testing.T) {
 	for _, c := range []struct {
 		name          string
@@ -1030,23 +1031,28 @@ func TestHistoryRebuildArticleTakenBack(t *testing.T) {
 		{"file gone", []string{"first", "back"}, nil},
 		{"still there", []string{"first", "back"}, []string{"first", "back"}},
 		{"old format, still there", []string{"old"}, []string{"old"}},
+		{"old format, its ID in a body there", []string{"old"}, []string{"quote"}},
+		{"its ID in a body there, header length too large", []string{"first", "back"}, []string{"first", "long"}},
 		{"end lost", []string{"first", "back"}, []string{"first", "lost"}},
 		{"wrong length", []string{"first", "longer"}, []string{"first", "same"}},
 	} {
 		for _, gz := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/gzip %v", c.name, gz), func(t *testing.T) {
 				ids := rebuildIDs(t, 3)
-				id := map[string]string{"first": ids[0], "back": ids[1], "old": ids[1], "good": ids[1], "same": ids[2], "longer": ids[2], "lost": ids[1]}
-				text := make(map[string]string)
-				for name, fill := range map[string]int{"first": 0, "back": 100, "good": 150, "longer": 200,
-					"same": 100 + 2*(len(ids[1])-len(ids[2]))} { // the id is in the text twice
-					text[name] = rebuildText(id[name], "X-Fill: "+strings.Repeat("x", fill))
+				id := map[string]string{"first": ids[0], "back": ids[1], "old": ids[1], "good": ids[1], "lost": ids[1],
+					"same": ids[2], "longer": ids[2], "quote": ids[2], "long": ids[2]}
+				text := map[string]string{
+					"back":  strings.Replace(rebuildText(ids[1]), "Subject: r", "Subject: \x00", 1),
+					"old":   "Message-ID: " + ids[1] + "\nLines: 1\n\nbody of " + ids[1] + "\n",
+					"quote": "Message-ID: " + ids[2] + "\nLines: 2\n\nMessage-ID: " + ids[1] + "\nbody of " + ids[2] + "\n",
+					"long":  strings.Replace(rebuildText(ids[2]), "\n\n", "\n\nMessage-ID: "+ids[1]+"\n", 1),
 				}
-				text["lost"] = text["back"]
-				text["old"] = "Message-ID: " + ids[1] + "\nLines: 1\n\nbody of " + ids[1] + "\n"
-				text["back"] = strings.Replace(text["back"], "Subject: r", "Subject: \x00", 1)
-				if len(text["same"]) != len(text["back"]) {
-					t.Fatal("setup: the lengths are not the same")
+				for name := range id { // all have the same length, but these two
+					n := 1000 + map[string]int{"good": 50, "longer": 100}[name]
+					if text[name] == "" {
+						text[name] = rebuildText(id[name])
+					}
+					text[name] = strings.Replace(text[name], "\n\n", "\nX-Fill: "+strings.Repeat("x", n-9-len(text[name]))+"\n\n", 1)
 				}
 				s := NewSite(t, SiteOptions{NoStart: true, Setup: PrimeHostCache})
 				dir := fmt.Sprintf("D.%08x/", rebuildSlot())
@@ -1062,8 +1068,11 @@ func TestHistoryRebuildArticleTakenBack(t *testing.T) {
 						var arts [][]byte
 						for _, a := range files[i] {
 							b, size := rebuildArt(text[a], gz), 24+len(text[a])
-							if a == "old" {
+							switch a {
+							case "old", "quote":
 								b, size = append([]byte(text[a]), 0), len(text[a])
+							case "long":
+								binary.NativeEndian.PutUint32(b[8:], uint32(len(text[a])-1))
 							}
 							if a == "lost" {
 								clear(b[len(b)-20:])
@@ -1106,6 +1115,39 @@ func TestHistoryRebuildArticleTakenBack(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestHistoryRebuildCommentBeforeID (D-570): the feeder takes the Message-ID of an article from the
+// first "<" of its line on, so also behind a comment. A run that finds a second copy of such an
+// article, one without a body from a header-only feed, leaves the entry of the first copy as it is,
+// and the feeder still serves that one with its body.
+func TestHistoryRebuildCommentBeforeID(t *testing.T) {
+	s := NewSite(t, SiteOptions{})
+	id, hist := msgID(t), filepath.Join(s.Dir, "dhistory")
+	p := s.Peer(t)
+	p.ExpectCmd(335, "IHAVE %s", id)
+	p.MustSend(client.Stuff(newArticle("(a comment) "+id, "e2e.test", "comment", "body of "+id)))
+	p.ExpectStatus(235, "IHAVE "+id)
+	p.ExpectCmd(205, "QUIT")
+	s.shutdown(t)
+	entry := rebuildLookup(s, hist, id)
+	head, _, _ := strings.Cut(rebuildText(id, "Bytes: 812"), "body of ")
+	name := fmt.Sprintf("D.%08x/B.0001", rebuildSlot())
+	rebuildWrite(t, s, name, rebuildArt(head, false))
+	stdout, stderr, exit := rebuildRun(t, s, filepath.Join(s.Dir, "spool", "news"), "-q", "-F", hist, name)
+	if exit != 0 || stderr != "" || !strings.Contains(stdout, "diload: 0/1 entries loaded (1 duplicate)") {
+		t.Errorf("exit status %d, %q, %q, want one duplicate", exit, stderr, stdout)
+	}
+	if e := rebuildLookup(s, hist, id); e == "" || e != entry {
+		t.Errorf("the entry is %q, want %q", e, entry)
+	}
+	rebuildStart(t, s)
+	p = s.Peer(t)
+	p.ExpectCmd(220, "ARTICLE %s", id)
+	if l := p.ReadDotLines(); l[len(l)-1] != "body of "+id {
+		t.Errorf("the article is served without its body: %q", l)
+	}
+	p.ExpectCmd(205, "QUIT")
 }
 
 // TestHistoryRebuildEntryChanged (D-570): while a run looks at the place of an entry whose article was

@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -15,7 +16,8 @@ import (
 // article. Only the next one, in the bad block, is missing, and dnewslink keeps its queue line alone.
 // Before, each of them read on behind the article and lost it. Two articles of the same spool
 // object that are not compressed, one with a spool header and one without (not by diablo), are
-// read too.
+// read too. dspoolrefeed counts the missing one as gone. When the bad block is in its gzip data, there
+// is a line about it, and none when it is in its spool header.
 func TestCompressedArticleBeforeBadBlock(t *testing.T) {
 	so := preloadShim(t, "badplace", withMark("#define NO_GUARD\n"+spoolReadSource))
 	s := NewSite(t, SiteOptions{NoStart: true, Newsfeeds: OutNewsfeeds, SpoolCtl: compressedSpoolCtl, Setup: PrimeHostCache})
@@ -33,7 +35,17 @@ func TestCompressedArticleBeforeBadBlock(t *testing.T) {
 		t.Fatalf("setup: diloadfromspool: exit status %d, %q", exit, stderr)
 	}
 	mark := filepath.Join(t.TempDir(), "mark")
-	s.Env = append(s.Env, lockFaultEnv(so), "SHIM_MARK="+mark, fmt.Sprintf("SHIM_AT=%d", len(art)))
+	s.Env = append(s.Env, lockFaultEnv(so), "SHIM_MARK="+mark, fmt.Sprintf("SHIM_AT=%d", len(art)+24))
+	out := s.Run(t, "dspoolrefeed")
+	if want := fmt.Sprintf("B.0001 @ %d: cannot uncompress the article: ", len(art)); strings.Count(out, "cannot uncompress") != 1 ||
+		!strings.Contains(out, want) || !strings.Contains(out, " 3 written\n") || !strings.Contains(out, " 1 file or article gone, 0 damaged,") {
+		t.Errorf("a bad block in the gzip data: want 3 written, 1 gone and a line %q...\n%s", want, out)
+	}
+	if n := len(shimMarked(mark, "bad place: 0")); n != 1 {
+		t.Errorf("setup: %d programs have read the bad block in the gzip data, want 1", n)
+	}
+	os.Remove(mark)
+	s.Env[len(s.Env)-1] = fmt.Sprintf("SHIM_AT=%d", len(art))
 
 	rebuildStart(t, s)
 	for i, id := range ids[:3] {
@@ -50,7 +62,10 @@ func TestCompressedArticleBeforeBadBlock(t *testing.T) {
 		t.Errorf("the bad block was read %d times for the articles before it", n)
 	}
 
-	out := s.Run(t, "dspoolrefeed", "-o", "dqueue/"+OutLabel)
+	out = s.Run(t, "dspoolrefeed", "-o", "dqueue/"+OutLabel)
+	if strings.Contains(out, "cannot uncompress") || !strings.Contains(out, " 1 file or article gone, 0 damaged,") {
+		t.Errorf("a bad block in the spool header: want 1 gone and no line about it\n%s", out)
+	}
 	var got []string
 	for _, l := range refeedLines(t, s, "dqueue/"+OutLabel) {
 		got = append(got, strings.Fields(l)[1])

@@ -301,8 +301,9 @@ NextOutput(void)
  *		     final "." of a wire format article is not one.
  *		     Returns 0, -1 when the file or the article is gone or
  *		     cannot be read, or -2 when a compressed article is
- *		     damaged; a compressed article that cannot be read or
- *		     is damaged is reported on standard error.
+ *		     damaged.  When the data of a compressed article cannot
+ *		     be read or are damaged, that is reported on standard
+ *		     error; a spool header that cannot be read is not.
  */
 typedef struct LineCount {
     int lc_InHead;	/* still in the header */
