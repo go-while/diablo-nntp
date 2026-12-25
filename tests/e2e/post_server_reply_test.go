@@ -4,11 +4,15 @@ package e2e
 // instead of answering.
 
 import (
+	"fmt"
+	"net"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	testkit "github.com/go-while/nntp-testkit"
 	"github.com/go-while/nntp-testkit/fakeserver"
 )
 
@@ -93,6 +97,151 @@ func TestPostServerClosesInsideReply(t *testing.T) {
 				t.Errorf("the post server got %d IHAVE, want 2", n)
 			}
 			c.ExpectCmd(111, "DATE")
+		})
+	}
+}
+
+// TestPostServerNeverAnswersArticle (D-651): the post server answers IHAVE with 335 and closes the
+// connection when it has the article, each time, or does not answer until its time (T10 in
+// dserver.hosts) is over. The post is offered twice, then the client gets a 441, which is in the
+// post log too, and is in step. When another post server gets ready during the second offer,
+// that one gets the article, and the client its 240. Controls: a server that closes once and is
+// then down for two connections gets the post again, and so does one that closes before its 335
+// three times.
+func TestPostServerNeverAnswersArticle(t *testing.T) {
+	const refused = "441 No answer from the post server"
+	for _, tc := range []struct {
+		name   string
+		flags  string
+		want   string
+		offers int32
+	}{
+		{"closes", "o1M", refused, 2},
+		{"does not answer", "o1MT10", refused, 2},
+		{"closes, two servers", "o1M", "240 ", 2},
+		{"closes once, then down", "o1M", "240 ", 2},
+		{"closes before the 335", "o1M", "240 ", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			two := strings.HasSuffix(tc.name, "two servers")
+			wait := func(c <-chan struct{}) {
+				select {
+				case <-c:
+				case <-time.After(60 * time.Second):
+				}
+			}
+			start, ready := make(chan struct{}), make(chan struct{})
+			var offers *atomic.Int32
+			var down atomic.Int32
+			bad, offers := offerServer(t, "127.0.0.1", func(c *fakeserver.Conn, n int32) bool {
+				if n == 0 {
+					if tc.name == "closes once, then down" && offers.Load() == 1 && down.Add(1) <= 2 {
+						return false
+					}
+					return c.WriteLines("200 reader mode") == nil
+				}
+				if tc.name == "closes before the 335" && n < 4 {
+					return false
+				}
+				if n > 1 && strings.HasPrefix(tc.want, "240") && !two {
+					return takePost(c)
+				}
+				_ = c.WriteLines("335 send it")
+				_, _ = c.ReadDotBlock()
+				if n == 2 && two {
+					wait(ready)
+				}
+				if tc.name == "does not answer" {
+					_, _ = c.ReadLine() // until dreaderd closes
+				}
+				return false
+			})
+			_, spool := spoolStore(t)
+			hosts := fmt.Sprintf("127.0.0.1\ts1p%d\n127.0.0.1\t%sp%d\n", spool.Port(), tc.flags, bad.Port())
+			other := &atomic.Int32{}
+			if two {
+				var good *fakeserver.Server
+				good, other = offerServer(t, "127.0.0.2", func(c *fakeserver.Conn, n int32) bool {
+					if n == 0 {
+						wait(start) // not in service before
+						return c.WriteLines("200 reader mode") == nil
+					}
+					return takePost(c)
+				})
+				hosts += fmt.Sprintf("127.0.0.2\to2Mp%d\n", good.Port())
+			}
+			s := NewReaderSite(t, ReaderOptions{Spool: spool, Files: map[string]string{"dserver.hosts": hosts}})
+			defer keepBusy(t, s)()
+			waitSpoolConnects(t, s, "127.0.0.1")
+			c := s.Reader(t)
+			id := msgID(t)
+			c.ExpectCmd(340, "POST")
+			c.MustSend(requeuePostHead(id, "no answer") + "body\r\n.\r\n")
+			if two {
+				testkit.WaitFor(t, 60*time.Second, "the second offer", func() bool { return offers.Load() == 2 })
+				close(start)
+				waitSpoolConnects(t, s, "127.0.0.2")
+				close(ready)
+			}
+			c.Deadline = 150 * time.Second
+			if _, line, err := c.ReadStatus(); err != nil || !strings.HasPrefix(line, tc.want) {
+				t.Errorf("POST: %q (%v), want %q", line, err, tc.want)
+			}
+			if n := offers.Load(); n != tc.offers {
+				t.Errorf("the post server got %d IHAVE, want %d", n, tc.offers)
+			}
+			if n := other.Load(); two && n != 1 {
+				t.Errorf("the other post server got %d IHAVE, want 1", n)
+			}
+			c.ExpectCmd(111, "DATE")
+			if line := "post refused " + id + " " + refused; tc.want == refused {
+				testkit.WaitFor(t, 15*time.Second, "the log line "+line, func() bool { return strings.Contains(generalLog(s), line) })
+			} else if strings.Contains(generalLog(s), line) {
+				t.Errorf("%q in the log", line)
+			}
+		})
+	}
+}
+
+// TestPostServerNextAddress (D-649, D-651): the name of the post server leads to two addresses.
+// dreaderd uses the second one, as nothing listens at the first one at the start. After a quiet
+// minute it would begin with the second one again. That server closes inside its reply to IHAVE,
+// or on the article, and by then there is a good one at the first address: the post goes there,
+// and the client gets its 240, as with a spool server that closes inside its reply (D-571).
+func TestPostServerNextAddress(t *testing.T) {
+	for _, tc := range []struct{ name, reply string }{
+		{"closes inside the reply", "33"},
+		{"closes on the article", "335 send it\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bad, offers := offerServer(t, "127.0.0.1", func(c *fakeserver.Conn, _ int32) bool {
+				_, _ = c.Raw().Write([]byte(tc.reply))
+				if strings.HasSuffix(tc.reply, "\n") {
+					_, _ = c.ReadDotBlock()
+				}
+				return false
+			})
+			port := bad.Port()
+			free6(t, port)
+			env, _ := gaiShimEnv(t, "::1", "127.0.0.1")
+			_, spool := spoolStore(t)
+			s := NewReaderSite(t, ReaderOptions{Spool: spool, Env: env, Files: map[string]string{"dserver.hosts": fmt.Sprintf(
+				"127.0.0.1\ts1p%d\n%s\to1p%d\n", spool.Port(), dualName, port)}})
+			testkit.WaitFor(t, 60*time.Second, "a connection to the second address", func() bool { return bad.Accepted() > 0 })
+			time.Sleep(60 * time.Second) // until dreaderd has seen that this address works
+			good := serveAt(t, fakeserver.Options{Addr: net.JoinHostPort("::1", strconv.Itoa(port)),
+				Handler: fakeserver.PeerHandler(&fakeserver.PeerOptions{})})
+			c := s.Reader(t)
+			c.ExpectCmd(340, "POST")
+			c.MustSend(requeuePostHead(msgID(t), "next address") + "body\r\n.\r\n")
+			c.Deadline = 60 * time.Second
+			c.ExpectStatus(240, "POST article")
+			if n, m := offers.Load(), good.Count("IHAVE"); n != 1 || m != 1 {
+				t.Errorf("%d offers to the bad server, %d to the good one; want 1 and 1:\n%s", n, m,
+					strings.Join(serverLog(s), "\n"))
+			}
 		})
 	}
 }

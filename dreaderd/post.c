@@ -1580,8 +1580,10 @@ NNPostResponse1(Connection *conn)
      * The first time the connection closes inside the line, it is lost as
      * one that closes before the line: the post goes to the next one.
      */
-    if (len > 0 && conn->co_RMBuf.mh_NoNL && conn->co_SReq->sr_Ended++ == 0)
+    if (len > 0 && conn->co_RMBuf.mh_NoNL && conn->co_SReq->sr_Ended++ == 0) {
+	forgetServerAddr(conn);		/* begin with the first address */
 	len = -1;
+    }
     if (len > 0) {
 	int code;
 
@@ -1694,6 +1696,36 @@ postFreeIHaveMsgId(Connection *cc)
 	zfreeStr(&cc->co_MemPool, &cc->co_IHaveMsgId);
 }
 
+/*
+ * postNoAnswer() - the post server asked for the article, but the connection
+ *		    ended, or its time (flag T) was over, before the answer.
+ *		    The post is offered again, once: that has no end with a
+ *		    server that does it each time.  After the second time
+ *		    another post server that is connected gets it, or the
+ *		    client a 441.  A connection that ends before the 335 does
+ *		    not count: the server may be restarted, and the post
+ *		    waits for it.  As spoolReplyEnded().
+ */
+static void
+postNoAnswer(Connection *conn)
+{
+    static const char reply[] = "441 No answer from the post server to this article\r\n";
+    ServReq *sreq = conn->co_SReq;
+    Connection *cc = sreq ? sreq->sr_CConn : NULL;
+
+    if (cc == NULL || sreq->sr_Ended++ == 0) {
+	forgetServerAddr(conn);		/* begin with the first address */
+	NNServerTerminate(conn);
+	return;
+    }
+    logit(LOG_ERR, "post server %s: no answer to the article of post %s, not offered again",
+	conn->co_Desc->d_Id, sreq->sr_MsgId);
+    conn->co_Flags |= COF_BROKEN;
+    NNFinishSReq(conn, reply, 1);
+    if (cc->co_SReq == NULL)	/* no other server has it now */
+	PostLogRefused(cc, cc->co_IHaveMsgId, reply);
+}
+
 void
 NNPostResponse2(Connection *conn)
 {
@@ -1756,7 +1788,7 @@ NNPostResponse2(Connection *conn)
 	    NNFinishSReq(conn, errMsg, 0);
 	}
     } else if (len < 0 || postServerTimedOut(conn)) {
-	NNServerTerminate(conn);
+	postNoAnswer(conn);
     } /* else we haven't gotten the reponse yet */
 }
 
