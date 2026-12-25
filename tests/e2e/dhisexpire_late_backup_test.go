@@ -29,9 +29,11 @@ import (
 //	                   the first write() to the file writes only half of its bytes
 //	LATEBAK_HOLD=dir   the step LATEBAK_AT makes dir/reached and waits for dir/go (at most 60 s)
 //	LATEBAK_AT=step    write: before the second write(), the default; close: after the first
-//	                   close() of the file; rename: before the rename() to path
+//	                   close() of the file; rename: before the rename() to path; dead: when the
+//	                   history has been marked dead
 //	LATEBAK_ENOSPC=1   every write() from the second on fails with ENOSPC
 //	LATEBAK_CLOSE=1    the first close() of the file reports EIO
+//	LATEBAK_UNBUFFERED=1  each output line is written at once, as when the buffer is full
 //
 // It writes "latebak: marked dead" to stderr when a history is marked dead (the write of a header
 // with HDEADMAGIC).
@@ -64,6 +66,15 @@ link(const char *from, const char *to)
 	return -1;
     }
     return real(from, to);
+}
+
+static void __attribute__((constructor))
+unbuffered(void)
+{
+    const char *on = getenv("LATEBAK_UNBUFFERED");
+
+    if (on != NULL && *on != 0)
+	setvbuf(stdout, NULL, _IONBF, 0);
 }
 
 /* Is fd the unfinished backup? */
@@ -138,8 +149,14 @@ write(int fd, const void *buf, size_t n)
 	real = (ssize_t (*)(int, const void *, size_t))dlsym(RTLD_NEXT, "write");
     if (n == HEADSIZE) {
 	memcpy(&magic, buf, sizeof(magic));
-	if (magic == 0xDEADF5E6U && real(2, dead, sizeof(dead) - 1) < 0)
-	    _exit(99);
+	if (magic == 0xDEADF5E6U) {
+	    ssize_t r = real(fd, buf, n);
+
+	    if (real(2, dead, sizeof(dead) - 1) < 0)
+		_exit(99);
+	    hold("dead");
+	    return r;
+	}
     }
     if (n <= HEADSIZE || !isbackup(fd))
 	return real(fd, buf, n);
@@ -453,10 +470,13 @@ func TestDhisexpireBackupCopyFails(t *testing.T) {
 				t.Errorf("exit status %d, want 1\n%s", got, out)
 			}
 			for _, want := range []string{"Unable to copy the old history to " + bak + ": ",
-				tc.reason.Error(), "The new history is in use"} {
-				if !strings.Contains(strings.ToLower(out), strings.ToLower(want)) {
+				"The new history is in use"} {
+				if !strings.Contains(out, want) {
 					t.Errorf("the output has no %q\n%s", want, out)
 				}
+			}
+			if !hasReason(out, "", tc.reason) {
+				t.Errorf("the output does not name the error %q\n%s", tc.reason, out)
 			}
 			wantNewHistory(t, hist, keep)
 			if b, err := os.ReadFile(bak); err != nil || string(b) != "an earlier backup" {
@@ -649,10 +669,8 @@ func TestDhisexpireBackupNotPossible(t *testing.T) {
 			if got := lateExitStatus(t, err); got != 1 {
 				t.Errorf("exit status %d, want 1\n%s", got, out)
 			}
-			for _, want := range []string{bak + ": " + tc.reason.Error(), "keeping old history"} {
-				if !strings.Contains(strings.ToLower(out), strings.ToLower(want)) {
-					t.Errorf("the output has no %q\n%s", want, out)
-				}
+			if !hasReason(out, bak+": ", tc.reason) || !strings.Contains(out, "keeping old history") {
+				t.Errorf("the output does not name the backup, the error %q and that the old history is kept\n%s", tc.reason, out)
 			}
 			if strings.Contains(out, "latebak: marked dead") {
 				t.Errorf("the history was marked dead before the backup file was opened\n%s", out)
@@ -754,31 +772,49 @@ func TestDhisexpireBackupNextToNew(t *testing.T) {
 	}
 }
 
-// TestDhisexpireBackupOutputClosed: when nobody reads the output of dhisexpire -a -m any more, the
-// message before the copy of the old history does not end the run: exit status 0 and a whole
-// backup. Fails on a first version of the late copy: SIGPIPE ended the run without a backup.
+// TestDhisexpireBackupOutputClosed: when nobody reads the output of dhisexpire -a -m any more from
+// the moment on when the history is marked dead, the run goes on: exit status 0 and a whole
+// backup. Fails on main without a buffer for the output: SIGPIPE ended the run at the next line,
+// and the history stayed marked dead. Fails with a buffer on a first version of the late copy,
+// where SIGPIPE ended the run before the copy.
 func TestDhisexpireBackupOutputClosed(t *testing.T) {
 	so := preloadShim(t, "latebackup", lateBackupSource)
-	s := NewSite(t, SiteOptions{NoStart: true})
-	hist := newHistory(t, s)
-	record := addRecord(t, s, hist)
-	keep := keepHistory(t, hist)
-	bak := filepath.Join(t.TempDir(), "dhistory.bak")
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct{ name, env string }{
+		{"Buffered", "LATEBAK_UNBUFFERED="},
+		{"Unbuffered", "LATEBAK_UNBUFFERED=1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewSite(t, SiteOptions{NoStart: true})
+			hist := newHistory(t, s)
+			record := addRecord(t, s, hist)
+			keep := keepHistory(t, hist)
+			bak := filepath.Join(t.TempDir(), "dhistory.bak")
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+			run := &lateBackup{hold: t.TempDir()}
+			cmd := exec.Command(filepath.Join(s.Bin, "dhisexpire"), "-a", "-m", "-o", bak, hist)
+			cmd.Dir = s.Dir
+			cmd.Env = append(append(os.Environ(), s.Env...), lockFaultEnv(so), "LATEBAK="+bak,
+				"LATEBAK_HOLD="+run.hold, "LATEBAK_AT=dead", tc.env)
+			cmd.Stdout = w
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			testkit.WaitFor(t, 60*time.Second, "dhisexpire to mark the history dead", func() bool {
+				return fileExists(filepath.Join(run.hold, "reached"))
+			})
+			r.Close() // the few lines until now fit into the pipe
+			run.release(t)
+			if err := cmd.Wait(); err != nil {
+				t.Errorf("dhisexpire with a closed output pipe: %v, want exit status 0", err)
+			}
+			wantNewHistory(t, hist, keep)
+			wantWholeBackup(t, s, bak, keep, record, "")
+		})
 	}
-	r.Close()
-	defer w.Close()
-	cmd := exec.Command(filepath.Join(s.Bin, "dhisexpire"), "-a", "-m", "-o", bak, hist)
-	cmd.Dir = s.Dir
-	cmd.Env = append(append(os.Environ(), s.Env...), lockFaultEnv(so), "LATEBAK="+bak)
-	cmd.Stdout = w
-	if err := cmd.Run(); err != nil {
-		t.Errorf("dhisexpire with a closed output pipe: %v, want exit status 0", err)
-	}
-	wantNewHistory(t, hist, keep)
-	wantWholeBackup(t, s, bak, keep, record, "")
 }
 
 // TestDhisexpireBackupNameInUse: a backup that would replace the history, the new history or the
@@ -1033,7 +1069,7 @@ func TestDhisexpireBackupIsDirectory(t *testing.T) {
 		err := <-done
 		out := buf.String()
 		if got := lateExitStatus(t, err); got != 1 ||
-			!strings.Contains(strings.ToLower(out), bakReason(bak, syscall.EISDIR)) {
+			!hasReason(out, bak+": ", syscall.EISDIR) {
 			t.Errorf("dhisexpire %v: exit status %d, want 1 and the reason\n%s", args, got, out)
 		}
 		a, errA := os.Stat(hist)
@@ -1047,10 +1083,13 @@ func TestDhisexpireBackupIsDirectory(t *testing.T) {
 	}
 }
 
-// bakReason is the end of the error for the file name with the reason e, in lower case, as the
-// texts of the C library and of Go differ in that.
-func bakReason(name string, e syscall.Errno) string {
-	return strings.ToLower(name + ": " + e.Error())
+// hasReason reports whether out has the text before and then the text of the error e. The C
+// library and Go write it with other capitals, and musl and illumos have another text for EIO.
+func hasReason(out, before string, e syscall.Errno) bool {
+	out = strings.ToLower(out)
+	before = strings.ToLower(before)
+	return strings.Contains(out, before+strings.ToLower(e.Error())) ||
+		e == syscall.EIO && (strings.Contains(out, before+"input/output error") || strings.Contains(out, before+"i/o error"))
 }
 
 // TestDhisexpireBackupNameUnknown: when the directory of a name cannot be looked at (EIO), dhisexpire
@@ -1107,13 +1146,13 @@ func TestDhisexpireBackupNameUnknown(t *testing.T) {
 			if b, err := os.ReadFile(hist); err != nil || !bytes.Equal(b, before) {
 				t.Errorf("stat %d of the directory fails: the history has changed (%v)\n%s", nth, err, out)
 			}
-			reason := "would replace" // the names were compared
 			if strings.Contains(out, "statdir: failed") {
-				reason = strings.ToLower(syscall.EIO.Error())
 				failed++
-			}
-			if !strings.Contains(strings.ToLower(out), reason) {
-				t.Errorf("stat %d of the directory: the output has no %q\n%s", nth, reason, out)
+				if !hasReason(out, "", syscall.EIO) {
+					t.Errorf("stat %d of the directory fails: the output does not name the error\n%s", nth, out)
+				}
+			} else if !strings.Contains(out, "would replace") { // the names were compared
+				t.Errorf("stat %d of the directory: no reason\n%s", nth, out)
 			}
 		}
 		if failed < 4 {
