@@ -626,24 +626,53 @@ func TestHistoryRebuildFeederPlaces(t *testing.T) {
 	}
 }
 
-// TestHistoryRebuildHeaderOnly (D-569): an article without a body from a header-only feed (MODE HEADFEED)
-// is header-only in a new history too: the entry is the same as before, the feeder answers 430 to
-// ARTICLE and BODY and gives the header, and the list of -Q says so. The others stay whole, also one
-// without a body, and one with a body and a Bytes: line. A control message comes from such a feed
-// with its body, if it has one: the feeder had marked it header-only, in the new history it is whole.
+// TestHistoryRebuildHeaderOnly (D-569): in a new history an article with a Bytes: line and without a body
+// is header-only, as the feeder marks the articles of a header-only feed (MODE HEADFEED): it answers 430
+// to ARTICLE and BODY and gives the header, and the list of -Q says so. All others are whole. That is what
+// the feeder had entered, except for two kinds: a whole article with a Bytes: line and an empty body, and
+// an article of a header-only feed with a body (a control message, or one empty line).
 func TestHistoryRebuildHeaderOnly(t *testing.T) {
+	// check asks the feeder for an article of the new history, and looks at its flag in the list of -Q.
+	check := func(t *testing.T, p *client.Conn, list, id, flag string, body []string) {
+		t.Helper()
+		for cmd, ok := range map[string]int{"ARTICLE": 220, "BODY": 222} {
+			code, line := p.Cmd("%s %s", cmd, id)
+			var got []string
+			if code == ok {
+				got = p.ReadDotLines()
+			}
+			if cmd == "ARTICLE" {
+				_, got = splitArticle(got)
+			}
+			if flag == "1" {
+				ok = 430
+			}
+			if code != ok || !slices.Equal(got, body) {
+				t.Errorf("%s: %q with the body %q, want %d with %q", cmd, line, got, ok, body)
+			}
+		}
+		p.ExpectCmd(221, "HEAD %s", id)
+		if got := headerValue(p.ReadDotLines(), "Message-ID"); got != id {
+			t.Errorf("the header has the Message-ID %q, want %q", got, id)
+		}
+		_, line, _ := strings.Cut(list, "\t"+id+"\t") // groups, distribution, path, flag
+		if f := strings.Split(line, "\t"); len(f) < 4 || f[3] != flag {
+			t.Errorf("-Q has %.40q for %s, want the flag %s", line, id, flag)
+		}
+	}
 	arts := []struct {
 		mode, flag string
 		tail       []string // the last header lines, the empty line, the body
-		article    int      // the reply to ARTICLE and BODY
 	}{
-		{"HEADFEED", "1", []string{"Bytes: 812", ""}, 430}, // 11 bytes with the LF
-		{"HEADFEED", "1", []string{"Bytes: 1812 20", ""}, 430},
-		{"HEADFEED", "1", []string{"Control: cancel <none@e2e.test>", "Bytes: 812", ""}, 430},
-		{"HEADFEED", "0", []string{"Control: cancel <none@e2e.test>", "Bytes: 812", "", "body"}, 220},
-		{"ARTFEED", "0", []string{"Lines: 1", "", "body"}, 220},
-		{"ARTFEED", "0", []string{"Lines: 0", ""}, 220},
-		{"ARTFEED", "0", []string{"Bytes: 812", "", "1"}, 220},
+		{"HEADFEED", "1", []string{"Bytes: 812", ""}}, // 11 bytes with the LF
+		{"HEADFEED", "1", []string{"Bytes: 1812 20", ""}},
+		{"HEADFEED", "0", []string{"Bytes: 812", "", ""}},
+		{"HEADFEED", "1", []string{"Control: cancel <none@e2e.test>", "Bytes: 812", ""}},
+		{"HEADFEED", "0", []string{"Control: cancel <none@e2e.test>", "Bytes: 812", "", "body"}},
+		{"ARTFEED", "0", []string{"Lines: 1", "", "body"}},
+		{"ARTFEED", "0", []string{"Lines: 0", ""}},
+		{"ARTFEED", "0", []string{"Bytes: 812", "", "1"}},
+		{"ARTFEED", "1", []string{"Bytes: 812", ""}},
 	}
 	for _, c := range []struct{ name, wire, spool string }{
 		{"text", "off", ""},
@@ -677,51 +706,54 @@ func TestHistoryRebuildHeaderOnly(t *testing.T) {
 			p.Strict = false
 			for i, a := range arts {
 				entry, want := rebuildLookup(s, hist, ids[i]), rebuildLookup(s, hist+".old", ids[i])
-				if a.mode == "HEADFEED" && a.flag == "0" {
-					want = strings.NewReplacer("ex=32868", "ex=100", "f=H", "f=").Replace(want)
+				if (a.mode == "HEADFEED") != (a.flag == "1") { // not what the feeder had entered
+					want = strings.NewReplacer("ex=32868", "ex=100", "f=H]", "f=]", "ex=100", "ex=32868", "f=]", "f=H]").Replace(want)
 				}
 				if entry == "" || entry != want {
 					t.Errorf("article %d: the new history has %q, want %q", i+1, entry, want)
 				}
-				code, line := p.Cmd("ARTICLE %s", ids[i])
-				if code == 220 {
-					p.ReadDotLines()
-				}
-				if code != a.article {
-					t.Errorf("article %d: ARTICLE %q, want %d", i+1, line, a.article)
-				}
-				if code, line = p.Cmd("BODY %s", ids[i]); code == 222 {
-					p.ReadDotLines()
-				}
-				if (code == 222) != (a.article == 220) || (code != 222 && code != 430) {
-					t.Errorf("article %d: BODY %q, ARTICLE %d", i+1, line, a.article)
-				}
-				p.ExpectCmd(221, "HEAD %s", ids[i])
-				if id := headerValue(p.ReadDotLines(), "Message-ID"); id != ids[i] {
-					t.Errorf("article %d: the header has the Message-ID %q", i+1, id)
-				}
-				_, line, _ = strings.Cut(list, "\t"+ids[i]+"\t") // groups, distribution, path, flag
-				if f := strings.Split(line, "\t"); len(f) < 4 || f[3] != a.flag {
-					t.Errorf("article %d: -Q has %.40q, want the flag %s", i+1, line, a.flag)
-				}
+				_, body := splitArticle(a.tail)
+				check(t, p, list, ids[i], a.flag, body)
 			}
 			p.ExpectCmd(205, "QUIT")
 		})
 	}
-	// Wire format as older versions took it: the empty line in front of the "." line is a bare LF.
-	s := NewSite(t, SiteOptions{})
-	for i, gz := range []bool{false, true} {
-		id, name := msgID(t), fmt.Sprintf("D.%08x/B.%04x", rebuildSlot(), i+1)
-		head, _, _ := strings.Cut(rebuildText(id, "Bytes: 812"), "\nbody of ")
-		art := rebuildArt(strings.ReplaceAll(head, "\n", "\r\n")+"\n.\r\n", gz)
-		art[4] ^= 1 | 4
-		rebuildWrite(t, s, name, art)
-		hist := filepath.Join(s.Dir, "dhistory")
-		rebuildRun(t, s, filepath.Join(s.Dir, "spool", "news"), "-q", "-F", hist, name)
-		if e := rebuildLookup(s, hist, id); !strings.Contains(e, "f=H]") {
-			t.Errorf("bare LF, gzip %v: the entry is %q, want header-only", gz, e)
+	// What only versions before 7.0 stored: in wire format a bare LF as the empty line, without a body and
+	// with one empty line as the body, and in text format CR LF as the empty line (CR CR LF from the peer).
+	t.Run("older versions", func(t *testing.T) {
+		ends := []struct {
+			format    byte // 1: text, 4: wire format
+			end, flag string
+			body      []string
+		}{{4, "\n.\r\n", "1", nil}, {4, "\n\n.\r\n", "0", []string{""}}, {1, "\r\n", "1", nil}}
+		s := NewSite(t, SiteOptions{})
+		hist, name := filepath.Join(s.Dir, "dhistory"), fmt.Sprintf("D.%08x/B.0001", rebuildSlot())
+		ids := rebuildIDs(t, 2*len(ends)) // each plain and gzipped
+		arts := make([][]byte, len(ids))
+		for i, id := range ids {
+			e := ends[i/2]
+			head, _, _ := strings.Cut(rebuildText(id, "Bytes: 812"), "\nbody of ")
+			if e.format == 4 {
+				head = strings.ReplaceAll(head, "\n", "\r\n")
+			}
+			arts[i] = rebuildArt(head+e.end, i%2 == 1)
+			arts[i][4] = arts[i][4]&^1 | e.format
+			binary.NativeEndian.PutUint32(arts[i][8:], uint32(len(head)))
 		}
-	}
+		rebuildWrite(t, s, name, arts...)
+		rebuildRun(t, s, filepath.Join(s.Dir, "spool", "news"), "-q", "-F", hist, name)
+		list, _, _ := rebuildRun(t, s, s.Dir, "-Q", "-a")
+		p := s.Peer(t)
+		p.Strict = false
+		for i, id := range ids {
+			e := ends[i/2]
+			if l := rebuildLookup(s, hist, id); l == "" || strings.Contains(l, "f=H]") != (e.flag == "1") {
+				t.Errorf("article %d: the entry is %q, want the flag %s", i+1, l, e.flag)
+			}
+			check(t, p, list, id, e.flag, e.body)
+		}
+		p.ExpectCmd(205, "QUIT")
+	})
 }
 
 // rebuildLongerRest is a file whose last article is followed by the end of a longer one that was in

@@ -936,11 +936,12 @@ ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spool
 	arthdrlen = ah.ArtHdrLen;
 	gz = (ah.StoreType & STORETYPE_GZIP) != 0;
 	/*
-	 * Only the header lines are needed, but a compressed article shows
-	 * only as a whole that it is not damaged.  It is uncompressed from
-	 * memory: from a file zlib reads on behind the article.
+	 * Only the header lines and the byte behind them are needed, but a
+	 * compressed article shows only as a whole that it is not damaged.
+	 * It is uncompressed from memory: from a file zlib reads on behind
+	 * the article.
 	 */
-	len = gz ? ah.StoreLen - ah.HeadLen : ah.ArtHdrLen;
+	len = gz ? ah.StoreLen - ah.HeadLen : ah.ArtHdrLen + 1;
 	artbase = (char *)malloc((size_t)len + 1);
 	if (artbase == NULL || spoolPeek(fd, artbase, len, b + ah.HeadLen) != len) {
 	    LoadFailed = 1;
@@ -1024,6 +1025,9 @@ ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spool
 	    what = "no valid Message-ID in the article";
 	if (what == NULL) {
 	    History h = { 0 };
+	    /* what is behind the header lines, without the "." line */
+	    int end = (int)(ah.ArtLen - ah.ArtHdrLen) -
+				((ah.StoreType & STORETYPE_WIRE) ? 3 : 0);
 
 	    h.hv = msgidhash(id);
 	    h.iter = iter;
@@ -1033,13 +1037,13 @@ ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spool
 	    h.bsize = ah.StoreLen - 1;
 	    /*
 	     * An article from a header-only feed always has a Bytes: line,
-	     * as diablo refuses it without one, and unless it is a control
-	     * message with a body, nothing is behind the empty line (in
-	     * wire format only the "." line; older versions took a bare LF
-	     * for the empty line in front of it).
+	     * as diablo refuses it without one, and seldom a body (a control
+	     * message can have one).  Without a body only the empty line is
+	     * there: LF, or CR LF in wire format.  Versions before 7.0 took
+	     * the other one too.  LF LF is a body of one empty line.
 	     */
-	    headOnly = haveBytes && ah.ArtLen - ah.ArtHdrLen <=
-				((ah.StoreType & STORETYPE_WIRE) ? 5 : 1);
+	    headOnly = haveBytes && (end < 2 ||
+				(end == 2 && artbase[ah.ArtHdrLen] == '\r'));
 	    if (headOnly)
 		h.exp |= EXPF_HEADONLY;
 	    cSize[0] = 0;
