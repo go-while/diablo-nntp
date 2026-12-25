@@ -564,6 +564,56 @@ func TestDhisexpireBackupSignalAtRename(t *testing.T) {
 	wantWholeBackup(t, s, bak, keep, record, "")
 }
 
+// TestDhisexpireBackupNohup: dhisexpire -a started with SIGHUP ignored, as nohup does, keeps ignoring
+// it. A SIGHUP while it copies the old history, or while the history is marked dead, does not end
+// the run: exit status 0 and a whole backup. Fails on a first version of the late copy, and the
+// second case fails on main.
+func TestDhisexpireBackupNohup(t *testing.T) {
+	late := preloadShim(t, "latebackup", lateBackupSource)
+	swap := preloadShim(t, "swapsig", swapSignalSource)
+	for _, during := range []string{"Copy", "Dead"} {
+		t.Run(during, func(t *testing.T) {
+			s := NewSite(t, SiteOptions{NoStart: true})
+			hist := newHistory(t, s)
+			record := addRecord(t, s, hist)
+			keep := keepHistory(t, hist)
+			bak := filepath.Join(t.TempDir(), "dhistory.bak")
+			hold := t.TempDir()
+			env := []string{lockFaultEnv(late), "LATEBAK=" + bak, "LATEBAK_HOLD=" + hold}
+			if during == "Dead" { // on one filesystem the backup is made while the history is dead
+				env = []string{lockFaultEnv(swap), "SWAPSIG=" + strconv.Itoa(int(syscall.SIGHUP)), "SWAPSIG_RENAME=" + bak}
+			}
+			cmd := exec.Command("/bin/sh", "-c", `trap "" HUP; exec "$@"`, "sh",
+				filepath.Join(s.Bin, "dhisexpire"), "-a", "-m", "-o", bak, hist)
+			cmd.Dir = s.Dir
+			cmd.Env = append(append(os.Environ(), s.Env...), env...)
+			var out bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &out, &out
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if during == "Copy" {
+				run := &lateBackup{hold: hold}
+				testkit.WaitFor(t, 60*time.Second, "dhisexpire to copy the old history", func() bool {
+					return fileExists(filepath.Join(hold, "reached"))
+				})
+				if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+					t.Error(err)
+				}
+				run.release(t)
+			}
+			if err := cmd.Wait(); err != nil {
+				t.Fatalf("dhisexpire: %v, want exit status 0\n%s", err, out.String())
+			}
+			if during == "Dead" && !strings.Contains(out.String(), "swapsig: renamed") {
+				t.Fatalf("the signal was not raised\n%s", out.String())
+			}
+			wantNewHistory(t, hist, keep)
+			wantWholeBackup(t, s, bak, keep, record, "")
+		})
+	}
+}
+
 // TestDhisexpireBackupNotPossible (D-577): when the backup file on another filesystem cannot be
 // made (no such directory, or no right to write there), dhisexpire -a -m ends with exit status 1
 // and the reason before it has marked the history dead, and leaves the history as it was. Fails
@@ -827,7 +877,7 @@ func TestDhisexpireNewHistoryGone(t *testing.T) {
 	in.Close()
 	err := <-done
 	out := buf.String()
-	if got := lateExitStatus(t, err); got != 1 || !strings.Contains(out, "The new history is not at its name any more") {
+	if got := lateExitStatus(t, err); got != 1 || !strings.Contains(out, "The new history was removed or replaced") {
 		t.Errorf("exit status %d, want 1 and the reason\n%s", got, out)
 	}
 	if strings.Contains(out, "latebak: marked dead") || markedDead(t, hist) {
