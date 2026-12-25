@@ -12,7 +12,8 @@ import (
 
 // dirSwapSource is an LD_PRELOAD shim for dcancel. dcancel asks for its process ID for the name of
 // its copy, when it has the spool file $DIRSWAP open. The shim then does what dexpire and diablo can
-// do at that moment: the directory of the file goes away, and a new one holds $DIRSWAP_NEW.
+// do at that moment: the directory of the file goes away, and a new one holds $DIRSWAP_NEW. With
+// $DIRSWAP_LATE it does so when dcancel has just removed its empty copy.
 const dirSwapSource = `#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdio.h>
@@ -21,10 +22,9 @@ const dirSwapSource = `#define _GNU_SOURCE
 #include <sys/stat.h>
 #include <unistd.h>
 
-pid_t
-getpid(void)
+static void
+dirswap(void)
 {
-    pid_t (*real)(void) = (pid_t (*)(void))dlsym(RTLD_NEXT, "getpid");
     const char *file = getenv("DIRSWAP");
     static int done;
     struct stat a, b;
@@ -32,30 +32,48 @@ getpid(void)
     int fd;
 
     if (done || file == NULL || stat(file, &a) != 0)
-	return real();
+	return;
     for (fd = 3; fd < 256; ++fd) {
 	if (fstat(fd, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino)
 	    break;
     }
     if (fd == 256)
-	return real();
+	return;
     done = 1;
     snprintf(dir, sizeof(dir), "%s", file);
     *strrchr(dir, '/') = 0;
     snprintf(gone, sizeof(gone), "%s.gone", getenv("DIRSWAP_NEW"));
     if (rename(dir, gone) != 0 || mkdir(dir, 0755) != 0 || rename(getenv("DIRSWAP_NEW"), file) != 0)
 	perror("dirswap");
-    return real();
+}
+
+pid_t
+getpid(void)
+{
+    if (getenv("DIRSWAP_LATE") == NULL)
+	dirswap();
+    return ((pid_t (*)(void))dlsym(RTLD_NEXT, "getpid"))();
+}
+
+int
+remove(const char *path)
+{
+    int r = ((int (*)(const char *))dlsym(RTLD_NEXT, "remove"))(path);
+
+    if (r == 0 && getenv("DIRSWAP_LATE") != NULL && strstr(path, "/.dcancel.") != NULL)
+	dirswap();
+    return r;
 }
 `
 
 // TestDcancelOtherFile (D-661): while dcancel -s reads a spool file, dexpire removes the directory and
 // diablo makes it again, with a new file of the same name. Expected, when dcancel would put its copy in
-// place ("last") and when it would remove the emptied file ("all"): the new file and the history stay as
-// they are, dcancel leaves no copy, says why and exits 1. Fails before the fix: the new file is lost.
+// place ("last"), when it would remove the emptied file ("all"), and when the directory changes between
+// the removal of the empty copy and that of the file ("late"): the new file and the history stay as they
+// are, dcancel leaves no copy, says why and exits 1. Fails before the fix: the new file is lost.
 func TestDcancelOtherFile(t *testing.T) {
 	so := preloadShim(t, "dirswap", dirSwapSource)
-	for mode, from := range map[string]int{"last": 2, "all": 0} {
+	for mode, from := range map[string]int{"last": 2, "all": 0, "late": 0} {
 		t.Run(mode, func(t *testing.T) {
 			s, ids, path, old := cancelOffsetSite(t, false, false)
 			want := bytes.ReplaceAll(old, []byte("offset-"), []byte("newer--"))
@@ -65,8 +83,11 @@ func TestDcancelOtherFile(t *testing.T) {
 				t.Fatal(err)
 			}
 			history := mustRead(t, filepath.Join(s.Dir, "dhistory"))
-			out, err := runWith(t, s, strings.Join(ids[from:], "\n")+"\n",
-				[]string{lockFaultEnv(so), "DIRSWAP=" + path, "DIRSWAP_NEW=" + other}, "dcancel", "-s")
+			env := []string{lockFaultEnv(so), "DIRSWAP=" + path, "DIRSWAP_NEW=" + other}
+			if mode == "late" {
+				env = append(env, "DIRSWAP_LATE=1")
+			}
+			out, err := runWith(t, s, strings.Join(ids[from:], "\n")+"\n", env, "dcancel", "-s")
 			if !fileExists(other + ".gone") {
 				t.Fatalf("the directory was not changed:\n%s", out)
 			}
