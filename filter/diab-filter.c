@@ -34,7 +34,7 @@
 
 /*
  * Seconds the filter has for one article, to take it and to answer.  The
- * master serves no feed in that time.
+ * master queues no article for the feeds in that time.
  */
 #define FILTER_TIMEOUT	60
 
