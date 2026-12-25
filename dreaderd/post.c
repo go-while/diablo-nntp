@@ -1575,7 +1575,14 @@ NNPostResponse1(Connection *conn)
     conn->co_Func = NNPostResponse1;
     conn->co_State = "pores1";
 
-    if ((len = MBReadLine(&conn->co_RMBuf, &buf)) > 0) {
+    len = MBReadLine(&conn->co_RMBuf, &buf);
+    /*
+     * The first time the connection closes inside the line, it is lost as
+     * one that closes before the line: the post goes to the next one.
+     */
+    if (len > 0 && conn->co_RMBuf.mh_NoNL && conn->co_SReq->sr_Ended++ == 0)
+	len = -1;
+    if (len > 0) {
 	int code;
 
 	LogCmd(conn, '<', buf);
