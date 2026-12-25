@@ -71,6 +71,9 @@ retrieve article bodies from remote spool sources via the 'article
 <message-id>' NNTP command.  It implements the entire NNTP command
 set including xover and xhdr extensions.  It is also able to maintain
 a local article cache though this feature is not always appropriate.
+A cancel that dreaderd executes takes the article out of the overview (groups
+and article numbers) only: by its Message-ID it can be read as long as a
+spool or the article cache has it.
 You can create a multi-level cache by having the leaf dreaderd use
 another dreaderd for its spool access.  Several topologies are
 typical.

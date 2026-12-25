@@ -144,6 +144,8 @@
 
 /*
  * Enable NetRemote authentication.  Works on FreeBSD, requires DES.
+ * Only for a trusted network: the server's answer is not encrypted and
+ * nothing ties it to the request.
  */
 
 #undef	NETREMOTE_ENABLED
