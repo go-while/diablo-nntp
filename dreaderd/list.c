@@ -30,10 +30,36 @@ void NNStartListActiveScan(Connection *conn, const char *wc, TimeRestrict *tr, i
 void NNListActiveScan(Connection *conn);
 void NNListGroup(Connection *conn);
 
+/*
+ * Match a group name against a wildmat (RFC 3977 4.2): patterns separated by
+ * commas, the last one that matches decides, and a '!' in front of it
+ * excludes the group.  Each comma is a 0 while the pattern before it is
+ * compared.
+ */
+static int
+ListPatMatch(char *pat, const char *group)
+{
+    int found = 0;
+
+    while (pat != NULL) {
+	char *comma = strchr(pat, ',');
+	int neg = (*pat == '!');
+
+	if (comma != NULL)
+	    *comma = 0;
+	if (WildCmp(pat + neg, group) == 0)
+	    found = !neg;
+	if (comma != NULL)
+	    *comma++ = ',';
+	pat = comma;
+    }
+    return(found);
+}
+
 static int
 ListActiveMatch(Connection *conn, const char *group, struct GroupList *groups)
 {
-    return (conn->co_ListPat == NULL || WildCmp(conn->co_ListPat, group) == 0) &&
+    return (conn->co_ListPat == NULL || ListPatMatch(conn->co_ListPat, group)) &&
 	(groups == NULL || GroupFindWild(group, groups));
 }
 
@@ -270,7 +296,7 @@ NNStartListActiveScan(Connection *conn, const char *wc, TimeRestrict *tr, int mo
      * Initiate active file scan, but optimize if specific group requested
      */
 
-    if (wc == NULL || strchr(wc, '*') || strchr(wc, '?')) {
+    if (wc == NULL || strpbrk(wc, "*?,")) {
 	int skip = LIST_PASS_SKIPBYTES;	/* deleted rows before the first record */
 
 	conn->co_ListRec = (conn->co_ListCacheMode == ACMODE_READ) ? 0 :

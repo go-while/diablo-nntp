@@ -1,0 +1,1 @@
+- `dreaderd`: `LIST ACTIVE`, `LIST NEWSGROUPS`, `LIST ACTIVE.TIMES` and `XGTITLE` now take a wildmat with several patterns, as RFC 3977 describes it: separated by commas, a `!` in front of a pattern excludes the groups it matches, and the last pattern that matches a group decides. Before, `LIST ACTIVE comp.*,news.*` got an empty list (D-380).
