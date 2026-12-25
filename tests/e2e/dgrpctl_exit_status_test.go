@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -132,5 +133,27 @@ func TestDgrpctlCheckgroupsReadError(t *testing.T) {
 	}
 	if after := s.Run(t, "dgrpctl", "listnewsgroups", "e2e.*d"); after != before {
 		t.Errorf("the second and third group are\n%s\nthey were\n%s\n%s", after, before, out)
+	}
+}
+
+// TestDgrpctlMasscancelReadError (D-351): `dgrpctl masscancel` whose standard input is a
+// directory, so that the first read fails (EISDIR). It says so and exits with 1; it was 0,
+// without a word. Skipped where a directory can be read.
+func TestDgrpctlMasscancelReadError(t *testing.T) {
+	s := dgrpctlReaderSite(t)
+	if _, err := os.ReadFile(s.Dir); err == nil {
+		t.Skip("read(2) of a directory does not fail on this platform")
+	}
+	d, err := os.Open(s.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	cmd := exec.Command(filepath.Join(s.Bin, "dgrpctl"), "masscancel", "e2e.test")
+	cmd.Dir, cmd.Stdin = s.Dir, d
+	cmd.Env = append(os.Environ(), s.Env...)
+	out, err := cmd.CombinedOutput()
+	if st := dgrpctlStatus(t, err); st != 1 || !strings.Contains(string(out), ">> masscancel: read error") {
+		t.Errorf("dgrpctl masscancel: exit status %d and %q, want 1 and a read error", st, out)
 	}
 }

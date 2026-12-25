@@ -360,6 +360,10 @@ GrpCtlMassCancel(char *group)
 	    msgids[loc] = elem;
 	}
     }
+    if (ferror(stdin)) {
+	printf(">> masscancel: read error, the rest of the message-ids is not done\n");
+	ExitStatus = 1;
+    }
 
     if ((rec = KPDBReadRecord(KDBActive, group, 0, &recLen)) != NULL) {
 	if ((ov = GetOverInfo(group)) != NULL) {

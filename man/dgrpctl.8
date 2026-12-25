@@ -241,11 +241,11 @@ lines it prints: an illegal newsgroup name, flag or field, a missing argument, a
 unknown command or option (with the option left out the command still runs), a
 new group whose name is too long, a group that
 \fBadjust\fR, \fBgroupinfo\fR or \fBmasscancel\fR does not find, an invalid
-message-id, or a file that cannot be opened or read.  When \fBmasscancel\fR
+message-id, or a list that cannot be opened or read.  When \fBmasscancel\fR
 cannot open the overview of the group, the reason can be in the general log only.
 \fBlistgrouphash\fR with an unknown hash method prints its lines without a hash.
 \fBcheckgroups\fR and \fBmasscancel\fR still do the rest of their list,
-but after a read error \fBcheckgroups\fR stops there and deletes no group.
+but a read error ends it; \fBcheckgroups\fR deletes no group then.
 .PP
 What \fBgroupinfo\fR says about the overview file does not change the status: a
 group without articles may have none.
