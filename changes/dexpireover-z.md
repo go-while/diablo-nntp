@@ -1,0 +1,1 @@
+- `dexpireover -z` can be run alone: it compresses the overview data files that the `Z` and `F` options in `dexpire.ctl` allow, expires no headers and does not update the active file. It printed the usage text and ended with status 1 unless `-y`, `-a` or another action was given too (D-374).

@@ -308,7 +308,7 @@ sigAlarm(int sigNo)
 void Usage(char *progname)
 {
     fprintf(stderr, "Expire the reader header database\n");
-    fprintf(stderr, "dexpireover [-a] [-e] [-f active] [-l#] [-NB] [-n] [-O#] [-o] [-p#] [-R[R]] [-s] [-U] [-v#] [-w wildmat] [-x] [-y] [-C diablo.config] [-d[n]] [-V]\n");
+    fprintf(stderr, "dexpireover [-a] [-e] [-f active] [-l#] [-NB] [-n] [-O#] [-o] [-p#] [-R[R]] [-s] [-U] [-v#] [-w wildmat] [-x] [-y] [-z] [-C diablo.config] [-d[n]] [-V]\n");
     fprintf(stderr, "\t-a\t\tDo a standard header expire run (-NB -U -s -y)\n");
     fprintf(stderr, "\t-e\t\tExpire by checking a local spool\n");
     fprintf(stderr, "\t-f file\t\tSpecify the name of the active file\n");
@@ -448,7 +448,8 @@ main(int ac, char **av)
     }
 
     if (!UseExpireByDays && ResizeOpt <= 0 && !RewriteDataOpt &&
-			!UseExpireFromFile && !UseExpireBySpool && !OldGroups)
+			!UseExpireFromFile && !UseExpireBySpool && !OldGroups &&
+			!CompressDataOpt)
 	Usage(av[0]);
     /*
      * Read in the list of expired msgid hashes, if we are using it
