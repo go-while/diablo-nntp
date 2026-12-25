@@ -184,13 +184,16 @@ TestDcancelFailedRewriteKeepsHistory 0.04
 TestDcancelFailedTempWritePreservesSpool 0.04
 TestDcancelHeaderOnlyOver 0.02
 TestDcancelHistoryRemember 0.10
+TestDcancelInputReadError 1
 TestDcancelKeepsNewerCopy 0.07
 TestDcancelOffsetStatus 0.22
 TestDcancelOverviewLockFailure 0.28
 TestDcancelPreservesQueuedOffsets 1.24
 TestDcancelPrivateRewriteCopy 0.24
 TestDcancelReaderManyLines 0.10
+TestDcancelReaderNewArticle 1
 TestDcancelReaderNumber 1
+TestDcancelReaderStaleRecord 1
 TestDcancelRewriteStoresLatestRecord 0.34
 TestDcancelSpoolFileFault 0.21
 TestDcancelSpoolFileGone 12.64
