@@ -24,7 +24,7 @@ import (
 // The readers now read gzip data as gzip only and report zlib's error. These tests damage
 // the first deflate block (the byte after the 10-byte gzip header made 0xff: BFINAL 1, BTYPE 11,
 // reserved) and check that the error is reported, not an empty or short success. On zlib 1.3.1
-// they check the message and the handling; the illumos CI job (OmniOS, zlib 1.3.2) checks "rG".
+// they check the message and the handling; the illumos CI job (OmniOS, zlib 1.3.2) checks "rG" (dreadover).
 //
 // TestD347GzipTrailerError damages the gzip trailer (CRC32) instead. zlib 1.3.2 returns the data
 // it decoded before an error and only records the error, so gzread() can return the whole length
@@ -449,17 +449,17 @@ func TestD359GzipMagicError(t *testing.T) {
 	wantGoneLog(t, out, 0, 1, 0)
 }
 
-// gzChunk is zlib's input piece (GZBUFSIZE): gzread() reads a member in pieces of 8 KB counted
-// from where the gzdopen()ed descriptor starts, the member's first byte.
-const gzChunk = 8192
+// gzChunk is the input piece of SpoolGunzip(), counted from the member's first byte. (gzread(), which
+// the readers used before, has pieces of 8 KB; a multiple of 16 KB is the end of one of these too.)
+const gzChunk = 16384
 
 // nextChunkSite injects into a compressed spool object (compresslvl 6) a small article, then
 // articles of about 40 KB of pseudo-random printable text (fixed seed; such text compresses to a
 // predictable 3/4 or so) whose length it adjusts until one's gzip member ends 5 to 8 bytes past
 // a multiple of gzChunk, then a small article after it. The member ends in CRC32 and ISIZE (4
 // bytes each): its deflate data end before that piece boundary, and its CRC32 does not (inflate
-// checks the CRC32 only once it has all 4 bytes). So a gzread() of exactly the article's length
-// (32 KB or more) stops when the output is full before zlib has read the CRC32. It changes the
+// checks the CRC32 only once it has all 4 bytes). So the output is full with the whole article (32
+// KB or more) before zlib has read the CRC32. It changes the
 // first byte of that article's CRC32 and returns the site, the ids of all the articles, the
 // changed one's id and diablo's queue lines.
 func nextChunkSite(t *testing.T) (s *Site, ids []string, bad string, q []string) {
@@ -566,8 +566,8 @@ func nextChunkSite(t *testing.T) (s *Site, ids []string, bad string, q []string)
 }
 
 // TestD347GzipTrailerNextChunk: a spool article of about 40 KB whose gzip trailer is not in the
-// 8 KB input piece that holds the end of its deflate data (nextChunkSite), with its CRC32
-// changed. A gzread() of the article's whole length stops when the output is full; zlib, on
+// 16 KB input piece that holds the end of its deflate data (nextChunkSite), with its CRC32
+// changed. A gzread() of the article's whole length stopped when the output was full; zlib, on
 // every version, checks the trailer only once it has read it, so the whole article came back and
 // the bad CRC32 was not seen. The readers now go on to the end of the gzip member: dnewslink does
 // not send the article and counts it bad, dreadart fails, dspoolrefeed counts it damaged,

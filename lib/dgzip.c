@@ -660,9 +660,9 @@ SpoolRead(int fd, off_t off, size_t len)
  * (CRC and length checked by zlib).  Anything else (bad data or checksum, a
  * member longer or shorter than that, a truncated member) is damage.
  *
- * What follows the article is not read: a bad block of the disk there must
- * not cost this article too.  Only when the member is longer than *ah says
- * are more bytes read.
+ * What follows the article, by the lengths in *ah, is not read: a bad block
+ * of the disk there must not cost this article too.  Only when the member is
+ * longer than that are more bytes read.
  *
  * It reads with pread(), leaving fd and its offset alone: gzdopen(dup(fd))
  * would close a descriptor for the file at gzclose(), and that drops our
