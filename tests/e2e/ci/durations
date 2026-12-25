@@ -110,6 +110,7 @@ TestCancelScanXrefPlainNumber 0.10
 TestCancelScanXrefPre581Number 0.14
 TestCancelScanXrefSkipsUnlisted 0.11
 TestCancelScanXrefSlaveCopies 0.14
+TestCancelNewsgroupsSpace 0.08
 TestCanLockGenerate 1.42
 TestCanLockGenerateFolded 0.12
 TestCanLockGenerateFoldedTarget 0.13
@@ -1047,6 +1048,7 @@ TestNewgroupsCacheListgroups 0.55
 TestNewgroupsDates 0.22
 TestNewgroupsGMTAnyCase 0.06
 TestNewgroupsLegacyDistributions 0.08
+TestNewgroupDescriptionWholeName 0.06
 TestNewnewsDates 0.14
 TestNewnewsLegacyDistributions 0.06
 TestNewsfeedsGoneNewConnection 0.30
