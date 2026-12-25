@@ -823,10 +823,11 @@ func TestHistoryRebuildReadsInsideFile(t *testing.T) {
 	}
 }
 
-// cutFileSource is an LD_PRELOAD library: it cuts the spool file B.0001 to SHIM_CUT bytes, as the
-// feeder cuts off an article that it has taken back, and marks that (SHIM_MARK). It does so before
-// the first pread() that goes past that place, or with SHIM_CUT_SEEK before the first lseek() that does.
-const cutFileSource = `#define _GNU_SOURCE
+// badPlaceSource is an LD_PRELOAD library: when byte SHIM_AT of the spool file B.0001 is read, it
+// first cuts the file to SHIM_CUT bytes, as the feeder cuts off an article that it has taken back.
+// Without SHIM_CUT that byte is in a bad block of the disk: each read() and pread() over it gives EIO
+// and nothing of the bytes before it (as on ZFS and FreeBSD). The first time is marked (SHIM_MARK).
+const badPlaceSource = `#define _GNU_SOURCE
 #define __EXTENSIONS__
 #include <dlfcn.h>
 #include <errno.h>
@@ -839,20 +840,31 @@ const cutFileSource = `#define _GNU_SOURCE
 #include <sys/types.h>
 /*FDPATH*/
 /*MARK*/
-static void
-cut(int fd, long long end, int seek)
+static int
+bad(int fd, long long off, size_t len)
 {
     static int done;
-    const char *size = getenv("SHIM_CUT");
+    const char *at = getenv("SHIM_AT");
+    const char *cut = getenv("SHIM_CUT");
     char path[4096];
 
-    if (done || size == NULL || end <= atoll(size) || seek != (getenv("SHIM_CUT_SEEK") != NULL))
-	return;
+    if (at == NULL || off > atoll(at) || off + (long long)len <= atoll(at))
+	return 0;
     fdpath(fd, path, sizeof(path));
     if (strstr(path, "/B.0001") == NULL)
-	return;
-    done = 1;
-    shim_mark("cut: %d", truncate(path, (off_t)atoll(size)));
+	return 0;
+    if (!done++)
+	shim_mark("bad place: %d", cut ? truncate(path, (off_t)atoll(cut)) : 0);
+    errno = EIO;
+    return cut == NULL;
+}
+
+ssize_t
+read(int fd, void *buf, size_t len)
+{
+    ssize_t (*real)(int, void *, size_t) = (ssize_t (*)(int, void *, size_t))dlsym(RTLD_NEXT, "read");
+
+    return bad(fd, (long long)lseek(fd, 0, SEEK_CUR), len) ? -1 : real(fd, buf, len);
 }
 
 ssize_t
@@ -861,17 +873,7 @@ pread(int fd, void *buf, size_t len, off_t off)
     ssize_t (*real)(int, void *, size_t, off_t) =
 	(ssize_t (*)(int, void *, size_t, off_t))dlsym(RTLD_NEXT, "pread");
 
-    cut(fd, (long long)off + (long long)len, 0);
-    return real(fd, buf, len, off);
-}
-
-off_t
-lseek(int fd, off_t off, int whence)
-{
-    off_t (*real)(int, off_t, int) = (off_t (*)(int, off_t, int))dlsym(RTLD_NEXT, "lseek");
-
-    cut(fd, off, 1);
-    return real(fd, off, whence);
+    return bad(fd, (long long)off, len) ? -1 : real(fd, buf, len, off);
 }
 
 #ifdef __GLIBC__
@@ -881,17 +883,7 @@ pread64(int fd, void *buf, size_t len, off64_t off)
     ssize_t (*real)(int, void *, size_t, off64_t) =
 	(ssize_t (*)(int, void *, size_t, off64_t))dlsym(RTLD_NEXT, "pread64");
 
-    cut(fd, (long long)off + (long long)len, 0);
-    return real(fd, buf, len, off);
-}
-
-off64_t
-lseek64(int fd, off64_t off, int whence)
-{
-    off64_t (*real)(int, off64_t, int) = (off64_t (*)(int, off64_t, int))dlsym(RTLD_NEXT, "lseek64");
-
-    cut(fd, off, 1);
-    return real(fd, off, whence);
+    return bad(fd, (long long)off, len) ? -1 : real(fd, buf, len, off);
 }
 
 /* called instead of pread() and pread64() with _FORTIFY_SOURCE=3 (Ubuntu's default) */
@@ -912,78 +904,86 @@ __pread64_chk(int fd, void *buf, size_t len, off64_t off, size_t buflen)
 `
 
 // TestHistoryRebuildFileCut (D-570): while diloadfromspool reads a spool file, the feeder cuts its
-// last article off (cutFileSource). The article before it and the one of the next file are found.
-// The last one is not: one line says so, and the exit status is 1. The program looks at the first
-// 1024 bytes of a file first, so an article that is shorter is cut off at another read.
+// last article off, or a bad block of the disk is found there (badPlaceSource). The article before it
+// and the one of the next file are found. The last one is not: one line says so, and the exit status
+// is 1.
 func TestHistoryRebuildFileCut(t *testing.T) {
-	so := preloadShim(t, "cutfile", withMark(cutFileSource))
+	so := preloadShim(t, "badplace", withMark(badPlaceSource))
 	fill := make([]byte, 2000)
 	rand.New(rand.NewSource(1)).Read(fill) // text that gzip cannot make small
+	long := []string{fmt.Sprintf("X-Fill: %x", fill)}
 	for _, c := range []struct {
 		name string
 		head []string // more header lines
 		gz   bool
-		seek bool // cut when the last article is about to be uncompressed
+		data bool // it happens at the text of the last article, not at its spool header
 	}{
 		{"behind a short article", nil, false, false},
 		{"behind a short compressed article", nil, true, false},
-		{"behind a long article", []string{fmt.Sprintf("X-Fill: %x", fill)}, false, false},
-		{"behind a long compressed article", []string{fmt.Sprintf("X-Fill: %x", fill)}, true, false},
-		{"before it is uncompressed", nil, true, true},
+		{"behind a long article", long, false, false},
+		{"behind a long compressed article", long, true, false},
+		{"in the header lines", nil, false, true},
+		{"in the compressed data", nil, true, true},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			s := NewSite(t, SiteOptions{NoStart: true})
-			mark := filepath.Join(t.TempDir(), "mark")
-			ids := rebuildIDs(t, 3)
-			dir := fmt.Sprintf("D.%08x/", rebuildSlot())
-			var arts [][]byte
-			var size []int
-			for _, id := range ids {
-				text := rebuildText(id, c.head...)
-				arts, size = append(arts, rebuildArt(text, c.gz)), append(size, 24+len(text))
-			}
-			s.Env = append(s.Env, lockFaultEnv(so), "SHIM_MARK="+mark, fmt.Sprintf("SHIM_CUT=%d", len(arts[0])))
-			failed := fmt.Sprintf("\tFailed from offset %d of %sB.0001 (spool 00), the rest of the file is not loaded: ", len(arts[0]), dir)
-			if c.seek {
-				s.Env = append(s.Env, "SHIM_CUT_SEEK=1")
-				failed = fmt.Sprintf("\tFailed at offset %d of %sB.0001 (spool 00): ", len(arts[0]), dir)
-			}
-			hist := filepath.Join(s.Dir, "new")
-			for i, args := range [][]string{{"-Q", "-a"}, {"-a", "-F", hist}} {
-				rebuildWrite(t, s, dir+"B.0001", arts[0], arts[1])
-				rebuildWrite(t, s, dir+"B.0002", arts[2])
-				stdout, stderr, exit := rebuildRun(t, s, s.Dir, args...)
-				if n := len(shimMarked(mark, "cut: 0")); n != i+1 {
-					t.Fatalf("setup: the spool file was cut in %d runs, want %d", n, i+1)
+		for _, how := range []string{"cut", "read error"} {
+			t.Run(c.name+"/"+how, func(t *testing.T) {
+				s := NewSite(t, SiteOptions{NoStart: true})
+				mark := filepath.Join(t.TempDir(), "mark")
+				ids := rebuildIDs(t, 3)
+				dir := fmt.Sprintf("D.%08x/", rebuildSlot())
+				var arts [][]byte
+				var size []int
+				for _, id := range ids {
+					text := rebuildText(id, c.head...)
+					arts, size = append(arts, rebuildArt(text, c.gz)), append(size, 24+len(text))
 				}
-				if exit != 1 {
-					t.Errorf("%s: exit status %d, want 1", args[0], exit)
+				at := len(arts[0])
+				failed := fmt.Sprintf("\tFailed from offset %d of %sB.0001 (spool 00), the rest of the file is not loaded: ", at, dir)
+				if c.data {
+					failed = fmt.Sprintf("\tFailed at offset %d of %sB.0001 (spool 00): ", at, dir)
+					at += 24
 				}
-				if f := rebuildFailed(stderr); len(f) != 1 || !strings.HasPrefix(f[0], failed) {
-					t.Errorf("%s: reported %q, want one line %q...", args[0], f, failed)
+				s.Env = append(s.Env, lockFaultEnv(so), "SHIM_MARK="+mark, fmt.Sprintf("SHIM_AT=%d", at))
+				if how == "cut" {
+					s.Env = append(s.Env, fmt.Sprintf("SHIM_CUT=%d", len(arts[0])))
 				}
-				if i == 0 {
-					for j, name := range map[int]string{0: "B.0001", 2: "B.0002"} {
-						if l := fmt.Sprintf("SOUT\t%s%s\t0,%d\t%s\t", dir, name, size[j], ids[j]); !strings.Contains(stdout, l) {
-							t.Errorf("article %d is not listed as %q", j+1, l)
+				hist := filepath.Join(s.Dir, "new")
+				for i, args := range [][]string{{"-Q", "-a"}, {"-a", "-F", hist}} {
+					rebuildWrite(t, s, dir+"B.0001", arts[0], arts[1])
+					rebuildWrite(t, s, dir+"B.0002", arts[2])
+					stdout, stderr, exit := rebuildRun(t, s, s.Dir, args...)
+					if n := len(shimMarked(mark, "bad place: 0")); n != i+1 {
+						t.Fatalf("setup: the place was read in %d runs, want %d", n, i+1)
+					}
+					if exit != 1 {
+						t.Errorf("%s: exit status %d, want 1", args[0], exit)
+					}
+					if f := rebuildFailed(stderr); len(f) != 1 || !strings.HasPrefix(f[0], failed) {
+						t.Errorf("%s: reported %q, want one line %q...", args[0], f, failed)
+					}
+					if i == 0 {
+						for j, name := range map[int]string{0: "B.0001", 2: "B.0002"} {
+							if l := fmt.Sprintf("SOUT\t%s%s\t0,%d\t%s\t", dir, name, size[j], ids[j]); !strings.Contains(stdout, l) {
+								t.Errorf("article %d is not listed as %q", j+1, l)
+							}
+						}
+						if n := strings.Count(stdout, "SOUT\t"); n != 2 {
+							t.Errorf("%d articles are listed, want 2", n)
 						}
 					}
-					if n := strings.Count(stdout, "SOUT\t"); n != 2 {
-						t.Errorf("%d articles are listed, want 2", n)
+				}
+				for i, id := range ids {
+					entry := rebuildLookup(s, hist, id)
+					if i == 1 {
+						if entry != "" {
+							t.Errorf("the last article is in the history: %s", entry)
+						}
+					} else if e := fmt.Sprintf(" off=0 len=%d ", size[i]); !strings.Contains(entry, e) {
+						t.Errorf("article %d: the history has %q, want %q", i+1, entry, e)
 					}
 				}
-			}
-			for i, id := range ids {
-				entry := rebuildLookup(s, hist, id)
-				if i == 1 {
-					if entry != "" {
-						t.Errorf("the article that was cut off is in the history: %s", entry)
-					}
-				} else if e := fmt.Sprintf(" off=0 len=%d ", size[i]); !strings.Contains(entry, e) {
-					t.Errorf("article %d: the history has %q, want %q", i+1, entry, e)
-				}
-			}
-		})
+			})
+		}
 	}
 }
 
@@ -991,7 +991,7 @@ func TestHistoryRebuildFileCut(t *testing.T) {
 // a NUL after each article. Its whole articles are found as before, also behind zeros or a damaged
 // one, and the zeros are one damaged place and not an article each. A file that begins with zeros
 // is not taken for one of the old format, and nothing of it is loaded. One that begins with a header
-// name as long as the first read of the program (1024 bytes) is.
+// name as long as the first read of the program (24 bytes), or longer, is.
 func TestHistoryRebuildOldFormat(t *testing.T) {
 	art := func(id string) []byte { return append([]byte(rebuildText(id, "Lines: 1")), 0) }
 	zeros := make([]byte, 5000)
@@ -1020,7 +1020,8 @@ func TestHistoryRebuildOldFormat(t *testing.T) {
 		{"cut", rebuildDamage(2, rebuildCut(5))},
 		{"only zeros", func(a [][]byte) []rebuildPiece { return []rebuildPiece{{zeros, -1}} }},
 		{"zeros first", func(a [][]byte) []rebuildPiece { return []rebuildPiece{{zeros, -1}, {a[0], -1}, {a[1], -1}} }},
-		{"first header name of 1023 characters", name(1023)},
+		{"first header name of 23 characters", name(23)},
+		{"first header name of 24 characters", name(24)},
 		{"first header name of 1024 characters", name(1024)},
 	} {
 		t.Run(c.name, func(t *testing.T) {

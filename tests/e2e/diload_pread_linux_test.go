@@ -62,7 +62,7 @@ func TestDiloadfromspoolNotMapped(t *testing.T) {
 			}
 			// the header lines of the two long articles are about 6 KB each, the bodies 210 and 420 KB
 			if mapped != 0 || short != 2 || read < 12000 || read > 20000 {
-				t.Errorf("%d mappings of the spool file, %d reads of more than 4093 bytes and %d bytes read, want 0, 2 and about 15000", mapped, short, read)
+				t.Errorf("%d mappings of the spool file, %d reads of more than 4093 bytes and %d bytes read, want 0, 2 and 12000 to 20000", mapped, short, read)
 			}
 		})
 	}

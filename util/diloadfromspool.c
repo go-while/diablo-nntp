@@ -680,7 +680,7 @@ void
 ScanSpoolFile(char *fpath, int gmt, int iter, uint16 spoolobj)
 {
     int fd;
-    char start[1024];
+    char start[sizeof(SpoolArtHdr)];
     int bytes;
     int i;
     int n;
@@ -716,7 +716,8 @@ ScanSpoolFile(char *fpath, int gmt, int iter, uint16 spoolobj)
     /*
      * The file is read, not mapped: the feeder can be appending to it, and
      * on ZFS on Linux a mapping there can leave zeros in the page cache
-     * over the next article (openzfs/zfs #14548).
+     * over the next article (openzfs/zfs #14548).  Only what an article
+     * needs is read: what is behind it need not be readable.
      */
     do {
 	if ((n = spoolPeek(fd, start, sizeof(start), off)) < 0) {
@@ -844,13 +845,14 @@ spoolArtBad(int fd, int bytes, int b, SpoolArtHdr *ah, int *next, char *tail)
     have = spoolPeek(fd, tail, n, *next - TAILNEXT);
     if (have != n)
 	LoadFailed = 1;
-    if (have < TAILNEXT)
-	return("cannot read the end of the article");
     /*
-     * The file can end here now: diablo cuts off an article that it has
-     * taken back.  The one before it is still whole.
+     * What comes next can be gone now, as diablo cuts off an article that
+     * it has taken back, or cannot be read.  This one is still whole then.
      */
-    left = have - TAILNEXT;
+    if (have >= TAILNEXT)
+	left = have - TAILNEXT;
+    else if (spoolPeek(fd, tail, TAILNEXT, *next - TAILNEXT) != TAILNEXT)
+	return("cannot read the end of the article");
     if (tail[TAILNEXT - 1] != 0)
 	return("no NUL after the article");
     /*
@@ -893,7 +895,8 @@ ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spool
 	const char *id;
 	const char *what;	/* what is wrong with the article */
 	const char *why = NULL;
-	char zbuf[256];
+	int gz;
+	int len;
 	int next;		/* where the next article starts */
 	char tail[TAILSIZE] = { 0 };
 
@@ -908,78 +911,52 @@ ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spool
 	    break;
 	}
 	arthdrlen = ah.ArtHdrLen;
-	if (ah.StoreType & STORETYPE_GZIP) {
-	    gzFile gzf;
-	    long len = ah.ArtLen;
-	    int dfd;
+	gz = (ah.StoreType & STORETYPE_GZIP) != 0;
+	/*
+	 * Only the header lines are needed, but a compressed article shows
+	 * only as a whole that it is not damaged.  It is uncompressed from
+	 * memory: from a file zlib reads on behind the article.
+	 */
+	len = gz ? ah.StoreLen - ah.HeadLen : ah.ArtHdrLen;
+	artbase = (char *)malloc((size_t)len + 1);
+	if (artbase == NULL || spoolPeek(fd, artbase, len, b + ah.HeadLen) != len) {
+	    LoadFailed = 1;
+	    artFailed(dpath, spoolobj, b, 0, "cannot read the article", strerror(errno));
+	    free(artbase);
+	    b = next;
+	    continue;
+	}
+	if (gz) {
+	    char *zart = artbase;
+	    z_stream z = { 0 };
+	    int zerr = Z_MEM_ERROR;
 
 	    artbase = (char *)calloc(1, (size_t)ah.ArtLen + 2);
-	    if (artbase == NULL) {
-		readFailed(dpath, spoolobj);
-		b = next;
-		continue;
+	    z.next_in = (Bytef *)zart;
+	    z.avail_in = len;
+	    z.next_out = (Bytef *)artbase;
+	    z.avail_out = ah.ArtLen;
+	    /* + 16: a gzip member, zlib checks the CRC32 and the length at its end */
+	    if (artbase != NULL && (zerr = inflateInit2(&z, MAX_WBITS + 16)) == Z_OK)
+		zerr = inflate(&z, Z_FINISH);
+	    if (zerr != Z_STREAM_END || z.avail_out != 0) {
+		what = "cannot uncompress the article";
+		why = (zerr == Z_MEM_ERROR) ? "out of memory" :
+			(z.msg != NULL) ? z.msg :
+			(z.avail_in != 0 && z.avail_out == 0) ?
+			"the article is longer than its header says" : "it ends early";
+		if (zerr == Z_MEM_ERROR)
+		    LoadFailed = 1;	/* it may not be damaged */
+		arthdrlen = 0;
 	    }
-	    lseek(fd, b + ah.HeadLen, 0);
-	    /*
-	     * "G": gzip only.  In the auto-detect mode zlib 1.3.2 reads a
-	     * damaged first block as the end of an empty stream (D-347).
-	     */
-	    errno = 0;
-	    dfd = dup(fd);
-	    if (dfd >= 0 && (gzf = gzdopen(dfd, "rG")) != NULL) {
-		int n = gzread(gzf, artbase, len);
-		const char *zmsg;
-		/*
-		 * Also after the full length: zlib 1.3.2 returns the data
-		 * decoded before an error (a bad CRC32 or ISIZE in the
-		 * trailer) and defers the error, and zlib may not have read
-		 * the trailer yet (GzReadEnd()).
-		 */
-		int zerr = (n == len) ? GzReadEnd(gzf, &zmsg) :
-					GzReadError(gzf, &zmsg);
-
-		if (n != len || zerr != Z_OK) {
-		    what = "cannot uncompress the article";
-		    /* a copy: gzclose() frees zlib's text */
-		    snprintf(zbuf, sizeof(zbuf), "%s",
-				(zerr != Z_OK) ? zmsg : "it ends early");
-		    why = zbuf;
-		    arthdrlen = 0;
-		    /*
-		     * A read error, no memory or an article that was cut off
-		     * meanwhile: it may not be damaged.
-		     */
-		    if (zerr == Z_ERRNO || zerr == Z_MEM_ERROR ||
-					spoolPeek(fd, tail, 1, next - 1) < 1)
-			LoadFailed = 1;
-		}
-		gzclose(gzf);
-	    } else {
-		if (errno == 0)
-		    errno = ENOMEM;
-		readFailed(dpath, spoolobj);
-		if (dfd >= 0)
-		    close(dfd);
-		free(artbase);
-		b = next;
-		continue;
-	    }
-	} else {
-	    /* only the header lines are needed, not the article */
-	    artbase = (char *)malloc((size_t)ah.ArtHdrLen + 1);
-	    if (artbase == NULL ||
-			spoolPeek(fd, artbase, ah.ArtHdrLen, b + ah.HeadLen) != (int)ah.ArtHdrLen) {
-		readFailed(dpath, spoolobj);
-		free(artbase);
-		b = next;
-		continue;
-	    }
+	    inflateEnd(&z);
+	    free(zart);
+	} else if (tail[TAILNEXT - 2] == 0) {
 	    /*
 	     * An article ends with a newline.  With a NUL there the file has
 	     * its length, but the last of the data never got to the disk.
 	     */
-	    if (tail[TAILNEXT - 2] == 0)
-		what = "the end of the article is missing";
+	    what = "the end of the article is missing";
 	}
 	artpos = artbase;
 	msgId[0] = 0;
