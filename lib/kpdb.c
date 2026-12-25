@@ -40,7 +40,8 @@
  *
  *		Vvv.vv    - 00.00	(version 0)
  *		cccccccc - appends since last sort
- *		aaaaaaaa - append seq, hex, bumped whenver an append is made
+ *		aaaaaaaa - append seq, hex, bumped whenver an append is made,
+ *			   and by a sort
  *		mmmmmmmm - last modify timestamp to detect manual editing
  *
  *	Each record is formatted as follows.  Either a space or tab may be
@@ -1092,7 +1093,6 @@ again:
 	 * has grown so force a check in KPDBLookup().
 	 */
 
-	aval = strtol(kpdb->kp_MapBase + A_OFF, NULL, 16);
 	cval = strtol(kpdb->kp_MapBase + C_OFF, NULL, 16);
 
 	if (KPDBLookup(kpdb, key, 0, (cval > kpdb->kp_ResortLimit)) == 0) {
@@ -1117,6 +1117,8 @@ again:
 	    cval = 0;
 	}
 
+	/* after the sort: it raises the counter too, and ours is one more */
+	aval = strtol(kpdb->kp_MapBase + A_OFF, NULL, 16);
 	sprintf(astr, "%08x", (int)(uint32)(aval + 1));
 	sprintf(cstr, "%08x", (int)(uint32)(cval + 1));
 
@@ -1454,13 +1456,11 @@ again:
      * rewritten sends the binary search the wrong way (D-117).  The sort
      * (all callers hold the append lock, offset 4) leaves the C counter at
      * the "needs sort" value from its first step to its last, then sets it
-     * to 0, and every append bumps the A counter.  So the control line shows
-     * a sort that ran during the search, also one that began and ended in
-     * it: only a sort with nothing new to sort can leave the line as it
-     * was, and that one stores the offsets that were there (but see D-585:
-     * a writer killed before it bumped the A counter).  After a remap
-     * (forceCheck < 0) an A counter that has moved on means that records,
-     * and a sort of them, came after the map was made.
+     * to 0, and it bumps the A counter, as every append does.  So the
+     * control line shows a sort that ran during the search, also one that
+     * began and ended in it.  After a remap (forceCheck < 0) an A counter
+     * that has moved on means that records, or a sort, came after the map
+     * was made.
      *
      * In these cases search again with the append lock, which is free when
      * the sort is over.  A counter just past the limit is none of them: it
@@ -1836,6 +1836,14 @@ KPDBSort(KPDB *kpdb)
 	sprintf(buf, "%08x", (int)(uint32)time(NULL));
 	if (KPDBWriteAt(kpdb->kp_Fd, buf, 8, M_OFF) < 0)
 	    KPDBFatalIO(kpdb, "sort timestamp write");
+	/*
+	 * Every process maps the file again: the sort may have counted in a
+	 * record that its writer did not announce, as it was killed before
+	 * it bumped the append sequence (D-585).
+	 */
+	sprintf(buf, "%08x", (int)((uint32)strtol(p + A_OFF, NULL, 16) + 1));
+	if (KPDBWriteAt(kpdb->kp_Fd, buf, 8, A_OFF) < 0)
+	    KPDBFatalIO(kpdb, "sort sequence write");
     }
     /* Clearing the marker is the last step of a completed sort. */
     if (KPDBWriteAt(kpdb->kp_Fd, "00000000", 8, C_OFF) < 0)
