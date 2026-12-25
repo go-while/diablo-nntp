@@ -254,7 +254,7 @@ MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSiz
 	    tah.HeadLen = sizeof(tah);
 	    tah.ArtLen = h->bsize;
 	    tah.ArtHdrLen = h->bsize;
-	    tah.StoreLen = h->bsize;
+	    tah.StoreLen = (uint32)h->bsize + tah.HeadLen + 1;
 	} else {
 	    off += sizeof(SpoolArtHdr);
 	}

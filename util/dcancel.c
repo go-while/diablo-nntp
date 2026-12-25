@@ -469,7 +469,7 @@ HistoryStoreQueue(HistoryList *pl, int installed)
 
     for (; pl != NULL; pl = next) {
 	next = pl->nextent;
-	if (installed && HistoryStore(&pl->h) < 0) {
+	if (installed && HistoryStore(&pl->h, NULL) < 0) {
 	    fprintf(stderr, "Unable to store the history entry %08x.%08x: %s\n",
 		pl->h.hv.h1, pl->h.hv.h2, strerror(errno));
 	    HistoryFailed = 1;

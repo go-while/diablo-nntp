@@ -727,6 +727,7 @@ bad(int fd, long long off, size_t len)
     static int done;
     const char *at = getenv("SHIM_AT");
     const char *cut = getenv("SHIM_CUT");
+    const char *run = getenv("SHIM_RUN");
     char path[4096];
 
     if (at == NULL || off > atoll(at) || off + (long long)len <= atoll(at))
@@ -735,11 +736,11 @@ bad(int fd, long long off, size_t len)
     if (strstr(path, "/B.0001") == NULL)
 	return 0;
     if (!done++)
-	shim_mark("bad place: %d", cut ? truncate(path, (off_t)atoll(cut)) : 0);
+	shim_mark("bad place: %d", cut ? truncate(path, (off_t)atoll(cut)) : run ? system(run) : 0);
     else if (getenv("SHIM_ONCE") != NULL)
 	return 0;
     errno = EIO;
-    return cut == NULL;
+    return cut == NULL && run == NULL;
 }
 
 ssize_t
@@ -1016,7 +1017,8 @@ func TestHistoryRebuildCutAndReadError(t *testing.T) {
 // there. A history that diloadfromspool makes before that can get the entry of this copy. The next
 // run finds the other copy and must put its place into the entry: the feeder does not find the article
 // at the old one. The same when the length of an entry is wrong, or when the copy has lost its end.
-// An entry whose article is still at its place stays (it has a NUL in a line before its Message-ID).
+// An entry whose article is still at its place stays (it has a NUL in a line before its Message-ID),
+// also in a file of the old format, without spool headers.
 func TestHistoryRebuildArticleTakenBack(t *testing.T) {
 	for _, c := range []struct {
 		name          string
@@ -1027,19 +1029,21 @@ func TestHistoryRebuildArticleTakenBack(t *testing.T) {
 		{"cut off", []string{"first", "back"}, []string{"first"}},
 		{"file gone", []string{"first", "back"}, nil},
 		{"still there", []string{"first", "back"}, []string{"first", "back"}},
+		{"old format, still there", []string{"old"}, []string{"old"}},
 		{"end lost", []string{"first", "back"}, []string{"first", "lost"}},
 		{"wrong length", []string{"first", "longer"}, []string{"first", "same"}},
 	} {
 		for _, gz := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/gzip %v", c.name, gz), func(t *testing.T) {
 				ids := rebuildIDs(t, 3)
-				id := map[string]string{"first": ids[0], "back": ids[1], "good": ids[1], "same": ids[2], "longer": ids[2], "lost": ids[1]}
+				id := map[string]string{"first": ids[0], "back": ids[1], "old": ids[1], "good": ids[1], "same": ids[2], "longer": ids[2], "lost": ids[1]}
 				text := make(map[string]string)
 				for name, fill := range map[string]int{"first": 0, "back": 100, "good": 150, "longer": 200,
 					"same": 100 + 2*(len(ids[1])-len(ids[2]))} { // the id is in the text twice
 					text[name] = rebuildText(id[name], "X-Fill: "+strings.Repeat("x", fill))
 				}
 				text["lost"] = text["back"]
+				text["old"] = "Message-ID: " + ids[1] + "\nLines: 1\n\nbody of " + ids[1] + "\n"
 				text["back"] = strings.Replace(text["back"], "Subject: r", "Subject: \x00", 1)
 				if len(text["same"]) != len(text["back"]) {
 					t.Fatal("setup: the lengths are not the same")
@@ -1057,12 +1061,15 @@ func TestHistoryRebuildArticleTakenBack(t *testing.T) {
 						name, off := fmt.Sprintf("%sB.%04x", dir, i+1), 0
 						var arts [][]byte
 						for _, a := range files[i] {
-							b := rebuildArt(text[a], gz)
+							b, size := rebuildArt(text[a], gz), 24+len(text[a])
+							if a == "old" {
+								b, size = append([]byte(text[a]), 0), len(text[a])
+							}
 							if a == "lost" {
 								clear(b[len(b)-20:])
 								lost++
 							} else {
-								want[id[a]] = fmt.Sprintf("[%s off=%d len=%d", name, off, 24+len(text[a]))
+								want[id[a]] = fmt.Sprintf("[%s off=%d len=%d", name, off, size)
 							}
 							arts = append(arts, b)
 							off += len(b)
@@ -1098,6 +1105,53 @@ func TestHistoryRebuildArticleTakenBack(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestHistoryRebuildEntryChanged (D-570): while a run looks at the place of an entry whose article was
+// taken back, another program changes the history (spoolReadSource). When another run has given the
+// entry the place of its copy, that one stays, and this run counts a duplicate. When the entry is
+// gone, this run adds one. Before, it took the place of the other run, or counted an entry that it
+// had not written.
+func TestHistoryRebuildEntryChanged(t *testing.T) {
+	so := preloadShim(t, "changed", withMark("#define NO_GUARD\n"+spoolReadSource))
+	for _, c := range []struct {
+		name, run, last string
+		file            int // the entry in the end
+	}{
+		{"by another run", "LD_PRELOAD= LD_PRELOAD_64= %[1]s/diloadfromspool -q -F %[2]s %[3]sB.0002 >/dev/null", "0/1 entries loaded (1 duplicate)", 2},
+		{"gone", "cat %[2]s.empty 1<>%[2]s", "1/1 entries loaded (0 duplicate)", 3},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := NewSite(t, SiteOptions{NoStart: true, Setup: PrimeHostCache})
+			ids := rebuildIDs(t, 2)
+			dir, hist := fmt.Sprintf("D.%08x/", rebuildSlot()), filepath.Join(s.Dir, "dhistory")
+			os.Remove(hist)
+			rebuildRun(t, s, s.Dir, "-a", "-q", "-F", hist+".empty")
+			rebuildWrite(t, s, dir+"B.0001", rebuildArt(rebuildText(ids[0]), false))
+			rebuildRun(t, s, s.Dir, "-a", "-q", "-F", hist)
+			rebuildWrite(t, s, dir+"B.0001", rebuildArt(rebuildText(ids[1], "X-Fill: x"), false))
+			for i := 2; i <= 3; i++ {
+				rebuildWrite(t, s, fmt.Sprintf("%sB.%04x", dir, i), rebuildArt(rebuildText(ids[0]), false))
+			}
+			mark, env := filepath.Join(t.TempDir(), "mark"), s.Env
+			s.Env = append(s.Env, lockFaultEnv(so), "SHIM_MARK="+mark, "SHIM_AT=0", "SHIM_RUN="+fmt.Sprintf(c.run, s.Bin, hist, dir))
+			stdout, stderr, exit := rebuildRun(t, s, filepath.Join(s.Dir, "spool", "news"), "-q", "-F", hist, dir+"B.0003")
+			s.Env = env
+			if n := len(shimMarked(mark, "bad place: 0")); n != 1 {
+				t.Fatalf("setup: the other program has run %d times, want 1", n)
+			}
+			if exit != 0 || stderr != "" || !strings.HasSuffix(stdout, "diload: "+c.last+"\n") {
+				t.Errorf("exit status %d, %q, %q, want %q", exit, stderr, stdout, c.last)
+			}
+			if entry, want := rebuildLookup(s, hist, ids[0]), fmt.Sprintf("[%sB.%04x ", dir, c.file); !strings.Contains(entry, want) {
+				t.Errorf("the entry is %q, want %q in it", entry, want)
+			}
+			rebuildStart(t, s)
+			if reply, whole := rebuildServed(t, s, ids[0]); !whole {
+				t.Errorf("the article is not served: %s", reply)
+			}
+		})
 	}
 }
 

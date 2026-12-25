@@ -658,7 +658,10 @@ SpoolRead(int fd, off_t off, size_t len)
  * ah->ArtLen bytes, uncompressed if its spool header *ah says gzip, else as
  * they are.  A gzip member must fill buf exactly and end with its trailer
  * (CRC and length checked by zlib).  Anything else (bad data or checksum, a
- * member longer or shorter than that, a truncated member) is damage.
+ * member longer or shorter than that, a truncated member) is damage.  So is
+ * an uncompressed article whose lengths in *ah do not fit each other: its
+ * StoreLen also counts the NUL behind it, unless it has no spool header
+ * (HeadLen 0).
  *
  * What follows the article, by the lengths in *ah, is not read: a bad block
  * of the disk there must not cost this article too.  Only when the member is
@@ -682,6 +685,10 @@ SpoolGunzip(int fd, off_t off, const SpoolArtHdr *ah, char *buf, const char **ms
     int zr;
 
     if ((ah->StoreType & STORETYPE_GZIP) == 0) {
+	if (left != (off_t)ah->ArtLen + (ah->HeadLen != 0)) {
+	    why = "damaged article header";
+	    goto failed;
+	}
 	if (SpoolReadBuf(fd, off, buf, ah->ArtLen) == 0)
 	    return(0);
 	if (errno != EINVAL)

@@ -1174,10 +1174,10 @@ ScanSpoolFileOld(const char *base, int bytes, int gmt, int iter, char *dpath, ui
 }
 
 /*
- * articleThere() - would the feeder find the article of the history entry e,
- *		    with the Message-ID id, at its place?  It is not there
- *		    when it came from two peers at the same time and this is
- *		    the entry of the copy that the feeder has taken back: the
+ * articleThere() - is the article of the history entry e, with the
+ *		    Message-ID id, still at its place?  It is not there when
+ *		    it came from two peers at the same time and this is the
+ *		    entry of the copy that the feeder has taken back: the
  *		    next article is written over that one, or it is cut off.
  *		    Also 1 when the place cannot be read now.
  */
@@ -1189,27 +1189,35 @@ articleThere(History *e, const char *id)
     char *art = NULL;
     int there = 0;
     int fd;
+    int r;
 
     ArticleFileName(path, sizeof(path), e, ARTFILE_FILE);
     if ((fd = open(path, O_RDONLY)) < 0)
 	return(errno != ENOENT);
-    if (SpoolReadBuf(fd, e->boffset, (char *)&ah, sizeof(ah)) < 0) {
+    if ((r = SpoolReadBuf(fd, e->boffset, (char *)&ah, sizeof(ah))) < 0) {
 	there = (errno != EINVAL);
-    } else if (ah.Magic1 == STORE_MAGIC1 && ah.Magic2 == STORE_MAGIC2 &&
-		ah.HeadLen == sizeof(ah) && ah.ArtHdrLen <= ah.ArtLen &&
+    } else if (ah.Magic1 != STORE_MAGIC1 && ah.Magic2 != STORE_MAGIC2) {
+	/* stored before there was a spool header: gzip data or text */
+	ah.StoreType = (ah.Magic1 == 0x1f && ah.Magic2 == 0x8b) ?
+					STORETYPE_GZIP : STORETYPE_TEXT;
+	ah.HeadLen = 0;
+	ah.ArtHdrLen = ah.ArtLen = ah.StoreLen = e->bsize;
+    }
+    if (r == 0 && (ah.HeadLen == sizeof(ah) || ah.HeadLen == 0) &&
+		ah.ArtHdrLen <= ah.ArtLen &&
 		(int64_t)ah.ArtLen + ah.HeadLen == e->bsize) {
 	off_t off = (off_t)e->boffset + ah.HeadLen;
-	int r = -1;
 
+	r = -1;
 	art = calloc(1, (size_t)ah.ArtLen + 2);
 	if (art != NULL && (ah.StoreType & STORETYPE_GZIP) != 0)
 	    r = SpoolGunzip(fd, off, &ah, art, NULL);
 	else if (art != NULL)
 	    r = SpoolReadBuf(fd, off, art, (size_t)ah.ArtLen + 1);
 	there = (r == -1 && errno != EINVAL);
-	/* as ArticleOpen() in diablo: no NUL at the end, but one behind it */
-	if (r == 0 && ah.ArtHdrLen > 0 && art[ah.ArtLen - 1] != 0 &&
-							art[ah.ArtLen] == 0) {
+	/* as ArticleOpen() in diablo: no NUL at either end, one behind it */
+	if (r == 0 && ah.ArtHdrLen > 0 && art[0] != 0 &&
+			art[ah.ArtLen - 1] != 0 && art[ah.ArtLen] == 0) {
 	    char *p = art;
 	    char *end = art + ah.ArtHdrLen;
 
@@ -1255,13 +1263,17 @@ DoArticle(History *h, const char *id, char *nglist, char *dist,
 		 H_SPOOL(htmp.exp) != H_SPOOL(h->exp) ||
 		 htmp.boffset != h->boffset || htmp.bsize != h->bsize) &&
 		!articleThere(&htmp, id)) {
-	    /* the feeder would not find the article there */
-	    if (ForReal && HistoryStore(h) < 0) {
+	    /* its article is not there any more */
+	    r = ForReal ? HistoryStore(h, &htmp) : 1;
+	    if (r < 0) {
 		fprintf(stderr, "Unable to update the history entry for %s: %s\n",
 						id, strerror(errno));
 		exit(1);
 	    }
-	    r = 1;
+	    if (r == 0) {	/* changed since the lookup: look again */
+		DoArticle(h, id, nglist, dist, npath, headOnly, artType, cSize);
+		return;
+	    }
 	    ++LoadCount;
 	} else if (r == 0) {
 	    if (UnExpireOpt) {

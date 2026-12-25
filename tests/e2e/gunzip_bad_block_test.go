@@ -12,7 +12,7 @@ import (
 
 // TestCompressedArticleBeforeBadBlock (D-604): the disk has a bad block right behind a compressed
 // article (spoolReadSource). diablo (ARTICLE), dreadart, dspoolrefeed and dnewslink still read the
-// article. Only the next one, in the bad block, is missing, and dnewslink keeps its queue line.
+// article. Only the next one, in the bad block, is missing, and dnewslink keeps its queue line alone.
 // Before, each of them read on behind the article and lost it. Two articles of the same spool
 // object that are not compressed, one with a spool header and one without (not by diablo), are
 // read too.
@@ -70,4 +70,10 @@ func TestCompressedArticleBeforeBadBlock(t *testing.T) {
 		t.Errorf("the peer got %q, want %q\n%s", sent.list(), ids[:3], out)
 	}
 	wantGoneLog(t, out, 0, 0, 1)
+	left := strings.Join(s.queueFiles(t), "")
+	for i, id := range ids {
+		if n := strings.Count(left, id); n != i/3 {
+			t.Errorf("article %d is queued %d times after the run, want %d:\n%s", i+1, n, i/3, left)
+		}
+	}
 }

@@ -56,7 +56,7 @@ func damagedSpoolSite(t *testing.T) (s *Site, ids, q []string) {
 // damagedSpoolSiteAt is damagedSpoolSite; with "trailer" it changes the first byte of the
 // middle article's CRC32 instead: its gzip member ends before the NUL terminator that comes
 // right before the third article, and ends in CRC32 and ISIZE (4 bytes each). With "magic" it
-// zeroes the first byte of that member.
+// zeroes the first byte of that member, with "flag" it clears the gzip flag in its spool header.
 func damagedSpoolSiteAt(t *testing.T, part string) (s *Site, ids, q []string) {
 	t.Helper()
 	s = NewSite(t, SiteOptions{Newsfeeds: OutNewsfeeds, SpoolCtl: compressedSpoolCtl})
@@ -90,6 +90,9 @@ func damagedSpoolSiteAt(t *testing.T, part string) (s *Site, ids, q []string) {
 	at := gz
 	if part == "magic" {
 		data[at] = 0
+	} else if part == "flag" {
+		at = off + 4 // StoreType
+		data[at] &^= 2
 	} else if part == "trailer" {
 		next, ok := offs[ids[2]]
 		if !ok || next <= gz+18 || data[next-1] != 0 {
@@ -426,9 +429,15 @@ func TestD347GzipTrailerError(t *testing.T) {
 // articles on a compressed spool. dreadart, dspoolrefeed and dnewslink report "incorrect header
 // check", and the peer gets only the other two. Before, zlib older than 1.3.2 read the data as plain
 // text, and the reason was "the article is longer than its header says".
-func TestD359GzipMagicError(t *testing.T) {
-	const zerr = ": incorrect header check"
-	s, ids, q := damagedSpoolSiteAt(t, "magic")
+func TestD359GzipMagicError(t *testing.T) { damagedArticle(t, "magic", ": incorrect header check") }
+
+// TestD604GzipFlagLost (D-604): the same with the gzip flag cleared in the spool header of the
+// middle article. Its data are not taken for an uncompressed article ("damaged article header").
+func TestD604GzipFlagLost(t *testing.T) { damagedArticle(t, "flag", ": damaged article header") }
+
+func damagedArticle(t *testing.T, part, zerr string) {
+	t.Helper()
+	s, ids, q := damagedSpoolSiteAt(t, part)
 	rel, off := damagedPlace(t, q, ids[1])
 	out, err := s.TryRun("dreadart", ids[1])
 	if err == nil {
