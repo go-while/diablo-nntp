@@ -67,7 +67,7 @@ func TestReaderHtpasswdAuth(t *testing.T) {
 
 	write := func(lines ...string) {
 		t.Helper()
-		// replace the file by rename, as htpasswd does: a login never sees a half-written file
+		// replace the file by rename: a login never sees a half-written file
 		tmp := htfile + ".new"
 		if err := os.WriteFile(tmp, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -304,6 +304,7 @@ func TestHtpasswdAuthCache(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.Command("perl", "-e", htCacheDriver, script, filepath.Join(t.TempDir(), "htpasswd"))
+			cmd.Env = append(os.Environ(), "LC_ALL=C") // no warning about a missing locale
 			cmd.Stdin = strings.NewReader(strings.Join(tc.steps, "\n") + "\n")
 			var stderr bytes.Buffer
 			cmd.Stderr = &stderr
