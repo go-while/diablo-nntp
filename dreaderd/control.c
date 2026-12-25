@@ -935,7 +935,11 @@ canLockDecide(OverInfo *ov, artno_t artNo, const char *ckey, const char **why)
 	*why = "Cancel-Key verified";
 	return(1);
     }
+#ifdef	CANLOCK_ENABLED
     *why = "refused, Cancel-Key does not match";
+#else
+    *why = "refused, Cancel-Key not checked: this build has no libcanlock";
+#endif
     return(-1);
 }
 
@@ -1844,7 +1848,8 @@ CtlNewGroup(Connection *conn, Control *ctl, const char **cmd, const char *body, 
 	    if (moderator == NULL && strncmp(body + i, "Group submission address:", 25) == 0)
 		moderator = zallocStrTrim(&conn->co_MemPool, body + i + 25, l - i - 25);
 	    if (lookFor && description == NULL) {
-		if (strncmp(body + i, cmd[1], cmd1Len) == 0) {
+		if (strncmp(body + i, cmd[1], cmd1Len) == 0 && l - i > cmd1Len &&
+		    (body[i + cmd1Len] == ' ' || body[i + cmd1Len] == '\t')) {
 		    description = zallocStrTrim(&conn->co_MemPool, body + i + cmd1Len, l - i - cmd1Len);
 		    lookFor = 0;
 		} else {
@@ -1861,7 +1866,8 @@ CtlNewGroup(Connection *conn, Control *ctl, const char **cmd, const char *body, 
     }
     if (description) {
 	SanitizeDescString(description);
-	KPDBWriteEncode(KDBActive, cmd[1], "GD", description, KP_LOCK_CONTINUE);
+	if (description[0])		/* blanks only: the name alone */
+	    KPDBWriteEncode(KDBActive, cmd[1], "GD", description, KP_LOCK_CONTINUE);
 	zfreeStr(&conn->co_MemPool, &description);
     }
 
