@@ -1169,6 +1169,7 @@ DiabloServer(int lfd)
 	    while ((pid = wait3(&status, WNOHANG, NULL)) > 0) {
 		int i;
 
+		DiabFilterReaped(pid);
 		if (pid == HostCachePid) {
 		    HostCachePid = 0;
 		    HostCacheFailed = status;
