@@ -801,7 +801,8 @@ typedef struct ServReq {
     int		sr_Denied;	/* D-195: the reader may not read this article */
     int		sr_SpoolOutput;	/* the fetch moved data to the client's transmit buffer */
     int		sr_Post;	/* 1: a POST (SWrite, post servers), 0: a fetch */
-    int		sr_Ended;	/* replies that have begun and did not end, see spoolReplyEnded() */
+    int		sr_Ended;	/* replies that have begun and did not end, see spoolReplyEnded(),
+				 * or articles with no answer, see postNoAnswer() */
 } ServReq;
 
 #define SREQ_RETRIEVE	1

@@ -1149,6 +1149,9 @@ TestPostQueuedClientGoneNotOffered 51.06
 TestPostQueuedKeepsMessageID 0.16
 TestPostRefusedThenNewMessageID 0.06
 TestPostRequeueWholeArticle 12.58
+TestPostServerClosesInsideReply 6.00
+TestPostServerNeverAnswersArticle 61.00
+TestPostServerNextAddress 75.00
 TestPrecommitDelcommLeavesOtherSlot 0.26
 TestProcessInspectionParsers 0.00
 TestQuotedPrintableNotRejectedAsBinary 0.10
