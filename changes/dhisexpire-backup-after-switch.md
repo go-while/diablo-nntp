@@ -4,3 +4,4 @@
 - `dhisexpire -a` checks the backup file before it replaces the history. It exits with status 1 and leaves the old history in use when the backup file cannot be created, when the backup name is a directory, and when another dhisexpire is still writing the same backup (D-577).
 - `dhisexpire -a` refuses a backup name that is also the name of the history, of the new history or of a temporary file of one of them. In 7.0-REL `dhisexpire -a dhistory dhistory.bak` ended without an error and left the old history in place, marked dead (D-577).
 - `dhisexpire -a` that is started with `nohup` ignores SIGHUP until it ends. In 7.0-REL a SIGHUP while the history was marked dead ended the run (D-577).
+- `dhisexpire` whose output is no longer read, for example because the program at the other end of the pipe has ended, no longer leaves the history marked dead (D-577).
