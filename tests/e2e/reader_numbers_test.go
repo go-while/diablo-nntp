@@ -239,3 +239,36 @@ func TestReaderListHeadersForms(t *testing.T) {
 		}
 	}
 }
+
+// TestReaderHdrTab (D-626): an article whose Subject has a TAB between two words and one at a fold.
+// Input: HDR and XHDR by number and by Message-ID, with the group selected (the header comes from
+// the overview) and without a group (from the spool server); OVER and XOVER by number.
+// Expected: HDR gives a space for the TAB (RFC 3977 8.5.2) as OVER does, XHDR the TAB as before.
+// **Fails** without the fix: HDR gives the TAB, in all three.
+func TestReaderHdrTab(t *testing.T) {
+	st, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{Spool: spool})
+	id := msgID(t)
+	feedReader(t, s, st, "e2e.test", newArticle(id, "e2e.test", "one\ttwo\r\n\tthree", "body"))
+	c := s.Reader(t)
+	defer c.ExpectCmd(205, "QUIT")
+	check := func(code int, cmd, want string) {
+		t.Helper()
+		c.ExpectCmd(code, "%s", cmd)
+		if got := c.ReadDotLines(); len(got) != 1 || got[0] != want {
+			t.Errorf("%s: %q, want %q", cmd, got, want)
+		}
+	}
+	check(225, "HDR Subject "+id, "0 one two three")
+	check(221, "XHDR Subject "+id, id+" one\ttwo three")
+	waitGroupCount(t, c, "1")
+	check(225, "HDR Subject "+id, "0 one two three")
+	check(225, "HDR Subject 1", "1 one two three")
+	check(221, "XHDR Subject 1", "1 one\ttwo three")
+	for _, cmd := range []string{"OVER 1", "XOVER 1"} {
+		c.ExpectCmd(224, "%s", cmd)
+		if got := c.ReadDotLines(); len(got) != 1 || !strings.HasPrefix(got[0], "1\tone two three\t") {
+			t.Errorf("%s: %q, want the Subject \"one two three\"", cmd, got)
+		}
+	}
+}

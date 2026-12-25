@@ -945,9 +945,10 @@ OutputOverview(Connection *conn, const char *res, int resLen, int artSize, int l
 				if (rline[i] == ' ')
 				    continue;
 				/*
-				 * Only compress tabs if doing XOVER
+				 * Only compress tabs if doing XOVER or HDR
 				 */
 				if (conn->co_ArtMode != COM_XOVER &&
+				    !conn->co_ListStrict &&
 				    conn->co_ArtMode != COM_XZVER &&
 							rline[i] == '\t')
 				    continue;
