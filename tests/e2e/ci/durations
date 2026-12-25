@@ -799,6 +799,7 @@ TestFeederLoneCRNoEmptyLineIhave 0.04
 TestFeederMasterSigtermEndsSessions 0.03
 TestFeederMaxAcceptAge 1.49
 TestFeederMaxHeaderSize 0.04
+TestFeederMaxconnectEndedSession 0.30
 TestFeederModeCompressRepeated 0.07
 TestFeederModeCompressTwiceRefused 0.04
 TestFeederNeedsNewsfeeds 0.02
