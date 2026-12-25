@@ -78,6 +78,14 @@ Then the entry gets the place of the copy that is found.  That copy counts as
 loaded.  The entry of an expired or cancelled article always keeps its place.
 So does an entry whose place cannot be read.
 .PP
+In a spool file of the present format, an article that has a Bytes: header line
+and no body is entered as header-only.  The feeder does the same for the
+articles of a header-only feed.  The feeder gives the header of such an
+article.  It answers 430 to ARTICLE and BODY.  Normal feeds do not get the
+article.  A whole article without a body that has a Bytes: line of its own is
+entered as header-only too.  A control message from a header-only feed can have
+a body.  Then it is entered as a whole article.
+.PP
 .B -a
 Instruction DILoadFromSpool to scan the entire spool.  This could take
 a long time but since each spool file contains multiple articles, not as
