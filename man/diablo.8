@@ -121,6 +121,17 @@ get a dup or reject return code for that message-id for 30 seconds.
 .PP
 Specifies the path to the external spamfilter. The path must be fully
 qualified.
+While Diablo waits for the filter, it queues no article for the outgoing
+feeds.  New connections and dicmd get no answer in that time.  The filter has
+60 seconds to read an article and to answer.  After that Diablo logs an error
+and goes on.  It kills the filter program and all processes in its process
+group (SIGKILL).  If the filter is on a TCP port, Diablo closes the
+connection.  The time to connect to a TCP port is not part of the 60 seconds.
+That article is not judged.  Feeds with nospam and feeds with onlyspam both
+get it.  Diablo starts the filter again after a pause of 5 minutes.  If the
+filter fails in another way, the pause is at most 15 minutes.  The log gives
+the length of the pause.  Articles that Diablo handles during the pause are
+not judged either.
 .PP
 .B \-h reportedhostname
 .PP
