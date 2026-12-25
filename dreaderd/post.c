@@ -1571,6 +1571,7 @@ NNPostResponse1(Connection *conn)
     /*ServReq *sreq = conn->co_SReq;*/
     char *buf;
     int len;
+    int cut;		/* the connection closed inside the line */
 
     conn->co_Func = NNPostResponse1;
     conn->co_State = "pores1";
@@ -1578,9 +1579,12 @@ NNPostResponse1(Connection *conn)
     len = MBReadLine(&conn->co_RMBuf, &buf);
     /*
      * The first time the connection closes inside the line, it is lost as
-     * one that closes before the line: the post goes to the next one.
+     * one that closes before the line: the post goes to the next one.  The
+     * second time the client gets the part of the line in a 441, also when
+     * it is one of a 335: nobody is there to take the article.
      */
-    if (len > 0 && conn->co_RMBuf.mh_NoNL && conn->co_SReq->sr_Ended++ == 0) {
+    cut = (len > 0 && conn->co_RMBuf.mh_NoNL);
+    if (cut && conn->co_SReq->sr_Ended++ == 0) {
 	forgetServerAddr(conn);		/* begin with the first address */
 	len = -1;
     }
@@ -1589,7 +1593,7 @@ NNPostResponse1(Connection *conn)
 
 	LogCmd(conn, '<', buf);
 	code = NntpCode(buf);
-	if (code == 335) {
+	if (code == 335 && !cut) {
 	    NNPostArticle1(conn);
 	} else {
 	    char errMsg[256];
@@ -1702,8 +1706,9 @@ postFreeIHaveMsgId(Connection *cc)
  *		    The post is offered again, once: that has no end with a
  *		    server that does it each time.  After the second time
  *		    another post server that is connected gets it, or the
- *		    client a 441.  A connection that ends before the 335 does
- *		    not count: the server may be restarted, and the post
+ *		    client a 441.  A reply to IHAVE that was cut counts as
+ *		    one of the two.  A connection that ends before any reply
+ *		    does not count: the server may be restarted, and the post
  *		    waits for it.  As spoolReplyEnded().
  */
 static void
@@ -1718,12 +1723,14 @@ postNoAnswer(Connection *conn)
 	NNServerTerminate(conn);
 	return;
     }
-    logit(LOG_ERR, "post server %s: no answer to the article of post %s, not offered again",
-	conn->co_Desc->d_Id, sreq->sr_MsgId);
+    logit(LOG_ERR, "post server %s: no answer to the article of post %s (failed try %d)",
+	conn->co_Desc->d_Id, sreq->sr_MsgId, sreq->sr_Ended);
     conn->co_Flags |= COF_BROKEN;
     NNFinishSReq(conn, reply, 1);
-    if (cc->co_SReq == NULL)	/* no other server has it now */
+    if (cc->co_SReq == NULL) {	/* no other server has it now */
 	PostLogRefused(cc, cc->co_IHaveMsgId, reply);
+	cc->co_Auth.dr_PostFailCount++;
+    }
 }
 
 void

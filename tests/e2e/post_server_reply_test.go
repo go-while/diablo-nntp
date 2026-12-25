@@ -5,6 +5,7 @@ package e2e
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -51,11 +52,55 @@ func takePost(c *fakeserver.Conn) bool {
 	return err == nil && c.WriteLines("235 ok") == nil
 }
 
+// cutReply sends part and nothing more, and counts what comes after it until dreaderd closes.
+func cutReply(c *fakeserver.Conn, part string, after *atomic.Int64) {
+	_, _ = c.Raw().Write([]byte(part))
+	if tc, ok := c.Raw().(*net.TCPConn); ok {
+		_ = tc.CloseWrite()
+	}
+	n, _ := io.Copy(io.Discard, c.Raw())
+	after.Add(n)
+}
+
+// standby is a post server (id 127.0.0.2) that is not in service before start is closed.
+func standby(t *testing.T, start <-chan struct{}) (*fakeserver.Server, *atomic.Int32) {
+	return offerServer(t, "127.0.0.2", func(c *fakeserver.Conn, n int32) bool {
+		if n == 0 {
+			waitClosed(start)
+			return c.WriteLines("200 reader mode") == nil
+		}
+		return takePost(c)
+	})
+}
+
+// waitClosed waits until c is closed, at most 60 seconds.
+func waitClosed(c <-chan struct{}) {
+	select {
+	case <-c:
+	case <-time.After(60 * time.Second):
+	}
+}
+
+// waitPostfail waits for the summary of a session with one post and the given postfail=.
+func waitPostfail(t *testing.T, s *Site, n int) {
+	t.Helper()
+	want := fmt.Sprintf(" postfail=%d ", n)
+	testkit.WaitFor(t, 15*time.Second, "posts=1 and"+want+"in the log", func() bool {
+		for _, l := range strings.Split(generalLog(s), "\n") {
+			if strings.Contains(l, " posts=1 ") && strings.Contains(l, want) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 // TestPostServerClosesInsideReply (D-649): the post server closes the connection inside the line
 // that answers IHAVE. The first time that is a lost connection, as when nothing of the line came:
 // the post is offered to the next connection, and the client gets the answer from there. A
-// server that does it each time gets two offers, and the client a 441. The client is in step
-// after it.
+// server that does it each time gets two offers, and the client a 441 with the second part, also
+// when that is one of a 335: nothing of the article is sent, and another post server that got
+// ready meanwhile is not asked. The client is in step after it.
 func TestPostServerClosesInsideReply(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -70,13 +115,24 @@ func TestPostServerClosesInsideReply(t *testing.T) {
 		{"part of the text", "335 Se", "", false, "240 "},
 		{"part of a refusal", "43", "435 duplicate", false, "441 435 duplicate"},
 		{"each time", "33", "33", true, "441 33"},
+		{"the code, each time", "335", "335", true, "441 335"},
+		{"part of the text, each time", "335 Se", "335 Se", true, "441 335 Se"},
+		{"part of the text, each time, two servers", "335 Se", "335 Se", true, "441 335 Se"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			two := strings.HasSuffix(tc.name, "two servers")
+			start, ready := make(chan struct{}), make(chan struct{})
+			var after atomic.Int64
 			post, offers := offerServer(t, "127.0.0.1", func(c *fakeserver.Conn, n int32) bool {
 				switch {
+				case n == 0:
+					return c.WriteLines("200 reader mode") == nil
 				case n == 1 || tc.each:
-					_, _ = c.Raw().Write([]byte(tc.part))
+					if n == 2 && two {
+						waitClosed(ready)
+					}
+					cutReply(c, tc.part, &after)
 					return false
 				case tc.then == "":
 					return takePost(c)
@@ -84,17 +140,33 @@ func TestPostServerClosesInsideReply(t *testing.T) {
 				return c.WriteLines(tc.then) == nil
 			})
 			_, spool := spoolStore(t)
-			s := NewReaderSite(t, ReaderOptions{Spool: spool, Post: post})
+			hosts, other := fmt.Sprintf("127.0.0.1\ts1p%d\n127.0.0.1\to1Mp%d\n", spool.Port(), post.Port()), &atomic.Int32{}
+			if two {
+				var good *fakeserver.Server
+				good, other = standby(t, start)
+				hosts += fmt.Sprintf("127.0.0.2\to2Mp%d\n", good.Port())
+			}
+			s := NewReaderSite(t, ReaderOptions{Spool: spool, Files: map[string]string{"dserver.hosts": hosts}})
 			defer keepBusy(t, s)()
 			c := s.Reader(t)
 			c.ExpectCmd(340, "POST")
 			c.MustSend(requeuePostHead(msgID(t), "cut reply") + "body\r\n.\r\n")
+			if two {
+				testkit.WaitFor(t, 60*time.Second, "the second offer", func() bool { return offers.Load() == 2 })
+				close(start)
+				waitSpoolConnects(t, s, "127.0.0.2")
+				close(ready)
+			}
 			c.Deadline = 60 * time.Second
-			if _, line, err := c.ReadStatus(); err != nil || !strings.HasPrefix(line, tc.want) {
+			_, line, err := c.ReadStatus()
+			if err != nil || !strings.HasPrefix(line, tc.want) || tc.each && strings.TrimSpace(line) != tc.want {
 				t.Errorf("POST: %q (%v), want %q", line, err, tc.want)
 			}
-			if n := offers.Load(); n != 2 {
-				t.Errorf("the post server got %d IHAVE, want 2", n)
+			if n, m := offers.Load(), other.Load(); n != 2 || m != 0 {
+				t.Errorf("the post server got %d IHAVE and the other one %d, want 2 and 0", n, m)
+			}
+			if n := after.Load(); n != 0 {
+				t.Errorf("the post server got %d octets after a cut reply, want none", n)
 			}
 			c.ExpectCmd(111, "DATE")
 		})
@@ -107,7 +179,9 @@ func TestPostServerClosesInsideReply(t *testing.T) {
 // post log too, and is in step. When another post server gets ready during the second offer,
 // that one gets the article, and the client its 240. Controls: a server that closes once and is
 // then down for two connections gets the post again, and so does one that closes before its 335
-// three times.
+// three times. A reply to IHAVE that is cut counts as one of the two offers (D-649), in either
+// order; a close before any reply between them does not. The log and the postfail= of the
+// session say what became of the post.
 func TestPostServerNeverAnswersArticle(t *testing.T) {
 	const refused = "441 No answer from the post server"
 	for _, tc := range []struct {
@@ -121,16 +195,12 @@ func TestPostServerNeverAnswersArticle(t *testing.T) {
 		{"closes, two servers", "o1M", "240 ", 2},
 		{"closes once, then down", "o1M", "240 ", 2},
 		{"closes before the 335", "o1M", "240 ", 4},
+		{"cut reply, no reply, closes", "o1M", refused, 3},
+		{"closes, then cut reply", "o1M", "441 33", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			two := strings.HasSuffix(tc.name, "two servers")
-			wait := func(c <-chan struct{}) {
-				select {
-				case <-c:
-				case <-time.After(60 * time.Second):
-				}
-			}
 			start, ready := make(chan struct{}), make(chan struct{})
 			var offers *atomic.Int32
 			var down atomic.Int32
@@ -141,7 +211,11 @@ func TestPostServerNeverAnswersArticle(t *testing.T) {
 					}
 					return c.WriteLines("200 reader mode") == nil
 				}
-				if tc.name == "closes before the 335" && n < 4 {
+				switch {
+				case tc.name == "closes before the 335" && n < 4, tc.name == "cut reply, no reply, closes" && n == 2:
+					return false
+				case tc.name == "cut reply, no reply, closes" && n == 1, tc.name == "closes, then cut reply" && n == 2:
+					_, _ = c.Raw().Write([]byte("33"))
 					return false
 				}
 				if n > 1 && strings.HasPrefix(tc.want, "240") && !two {
@@ -150,7 +224,7 @@ func TestPostServerNeverAnswersArticle(t *testing.T) {
 				_ = c.WriteLines("335 send it")
 				_, _ = c.ReadDotBlock()
 				if n == 2 && two {
-					wait(ready)
+					waitClosed(ready)
 				}
 				if tc.name == "does not answer" {
 					_, _ = c.ReadLine() // until dreaderd closes
@@ -162,13 +236,7 @@ func TestPostServerNeverAnswersArticle(t *testing.T) {
 			other := &atomic.Int32{}
 			if two {
 				var good *fakeserver.Server
-				good, other = offerServer(t, "127.0.0.2", func(c *fakeserver.Conn, n int32) bool {
-					if n == 0 {
-						wait(start) // not in service before
-						return c.WriteLines("200 reader mode") == nil
-					}
-					return takePost(c)
-				})
+				good, other = standby(t, start)
 				hosts += fmt.Sprintf("127.0.0.2\to2Mp%d\n", good.Port())
 			}
 			s := NewReaderSite(t, ReaderOptions{Spool: spool, Files: map[string]string{"dserver.hosts": hosts}})
@@ -195,10 +263,19 @@ func TestPostServerNeverAnswersArticle(t *testing.T) {
 				t.Errorf("the other post server got %d IHAVE, want 1", n)
 			}
 			c.ExpectCmd(111, "DATE")
-			if line := "post refused " + id + " " + refused; tc.want == refused {
+			c.ExpectCmd(205, "QUIT")
+			if tc.want == refused {
+				waitPostfail(t, s, 1)
+			} else if tc.want == "240 " {
+				waitPostfail(t, s, 0)
+			}
+			if line := "post refused " + id + " " + tc.want; strings.HasPrefix(tc.want, "441") {
 				testkit.WaitFor(t, 15*time.Second, "the log line "+line, func() bool { return strings.Contains(generalLog(s), line) })
-			} else if strings.Contains(generalLog(s), line) {
-				t.Errorf("%q in the log", line)
+			} else if strings.Contains(generalLog(s), "post refused "+id) {
+				t.Errorf("%q in the log", "post refused "+id)
+			}
+			if line := "post server 127.0.0.1: no answer to the article of post " + id + " (failed try 2)"; tc.want == refused || two {
+				testkit.WaitFor(t, 15*time.Second, "the log line "+line, func() bool { return strings.Contains(generalLog(s), line) })
 			}
 		})
 	}
