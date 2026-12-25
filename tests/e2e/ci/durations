@@ -1209,6 +1209,7 @@ TestReaderCacheKeepsAgePolicy 4.11
 TestReaderCacheMsgIdCollision 8.25
 TestReaderCacheRequeueMidHeader 2.73
 TestReaderCacheSameArticleTwice 2.42
+TestReaderCacheBodyNumber 0.02
 TestReaderCapabilities 6.99
 TestReaderCapabilitiesArgument 0.06
 TestReaderCdbAuth 0.07
