@@ -123,6 +123,7 @@ timeConv(char *tstr)
 	    fprintf(stderr, "Must be yyyymmddhhmm or D.nnnnnnnn\n");
 	    Usage();
 	}
+	tm.tm_isdst = -1;	/* local time, be it summer time or not */
 	t = mktime(&tm);
 	return((uint32)(t / 60));
     }
@@ -134,6 +135,7 @@ main(int ac, char **av)
     int flags = 0;
     int uflag = 0;
     int aflag = 0;
+    int startIsTime = 0;
     uint16 spoolObj = (uint16)-1;
     char *historyFileName = NULL;
 
@@ -211,7 +213,9 @@ main(int ac, char **av)
 	    case 't':
 		    if (*ptr == 'b') {
 			ptr++;
-			GmtStart = timeConv(*ptr ? ptr : av[++i]);
+			ptr = *ptr ? ptr : av[++i];
+			GmtStart = timeConv(ptr);
+			startIsTime = (*ptr != 'D');
 		    } else if (*ptr == 'e') {
 			ptr++;
 			GmtEnd = timeConv(*ptr ? ptr : av[++i]);
@@ -256,6 +260,23 @@ main(int ac, char **av)
 	    flags &= ~HGF_NOSEARCH;
     }
 
+    LoadSpoolCtl(0, 1);
+
+    /*
+     * A connection stores for one reallocint in the directory of the time at
+     * which it began to, rounded down to a reallocint and to ten minutes.  So
+     * what came since the time of -tb can be in older directories, too.
+     */
+    if (startIsTime) {
+	MetaSpool *ms;
+	int r = 0;
+
+	for (ms = MetaSpools; ms != NULL; ms = ms->ms_Next)
+	    r = (ms->ms_ReAllocInterval > r) ? ms->ms_ReAllocInterval : r;
+	r = 2 * r / 60 + 9;
+	GmtStart = (GmtStart > r) ? GmtStart - r : 0;
+    }
+
     if (VerboseOpt) {
 	if (GmtStart != 0 && GmtEnd != 0)
 	    printf("Scanning directories from D.%08x to D.%08x\n", GmtStart, GmtEnd);
@@ -272,8 +293,6 @@ main(int ac, char **av)
 	    exit(1);
 	}
     }
-
-    LoadSpoolCtl(0, 1);
 
     if (spoolObj != (uint16)-1 &&
 			GetSpoolPath(spoolObj, 0, ARTFILE_DIR) == NULL) {

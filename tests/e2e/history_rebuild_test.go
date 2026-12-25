@@ -1095,6 +1095,7 @@ metaspool m0
 end
 metaspool m3
     spool 03
+    reallocint 1h
 end
 metaspool m4
     spool 04
@@ -1129,11 +1130,22 @@ func rebuildSpoolsSite(t *testing.T) (s *Site, ids, files map[string]string) {
 
 // TestHistoryRebuildSpooldirs (D-562): a spool object with spooldirs has its directories below
 // N.xx. diloadfromspool -a, -S and -Q -a find the articles there, and -tb and -te apply to
-// them; dreadart then finds each article through the new history.
+// them; dreadart then finds each article through the new history. Both can be local time (D-603),
+// here with summer time from 60 days ago on, an hour ahead of UTC. -tb then goes back by two times
+// the longest reallocint, the hour of m3, and 9 minutes.
 func TestHistoryRebuildSpooldirs(t *testing.T) {
 	s, ids, files := rebuildSpoolsSite(t)
 	hist := filepath.Join(s.Dir, "dhistory")
 	day := filepath.Base(filepath.Dir(files["04"]))
+	var slot int64
+	if _, err := fmt.Sscanf(day, "D.%x", &slot); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(slot*60, 0).UTC()
+	s.Env = append(s.Env, fmt.Sprintf("TZ=XST0XDT-1,J%d,J%d", (now.YearDay()+305)%365+1, (now.YearDay()+60)%365+1))
+	local := func(minutes int) string {
+		return now.Add(time.Hour + time.Duration(minutes)*time.Minute).Format("200601021504")
+	}
 	for _, c := range []struct {
 		name string
 		args []string
@@ -1143,6 +1155,8 @@ func TestHistoryRebuildSpooldirs(t *testing.T) {
 		{"one object", []string{"-S", "4"}, []string{"04", "04b"}},
 		{"one object without spooldirs", []string{"-S", "3"}, []string{"03"}},
 		{"a time", []string{"-S", "4", "-tb", day, "-te", day}, []string{"04"}},
+		{"since a local time", []string{"-S", "4", "-tb", local(125)}, []string{"04"}},
+		{"until a local time", []string{"-S", "4", "-te", local(-1)}, []string{"04b"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			os.Remove(hist)

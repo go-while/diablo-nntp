@@ -160,7 +160,11 @@ What is said above about the top, N.xx and the spool object goes for a file too.
 .B \-tb time, \-te time
 .PP
 Only scan spool directories from (\-tb) or until (\-te) this time,
-given as yyyymmddhhmm or as a spool directory name D.nnnnnnnn.
+given as yyyymmddhhmm in local time or as a spool directory name D.nnnnnnnn.
+A connection stores for one reallocint (see dspool.ctl) in the directory of the
+time at which it began to, so an article can be in a directory that is older
+than the time at which it came: up to 20 minutes with the default of 10.
+\-tb with a time goes back far enough to find it, with a name it starts there.
 .PP
 .B \-C diablo.config
 .PP
