@@ -11,13 +11,13 @@ import (
 )
 
 // TestCompressedArticleBeforeBadBlock (D-604): the disk has a bad block right behind a compressed
-// article (badPlaceSource). diablo (ARTICLE), dreadart, dspoolrefeed and dnewslink still read the
+// article (spoolReadSource). diablo (ARTICLE), dreadart, dspoolrefeed and dnewslink still read the
 // article. Only the next one, in the bad block, is missing, and dnewslink keeps its queue line.
 // Before, each of them read on behind the article and lost it. Two articles of the same spool
 // object that are not compressed, one with a spool header and one without (not by diablo), are
 // read too.
 func TestCompressedArticleBeforeBadBlock(t *testing.T) {
-	so := preloadShim(t, "badplace", withMark(badPlaceSource))
+	so := preloadShim(t, "badplace", withMark("#define NO_GUARD\n"+spoolReadSource))
 	s := NewSite(t, SiteOptions{NoStart: true, Newsfeeds: OutNewsfeeds, SpoolCtl: compressedSpoolCtl, Setup: PrimeHostCache})
 	dir := fmt.Sprintf("D.%08x/", rebuildSlot())
 	ids := rebuildIDs(t, 4) // the last one is in the bad block
