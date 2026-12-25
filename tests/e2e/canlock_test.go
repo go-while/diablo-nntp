@@ -108,7 +108,7 @@ func canLockSite(tb testing.TB, mode string) (*Site, *fakeserver.Store) {
 func canLockSiteAny(tb testing.TB, mode string) (*Site, *fakeserver.Store) {
 	tb.Helper()
 	st, spool := spoolStore(tb)
-	cfg := map[string]string{}
+	cfg := map[string]string{"path_generallog": "%s/general.log"}
 	if mode != "" {
 		cfg["readercanlock"] = mode
 	}
@@ -300,7 +300,8 @@ func skipWithCanLock(tb testing.TB) {
 // and the safe modes stay safe: the default (require-auth), require-auth and none execute no
 // cancel (not even one with a matching key), auth withdraws only an article without a
 // Cancel-Lock, and all executes everything, as before readercanlock existed. Every mode is
-// accepted in diablo.config.
+// accepted in diablo.config. A cancel with a matching key that is refused is logged as not
+// checked, with the build as the reason (D-417); 7.0-REL logs "Cancel-Key does not match".
 func TestCancelLockWithoutLibcanlock(t *testing.T) {
 	skipWithCanLock(t)
 	sha256Lock := func(mid string) string {
@@ -335,6 +336,16 @@ func TestCancelLockWithoutLibcanlock(t *testing.T) {
 			feedAndSettle(t, s, st, r, cancelArticle(t, target, "e2e.test", "Cancel-Key: "+sha256Key(target)))
 			if got := !present(t, r, 1); got != c.removed {
 				t.Errorf("target cancelled: %v, want %v (readercanlock %q)", got, c.removed, c.mode)
+			}
+			if c.locked && !c.removed {
+				prefix := "cancel " + target + ": "
+				testkit.WaitFor(t, testkit.Deadline(), "the cancel in the general log", func() bool {
+					return strings.Contains(generalLog(s), prefix)
+				})
+				want := prefix + "refused, Cancel-Key not checked: this build has no libcanlock, 0 item(s)"
+				if log := generalLog(s); !strings.Contains(log, want) {
+					t.Errorf("general log lacks %q:\n%s", want, log)
+				}
 			}
 		})
 	}
