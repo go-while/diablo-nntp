@@ -110,6 +110,12 @@ const pidAgainSource = `
 #include <sys/resource.h>
 #include <sys/wait.h>
 
+#ifdef __sun
+#define ANY_CHILD 0	/* wait4() there: -1 is the process group 1 */
+#else
+#define ANY_CHILD -1
+#endif
+
 static pid_t old;	/* the pid of the child with exit status 7 */
 static pid_t now;	/* the child that has it now; -1: it has ended */
 
@@ -128,7 +134,7 @@ fork(void)
 pid_t
 wait3(int *status, int options, struct rusage *ru)
 {
-    pid_t pid = wait4(-1, status, options, ru);
+    pid_t pid = wait4(ANY_CHILD, status, options, ru);
 
     if (pid > 0 && pid == now) {
 	now = -1;
@@ -147,7 +153,7 @@ waitpid(pid_t pid, int *status, int options)
 	now = -1;
 	return pid;
     }
-    return wait4(pid, status, options, NULL);
+    return wait4(pid == -1 ? ANY_CHILD : pid, status, options, NULL);
 }
 `
 
