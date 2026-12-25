@@ -491,6 +491,11 @@ TestDKPTrimMissingFile 0.00
 TestDKPTrimNULByte 0.04
 TestDKPTrimReadFailure 0.13
 TestDKPTrimRenameFailure 0.11
+TestDgrpctlCheckgroupsReadError 0.04
+TestDgrpctlMasscancelReadError 0.01
+TestDgrpctlMasscancelRestAfterRefusal 0.02
+TestDgrpctlNothingToDoExitStatus 0.01
+TestDgrpctlRefusalExitStatus 0.01
 TestDlockhistoryAllGrows 4.02
 TestDlockhistoryDoesNotCreateHistory 4.05
 TestDlockhistorySleepOption 1.51
@@ -718,12 +723,15 @@ TestDsyncgroupsAuthinfoUser381NoPassword 0.01
 TestDsyncgroupsBlankNewsgroupLine 0.01
 TestDsyncgroupsCompleteActiveDeletesAbsentGroups 0.13
 TestDsyncgroupsFileDelete 0.67
+TestDsyncgroupsHealthyExitStatus 0.04
 TestDsyncgroupsLongCredentialsRefused 0.01
 TestDsyncgroupsLongListLine 0.22
 TestDsyncgroupsMalformedActivePreservesGroups 1.48
 TestDsyncgroupsModeReaderReply 0.02
+TestDsyncgroupsOldInvalidName 0.01
 TestDsyncgroupsOversizedActiveKeepsNumberGuard 0.03
 TestDsyncgroupsPeerClosesAtQuit 0.01
+TestDsyncgroupsRefusalExitStatus 0.04
 TestDsyncgroupsShortActiveLine 0.01
 TestFeederAgeRefusalReleasesArticle 4.51
 TestFeederArticleKeepsSpoolLock 0.04
