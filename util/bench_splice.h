@@ -8,11 +8,39 @@ static int BenchSplice;
 /* One contiguous validated range, split over at most six pipe pairs.
  * Only the first pair survives a successful send. */
 #define PIPE_PARTS 6
-#define PIPE_CHUNK (800 * 1024)
+/* A crowded relay keeps a smaller first pipe. Reserve a little space
+ * for partially occupied socket pages. Short splice still works. */
+static int PipeK = 512, PipeLimit = 2, FirstK, PeakK;
+static unsigned long long PipeErrors, ResizeFirst, ResizeExtra, InputErrors;
+static unsigned long long BodyWrites, RetryFirst, RetryExtra;
+
+static int
+SpanConfigure(const char *value)
+{
+    if (!BenchSplice)
+	return(-1);
+    if (!strcmp(value, "1024")) {
+	PipeK = 1024;
+	PipeLimit = PIPE_PARTS;
+    } else if (!strcmp(value, "512") || !strcmp(value, "256")) {
+	PipeK = atoi(value);
+	PipeLimit = 1;
+    } else {
+	return(-1);
+    }
+    return(0);
+}
+
+static int
+SpanChunk(int k)
+{
+    return(k == 1024 ? 800 * 1024 : k * 896);
+}
+
 static struct {
-    int fd[2], used;
+    int fd[2], used, capacity;
 } Parts[PIPE_PARTS];
-static int OpenParts, SpanOffset, SpanLength, SpanDisabled;
+static int OpenParts, SpanOffset, SpanLength;
 static unsigned long long SpanCount, SpanSent, SpanFallback, MultiCount;
 
 static void
@@ -42,7 +70,7 @@ SpanReport(void)
     FILE *f;
     int n;
 
-    if (!dir || !SpanCount)
+    if (!dir || !BenchSplice || (!BodyWrites && !PipeErrors && !ResizeFirst && !InputErrors))
 	return;
     n = snprintf(path, sizeof(path), "%s/dspan.%ld", dir, (long)getpid());
     if (n <= 0 || (size_t)n >= sizeof(path))
@@ -54,6 +82,9 @@ SpanReport(void)
 	return;
     fprintf(f, "SPAN %llu %llu %llu\n", SpanCount, SpanSent, SpanFallback);
     fprintf(f, "MULTI %llu\n", MultiCount);
+    fprintf(f, "PIPES %d %d %d %llu %llu %llu %llu %llu\n",
+	    PipeK, FirstK, PeakK, PipeErrors, ResizeFirst, ResizeExtra,
+	    InputErrors, BodyWrites);
     if (fclose(f) == 0)
 	(void)rename(tmp, path);
 }
@@ -61,25 +92,50 @@ SpanReport(void)
 static int
 SpanOpen(int i)
 {
-    int *fd;
+    int *fd, k, actual, total, j;
 
     if (i < OpenParts)
-        return(1);
-    if (SpanDisabled || i >= PIPE_PARTS || i != OpenParts)
-        return(0);
+	return(1);
+    if (i >= PipeLimit || i != OpenParts ||
+	    BodyWrites < (i ? RetryExtra : RetryFirst))
+	return(0);
     fd = Parts[i].fd;
-    if (pipe2(fd, O_NONBLOCK | O_CLOEXEC) == 0) {
-        if (fcntl(fd[1], F_SETPIPE_SZ, 1024 * 1024) >= 1024 * 1024) {
-            Parts[i].used = 0;
-            ++OpenParts;
-            return(1);
-        }
-        close(fd[0]);
-        close(fd[1]);
+    if (pipe2(fd, O_NONBLOCK | O_CLOEXEC) < 0) {
+	++PipeErrors;
+    } else {
+	for (k = PipeK; k >= 64; k /= 2) {
+	    actual = fcntl(fd[1], F_SETPIPE_SZ, k * 1024);
+	    if (actual == k * 1024) {
+		Parts[i].used = 0;
+		Parts[i].capacity = k;
+		if (!i)
+		    FirstK = k;
+		total = k;
+		for (j = 0; j < i; ++j)
+		    total += Parts[j].capacity;
+		if (total > PeakK)
+		    PeakK = total;
+		++OpenParts;
+		return(1);
+	    }
+	    if (i)
+		++ResizeExtra;
+	    else
+		++ResizeFirst;
+	    /* Only the shared mode negotiates a smaller first pipe.
+	     * An overflow miss must not turn into a syscall per line. */
+	    if (i || PipeLimit != 2 || actual >= 0 || errno != EPERM)
+		break;
+	}
+	close(fd[0]);
+	close(fd[1]);
     }
-    /* A failed overflow allocation leaves earlier data usable. */
-    if (!i)
-        SpanDisabled = 1;
+    if (i)
+	RetryExtra = BodyWrites + 64;
+    else {
+	FirstK = 0;
+	RetryFirst = BodyWrites + 64;
+    }
     return(0);
 }
 
@@ -96,7 +152,8 @@ SpanReceive(Buffer *bi, Buffer *article, int room, int tail, int *lines)
     int offset = bsize(article) + tail;
     int count = 0, span, want, final;
     int i = OpenParts ? OpenParts - 1 : 0;
-    int space = PIPE_CHUNK - (OpenParts ? Parts[i].used : 0);
+    int space = OpenParts ? SpanChunk(Parts[i].capacity) - Parts[i].used :
+	SpanChunk(PipeK);
     ssize_t n;
 
     if (SpanLength && offset != SpanOffset + SpanLength)
@@ -104,13 +161,14 @@ SpanReceive(Buffer *bi, Buffer *article, int room, int tail, int *lines)
     room -= tail;
     if (space < 16384) {
         ++i;
-        space = PIPE_CHUNK;
+        space = SpanChunk(PipeK);
     }
     if (room > space)
         room = space;
     if (room > 384 * 1024)
         room = 384 * 1024;
-    if (room < 16384 || i >= PIPE_PARTS || SpanDisabled)
+    if (room < 16384 || i >= PipeLimit ||
+	    BodyWrites < (i ? RetryExtra : RetryFirst))
 	return(0);
     memcpy(dst, bi->bu_Data + bi->bu_Beg, tail);
     do {
@@ -123,20 +181,46 @@ SpanReceive(Buffer *bi, Buffer *article, int room, int tail, int *lines)
     if (want < 16384 || !SpanOpen(i))
 	return(0);
 
+    /* A negotiated first pipe can be smaller than the initial peek.
+     * Only splice a prefix. The validated remainder stays buffered. */
     final = n - want >= 3 && !memcmp(dst + span, ".\r\n", 3);
     if (final)
 	want += 3;
 
+    space = SpanChunk(Parts[i].capacity) - Parts[i].used;
     do {
-	n = splice(bi->bu_Fd, NULL, Parts[i].fd[1], NULL, want,
+	n = splice(bi->bu_Fd, NULL, Parts[i].fd[1], NULL,
+		    want < space ? want : space,
 		    SPLICE_F_NONBLOCK);
     } while (n < 0 && errno == EINTR);
-    if (n <= 0)
+    if (n <= 0) {
+	++InputErrors;
 	return(0);	/* nothing consumed: use ordinary read */
+    }
     if (!SpanLength)
 	SpanOffset = offset;
     SpanLength += n;
     Parts[i].used += n;
+    /* Fragmented socket pages can fill a pipe before its byte limit.
+     * Try one more pipe for the already validated bytes. A failed
+     * allocation or splice leaves the exact same buffered suffix. */
+    if (n < want && want - n >= 8192 && i + 1 < PipeLimit &&
+	    SpanOpen(i + 1)) {
+	ssize_t more;
+
+	++i;
+	do {
+	    more = splice(bi->bu_Fd, NULL, Parts[i].fd[1], NULL, want - n,
+			    SPLICE_F_NONBLOCK);
+	} while (more < 0 && errno == EINTR);
+	if (more > 0) {
+	    Parts[i].used += more;
+	    SpanLength += more;
+	    n += more;
+	} else {
+	    ++InputErrors;
+	}
+    }
     /*
      * A full pipe can leave us mid-line. Finish this scanned range
      * only, using the input buffer as scratch. Leave this suffix to
@@ -203,8 +287,7 @@ suffix:
 	return(-1);
     if (sent) {
 	SpanSent += sent < body ? sent : body;
-	if (++SpanCount == 1 || SpanCount % 10000 == 0)
-	    SpanReport();
+	++SpanCount;
     }
     return(0);
 }

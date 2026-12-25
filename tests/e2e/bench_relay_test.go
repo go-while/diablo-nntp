@@ -235,6 +235,10 @@ func testRelayOverview(t *testing.T, splice bool) {
 			if err != nil || len(paths) != 1 {
 				t.Fatalf("expected a spliced article, got %v (%v)", paths, err)
 			}
+			data, err := os.ReadFile(paths[0])
+			if err != nil || !strings.HasPrefix(string(data), "SPAN 1 ") {
+				t.Fatalf("missing spliced overview body %q (%v)", data, err)
+			}
 		}
 		want := fmt.Sprintf("%s\r\nBytes: %d %d\r\n\r\n.\r\n", headers, len(wire), len(body))
 		if got := string(ov.RawUntilDot()); got != want {
@@ -291,6 +295,11 @@ func TestBenchRelaySplitBuffer(t *testing.T) {
 		{"splice-128k", "128k", false},
 		{"splice-partial", "256k", false},
 		{"splice-unsupported", "256k", false},
+		{"splice-256", "128k", false},
+		{"splice-512", "128k", false},
+		{"splice-1024", "128k", false},
+		{"splice-no-pipe", "128k", false},
+		{"splice-no-extra", "128k", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := listenFree(t)
@@ -309,7 +318,10 @@ func TestBenchRelaySplitBuffer(t *testing.T) {
 				if tc.input == "128k" {
 					env = append(env, "DIABLO_BENCH_REFILL=16k")
 				}
-				if tc.name == "splice-partial" || tc.name == "splice-unsupported" {
+				switch tc.name {
+				case "splice-256", "splice-512", "splice-1024":
+					env = append(env, "DIABLO_BENCH_PIPE_K="+strings.TrimPrefix(tc.name, "splice-"))
+				case "splice-partial", "splice-unsupported", "splice-no-pipe", "splice-no-extra":
 					so := os.Getenv("E2E_SPLICE_FAULT")
 					if so == "" {
 						t.Skip("set E2E_SPLICE_FAULT to the guest fault shim")
@@ -317,6 +329,10 @@ func TestBenchRelaySplitBuffer(t *testing.T) {
 					env = append(env, "LD_PRELOAD="+so)
 					if tc.name == "splice-unsupported" {
 						env = append(env, "E2E_SPLICE_UNSUPPORTED="+marker)
+					} else if tc.name == "splice-no-pipe" {
+						env = append(env, "E2E_SPLICE_PIPES=0")
+					} else if tc.name == "splice-no-extra" {
+						env = append(env, "E2E_SPLICE_PIPES=1")
 					}
 				}
 			}
@@ -379,10 +395,6 @@ func TestBenchRelaySplitBuffer(t *testing.T) {
 					if raw, err := os.ReadFile(marker); err != nil || string(raw) != "EINVAL\n" {
 						t.Fatalf("missing splice EINVAL evidence: %q (%v)", raw, err)
 					}
-					if len(paths) != 0 {
-						t.Fatal("unexpected splice")
-					}
-					return
 				}
 				if len(paths) != 1 {
 					t.Fatalf("expected one active span log, got %d", len(paths))
@@ -391,9 +403,30 @@ func TestBenchRelaySplitBuffer(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				var calls, n, falls int
-				if _, err := fmt.Sscanf(string(raw), "SPAN %d %d %d", &calls, &n, &falls); err != nil || calls != 1 || n <= 0 || n > len(first) {
+				var calls, n, falls, multi, target, firstK, peak, failures, resize, extra, input, writes int
+				format := "SPAN %d %d %d\nMULTI %d\nPIPES %d %d %d %d %d %d %d %d"
+				if _, err := fmt.Sscanf(string(raw), format, &calls, &n, &falls, &multi, &target, &firstK, &peak, &failures, &resize, &extra, &input, &writes); err != nil || writes < 1 {
+					t.Fatalf("bad worker report %q (%v)", raw, err)
+				}
+				t.Logf("%s", raw)
+				if tc.name == "splice-no-pipe" || tc.name == "splice-unsupported" {
+					if calls != 0 || n != 0 || (tc.name == "splice-no-pipe" && (failures != 1 || peak != 0)) ||
+						(tc.name == "splice-unsupported" && input == 0) {
+						t.Fatalf("bad fallback counters %q", raw)
+					}
+					return
+				}
+				if calls != 1 || n <= 0 || n > len(first) {
 					t.Fatalf("bad splice counters %q", raw)
+				}
+				if tc.name == "splice-no-extra" && (failures != 1 || peak != 512 || multi != 0) {
+					t.Fatalf("expected overflow allocation failure %q", raw)
+				}
+				if tc.name == "splice-256" || tc.name == "splice-512" || tc.name == "splice-1024" {
+					if fmt.Sprintf("splice-%d", target) != tc.name || firstK != target ||
+						(target < 1024 && (peak != target || multi != 0 || n > target*1024)) {
+						t.Fatalf("wrong pipe budget %q", raw)
+					}
 				}
 				if tc.name == "splice-partial" && (n != 1021 || falls != 1) {
 					t.Fatalf("expected partial send, got %q", raw)

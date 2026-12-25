@@ -1484,9 +1484,13 @@ The optional refill limit (16k or 32k) only bounds ordinary reads into a
 128k input buffer. Optional DIABLO_BENCH_OV_PORT still requires a matching
 headfeed acknowledgement after the body sink accepts the article.
 
-A child peeks at most 384 KiB per receive, keeps a parsed copy and uses up
-to six 1 MiB pipes for one contiguous range. It retains at most one empty
-pipe between articles. The parent attempts to shrink the child status pipe
+A child peeks at most 384 KiB per receive and keeps a parsed copy. By default
+it requests a 512 KiB pipe and at most one temporary 512 KiB overflow pipe.
+On EPERM it tries smaller first pipes down to 64 KiB. Failed allocation
+is retried after 64 completed writes. DIABLO_BENCH_PIPE_K=256 or 512
+limits a worker to one pipe of that size in KiB. Set it to 1024 to use
+up to six 1 MiB pipes. Only the first pipe is retained between successful
+transfers. The parent attempts to shrink the child status pipe
 to 8 KiB. Unsupported operations and short transfers use the buffered path
 for remaining bytes. The 64-byte AVX2/POPCNT scan on capable x86-64 CPUs
 defers suspect lines to the normal parser. The ordinary history and Message-ID
@@ -1496,8 +1500,13 @@ For diagnostics set DIABLO_BENCH_SPAN_DIR to an existing private writable
 directory. Each dspan.PID reports SPAN (completed writes using splice,
 spliced body bytes excluding the terminator, buffered output fallbacks)
 and MULTI (writes using more than the first pipe). Counts precede sink
-acknowledgement. They update on the first such write, every 10000 and at
-session shutdown. Use independent receipt counts for delivery.
+acknowledgement. PIPES gives target KiB, latest first-pipe size in KiB,
+peak total pipe KiB, pipe2 failures, failed first and overflow resize
+attempts, nonpositive input splice results and completed full article
+writes (including fully buffered writes). Reports update on the first
+full article write, first positive splice, every 10000 writes and at
+session shutdown, even with zero
+spliced bytes. Use independent receipt counts for delivery.
 
 To include partial and unsupported splice tests from tests/e2e on Linux,
 build the fault shim on the test guest and run as the test account:

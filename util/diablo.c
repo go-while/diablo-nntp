@@ -915,6 +915,11 @@ DiabloServer(int lfd)
 #endif
     }
 #ifdef DIABLO_LINUX_SPAN
+    if (getenv("DIABLO_BENCH_PIPE_K") &&
+	    SpanConfigure(getenv("DIABLO_BENCH_PIPE_K"))) {
+	logit(LOG_ERR, "DIABLO_BENCH_PIPE_K needs 256, 512 or 1024 with splice");
+	exit(1);
+    }
     if (getenv("DIABLO_BENCH_REFILL")) {
 	const char *limit = getenv("DIABLO_BENCH_REFILL");
 
@@ -3735,8 +3740,14 @@ BenchRelay(const char *msgid, Buffer *buffer, int headerLen, int lines)
 	}
     }
 #ifdef DIABLO_LINUX_SPAN
-    if (!headfeed && SpanLength && SpanSend(fd, buffer) < 0)
-	goto failed;
+    if (!headfeed && BenchSplice) {
+	unsigned long long before = SpanCount;
+
+	if (SpanLength && SpanSend(fd, buffer) < 0)
+	    goto failed;
+	if (++BodyWrites == 1 || (!before && SpanCount) || BodyWrites % 10000 == 0)
+	    SpanReport();
+    }
 #endif
     code = BenchReply(fd, msgid);
     if (code == 239)
