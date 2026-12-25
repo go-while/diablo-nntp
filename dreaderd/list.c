@@ -868,18 +868,28 @@ NNTPListGroup(Connection *conn, char **pptr)
 }
 
 #ifdef SQLITE_READER_ENABLED
+typedef struct {
+    Connection *conn;
+    int steps;
+} NumberPass;
+
 static int
 ListNumberReady(void *arg)
 {
-    Connection *conn = arg;
+    NumberPass *pass = arg;
+    Connection *conn = pass->conn;
 
+    if (++pass->steps > 10000) {
+	FD_SET(conn->co_Desc->d_Fd, &WFds);
+	return 0;
+    }
     return conn->co_TMBuf.mh_Bytes < MBUF_HIWAT;
 }
 
 static void
 ListNumber(void *arg, artno_t number, const char *header, int len, int size, int lines)
 {
-    Connection *conn = arg;
+    Connection *conn = ((NumberPass *)arg)->conn;
 
     MBPrintf(&conn->co_TMBuf, "%lld\r\n",
 	artno_art(conn->co_ArtBeg, conn->co_ArtEnd, number, conn->co_Numbering));
@@ -891,9 +901,10 @@ NNListGroup(Connection *conn)
 {
 #ifdef SQLITE_READER_ENABLED
     if (DOpts.ReaderOverSqlite) {
+	NumberPass pass = { conn, 0 };
 	OverStoreRange range = {
 	    .group = conn->co_GroupName, .next = conn->co_ListBegNo,
-	    .last = conn->co_ListEndNo, .context = conn,
+	    .last = conn->co_ListEndNo, .context = &pass,
 	    .canContinue = ListNumberReady, .emit = ListNumber
 	};
 

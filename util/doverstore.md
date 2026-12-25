@@ -35,8 +35,8 @@ the self-contained file without replacing an existing destination. The
 destination directory must support hard links. If syncing that directory
 fails after publication, conversion reports the error and the path at
 which the finished snapshot remains available for verification.
-This tool is an opt-in build target and has no daemon configuration or
-install step.
+The converter is an opt-in build target. It creates a mode 0600 file. Run
+conversion as news or give the verified file to news before serving it.
 
 The format has SQLite application ID `DOVS` and `user_version` 1. A snapshot
 records its conversion time so verification uses the same legacy read-age

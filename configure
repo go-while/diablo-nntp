@@ -69,7 +69,7 @@ while [ $# -gt 0 ]; do
 		*) echo "configure: unknown option $1" >&2; exit 2 ;;
 	    esac ;;
 	-n|--dry-run) dry=1 ;;
-	-h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	-h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) echo "configure: unknown option $1" >&2; exit 2 ;;
     esac
     shift

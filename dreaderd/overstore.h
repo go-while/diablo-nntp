@@ -27,7 +27,7 @@ typedef struct OverStoreRange {
  * - Both callbacks must be set. canContinue is called once before each
  *   step and counts steps (and may FD_SET the descriptor), so call it
  *   exactly once per step. A step is one number, or one datafile
- *   window with USE_OVER_MADVISE. A SQLite step is one readable row,
+ *   window with USE_OVER_MADVISE. A SQLite step is one membership (even hidden),
  *   skipping gaps by index. The callback returns zero to stop at once;
  *   next then names the first number not yet visited.
  * - The header is NUL-terminated at headerLen: OutputOverview scans each
@@ -85,6 +85,7 @@ artno_t OverStoreFindMessageId(const char *group, const char *msgid, artno_t max
 
 #ifdef SQLITE_READER_ENABLED
 int OvSqliteOpen(int checkOnly);
+int OvSqliteSeek(const char *group, artno_t *cursor, artno_t limit, int forward);
 int OvSqliteBounds(const char *group, artno_t *low, artno_t high);
 int OvSqlitePoint(const char *group, artno_t number, OverStorePoint *point);
 int OvSqliteRange(OverStoreRange *range);

@@ -13,7 +13,7 @@
 #define PAGE_BYTES (256 * 1024)
 
 static sqlite3 *db;
-static sqlite3_stmt *bounds, *lookup, *findId;
+static sqlite3_stmt *bounds, *lookup, *findId, *adjacent[2];
 static char *pointHeader;
 
 static int
@@ -82,6 +82,30 @@ out:
     return ok;
 }
 
+static int
+openStatements(void)
+{
+    return prepare(&bounds, "SELECT first FROM newsgroup WHERE name=? AND low=? AND high=?") &&
+	prepare(&lookup,
+	    "SELECT m.number,m.received,m.article_size,m.lines,"
+	    "CASE WHEN m.received>=?4 THEN (SELECT header FROM article WHERE id=m.article_id) END,"
+	    "g.iteration,g.high FROM newsgroup g CROSS JOIN membership m "
+	    "WHERE g.name=?1 AND m.group_id=g.id AND m.number BETWEEN ?2 AND ?3 "
+	    "ORDER BY m.number LIMIT 64") &&
+	prepare(&adjacent[0], "SELECT number,received FROM membership WHERE group_id="
+	    "(SELECT id FROM newsgroup WHERE name=?) AND number BETWEEN ? AND ? "
+	    "ORDER BY number DESC LIMIT 256") &&
+	prepare(&adjacent[1], "SELECT number,received FROM membership WHERE group_id="
+	    "(SELECT id FROM newsgroup WHERE name=?) AND number BETWEEN ? AND ? "
+	    "ORDER BY number LIMIT 256") &&
+	prepare(&findId,
+	    "SELECT m.number FROM newsgroup g CROSS JOIN article a INDEXED BY article_by_message_id "
+	    "CROSS JOIN membership m INDEXED BY membership_by_article "
+	    "WHERE g.name=? AND a.message_id=? AND m.article_id=a.id AND m.group_id=g.id "
+	    "AND m.number>=g.first AND (?3<=0 OR g.high-m.number<?3) AND m.received>=?4 "
+	    "ORDER BY m.number DESC LIMIT 1");
+}
+
 int
 OvSqliteOpen(int checkOnly)
 {
@@ -89,51 +113,62 @@ OvSqliteOpen(int checkOnly)
     const char *suffix[] = { "-wal", "-shm", "-journal", NULL };
     int i, ok = 0;
     struct stat st;
+    const char *why = "absolute path required";
 
-    if (!path || *path != '/' || stat(path, &st) || !S_ISREG(st.st_mode))
+    if (!path || *path != '/')
 	goto out;
-    /* Only the converter's closed single-file result is a snapshot. */
+    if (stat(path, &st)) {
+	why = strerror(errno);
+	goto out;
+    }
+    if (!S_ISREG(st.st_mode)) {
+	why = "expected a regular file";
+	goto out;
+    }
     for (i = 0; suffix[i]; ++i) {
 	char side[PATH_MAX];
 	int n = snprintf(side, sizeof(side), "%s%s", path, suffix[i]);
 
 	if (n < 0 || (size_t)n >= sizeof(side) ||
-	    lstat(side, &st) == 0 || errno != ENOENT)
+	    lstat(side, &st) == 0 || errno != ENOENT) {
+	    why = "cannot establish absence of SQLite sidecars";
 	    goto out;
+	}
     }
     if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_PRIVATECACHE,
-		       NULL) != SQLITE_OK ||
-	!scalar("SELECT application_id=0x444f5653 FROM pragma_application_id", "1") ||
+		       NULL) != SQLITE_OK) {
+	int error = db ? sqlite3_system_errno(db) : 0;
+
+	why = error ? strerror(error) : sqlite3_errmsg(db);
+	goto out;
+    }
+    if (!scalar("SELECT application_id=0x444f5653 FROM pragma_application_id", "1") ||
 	!scalar("PRAGMA user_version", "1") ||
 	!scalar("PRAGMA journal_mode", "delete") ||
 	!scalar("SELECT id=1 AND as_of>=0 FROM snapshot", "1") ||
-	!prepare(&bounds, "SELECT first FROM newsgroup WHERE name=? AND low=? AND high=?") ||
-	!prepare(&lookup,
-	    "SELECT m.number,m.received,m.article_size,m.lines,a.header,g.iteration,g.high "
-	    "FROM newsgroup g JOIN membership m ON m.group_id=g.id "
-	    "JOIN article a ON a.id=m.article_id "
-	    "WHERE g.name=? AND m.number BETWEEN ? AND ? AND m.received>=? "
-	    "ORDER BY m.number LIMIT 64") ||
-	!prepare(&findId,
-	    "SELECT m.number FROM newsgroup g CROSS JOIN article a INDEXED BY article_by_message_id "
-	    "CROSS JOIN membership m INDEXED BY membership_by_article "
-	    "WHERE g.name=? AND a.message_id=? AND m.article_id=a.id AND m.group_id=g.id "
-	    "AND m.number>=g.first AND (?3<=0 OR g.high-m.number<?3) AND m.received>=?4 "
-	    "ORDER BY m.number DESC LIMIT 1"))
+	!openStatements()) {
+	why = sqlite3_errcode(db) == SQLITE_OK ?
+	    "expected a complete DOVS v1 SQLite snapshot" : sqlite3_errmsg(db);
 	goto out;
+    }
     if (checkOnly && !catalogMatches()) {
-	fprintf(stderr, "readeroverdb: active groups or bounds differ from snapshot\n");
+	why = "active groups or bounds differ from snapshot";
 	goto out;
     }
     ok = 1;
 out:
     if (!ok) {
-	logit(LOG_CRIT, "readeroverdb %s: expected a complete DOVS v1 SQLite snapshot",
-		path ? path : "(unset)");
+	char reason[512];
+
+	snprintf(reason, sizeof(reason), "%s", why);
+	logit(LOG_CRIT, "readeroverdb %s: %s", path ? path : "(unset)", reason);
 	if (checkOnly)
-	    fprintf(stderr, "readeroverdb: expected a complete DOVS v1 SQLite snapshot\n");
+	    fprintf(stderr, "readeroverdb: %s\n", reason);
     }
     if (!ok || checkOnly) {
+	sqlite3_finalize(adjacent[0]);
+	sqlite3_finalize(adjacent[1]);
+	adjacent[0] = adjacent[1] = NULL;
 	sqlite3_finalize(bounds);
 	sqlite3_finalize(lookup);
 	sqlite3_finalize(findId);
@@ -189,6 +224,38 @@ cutoff(const char *group, const TimeRestrict *tr)
     return since;
 }
 
+/* Find a candidate by number in either direction. Count hidden rows
+ * against the pass budget. A negative result asks the caller to yield. */
+int
+OvSqliteSeek(const char *group, artno_t *cursor, artno_t limit, int forward)
+{
+    sqlite3_stmt *s = adjacent[forward];
+    sqlite3_int64 since = cutoff(group, NULL);
+    int result = 0;
+    int count = 0;
+
+    if (key(s, 1, group) &&
+	sqlite3_bind_int64(s, 2, forward ? *cursor : limit) == SQLITE_OK &&
+	sqlite3_bind_int64(s, 3, forward ? limit : *cursor) == SQLITE_OK) {
+	while (sqlite3_step(s) == SQLITE_ROW) {
+	    *cursor = sqlite3_column_int64(s, 0);
+	    if (sqlite3_column_int64(s, 1) >= since) {
+		result = 1;
+		break;
+	    }
+	    if (*cursor == limit)
+		break;
+	    *cursor += forward ? 1 : -1;
+	    if (++count == 256) {
+		result = -1;
+		break;
+	    }
+	}
+    }
+    finish(s);
+    return result;
+}
+
 artno_t
 OvSqliteFind(const char *group, const char *msgid, artno_t maxScan)
 {
@@ -232,6 +299,12 @@ readPage(const char *group, artno_t first, artno_t last, const TimeRestrict *tr,
 	int len = sqlite3_column_bytes(lookup, 4);
 	char *copy;
 
+	rows[count].number = sqlite3_column_int64(lookup, 0);
+	if (sqlite3_column_type(lookup, 4) == SQLITE_NULL) {
+	    p->header = NULL;
+	    ++count;
+	    continue;
+	}
 	if (!data || len <= 0 || len > OVER_HMAPSIZE / 2 ||
 	    !(copy = malloc((size_t)len + 1))) {
 	    logit(LOG_ERR, "readeroverdb: cannot copy header in %s", group);
@@ -240,7 +313,6 @@ readPage(const char *group, artno_t first, artno_t last, const TimeRestrict *tr,
 	}
 	memcpy(copy, data, len);
 	copy[len] = 0;
-	rows[count].number = sqlite3_column_int64(lookup, 0);
 	p->header = copy;
 	p->headerLen = len;
 	p->timeRcvd = sqlite3_column_int(lookup, 1);
@@ -265,7 +337,7 @@ OvSqlitePoint(const char *group, artno_t number, OverStorePoint *point)
 {
     Row row;
 
-    if (readPage(group, number, number, NULL, &row, 1) != 1)
+    if (readPage(group, number, number, NULL, &row, 1) != 1 || !row.point.header)
 	return 0;
     free(pointHeader);
     *point = row.point;
@@ -298,8 +370,9 @@ OvSqliteRange(OverStoreRange *range)
 	    if (!paused && !range->canContinue(range->context))
 		paused = 1;
 	    if (!paused) {
-		range->emit(range->context, rows[i].number, p->header,
-			    p->headerLen, p->articleSize, p->lines);
+		if (p->header)
+		    range->emit(range->context, rows[i].number, p->header,
+				p->headerLen, p->articleSize, p->lines);
 		if (rows[i].number == range->last)
 		    range->done = 1;
 		else
