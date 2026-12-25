@@ -799,6 +799,7 @@ typedef struct ServReq {
     int		sr_Denied;	/* D-195: the reader may not read this article */
     int		sr_SpoolOutput;	/* the fetch moved data to the client's transmit buffer */
     int		sr_Post;	/* 1: a POST (SWrite, post servers), 0: a fetch */
+    int		sr_Ended;	/* replies that have begun and did not end, see spoolReplyEnded() */
 } ServReq;
 
 #define SREQ_RETRIEVE	1
@@ -891,6 +892,8 @@ typedef struct OverInfo {
     OverData	*ov_HData;	/* hdata file reference linked list	*/
     OverData	*ov_HCache;	/* last accessed file reference		*/
     int         ov_OFd;
+    dev_t	ov_Dev;		/* the index file ov_OFd is open on	*/
+    ino_t	ov_Ino;
     OverHead	*ov_Head;
     off_t	ov_Size;
     int		ov_Iter;

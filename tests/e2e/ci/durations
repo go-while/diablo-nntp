@@ -30,6 +30,7 @@ TestAccessNoLineKeepsRules 0.78
 TestAccessNoLineNoStart 0.94
 TestAccessStopOtherRealm 0.07
 TestAccessUndefinedNames 0.10
+TestActiveSortKilled 3.30
 TestAdmActsync 0.04
 TestAdmBiweeklyAtrim 0.15
 TestAdmBiweeklyAtrimBusy 0.12
@@ -144,6 +145,7 @@ TestCheckgroupsVerifyDgpBlocks 0.38
 TestCheckgroupsVerifySkipped 0.06
 TestCheckgroupsVerifyTakesGroups 1.86
 TestChecksumListNotRejectedAsBinary 0.05
+TestCompressedArticleBeforeBadBlock 0.05
 TestCompressedOverviewFullTempKeepsReader 10.06
 TestConfigLongLine 0.00
 TestConfigPathPercent 0.01
@@ -160,10 +162,12 @@ TestControlMailRuleTempFile 0.59
 TestControlWithoutFromNoFdLeak 1.59
 TestCtypeHighByteInCacheHeader 0.06
 TestCtypeHighByteInGroupDesc 0.01
+TestD359GzipMagicError 0.01
 TestD371DgrpctlListGroupHashFileIter 0.16
 TestD371DreadoverIter 0.21
 TestD371DreadoverIterZeroControl 0.14
 TestD371DreadoverOtherGroupHeader 0.54
+TestD604GzipFlagLost 0.01
 TestDcancelAfterHistorySwap 0.05
 TestDcancelCompressedSpool 0.10
 TestDcancelDryRunDoesNotRewriteSpool 0.04
@@ -368,6 +372,7 @@ TestDexpireoverHierarchyGzWild 0.10
 TestDexpireoverHierarchyIter 0.05
 TestDexpireOverListUnwritable 12.04
 TestDexpireoverLockTimeoutKept 1.02
+TestDexpireoverMaintenanceWait 1.12
 TestDexpireoverMd564SignSymlink 0.11
 TestDexpireoverNewIterBeforeIterWrite 0.15
 TestDexpireoverRewriteGzipData 0.05
@@ -434,6 +439,8 @@ TestDiabloCtlActiveFileDetails 0.36
 TestDiabloCtlActiveFileReading 1.02
 TestDiabloCtlChecks 4.12
 TestDiabloCtlConfigErrors 0.37
+TestDiabloCtlConfUnreadable 0.50
+TestDiabloCtlFileLimit 3.00
 TestDiabloCtlDkpTrim 2.88
 TestDiabloCtlFeeder 2.77
 TestDiabloCtlHomeConfBin 0.07
@@ -476,6 +483,7 @@ TestDicmdLongLine 0.03
 TestDicmdWaitingBehindFlush 0.09
 TestDidumpFollowReadError 0.27
 TestDidumpReadError 0.17
+TestDiloadfromspoolNotMapped 0.50
 TestDjoblogExitStatus 0.04
 TestDjoblogLines 0.04
 TestDjoblogLogsLines 0.03
@@ -489,6 +497,8 @@ TestDKPTrimMissingFile 0.00
 TestDKPTrimNULByte 0.04
 TestDKPTrimReadFailure 0.13
 TestDKPTrimRenameFailure 0.11
+TestDexpireoverCompressAfterInterrupt 0.08
+TestDexpireoverCompressBesideExpiry 0.19
 TestDlockhistoryAllGrows 4.02
 TestDlockhistoryDoesNotCreateHistory 4.05
 TestDlockhistorySleepOption 1.51
@@ -500,6 +510,8 @@ TestDnewsfeedsConnTimersExec 0.02
 TestDnewsfeedsDirectiveWithoutArgument 0.07
 TestDnewsfeedsGlobalNotReappliedInGroupref 0.04
 TestDnewsfeedsGreetTimeoutFallback 2.16
+TestDnewsfeedsGroupdefBeforeGlobal 0.04
+TestDnewsfeedsGroupdefZero 0.01
 TestDnewsfeedsGrouprefIncomingFilter 0.12
 TestDnewsfeedsGrouprefSelf 0.02
 TestDnewsfeedsGrouprefSpamLabels 2.74
@@ -511,6 +523,7 @@ TestDnewsfeedsLimitsDfeedtest 0.05
 TestDnewsfeedsLimitsLive 0.21
 TestDnewsfeedsLogAfter 0.01
 TestDnewsfeedsMaxconnect 0.03
+TestDnewsfeedsNegativeNumbers 0.10
 TestDnewsfeedsNortflushDomismatch 0.11
 TestDnewsfeedsPeerTableRequiregroup 0.05
 TestDnewsfeedsReloadWithoutArgument 61.25
@@ -563,8 +576,10 @@ TestDnewslinkPeerHas 0.04
 TestDnewslinkPipePreservesPreviousQueue 0.01
 TestDnewslinkPipeQueueReplacedWhileWaiting 0.03
 TestDnewslinkQueueFieldsPerLine 0.01
+TestDnewslinkQueueReadError 1.20
 TestDnewslinkRealtimeCountUsedUp 1.47
 TestDnewslinkRealtimeDeferRotation 33.88
+TestDnewslinkRealtimeQueueReadError 28.00
 TestDnewslinkRealtimeReconnectLookupFails 1.20
 TestDnewslinkReconnectAfterAllAddressesFailed 2.07
 TestDnewslinkRefileKeepsFlags 0.01
@@ -591,6 +606,8 @@ TestDnocemSpoolRefusal 1.77
 TestDnocemTempFileCloseFails 0.60
 TestDoutqRunning 0.15
 TestDoverctlCleanCrcHashCollision 0.15
+TestDoverctlCleanDataGone 0.10
+TestDoverctlCleanDataStdoutStalled 0.10
 TestDoverctlCleanFollowsOldNameSymlink 0.15
 TestDoverctlCleanGroupCreatedDuringClean 0.25
 TestDoverctlCleanHierarchyGz 0.15
@@ -598,6 +615,7 @@ TestDoverctlCleanHierarchyGzCreatedDuringClean 0.30
 TestDoverctlCleanHierarchyGzGroupName 0.30
 TestDoverctlCleanHierarchyOneCharComponent 0.15
 TestDoverctlCleanIterChangeDuringClean 0.30
+TestDoverctlCleanKeepsOverviewTemporaries 0.91
 TestDoverctlCleanKeepsUnreadableOverview 0.90
 TestDoverctlCleanLeavesForeignDirs 0.45
 TestDoverctlCleanMd5NumBuckets 0.30
@@ -624,6 +642,7 @@ TestDoverctlCleanOverFileSetUp 1.80
 TestDoverctlCleanOverFileStdoutStalled 0.20
 TestDoverctlCleanOverFileSymlink 0.10
 TestDoverctlCleanRemovesUnknownEntries 0.02
+TestDoverctlCleanShortResizeName 0.01
 TestDoverctlCleanSignalBeforeRescan 0.40
 TestDoverctlCleanSignalDuringActiveScan 1.30
 TestDoverctlCleanSkipsNewNameSymlink 0.30
@@ -685,6 +704,8 @@ TestDserverHostsLongLineSkipped 0.21
 TestDserverHostsNumbers 0.05
 TestDspaminfoClearNeedsCache 0.00
 TestDspoolHashfeedSelectsSpoolByMessageID 0.31
+TestDspooloutFirstQueueFileStat 1.00
+TestDspooloutGroupdefOptions 0.03
 TestDspooloutGrouprefNoGlobal 0.03
 TestDspooloutGrouprefOptions 0.22
 TestDspooloutLabelLikeOption 4.60
@@ -700,6 +721,10 @@ TestDspooloutNobatchQueueLockOpenError 0.18
 TestDspooloutNobatchRealtimeRestart 6.67
 TestDspooloutNobatchSlowWorkerKeepsActive 16.15
 TestDspooloutNobatchUnsetOptions 3.37
+TestDspooloutQueueGap 0.70
+TestDspooloutQueueGapRealtime 3.54
+TestDspooloutQueueReadError 0.29
+TestDspooloutQueueStatMaxqueue 0.10
 TestDspooloutSeqLockFailure 0.14
 TestDspooloutUnknownOption 0.26
 TestDspoolrefeed 0.53
@@ -727,6 +752,7 @@ TestFeederDeadHistoryNotReplaced 48.23
 TestFeederDroppedXrefDotLine 2.78
 TestFeederExitWithoutCleanupIsQuick 0.03
 TestFeederFullDiskBacksOff 10.18
+TestFeederGroupdefMaxsize 0.31
 TestFeederFullDiskCountsWriteFailuresInARow 19.58
 TestFeederFullDiskOpenFileBacksOff 11.26
 TestFeederFullDiskOpenFileBacksOffCompressed 11.23
@@ -850,10 +876,15 @@ TestHistoryOpenDuringDhisexpireFailure 3.17
 TestHistoryOpenWaitsForFastWriter 0.05
 TestHistoryReadOnlyWaitsForCreator 0.04
 TestHistoryRebuildArticleInText 5.00
+TestHistoryRebuildArticleTakenBack 0.90
+TestHistoryRebuildCommentBeforeID 0.10
+TestHistoryRebuildCutAndReadError 1.50
 TestHistoryRebuildCutByFewBytes 1.80
 TestHistoryRebuildCutLastArticle 13.80
 TestHistoryRebuildDamagedArticle 17.00
+TestHistoryRebuildEntryChanged 0.20
 TestHistoryRebuildFeederPlaces 1.80
+TestHistoryRebuildFileCut 0.50
 TestHistoryRebuildHistoryNotWritten 1.20
 TestHistoryRebuildLongerRest8Bit 0.20
 TestHistoryRebuildNamedDirectory 3.00
@@ -893,6 +924,8 @@ TestISCControlRmgroup 4.61
 TestKPDBBlankLine 0.10
 TestKPDBConcurrentUpdate 0.03
 TestKPDBInterruptedSortResorts 0.88
+TestKPDBKilledSort 2.38
+TestKPDBKilledSortMarkerRead 2.40
 TestKPDBLockFailureStops 0.96
 TestKPDBLockInterrupted 0.15
 TestKPDBLockRelookup 0.64
@@ -902,6 +935,7 @@ TestKPDBMissNoWaitPastLimit 0.71
 TestKPDBReadLockFailureKeepsReader 0.19
 TestKPDBSameValueNoWrite 0.01
 TestKPDBSortFewWrites 0.88
+TestKPDBSortInsideLookup 1.14
 TestKPDBTooLarge 0.35
 TestKPDBTornLineEdges 0.02
 TestKPDBTornTail 0.03
@@ -927,6 +961,7 @@ TestLocalspoolHeaderEndPastFile 0.13
 TestLocalspoolHeaderEndReadError 0.20
 TestLocalspoolHeaderEndSameBytes 4.88
 TestLocalspoolHeaderedRecordFallsBack 0.05
+TestLocalspoolPathXrefWhole 3.00
 TestLocalspoolReadError 4.30
 TestLogNoBlankLines 0.33
 TestLongPgpKeyAndSignature 0.09
@@ -1047,6 +1082,9 @@ TestOverviewResizeReleasesExclusiveLock 0.43
 TestOverviewRewriteContinuesAfterNumberAssigned 0.51
 TestOverviewRewriteKeepsDataDuringExpiry 1.25
 TestOverWideRangeDoesNotBlock 0.82
+TestOverviewSameNameFeed 16.22
+TestOverviewSameNameReader 8.32
+TestOverviewReadAheadNextDataFile 0.09
 TestPaddedBase64GatewayFooter 0.08
 TestParsedateNoReadPastBuffer 0.27
 TestParseDateRFC 0.09
@@ -1269,6 +1307,9 @@ TestReaderOverviewLinesOldQueue 0.10
 TestReaderOverviewLockFailure 0.49
 TestReaderOverviewPointAndMessageIDBound 0.11
 TestReaderOverviewRangeContinuation 0.10
+TestReaderOverviewRecordGone 14.00
+TestReaderPathXrefBareLF 1.00
+TestReaderPathXrefWhole 4.00
 TestReaderPerlAuth 0.13
 TestReaderPerlAuthFullCode 0.08
 TestReaderPidsFromLog 0.00
@@ -1331,6 +1372,10 @@ TestReaderSessionTimeoutFeedNotReadingClosed 79.33
 TestReaderSessionTimeoutListWhole 7.02
 TestReaderSessionTimeoutQueuedReply 7.50
 TestReaderSessionTimeoutSpoolArticleWhole 4.97
+TestReaderSpoolClosesEachTime 40.00
+TestReaderSpoolClosesInsideLine 8.00
+TestReaderSpoolClosesNumberedArticle 6.00
+TestReaderSpoolClosesWithoutReply 17.00
 TestReaderSpoolLineTooLong 12.00
 TestReaderStatusActFeedApart 0.07
 TestReaderSigchldIgnoredWorkerReplaced 11.23
@@ -1358,8 +1403,20 @@ TestSpoolArticleReplyCode 30.18
 TestSpoolCtlBadReloadKeepsRunning 103.30
 TestSpoolCtlBadReloadRetried 83.65
 TestSpoolCtlDontstoreWithoutSpools 0.04
+TestSpoolCtlErrorNamesFile 0.05
+TestSpoolCtlFaultyOpenConnection 92
 TestSpoolCtlIncomplete 45.00
+TestSpoolCtlKeeptimeLimit 0.05
+TestSpoolCtlKeeptimeRefused 0.12
+TestSpoolCtlMinusAfterAnyByte 2.45
+TestSpoolCtlNewObjectOpenConnection 40
+TestSpoolCtlObjectNotThere 32
+TestSpoolCtlRelativePathOpenConnection 32
+TestSpoolCtlSizeForms 0.09
+TestSpoolCtlSizeRefused 0.34
+TestSpoolCtlSizeRefusedByAll 61.23
 TestSpoolCtlSizeSuffix 0.05
+TestSpoolCtlSpooldirsMadeAtOnce 1.50
 TestSpoolCtlTooManySpoolLines 0.00
 TestSpoolCtlUnknownOption 0.01
 TestSpoolDefaultWeightPath 0.00
@@ -1426,3 +1483,7 @@ TestReaderXPatMaxLenOption 0.06
 TestReaderListDeletedRowsYield 10
 TestReaderListDeletedRowsMixed 4
 TestSpoolReadNotMapped 1
+TestDexpireoverCleanupNextCompression 0.15
+TestDexpireoverCompressShortFile 0.08
+TestDexpireoverCompressLargeFile 1.50
+TestDexpireoverCompressGrownFile 0.50

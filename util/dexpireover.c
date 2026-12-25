@@ -279,6 +279,8 @@ int CompressEligible = 0;
 int RewriteFailed = 0;		/* groups whose -R rewrite failed */
 char *Wild;
 bucket_t *dexpover_msgid_hash;
+static int GroupHomeFd = AT_FDCWD;
+static int TempLockFd = -1;
 int ParallelIdx = 0;
 int ActiveCTS0 = 0;		/* time of the dactive.kp scan */
 int ActiveScanOff = 0;		/* last dactive.kp record scanned ... */
@@ -862,6 +864,45 @@ expireOverArt(int fd, off_t pos, OverArt *snapshot, artno_t receipt)
 }
 
 /*
+ * D-353: doverctl clean takes this lock exclusively before removing an
+ * old temporary name. Each worker takes it shared at its first output
+ * and keeps it through the scan, including the interval between close
+ * and rename. No lock file for a dry run or a scan with no such output.
+ * The lock file stays at the top of the group home, outside the group
+ * directories and distinct from the temporary names, even with -f.
+ */
+static void
+lockTempFiles(void)
+{
+    struct stat st;
+
+    if (TempLockFd >= 0)
+	return;
+    TempLockFd = openat(GroupHomeFd, "dexpireover.lock",
+			O_RDONLY | O_CREAT | O_NONBLOCK | O_NOFOLLOW, 0644);
+    if (TempLockFd >= 0 && fstat(TempLockFd, &st) == 0) {
+	if (S_ISREG(st.st_mode)) {
+	    int r, error;
+
+	    nrsignal(SIGALRM, sigAlarm);
+	    alarm(LockWaitTime);
+	    r = xflock(TempLockFd, XLOCK_SH | XLOCK_INTR);
+	    error = errno;
+	    alarm(0);
+	    nrsignal(SIGALRM, SIG_IGN);
+	    if (r == 0)
+		return;
+	    errno = error;
+	} else {
+	    errno = EINVAL;
+	}
+    }
+    fprintf(stderr, "Unable to lock %s/dexpireover.lock: %s\n",
+		PatExpand(GroupHomePat), strerror(errno));
+    exit(1);
+}
+
+/*
  * createTempFile() - temporary file of ResizeGroup() or RewriteData() (the new
  * over. file or a new data. file under its ".<name>", or ".r0.<group>"
  * for a full-length hierarchy index), opened read-write.
@@ -875,6 +916,7 @@ expireOverArt(int fd, off_t pos, OverArt *snapshot, artno_t receipt)
 static int
 createTempFile(const char *path)
 {
+    lockTempFiles();
     if (unlink(path) < 0) {
 	if (errno != ENOENT)
 	    return(-1);
@@ -1164,6 +1206,7 @@ ScanDirectories(void)
 	struct stat st;
 	DirFrame top;
 
+	GroupHomeFd = dirfd(dir);
 	while ((den = readdir(dir)) != NULL) {
 	    /*
 	     * The first character of a layout directory is alphanumeric,
@@ -1263,8 +1306,13 @@ ScanDirectories(void)
      * so no other worker meets a file of these groups, and every worker but
      * one would open, resize and expire them again.
      */
+    GroupHomeFd = AT_FDCWD;
     if (DOpts.ReaderGroupHashMethod.gh_type == HASHGRP_HIER && ParallelIdx == 0)
 	scanFiles(PatExpand(GroupHomePat), &level, 0, &home, 1);
+    if (TempLockFd >= 0) {
+	close(TempLockFd);
+	TempLockFd = -1;
+    }
 
     printf("Scanned %d files, %d were bad, %d/%d indexes resized successfully\n",
 	GoodGroups + BadGroups, 
@@ -1423,7 +1471,8 @@ scanFiles(const char *path, int *level, int noLinks, const DirFrame *dirs,
 		temp = expanded;
 	    }
 	    if (tempRewriteName(path, temp, &live)) {
-		int fd;
+		int fd, dataFd = -1;
+		size_t len = strlen(temp);
 
 		/*
 		 * a symlink was reported by the first pass; a directory
@@ -1437,7 +1486,37 @@ scanFiles(const char *path, int *level, int noLinks, const DirFrame *dirs,
 		    continue;
 		if ((fd = lockTempIndex(live)) < 0)
 		    continue;
+		/*
+		 * A running -z does not lock the index.  diablo_minigzip()
+		 * keeps the plain data file locked until its copy has the
+		 * final name (D-593).  Without a plain file no -z runs.
+		 * The -z of before can have ended meanwhile and a new one
+		 * begun, so the temporary file must still be the same one.
+		 */
+		if (strcmp(temp + len - 3, ".gz") == 0 &&
+		    overFileType(temp + 1) == 2) {
+		    char plain[PATH_MAX];
+		    struct stat now;
+
+		    snprintf(plain, sizeof(plain), "%.*s", (int)len - 4, temp + 1);
+		    if (lstat(den2->d_name, &st) < 0) {
+			close(fd);
+			continue;
+		    }
+		    dataFd = open(plain, O_RDONLY | O_NONBLOCK);
+		    if ((dataFd < 0 ? errno != ENOENT :
+			 hflock(dataFd, 0, XLOCK_SH | XLOCK_NB) < 0) ||
+			lstat(den2->d_name, &now) < 0 ||
+			now.st_dev != st.st_dev || now.st_ino != st.st_ino) {
+			if (dataFd >= 0)
+			    close(dataFd);
+			close(fd);
+			continue;
+		    }
+		}
 		DeleteJunkFile(path, den2->d_name);
+		if (dataFd >= 0)
+		    close(dataFd);
 		close(fd);
 		continue;
 	    }
@@ -2526,6 +2605,11 @@ again:
 		        if (VerboseOpt > 0) {
 			    printf("Overview %s not eligible for compression: empty\n", path);
 		        }
+		    } else if (st.st_size > 64 * 1048576) {
+			/* dreaderd and -R refuse to unpack more than that */
+		        if (VerboseOpt > 0) {
+			    printf("Overview %s not eligible for compression: over 64 MiB\n", path);
+		        }
 		    } else if (gzNameTaken(group, path, artBase, hier, why, sizeof(why))) {
 			if (VerboseOpt > 0) {
 			    printf("Overview %s not compressed: %s\n", path, why);
@@ -2536,11 +2620,18 @@ again:
 		        }
 			if (!ForReal) {
 			    CompressEligible++;
-			} else if (diablo_minigzip(path) == 0) {
-			    CompressedFiles++;
 			} else {
-			    printf("Unable to compress %s\n", path);
-			    CompressFailed++;
+			    int r;
+			    lockTempFiles();
+			    if ((r = diablo_minigzip(path)) == 0) {
+				CompressedFiles++;
+			    } else if (r > 0) {		/* grown meanwhile */
+				if (VerboseOpt > 0)
+				    printf("Overview %s not eligible for compression: over 64 MiB\n", path);
+			    } else {
+				printf("Unable to compress %s\n", path);
+				CompressFailed++;
+			    }
 			}
 		    }
 		}
@@ -3993,7 +4084,7 @@ RewriteData(Group *group, int fd, OverHead *oh, const char *dirPath, int oldData
 				     */
 				    xunmap((void *)zmap, st.st_size);
 				    close(tmpfd);
-				} else if (zlen < 256 || zlen > (64 * 1048576)) {
+				} else if (zlen == 0 || zlen > (64 * 1048576)) {
 				    printf("Bad zlen %d for gzcat %s\n",
 						(int)zlen, path);
 				    xunmap((void *)zmap, st.st_size);
