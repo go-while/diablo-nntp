@@ -33,6 +33,12 @@ KPDB *KDBActive;
  */
 static int ReaderActive = 1;
 
+/*
+ * 1 once a command refused or could not do something it was asked for (D-351);
+ * not for news, such as rmgroup of a group that is not there
+ */
+static int ExitStatus = 0;
+
 /* why a new group cannot be made in the reader's active file, or NULL */
 static const char *
 NewGroupTooLong(const char *group)
@@ -188,10 +194,11 @@ main(int ac, char **av)
 	GrpCtlCheckGroups(ac, av, i+1);
     else  {
 	Usage();
+	ExitStatus = 1;
     }
 
     KPDBClose(KDBActive);
-    return(0);
+    return(ExitStatus);
 }
 
 /*
@@ -336,6 +343,8 @@ GrpCtlMassCancel(char *group)
 	}
 	if (*workbuf != '<' || *(workbuf + strlen(workbuf) - 1) != '>') {
 	    printf(">> masscancel: invalid message-id: %s\n", workbuf);
+	    if (*workbuf)		/* an empty line asks for nothing */
+		ExitStatus = 1;
 	} else {
 	    hv = msgidhash(workbuf);
 	    loc = hv.h2 % MASSCANCELHASHSIZ;
@@ -392,12 +401,15 @@ GrpCtlMassCancel(char *group)
 				if (hflock(ov->ov_OFd, 0, XLOCK_EX) < 0) {
 				    OutAppend(&out, &outLen, &outCap, ">> masscancel: overview lock failed: %s\n",
 							strerror(errno));
+				    ExitStatus = 1;
 				    break;
 				}
 				lseek(ov->ov_OFd, ovpos, 0);
-				if (WriteAll(ov->ov_OFd, &copy, sizeof(copy)) < 0)
+				if (WriteAll(ov->ov_OFd, &copy, sizeof(copy)) < 0) {
 				    OutAppend(&out, &outLen, &outCap, ">> masscancel: overview write failed: %s\n",
 							strerror(errno));
+				    ExitStatus = 1;
+				}
 				hflock(ov->ov_OFd, 0, XLOCK_UN);
 
 				elem->found++;
@@ -420,9 +432,12 @@ GrpCtlMassCancel(char *group)
 		    free(out);
 		}
 	    }
+	} else {
+	    ExitStatus = 1;
 	}
     } else {
 	printf(">> masscancel: invalid group: %s\n", group);
+	ExitStatus = 1;
     }
 
     /* XXX todo should print out the number of MsgID's it did NOT find */
@@ -442,11 +457,13 @@ GrpCtlGroupInfo(char *group)
 
     if (ValidGroupName(group) < 0) {
 	printf(">> groupinfo: Illegal newsgroup name\n");
+	ExitStatus = 1;
 	return(NULL);
     }
 
     if ((rec = KPDBReadRecord(KDBActive, group, 0, &recLen)) == NULL) {
 	printf(">> groupinfo: Unable to access group active data\n");
+	ExitStatus = 1;
 	return(NULL);
     } else {
 	const char *flags;
@@ -733,11 +750,13 @@ GrpCtlNewGroup(int ac, char **av, int pos)
 
     if (ValidGroupName(group) < 0) {
 	printf(">> Newgroup: Illegal newsgroup name\n");
+	ExitStatus = 1;
 	return(NULL);
     }
 
     if (flags && strlen(flags) != 1) {
 	printf(">> Newgroup: Illegal flag: %s \n", flags);
+	ExitStatus = 1;
 	return(NULL);
     }
     /*
@@ -752,6 +771,7 @@ GrpCtlNewGroup(int ac, char **av, int pos)
 	/* a group the reader layout cannot hold is not made (D-334) */
 	if ((why = NewGroupTooLong(group)) != NULL) {
 	    printf(">> Newgroup: group %s not created: %s\n", group, why);
+	    ExitStatus = 1;
 	    return(NULL);
 	}
 	/*
@@ -818,6 +838,7 @@ GrpCtlRmGroup(char *options)
 
     if (ValidGroupName(group) < 0) {
 	printf(">> Rmgroup: Illegal newsgroup name\n");
+	ExitStatus = 1;
 	return(NULL);
     }
 
@@ -852,14 +873,17 @@ GrpCtlAdjust(int ac, char **av, int pos)
 
     if ((group = av[pos++]) == NULL) {
 	printf(">> adjust: missing newsgroup\n");
+	ExitStatus = 1;
 	return(NULL);
     }
     if ((field = av[pos++]) == NULL) {
 	printf(">> adjust: missing field to adjust\n");
+	ExitStatus = 1;
 	return(NULL);
     }
     if ((av[pos]) == NULL) {
 	printf(">> adjust: missing adjust value\n");
+	ExitStatus = 1;
 	return(NULL);
     }
     if (av[pos][0]=='=') {
@@ -872,12 +896,14 @@ GrpCtlAdjust(int ac, char **av, int pos)
 
     if (ValidGroupName(group) < 0) {
 	printf(">> adjust: Illegal newsgroup name\n");
+	ExitStatus = 1;
 	return(NULL);
     }
 
     if (strcmp(field, "NB") != 0 && strcmp(field, "NE") != 0 &&
 			strcmp(field, "NX") != 0) {
 	printf(">> adjust: Illegal field: %s \n", field);
+	ExitStatus = 1;
 	return(NULL);
     }
     /*
@@ -896,6 +922,7 @@ GrpCtlAdjust(int ac, char **av, int pos)
 	KPDBWrite(KDBActive, group, field, buf, KP_LOCK);
     } else {
 	printf(">> adjust: group '%s' not found\n", group);
+	ExitStatus = 1;
 	return(NULL);
     }
 
@@ -963,6 +990,7 @@ GrpCtlCheckGroups(int ac, char **av, int pos)
 
     if ((filename = av[pos++]) == NULL) {
 	printf(">> checkgroups: missing filename\n");
+	ExitStatus = 1;
 	return(NULL);
     }
     if (strcmp(filename, "-") == 0) {
@@ -971,6 +999,7 @@ GrpCtlCheckGroups(int ac, char **av, int pos)
 	f = fopen(filename, "r");
 	if (f == NULL) {
 	    printf(">> checkgroups: cannot open %s\n", filename);
+	    ExitStatus = 1;
 	    return(NULL);
 	}
     }
@@ -1068,6 +1097,7 @@ GrpCtlCheckGroups(int ac, char **av, int pos)
 	    /* not added, and no newgroup command for it (D-334) */
 	    if ((why = NewGroupTooLong(newsgroup)) != NULL) {
 		printf(">> Checkgroups: Group %s not added: %s\n", newsgroup, why);
+		ExitStatus = 1;
 		continue;
 	    }
 	}

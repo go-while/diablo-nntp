@@ -63,6 +63,7 @@ func noFilesOf(t *testing.T, s *Site, group string) {
 // ">> Checkgroups: Group <g> not added: ..." (also without exec, instead of a "dgrpctl newgroup"
 // line that would fail), "Not creating <g>: ..."; no record for them. modgroup of a group of
 // 230 characters that exists (made under crc) still changes it. With crc all are created.
+// The exit status of dgrpctl is 1 where it refused a group, else 0 (D-351; before always 0).
 // Fails on 40d63ede: the 230-character groups are created.
 func TestHierLongNameDgrpctl(t *testing.T) {
 	for _, layout := range hierLayouts {
@@ -84,18 +85,31 @@ func TestHierLongNameDgrpctl(t *testing.T) {
 				}
 			}
 
+			refusing := func(args ...string) string { // with a group of 230 characters
+				t.Helper()
+				out, err := s.TryRun("dgrpctl", args...)
+				want := 0
+				if hier {
+					want = 1
+				}
+				if dgrpctlStatus(t, err) != want {
+					t.Errorf("dgrpctl %s: %v, want exit status %d\n%s", args[0], err, want, out)
+				}
+				return out
+			}
+
 			// dgrpctl newgroup
 			g229, g230 := longName(hierNameMax, 'a'), longName(hierNameMax+1, 'a')
 			out := s.Run(t, "dgrpctl", "newgroup", g229, "y")
 			check("dgrpctl newgroup", out, g229, true, "")
-			out = s.Run(t, "dgrpctl", "newgroup", g230, "y")
+			out = refusing("newgroup", g230, "y")
 			check("dgrpctl newgroup", out, g230, !hier, ">> Newgroup: group "+g230+" not created: "+why+"\n")
 
 			// dgrpctl checkgroups, then checkgroups exec
 			c229, c230 := longName(hierNameMax, 'b'), longName(hierNameMax+1, 'b')
 			cg := filepath.Join(s.Dir, "checkgroups")
 			s.WriteFile(t, "checkgroups", "e2e.test\tThe test group.\n"+c229+"\tAt the limit.\n"+c230+"\tOne over.\n")
-			out = s.Run(t, "dgrpctl", "checkgroups", cg)
+			out = refusing("checkgroups", cg)
 			if hier {
 				if strings.Contains(out, "dgrpctl newgroup '"+c230+"'") || !strings.Contains(out, ">> Checkgroups: Group "+c230+" not added: "+why+"\n") {
 					t.Errorf("dgrpctl checkgroups: want \"not added\" for the group of 230 characters, not a newgroup command:\n%s", out)
@@ -103,7 +117,7 @@ func TestHierLongNameDgrpctl(t *testing.T) {
 			} else if !strings.Contains(out, "dgrpctl newgroup '"+c230+"'") {
 				t.Errorf("dgrpctl checkgroups (crc): no newgroup command for the group of 230 characters:\n%s", out)
 			}
-			out = s.Run(t, "dgrpctl", "checkgroups", "exec", cg)
+			out = refusing("checkgroups", "exec", cg)
 			check("dgrpctl checkgroups exec", out, c229, true, "")
 			check("dgrpctl checkgroups exec", out, c230, !hier, ">> Checkgroups: Group "+c230+" not added: "+why+"\n")
 
@@ -617,7 +631,7 @@ func TestHierLongNameActiveSpelling(t *testing.T) {
 				t.Errorf("feederautoaddtoactive (separate files): the group of 230 characters was not created in the server's active file")
 			}
 
-			out := s.Run(t, "dgrpctl", "-s", "newgroup", d230, "y")
+			out, _ := s.TryRun("dgrpctl", "-s", "newgroup", d230, "y")
 			f := kpFields(t, s, d230)
 			switch {
 			case same && (f != nil || !strings.Contains(out, ">> Newgroup: group "+d230+" not created: "+why+"\n")):
