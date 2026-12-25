@@ -114,6 +114,8 @@ long (normally only when two or fewer queue files are waiting, or for a
 feed with nobatch, see REALTIME FEEDS).
 A realtime worker is not started while as many batch workers of the feed
 are sending as maxparallel says, or two with maxparallel 1.
+Nor is one started while the realtime worker of the feed still sends an
+older queue file.
 .PP
 .B \-Q tos
 No longer used: set the IP type-of-service value for the dnewslink

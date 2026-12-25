@@ -92,7 +92,9 @@ end
 // dspoolout -n says what it would start. The last file is the active one, which this run renames,
 // or in a quiet feed one that an earlier run has renamed. The realtime dnewslink counts too: with
 // maxparallel 1 a realtime feed has one for the backlog beside it, as samples/dnewsfeeds says, but
-// never more. A lock that cannot be asked for (the shim fails F_GETLK) counts as held.
+// never more. While it still sends the file that an earlier run has renamed, no second one is
+// started: the backlog gets that connection. A lock that cannot be asked for (the shim fails
+// F_GETLK) counts as held.
 // **Fails** on main but for the controls: only the busy files among the first ones counted, and none
 // for the start of the realtime dnewslink.
 func TestMaxParallelCountsBusy(t *testing.T) {
@@ -100,24 +102,28 @@ func TestMaxParallelCountsBusy(t *testing.T) {
 		name, opts string
 		files      int  // queue files with a number once this run has renamed the active one
 		quiet      bool // nothing new: the active file is empty and stays
+		again      bool // a second run, and the realtime dnewslink is still busy with the file
 		busy, want []int
 		realtime   bool // the realtime dnewslink is started
 		fail       bool // F_GETLK fails
 	}{
-		{"maxparallel 2, two run", "maxparallel 2", 6, false, []int{1, 3}, nil, false, false},
-		{"maxparallel 2, one runs", "maxparallel 2", 6, false, []int{5}, []int{0}, false, false},
-		{"control: maxparallel 3, one runs", "maxparallel 3", 6, false, []int{1}, []int{0, 2}, false, false},
-		{"control: maxparallel 1, no answer", "maxparallel 1", 6, false, []int{0}, nil, false, true},
-		{"realtime, maxparallel 2", "realtime on\n    maxparallel 2", 6, false, []int{5}, []int{0}, false, false},
-		{"realtime, maxparallel 1, two run", "realtime on\n    maxparallel 1", 6, false, []int{1, 5}, nil, false, false},
-		{"control: realtime, maxparallel 1", "realtime on\n    maxparallel 1", 6, false, []int{5}, []int{0}, false, false},
-		{"quiet, maxparallel 1, the last one is no realtime one", "realtime on\n    maxparallel 1", 6, true, []int{5}, nil, false, false},
-		{"quiet, maxparallel 2, two run", "realtime on\n    maxparallel 2", 2, true, []int{0, 1}, nil, false, false},
-		{"control: quiet, maxparallel 2, one runs", "realtime on\n    maxparallel 2", 2, true, []int{0}, nil, true, false},
-		{"control: quiet, maxparallel 1, one runs", "realtime on\n    maxparallel 1", 1, true, []int{0}, nil, true, false},
+		{"maxparallel 2, two run", "maxparallel 2", 6, false, false, []int{1, 3}, nil, false, false},
+		{"maxparallel 2, one runs", "maxparallel 2", 6, false, false, []int{5}, []int{0}, false, false},
+		{"control: maxparallel 3, one runs", "maxparallel 3", 6, false, false, []int{1}, []int{0, 2}, false, false},
+		{"control: maxparallel 1, no answer", "maxparallel 1", 6, false, false, []int{0}, nil, false, true},
+		{"realtime, maxparallel 2", "realtime on\n    maxparallel 2", 6, false, false, []int{5}, []int{0}, false, false},
+		{"realtime, maxparallel 1, two run", "realtime on\n    maxparallel 1", 6, false, false, []int{1, 5}, nil, false, false},
+		{"control: realtime, maxparallel 1", "realtime on\n    maxparallel 1", 6, false, false, []int{5}, []int{0}, false, false},
+		{"realtime, maxparallel 1, still at an older file", "realtime on\n    maxparallel 1", 1, false, true, []int{0}, []int{1}, false, false},
+		{"realtime, maxparallel 2, still at an older file", "realtime on\n    maxparallel 2", 1, false, true, []int{0}, []int{1}, false, false},
+		{"quiet, maxparallel 1, the last one is no realtime one", "realtime on\n    maxparallel 1", 6, true, false, []int{5}, nil, false, false},
+		{"quiet, maxparallel 2, two run", "realtime on\n    maxparallel 2", 2, true, false, []int{0, 1}, nil, false, false},
+		{"control: quiet, maxparallel 2, one runs", "realtime on\n    maxparallel 2", 2, true, false, []int{0}, nil, true, false},
+		{"control: quiet, maxparallel 1, one runs", "realtime on\n    maxparallel 1", 1, true, false, []int{0}, nil, true, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			s, dir := d425Site(t, newHoldPeer(t), "    "+c.opts+"\n")
+			peer := newHoldPeer(t)
+			s, dir := d425Site(t, peer, "    "+c.opts+"\n")
 			active := filepath.Join(dir, OutLabel)
 			if c.quiet {
 				d425Backlog(t, dir, c.files)
@@ -128,16 +134,24 @@ func TestMaxParallelCountsBusy(t *testing.T) {
 				d425Backlog(t, dir, c.files-1)
 			}
 			for _, n := range c.busy {
-				file := fmt.Sprintf("%s.S%05d", active, n)
-				if !c.quiet && n == c.files-1 {
-					file = active
+				if c.quiet || n != c.files-1 {
+					queueGapHold(t, fmt.Sprintf("%s.S%05d", active, n))
+					continue
 				}
-				queueGapHold(t, file)
+				// the realtime dnewslink, which keeps the file: the peer never answers
+				startDnewslink(t, s, nil, "-r", "-b"+OutLabel, "-h", "127.0.0.1", "-P", strconv.Itoa(peer.Port()))
+				testkit.WaitFor(t, 10*time.Second, "the realtime dnewslink", func() bool { return peer.Open() > 0 })
 			}
 			if c.fail {
 				s.Env = append(s.Env, lockFaultEnv(preloadShim(t, "getlkfail", getlkSleepSource)), "GETLKSLEEP=fail")
 			}
 			out := s.Run(t, "dspoolout", "-n")
+			if c.again {
+				if err := os.WriteFile(active, d425Entry(c.files), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				out = s.Run(t, "dspoolout", "-n")
+			}
 			var got []int
 			for _, l := range strings.Split(out, "\n") {
 				var n int
