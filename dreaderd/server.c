@@ -70,8 +70,9 @@ static int PostServersAway;
  * when an address refuses, closes or greets with something else, after
  * CONNECT_WAIT seconds when it does not answer the connect().  An address
  * that is the only one (bind= can leave out others), and one that is
- * connected but sends no banner, has the 60 seconds of checkSetupTime().  With no address left the server is
- * away until the next pass of CheckServerConfig().
+ * connected but sends no banner, has the 60 seconds of checkSetupTime().
+ * With no address left the server is away until the next pass of
+ * CheckServerConfig().
  *
  * When a server came up only after an address had failed, the address that
  * worked is tried first the next time (sh_Good), while the name still leads
