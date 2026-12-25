@@ -30,6 +30,8 @@ static LogInfo PathLog = { &FPathLogPat, NULL, NULL, 0, 0, 0, 0, 0, {0} };
 static LogInfo ArtLog = { &FArtLogPat, NULL, NULL, 0, 0, 0, 0, 0, {0} };
 static LogInfo PostLog = { &PostLogPat, NULL, NULL, 0, 0, 0, 0, 0, {0} };
 
+static void reapProg(pid_t pid);
+
 /*
  * Set by a program whose logs must all go to syslog, whatever diablo.config
  * names: openLog() then opens no log file and starts no "|prog".  pgpverify
@@ -105,6 +107,8 @@ openProg(LogInfo *LI, const char *prog)
 	return;
     }
     if (!LI->Pid) {
+	int fd;
+
 	/*
 	 * The child must never return into the daemon's code.
 	 */
@@ -118,6 +122,15 @@ openProg(LogInfo *LI, const char *prog)
 	}
 	close(fds[0]);
 	close(fds[1]);
+	/*
+	 * A program that runs on must not hold a port, a connection or a
+	 * file of the daemon.
+	 */
+	closelog();
+	for (fd = 3; fd < MAXFDS; ++fd) {
+	    if (fd != st[1])
+		close(fd);
+	}
 	execl(prog, prog, NULL);
 	cerr = errno;
 	syslog(LOG_ERR, "log unable to execl(%s): %s", prog, strerror(cerr));
@@ -329,8 +342,18 @@ VLog(LogInfo *LI, int priority, const char *ctl, va_list va)
 		    *q = ' ';
 	    }
 	}
-	fprintf(LI->Fd, "%s\n", logLine);
-	fflush(LI->Fd);
+	if ((fprintf(LI->Fd, "%s\n", logLine) < 0 || fflush(LI->Fd) != 0) &&
+						errno == EPIPE && LI->Pid > 0) {
+	    pid_t pid = LI->Pid;
+
+	    /*
+	     * The program has ended.  Only the main processes wait for their
+	     * children all the time; that of a connection learns it here.
+	     */
+	    (void)LogProgEnded(pid, strerror(EPIPE));
+	    reapProg(pid);
+	    syslog(priority, "%s", p);
+	}
     }
 }
 

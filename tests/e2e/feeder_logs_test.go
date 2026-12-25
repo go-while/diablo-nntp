@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"io"
+	"net"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -70,6 +71,69 @@ func TestFeederSyslogNotToPeer(t *testing.T) {
 		if line, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(line, c.want) {
 			t.Fatalf("the peer reads %q, %v; want %s", line, err, c.want)
 		}
+	}
+}
+
+// TestFeederLogProgramHoldsNothing (D-656): the general log is a program that runs on for five
+// seconds after the end of its input. The connection of a peer has one of its own: the peer must
+// see the end of the connection after the 205. When diablo has ended, its port must be free.
+// Before, the programs had inherited the connection and the listening socket.
+func TestFeederLogProgramHoldsNothing(t *testing.T) {
+	prog := pgpvScript(t, t.TempDir(), "logprog", "exec > /dev/null 2>&1", "cat", "exec sleep 5")
+	s := NewSite(t, SiteOptions{Config: map[string]string{"path_generallog": "|" + prog}})
+	nc, r := dialPeerRaw(t, s)
+	nc.SetDeadline(time.Now().Add(20 * time.Second))
+	io.WriteString(nc, "QUIT\r\n")
+	for _, want := range []string{"200 ", "205 "} {
+		if line, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(line, want) {
+			t.Fatalf("the peer reads %q, %v; want %s", line, err, want)
+		}
+	}
+	nc.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := r.ReadByte(); err != io.EOF {
+		t.Errorf("after the 205 the peer gets %v, want the end of the connection", err)
+	}
+	s.shutdown(t)
+	l, err := net.Listen("tcp", s.Addr)
+	if err != nil {
+		t.Fatalf("the port is not free when diablo has ended: %v", err)
+	}
+	l.Close()
+}
+
+// TestFeederConnectionLogProgramEnds (D-656): the incoming log is a program. The one that a
+// connection has started for an article it refused is stopped, and the connection goes on. It
+// must start the program again about ten seconds later, so that a later refused article is in
+// the log. Before, the lines of that connection were lost until it ended.
+func TestFeederConnectionLogProgramEnds(t *testing.T) {
+	dir := t.TempDir()
+	log, pidFile := filepath.Join(dir, "log"), filepath.Join(dir, "pid")
+	s := NewSite(t, SiteOptions{Newsfeeds: DefaultNewsfeeds + "label IFILTER\n    addgroup e2e.bad\nend\n",
+		Config: map[string]string{"path_incominglog": "|" + pgpvScript(t, dir, "logprog", "echo $$ > "+pidFile, "exec cat >> "+log)}})
+	p := s.Peer(t)
+	refusedAndLogged := func(within time.Duration) bool {
+		id := msgID(t)
+		p.ExpectCmd(335, "IHAVE %s", id)
+		p.MustSend(client.Stuff(newArticle(id, "e2e.bad", "refused", "body")))
+		p.ExpectStatus(437, "IHAVE "+id)
+		return outqWithin(within, func() bool {
+			b, _ := os.ReadFile(log)
+			return strings.Contains(string(b), id)
+		})
+	}
+	if !refusedAndLogged(10 * time.Second) {
+		t.Fatal("the first refused article is not in the log")
+	}
+	b, _ := os.ReadFile(pidFile)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("the pid of the log program is %q (%v)", b, err)
+	}
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if !outqWithin(25*time.Second, func() bool { return refusedAndLogged(500 * time.Millisecond) }) {
+		t.Fatal("no article refused after the end of the log program is in the log")
 	}
 }
 
