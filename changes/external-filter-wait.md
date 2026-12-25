@@ -1,0 +1,1 @@
+- diablo: when the external filter (`feederfilter`) failed, by closing its input or output, but did not end, the feeder waited 10 seconds for it before it went on with the feeds. It now waits at most 1 second. When diablo itself stops, the filter still has 10 seconds to end (D-219).

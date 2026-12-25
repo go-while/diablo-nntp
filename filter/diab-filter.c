@@ -109,6 +109,12 @@ filter_failed(char *reason, char *fpath)
 	logit(LOG_ERR, "diab-filter(%s): filter failed, %s, sleeping for %d seconds\n", fpath, reason, delay);
 }
 
+/*
+ * dowait 0: only close.  1: at the end of diablo, wait up to 10 s for the
+ * filter to end by itself.  2: the filter failed and the master has feeds to
+ * serve: wait up to 1 s, for the log.  One that takes longer is left to the
+ * wait3() of the master.
+ */
 void 
 DiabFilterClose(int dowait)
 {
@@ -131,7 +137,10 @@ DiabFilterClose(int dowait)
 			}
 			if (rval == 0) {
 				/* still running: status is not set */
-				sleep(1);
+				if (dowait == 2)
+					usleep(100000);
+				else
+					sleep(1);
 				continue;
 			}
 			if (WIFEXITED(status)) {
@@ -415,7 +424,7 @@ DiabFilter(char *fpath, char *loc, int wireformat)
 	if ((rval = writeAll(filter_fd_stdin, filter_nbuf, nbytes)) != nbytes) {
 		logit(LOG_ERR, "filter write failure: wanted to write %d, wrote %d: %m", nbytes, rval);
 		filter_failed("write", fpath);
-		DiabFilterClose(1);
+		DiabFilterClose(2);
 		return(-1);
 	}
 
@@ -427,7 +436,7 @@ DiabFilter(char *fpath, char *loc, int wireformat)
 	if ((rval = read(filter_fd_stdout, filter_abuf, filter_abufsiz - 1)) <= 0) {
 		logit(LOG_ERR, "filter read failure: got %d: %m", rval);
 		filter_failed("read", fpath);
-		DiabFilterClose(1);
+		DiabFilterClose(2);
 		return(-1);
 	}
 	filter_abuf[rval] = '\0';
