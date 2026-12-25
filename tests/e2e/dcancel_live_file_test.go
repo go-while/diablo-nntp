@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -79,12 +80,45 @@ func heldDcancel(t *testing.T, s *Site, so string, ids ...string) (held bool, fi
 	}
 }
 
+// TestDcancelSpoolFileFault (D-284): the lock on the spool file, or the look at it with the lock,
+// fails with an error of the system. dcancel cannot know then whether diablo writes to the file or
+// another dcancel has replaced it. Expected: exit status 1, dcancel says why, and the file stays as
+// it is. Without the look, dcancel could put a copy of a file in place that is no longer the one with
+// the name.
+func TestDcancelSpoolFileFault(t *testing.T) {
+	for _, call := range []string{"fstat", "lock"} {
+		t.Run(call, func(t *testing.T) {
+			var env []string
+			var want string
+			s := NewSite(t, SiteOptions{})
+			ids := s.Inject(t, "e2e.test", 2)
+			waitSpoolClosed(t, s)
+			file := onlySpoolFile(t, s)
+			old := readSpoolFile(t, file)
+			if call == "lock" {
+				env, want = []string{lockFaultEnv(lockFaultShim(t)), "LOCKFAULT=enolcknb", "LOCKFAULT_FILE=" + filepath.Base(file)}, "Cannot lock "
+			} else {
+				env, want = []string{lockFaultEnv(histStatShim(t)), "HISTSTAT=" + file, "HISTSTAT_CALL=fstat", "HISTSTAT_ON=" + file}, "Cannot check "
+			}
+			out, err := runWith(t, s, ids[1]+"\n", env, "dcancel", "-s")
+			var ee *exec.ExitError
+			if !errors.As(err, &ee) || ee.ExitCode() != 1 || !strings.Contains(out, want) {
+				t.Errorf("dcancel -s: %v, want exit status 1 and %q:\n%s", err, want, out)
+			}
+			if !bytes.Equal(readSpoolFile(t, file), old) {
+				t.Errorf("%s was changed", file)
+			}
+			expectBodies(t, s, ids...)
+		})
+	}
+}
+
 // expectBodies checks on a new connection that ARTICLE gives each of ids with its own body.
 func expectBodies(t *testing.T, s *Site, ids ...string) {
 	t.Helper()
 	p := s.Peer(t)
 	for _, id := range ids {
-		if b := fetchBody(t, p, id); b != nil && !slices.Equal(b, []string{"body of " + id}) {
+		if b := fetchBody(t, p, id); !slices.Equal(b, []string{"body of " + id}) {
 			t.Errorf("ARTICLE %s: body %q", id, b)
 		}
 	}

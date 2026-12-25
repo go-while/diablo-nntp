@@ -85,7 +85,10 @@ queued for an outgoing feed may still be sent.
 cancels the article in the reader's overview (header index) for the
 group, so dreaderd no longer lists or serves it there.  It does not touch
 the feeder.  The number must be a whole decimal number within the group's
-range (NB to NE in the reader's active file); dcancel reports any other one
+range (NB to NE in the reader's active file).  When NE is more than
+2147483647 above NB, the range begins at NE \- 2147483647, as for
+.BR dreaderd .
+dcancel reports any other number
 and cancels nothing for that line.
 .SH OPTIONS
 .TP
@@ -130,7 +133,7 @@ Print the version and exit.
 or option combination,
 when a history entry could not be updated, when the spool directory could
 not be entered, and when a spool file could not be rewritten: it could
-not be opened or locked, the new file could not be created, an article in it could
+not be opened, locked or checked, the new file could not be created, an article in it could
 not be read, uncompressed or written, or had no Message-ID, or the
 rewritten file could not be renamed into place
 (or the emptied one removed).  If a selected article cannot be
@@ -147,7 +150,7 @@ status 1 takes precedence over a refusal in any file.
 .PP
 An input Message-ID not found in the initial history lookup, and a
 .B \-r
-line that cannot be cancelled, do not change it.
+line that cancels nothing, also one with an invalid number, do not change it.
 Nor does a spool file that no longer exists (as when
 .I dexpire
 has removed its directory): dcancel prints "Already removed:" and the

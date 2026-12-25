@@ -39,7 +39,7 @@ int RemoveCount = 0;
 int ReaderCount = 0;
 int UnExpire = 0;
 KPDB *KDBActive;
-artno_t GroupBegNo;	/* NB of the group GetOverInfo() opened last */
+artno_t GroupBegNo;	/* lowest number of the group GetOverInfo() opened last */
 
 void
 Usage(void)
@@ -66,7 +66,8 @@ int
 main(int ac, char **av)
 {
     int n;
-    char buf[32768];
+    char *buf = NULL;
+    size_t bufSize = 0;
     char *msgid;
     FILE *inputFile = NULL;
     History h;
@@ -151,7 +152,8 @@ main(int ac, char **av)
 
     if (inputFile == NULL)
 	inputFile = stdin;
-    while (fgets(buf, sizeof(buf), inputFile) != NULL) {
+    /* a whole line, whatever its length: a part of it could name another article */
+    while (getline(&buf, &bufSize, inputFile) >= 0) {
 	msgid = buf;
 	while (isspace((unsigned char)*msgid))
 	    msgid++;
@@ -329,8 +331,8 @@ CancelReader(char *grpinfo)
 	}
 	ov = GetOverInfo(group);
 	/*
-	 * The index keeps 31 bits of a number, so one outside the group's
-	 * range can match the record of another article.
+	 * The index keeps 31 bits of a number, so one outside the range
+	 * that dreaderd reads can match the record of another article.
 	 */
 	if (ov != NULL && (artno < GroupBegNo || artno > ov->ov_endNo)) {
 		printf("Unable to cancel %lld in %s: not in the group's range %lld-%lld\n",
@@ -564,7 +566,13 @@ again:
 	close(oldf);
 	return;
     }
-    if (fstat(oldf, &sb) == 0 && sb.st_nlink == 0) {
+    if (fstat(oldf, &sb) < 0) {
+	fprintf(stderr, "Cannot check %s : %s\n", opath, strerror(errno));
+	close(oldf);
+	SpoolFailed = 1;
+	return;
+    }
+    if (sb.st_nlink == 0) {
 	close(oldf);		/* replaced or removed before we had the lock */
 	goto again;
     }
@@ -869,6 +877,9 @@ GetOverInfo(const char *group)
 	    GroupBegNo = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "-1"), NULL, 10);
 	    endNo = strtoll(KPDBGetField(rec, recLen, "NE", NULL, "-1"), NULL, 10);
 	    KPDBUnlock(KDBActive, rec);
+	    /* as ArtNoWindow() in dreaderd: no two numbers 2^31 apart */
+	    if (GroupBegNo < endNo - 0x7FFFFFFFLL)
+		GroupBegNo = endNo - 0x7FFFFFFFLL;
 	}
 
 again:
@@ -1071,7 +1082,7 @@ CancelOverArt(OverInfo *ov, artno_t artNo)
 	    return(0);
 	}
 	oa = GetOverArt(ov, artNo, &ovpos);
-	if (OA_ARTNOEQ(artNo, oa->oa_ArtNo)) {
+	if (OA_ARTNOEQ(artNo, oa->oa_ArtNo) && OA_ARTVALID(oa)) {
 	    OverArt copy = *oa;
 
 	    copy.oa_ArtNo = -1;		/* CANCELED! */
