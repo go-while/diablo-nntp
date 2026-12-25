@@ -772,16 +772,20 @@ func TestDhisexpireBackupNextToNew(t *testing.T) {
 	}
 }
 
-// TestDhisexpireBackupOutputClosed: when nobody reads the output of dhisexpire -a -m any more from
-// the moment on when the history is marked dead, the run goes on: exit status 0 and a whole
-// backup. Fails on main without a buffer for the output: SIGPIPE ended the run at the next line,
+// TestDhisexpireBackupOutputClosed: when nobody reads the output of dhisexpire -a -m, from the start
+// or from the moment on when the history is marked dead, the run goes on: exit status 0 and a
+// whole backup. Fails on main without a buffer for the output: SIGPIPE ended the run at the next line,
 // and the history stayed marked dead. Fails with a buffer on a first version of the late copy,
 // where SIGPIPE ended the run before the copy.
 func TestDhisexpireBackupOutputClosed(t *testing.T) {
 	so := preloadShim(t, "latebackup", lateBackupSource)
-	for _, tc := range []struct{ name, env string }{
-		{"Buffered", "LATEBAK_UNBUFFERED="},
-		{"Unbuffered", "LATEBAK_UNBUFFERED=1"},
+	for _, tc := range []struct {
+		name, env string
+		start     bool // closed from the start
+	}{
+		{"Buffered", "LATEBAK_UNBUFFERED=", false},
+		{"Unbuffered", "LATEBAK_UNBUFFERED=1", false},
+		{"UnbufferedFromStart", "LATEBAK_UNBUFFERED=1", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := NewSite(t, SiteOptions{NoStart: true})
@@ -800,13 +804,18 @@ func TestDhisexpireBackupOutputClosed(t *testing.T) {
 			cmd.Env = append(append(os.Environ(), s.Env...), lockFaultEnv(so), "LATEBAK="+bak,
 				"LATEBAK_HOLD="+run.hold, "LATEBAK_AT=dead", tc.env)
 			cmd.Stdout = w
+			if tc.start {
+				r.Close()
+			}
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
 			testkit.WaitFor(t, 60*time.Second, "dhisexpire to mark the history dead", func() bool {
 				return fileExists(filepath.Join(run.hold, "reached"))
 			})
-			r.Close() // the few lines until now fit into the pipe
+			if !tc.start {
+				r.Close() // the few lines until now fit into the pipe
+			}
 			run.release(t)
 			if err := cmd.Wait(); err != nil {
 				t.Errorf("dhisexpire with a closed output pipe: %v, want exit status 0", err)
