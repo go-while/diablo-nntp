@@ -626,6 +626,78 @@ func TestHistoryRebuildFeederPlaces(t *testing.T) {
 	}
 }
 
+// TestHistoryRebuildHeaderOnly (D-569): an article without a body from a header-only feed (MODE HEADFEED)
+// is header-only in a new history too: the entry is the same as before, the feeder answers 430 to
+// ARTICLE and gives the header, and the list of -Q says so. The others stay whole, also one without
+// a body, and one with a body and a Bytes: line.
+func TestHistoryRebuildHeaderOnly(t *testing.T) {
+	arts := []struct {
+		mode, flag string
+		tail       []string // the last header line, the empty line, the body
+		article    int      // the reply to ARTICLE
+	}{
+		{"HEADFEED", "1", []string{"Bytes: 812", ""}, 430}, // 11 bytes with the LF
+		{"HEADFEED", "1", []string{"Bytes: 1812 20", ""}, 430},
+		{"ARTFEED", "0", []string{"Lines: 1", "", "body"}, 220},
+		{"ARTFEED", "0", []string{"Lines: 0", ""}, 220},
+		{"ARTFEED", "0", []string{"Bytes: 812", "", "1"}, 220},
+	}
+	for _, c := range []struct{ name, wire, spool string }{
+		{"text", "off", ""},
+		{"wire format", "on", ""},
+		{"compressed", "off", "    compresslvl 6\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := NewSite(t, SiteOptions{Config: map[string]string{"wireformat": c.wire}, SpoolCtl: "spool 00\n    minfree 1m\n" +
+				c.spool + "end\nmetaspool trad\n    spool 00\n    reallocint 1d\nend\nexpire * trad\n"})
+			ids := rebuildIDs(t, len(arts))
+			p := s.Peer(t)
+			for i, a := range arts {
+				p.ExpectCmd(250, "MODE %s", a.mode)
+				p.ExpectCmd(335, "IHAVE %s", ids[i])
+				head, _ := splitArticle(newArticle(ids[i], "e2e.test", "rebuild"))
+				p.MustSend(client.Stuff(append(head, a.tail...)))
+				p.ExpectStatus(235, "IHAVE "+ids[i])
+			}
+			p.ExpectCmd(205, "QUIT")
+			s.shutdown(t)
+			hist := filepath.Join(s.Dir, "dhistory")
+			if err := os.Rename(hist, hist+".old"); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, exit := rebuildRun(t, s, s.Dir, "-a", "-f", "-F", hist); exit != 0 {
+				t.Errorf("exit status %d, want 0", exit)
+			}
+			list, _, _ := rebuildRun(t, s, s.Dir, "-Q", "-a")
+			rebuildStart(t, s)
+			p = s.Peer(t)
+			p.Strict = false
+			for i, a := range arts {
+				entry, old := rebuildLookup(s, hist, ids[i]), rebuildLookup(s, hist+".old", ids[i])
+				if entry == "" || entry != old {
+					t.Errorf("article %d: the new history has %q, want %q", i+1, entry, old)
+				}
+				code, line := p.Cmd("ARTICLE %s", ids[i])
+				if code == 220 {
+					p.ReadDotLines()
+				}
+				if code != a.article {
+					t.Errorf("article %d: ARTICLE %q, want %d", i+1, line, a.article)
+				}
+				p.ExpectCmd(221, "HEAD %s", ids[i])
+				if id := headerValue(p.ReadDotLines(), "Message-ID"); id != ids[i] {
+					t.Errorf("article %d: the header has the Message-ID %q", i+1, id)
+				}
+				_, line, _ = strings.Cut(list, "\t"+ids[i]+"\t") // groups, distribution, path, flag
+				if f := strings.Split(line, "\t"); len(f) < 4 || f[3] != a.flag {
+					t.Errorf("article %d: -Q has %.40q, want the flag %s", i+1, line, a.flag)
+				}
+			}
+			p.ExpectCmd(205, "QUIT")
+		})
+	}
+}
+
 // rebuildLongerRest is a file whose last article is followed by the end of a longer one that was in
 // its place before.
 func rebuildLongerRest(a [][]byte) []rebuildPiece {

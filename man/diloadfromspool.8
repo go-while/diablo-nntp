@@ -79,6 +79,10 @@ came from two peers at the same time: the feeder then writes the next article
 over that copy.  The entry of an expired or cancelled article always stays, and
 so does one whose place cannot be read.
 .PP
+An article that has a Bytes: header line and no body is entered as header-only,
+as diablo does for the articles of a header-only feed.  A control message from
+such a feed comes with its body and is entered as a whole article.
+.PP
 .B -a
 Instruction DILoadFromSpool to scan the entire spool.  This could take
 a long time but since each spool file contains multiple articles, not as
