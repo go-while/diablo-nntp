@@ -549,7 +549,7 @@ SqliteStartMove(Connection *conn, int forward, int window, artno_t low, artno_t 
     artno_t cur = conn->co_ArtNo;
     int mode = conn->co_Numbering;
 
-    if (mode == CON_WINDOW && beg < end - 500000000)
+    if (mode == CON_WINDOW && !forward && beg < end - 500000000)
 	beg = end - 500000000;
     if (mode == CON_RFC3977 && forward && end > 0x7FFFFFFFLL)
 	end = 0x7FFFFFFFLL;

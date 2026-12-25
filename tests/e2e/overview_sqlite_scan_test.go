@@ -18,9 +18,21 @@ const sqliteWork = `
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <unistd.h>
 #include <sqlite3.h>
 /*MARK*/
+/* rows that NEXT or LAST read since the event loop last looked at the clients */
+static int passrows;
+
+int select(int n, fd_set *r, fd_set *w, fd_set *e, struct timeval *tv) {
+    static int (*real)(int, fd_set *, fd_set *, fd_set *, struct timeval *);
+
+    if (!real) real = dlsym(RTLD_NEXT, "select");
+    passrows = 0;
+    return real(n, r, w, e, tv);
+}
+
 int sqlite3_step(sqlite3_stmt *s) {
     static int (*step)(sqlite3_stmt *);
     static int (*status)(sqlite3_stmt *, int, int);
@@ -41,6 +53,8 @@ int sqlite3_step(sqlite3_stmt *s) {
         if (status(s, SQLITE_STMTSTATUS_VM_STEP, 0)-before > 5000 && !longstep++)
             shim_mark("unbounded step");
     }
+    if (cols(s) == 2 && rc == SQLITE_ROW && ++passrows == 1000)
+        shim_mark("no pause");
     return rc;
 }
 `
@@ -114,5 +128,8 @@ with sqlite3.connect(sys.argv[2]) as d:
 	c.ExpectCmd(421, "NEXT")
 	if len(shimMarked(mark, "walked holes")) != 0 {
 		t.Error("navigation probed each missing number")
+	}
+	if len(shimMarked(mark, "no pause")) != 0 {
+		t.Error("navigation over hidden rows did not let other clients in")
 	}
 }
