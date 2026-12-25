@@ -1,0 +1,335 @@
+package e2e
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/go-while/nntp-testkit/client"
+)
+
+// windowList is a range in the client's numbers and the articles it holds (nil: none).
+type windowList struct {
+	ran  string
+	no   int64 // the number of the first article listed
+	want []int
+}
+
+// checkWindowLists sends each range of lists with all the overview commands on c: the articles
+// want of ids, numbered from no on; without one OVER and HDR answer 423, the others an empty list.
+// tooBig is a number that all six refuse with 501.
+func checkWindowLists(t *testing.T, c *client.Conn, ids []string, lists []windowList, tooBig string) {
+	t.Helper()
+	for _, cd := range []struct {
+		format      string
+		code, empty int
+	}{
+		{"OVER %s", 224, 423},
+		{"XOVER %s", 224, 224},
+		{"XZVER %s", 224, 224},
+		{"HDR Message-ID %s", 225, 423},
+		{"XHDR Message-ID %s", 221, 221},
+		{"XPAT Message-ID %s *", 221, 221},
+	} {
+		for _, l := range lists {
+			code := cd.code
+			var want []string
+			for i, a := range l.want {
+				want = append(want, fmt.Sprintf("%d %s", l.no+int64(i), ids[a]))
+			}
+			if want == nil {
+				code = cd.empty
+			}
+			cmd := fmt.Sprintf(cd.format, l.ran)
+			if got, list := overviewList(t, c, cmd); got != code || !slices.Equal(list, want) {
+				t.Errorf("%q: %d with %q, want %d with %q", cmd, got, list, code, want)
+			}
+		}
+		for _, ran := range []string{tooBig, tooBig + "-", "1-" + tooBig} {
+			if tooBig == "" {
+				break
+			}
+			cmd := fmt.Sprintf(cd.format, ran)
+			if got, list := overviewList(t, c, cmd); got != 501 {
+				t.Errorf("%q: %d with %q, want 501", cmd, got, list)
+			}
+		}
+	}
+}
+
+// TestReaderWindowRange (D-615): a range under XNUMBERING window that starts below the low mark.
+// Setup: e2e.test with eleven articles from 100 on, or from 1500000100 on, which GROUP shows as
+// 500000100 to 500000110 in this mode.
+// Input: OVER, XOVER, XZVER, HDR, XHDR and XPAT with ranges that start below the group, in it and
+// above it; in the second group 9223372036854775807, which is too large to be moved by the shift of
+// the group; LISTGROUP and STAT of the low mark and of the number below it.
+// Expected: every article of the range, no other; 501 for the large number.
+// **Fails** without the fix: a range that starts n numbers below the low mark loses its last n
+// articles, and 9223372036854775807- lists the whole second group with the commands other than OVER
+// and HDR.
+func TestReaderWindowRange(t *testing.T) {
+	const n = 11
+	all := make([]int, n)
+	for i := range all {
+		all[i] = i
+	}
+	for _, tc := range []struct {
+		first, low int64 // the number of the first article, and what the client sees for it
+		tooBig     string
+	}{
+		{100, 100, ""},
+		{1500000100, 500000100, "9223372036854775807"},
+	} {
+		t.Run(strconv.FormatInt(tc.first, 10), func(t *testing.T) {
+			ls := newLargeSite(t, tc.first, n, "")
+			c := ls.conn(t)
+			defer c.Close()
+			c.ExpectCmd(203, "XNUMBERING window")
+			group := fmt.Sprintf("211 %d %d %d e2e.test", n, tc.low, tc.low+n-1)
+			if _, line := c.Cmd("GROUP e2e.test"); line != group {
+				t.Fatalf("GROUP e2e.test: %q, want %q", line, group)
+			}
+			ran := func(from, to int64) string { return fmt.Sprintf("%d-%d", from, to) }
+			checkWindowLists(t, c, ls.ids, []windowList{
+				{ran(tc.low-1, tc.low+n-1), tc.low, all},
+				{ran(tc.low-10, tc.low+5), tc.low, all[:6]},
+				{ran(1, tc.low+5), tc.low, all[:6]},
+				{ran(1, 2147483647), tc.low, all},
+				{"1-", tc.low, all},
+				{ran(tc.low+5, tc.low+7), tc.low + 5, all[5:8]},
+				{strconv.FormatInt(tc.low, 10), tc.low, all[:1]},
+				{strconv.FormatInt(tc.low-1, 10), 0, nil},
+				{ran(1, tc.low-1), 0, nil},
+				{ran(tc.low+n, tc.low+n+5), 0, nil},
+			}, tc.tooBig)
+			c.ExpectCmd(211, "LISTGROUP e2e.test %d-%d", tc.low-1, tc.low+1)
+			if got, want := c.ReadDotLines(), []string{strconv.FormatInt(tc.low, 10), strconv.FormatInt(tc.low+1, 10)}; !slices.Equal(got, want) {
+				t.Errorf("LISTGROUP from below the low mark: %q, want %q", got, want)
+			}
+			c.ExpectCmd(223, "STAT %d", tc.low)
+			c.ExpectCmd(423, "STAT %d", tc.low-1)
+			c.ExpectCmd(205, "QUIT")
+		})
+	}
+}
+
+// TestReaderWindowWideGroup (D-615): XNUMBERING window in a group whose index holds more numbers
+// than the window, 500000001.
+// Setup: an empty index of 2^29 slots for e2e.test (a sparse file of 17 GB, of which a few blocks
+// are written) and the articles 4499999999, 4500000000 and 5000000000. GROUP shows the last
+// 500000001 numbers as 500000000 to 1000000000, so the first article is below the window.
+// Input: GROUP, STAT without a number, STAT of the low and the high mark and of numbers below the
+// window, LAST, LISTGROUP and the overview commands with ranges around both marks.
+// Expected: the numbers that GROUP shows stand for the articles 4500000000 and 5000000000 in every
+// command; the first article cannot be reached.
+// **Fails** without the fix: each number of the client stands for the article below: the high mark
+// is a 423 and the low mark gives the first article.
+func TestReaderWindowWideGroup(t *testing.T) {
+	if strconv.IntSize == 32 {
+		t.Skip("the index does not fit into the address space")
+	}
+	const low, high int64 = 500000000, 1000000000 // of GROUP
+	st, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, NoStart: true})
+	f := strings.Fields(s.Run(t, "dgrpctl", "listgrouphashfile", "e2e.test"))
+	if len(f) != 2 {
+		t.Fatalf("dgrpctl listgrouphashfile e2e.test: %q", f)
+	}
+	index := filepath.Join(strings.TrimSpace(s.Run(t, "dpath", "group")), f[0])
+	if err := os.MkdirAll(filepath.Dir(index), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	head := overHeadMax("e2e.test", 1<<29)
+	writeOver(t, index, head)
+	if err := os.Truncate(index, int64(len(head))+32<<29); err != nil {
+		t.Skipf("no sparse file of 17 GB here: %v", err)
+	}
+	restartReader(t, s)
+	var ids []string
+	for _, no := range []int64{4499999999, 4500000000, 5000000000} {
+		s.Run(t, "dgrpctl", "adjust", "e2e.test", "NE", "="+strconv.FormatInt(no-1, 10))
+		if ids == nil {
+			s.Run(t, "dgrpctl", "adjust", "e2e.test", "NB", "="+strconv.FormatInt(no, 10))
+		}
+		ids = append(ids, msgID(t))
+		feedReader(t, s, st, "e2e.test", newArticle(ids[len(ids)-1], "e2e.test", "wide", "body"))
+		largeGroupHigh(t, s, no)
+	}
+
+	c := client.DialWith(t, s.Addr, largeWait)
+	c.BlockTime = largeWait
+	defer c.Close()
+	c.ExpectCmd(203, "XNUMBERING window")
+	if _, line := c.Cmd("GROUP e2e.test"); line != "211 500000001 500000000 1000000000 e2e.test" {
+		t.Fatalf("GROUP e2e.test: %q", line)
+	}
+	stat := func(cmd string, no int64, id string) {
+		t.Helper()
+		if _, line := c.Cmd("%s", cmd); !strings.HasPrefix(line, fmt.Sprintf("223 %d %s ", no, id)) {
+			t.Errorf("%s: %q, want 223 %d %s", cmd, line, no, id)
+		}
+	}
+	stat("STAT", low, ids[1])
+	if code, line := c.Cmd("LAST"); code != 422 {
+		t.Errorf("LAST on the low mark: %q, want 422", line)
+	}
+	stat("STAT 500000000", low, ids[1])
+	stat("STAT 1000000000", high, ids[2])
+	for _, no := range []int64{1, low - 1} {
+		if code, line := c.Cmd("STAT %d", no); code != 423 {
+			t.Errorf("STAT %d: %q, want 423", no, line)
+		}
+	}
+	checkWindowLists(t, c, ids, []windowList{
+		{"1-500000000", low, []int{1}},
+		{"499999999-500000001", low, []int{1}},
+		{"999999999-1000000000", high, []int{2}},
+		{"1000000000-", high, []int{2}},
+		{"499999999", 0, nil},
+	}, "")
+	for ran, want := range map[string]string{"499999999-500000001": "500000000", "999999999-": "1000000000"} {
+		c.ExpectCmd(211, "LISTGROUP e2e.test %s", ran)
+		if got := c.ReadDotLines(); len(got) != 1 || got[0] != want {
+			t.Errorf("LISTGROUP e2e.test %s: %q, want %s", ran, got, want)
+		}
+	}
+	c.ExpectCmd(205, "QUIT")
+}
+
+// TestReaderListHeadersForms (D-616): LIST HEADERS without an argument, with MSGID and with RANGE.
+// Expected (RFC 3977 8.6.2): ":" for any header in all three; :bytes and :lines after it for RANGE
+// only, as HDR answers them by Message-ID for an article of the selected group alone. HDR takes
+// each of the listed names in that form.
+// **Fails** without the fix: RANGE does not list the two, MSGID lists nothing.
+func TestReaderListHeadersForms(t *testing.T) {
+	st, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{Spool: spool})
+	id := msgID(t)
+	feedReader(t, s, st, "e2e.test", newArticle(id, "e2e.test", "list headers", "body"))
+	c := s.Reader(t)
+	defer c.ExpectCmd(205, "QUIT")
+	for _, tc := range []struct {
+		cmd  string
+		want []string
+	}{
+		{"LIST HEADERS", []string{":"}},
+		{"LIST HEADERS MSGID", []string{":"}},
+		{"LIST HEADERS RANGE", []string{":", ":bytes", ":lines"}},
+	} {
+		c.ExpectCmd(215, "%s", tc.cmd)
+		if got := c.ReadDotLines(); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %q, want %q", tc.cmd, got, tc.want)
+		}
+	}
+	// no group is selected: the forms that LIST HEADERS MSGID names, and one that it does not
+	c.ExpectCmd(225, "HDR Subject %s", id)
+	if got := c.ReadDotLines(); len(got) != 1 || got[0] != "0 list headers" {
+		t.Errorf("HDR Subject %s: %q", id, got)
+	}
+	c.ExpectCmd(503, "HDR :bytes %s", id)
+	waitGroupCount(t, c, "1")
+	for _, name := range []string{":bytes", ":lines"} {
+		c.ExpectCmd(225, "HDR %s 1", name)
+		if got := c.ReadDotLines(); len(got) != 1 || !strings.HasPrefix(got[0], "1 ") || !IsDigits(got[0][2:]) {
+			t.Errorf("HDR %s 1: %q, want a number", name, got)
+		}
+	}
+}
+
+// TestReaderHdrTab (D-626): an article whose Subject has a TAB between two words and one at a fold.
+// Input: HDR and XHDR by number and by Message-ID, with the group selected (the header comes from
+// the overview) and without a group (from the spool server); OVER and XOVER by number.
+// Expected: HDR gives a space for the TAB (RFC 3977 8.5.2) as OVER does, XHDR the TAB as before.
+// **Fails** without the fix: HDR gives the TAB, in all three.
+func TestReaderHdrTab(t *testing.T) {
+	st, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{Spool: spool})
+	id := msgID(t)
+	feedReader(t, s, st, "e2e.test", newArticle(id, "e2e.test", "one\ttwo\r\n\tthree", "body"))
+	c := s.Reader(t)
+	defer c.ExpectCmd(205, "QUIT")
+	check := func(code int, cmd, want string) {
+		t.Helper()
+		c.ExpectCmd(code, "%s", cmd)
+		if got := c.ReadDotLines(); len(got) != 1 || got[0] != want {
+			t.Errorf("%s: %q, want %q", cmd, got, want)
+		}
+	}
+	check(225, "HDR Subject "+id, "0 one two three")
+	check(221, "XHDR Subject "+id, id+" one\ttwo three")
+	waitGroupCount(t, c, "1")
+	check(225, "HDR Subject "+id, "0 one two three")
+	check(225, "HDR Subject 1", "1 one two three")
+	check(221, "XHDR Subject 1", "1 one\ttwo three")
+	for _, cmd := range []string{"OVER 1", "XOVER 1"} {
+		c.ExpectCmd(224, "%s", cmd)
+		if got := c.ReadDotLines(); len(got) != 1 || !strings.HasPrefix(got[0], "1\tone two three\t") {
+			t.Errorf("%s: %q, want the Subject \"one two three\"", cmd, got)
+		}
+	}
+}
+
+// TestReaderFullGroupLowMark (D-635): a group with two articles more than its index has slots (8):
+// the last two have overwritten the first two.
+// Setup: the articles from 1 on, and from 2147483649 on.
+// Input: GROUP, LISTGROUP, OVER 1- and STAT without a number, of the low mark and of the number
+// below it; in the second group OVER 1- with XNUMBERING rfc3977 too, where the low mark is the only
+// article that the client can read.
+// Expected: GROUP counts the eight articles that are there, and the low mark is the first of them.
+// **Fails** without the fix: GROUP counts nine from the second article on, and STAT and OVER of
+// that number find nothing.
+func TestReaderFullGroupLowMark(t *testing.T) {
+	const slots, n = 8, 10
+	for _, first := range []int64{1, 2147483649} {
+		t.Run(strconv.FormatInt(first, 10), func(t *testing.T) {
+			st, spool := spoolStore(t)
+			s := NewReaderSite(t, ReaderOptions{Spool: spool, Files: map[string]string{"dexpire.ctl": fmt.Sprintf("*:x30:a%d\n", slots)}})
+			s.Run(t, "dgrpctl", "adjust", "e2e.test", "NE", "="+strconv.FormatInt(first-1, 10))
+			s.Run(t, "dgrpctl", "adjust", "e2e.test", "NB", "="+strconv.FormatInt(first, 10))
+			ls := &largeSite{s: s, first: first}
+			var arts [][]string
+			var numbers []string
+			for i := range n {
+				ls.ids = append(ls.ids, msgID(t))
+				arts = append(arts, newArticle(ls.ids[i], "e2e.test", subjectOf(i), "body"))
+				if i >= n-slots {
+					numbers = append(numbers, strconv.FormatInt(ls.no(i), 10))
+				}
+			}
+			feedReader(t, s, st, "e2e.test", arts...)
+			largeGroupHigh(t, s, ls.no(n-1))
+
+			c := ls.conn(t)
+			defer c.Close()
+			group := fmt.Sprintf("211 %d %d %d e2e.test", slots, ls.no(n-slots), ls.no(n-1))
+			if _, line := c.Cmd("GROUP e2e.test"); line != group {
+				t.Errorf("GROUP e2e.test: %q, want %q", line, group)
+			}
+			if code, line := c.Cmd("STAT"); code != 223 {
+				t.Errorf("STAT after GROUP: %q, want 223", line)
+			}
+			ls.wantStat(t, c, fmt.Sprintf("STAT %s", numbers[0]), n-slots)
+			c.ExpectCmd(423, "STAT %d", ls.no(n-slots-1))
+			if _, line := c.Cmd("LISTGROUP e2e.test"); line != group+" list follows" {
+				t.Errorf("LISTGROUP e2e.test: %q, want %q", line, group+" list follows")
+			}
+			if got := c.ReadDotLines(); !slices.Equal(got, numbers) {
+				t.Errorf("LISTGROUP e2e.test: %q, want %q", got, numbers)
+			}
+			c.ExpectCmd(224, "OVER 1-")
+			ls.wantOver(t, "OVER 1-", c.ReadDotLines(), 2, 3, 4, 5, 6, 7, 8, 9)
+			if first > 1 {
+				c.ExpectCmd(203, "XNUMBERING rfc3977")
+				want := []string{"2147483647 " + ls.ids[n-slots]}
+				if code, got := overviewList(t, c, "OVER 1-"); code != 224 || !slices.Equal(got, want) {
+					t.Errorf("OVER 1- with XNUMBERING rfc3977: %d with %q, want %q", code, got, want)
+				}
+			}
+			c.ExpectCmd(205, "QUIT")
+		})
+	}
+}

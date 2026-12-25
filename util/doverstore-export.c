@@ -403,7 +403,7 @@ exportGroup(int directory, GroupHashType *layout, const char *group,
 	close(fd);
 	if (map == MAP_FAILED)
 	    sourceError(group, "unable to map native overview index");
-	maxArts = head.oh_MaxArts;
+	maxArts = head.oh_MaxArts - 1;		/* first as in SelectGroup() */
 	if (head.oh_Version >= 3 && head.oh_DataEntries > 0 &&
 	    (head.oh_DataEntries & (head.oh_DataEntries - 1)) == 0)
 	    entries = head.oh_DataEntries;

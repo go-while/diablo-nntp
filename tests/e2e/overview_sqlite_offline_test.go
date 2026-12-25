@@ -323,8 +323,8 @@ with sqlite3.connect(sys.argv[1]) as db:
 	const sparseBounds = `import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
     high = int(sys.argv[2])
-    (group, low, end) = db.execute("SELECT id, low, high FROM newsgroup WHERE name = ?", (b"e2e.other",)).fetchone()
-    assert (low, end) == (1, high), (low, end)
+    (group, low, end, first) = db.execute("SELECT id, low, high, first FROM newsgroup WHERE name = ?", (b"e2e.other",)).fetchone()
+    assert (low, end, first) == (1, high, high - 127), (low, end, first) # 128 slots
     assert db.execute("SELECT number FROM membership WHERE group_id = ?", (group,)).fetchall() == [(high,)]
 `
 	if out, err := exec.Command("python3", "-c", sparseBounds, database, crosspostNumber).CombinedOutput(); err != nil {

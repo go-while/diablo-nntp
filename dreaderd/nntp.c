@@ -427,8 +427,9 @@ SelectGroup(Connection *conn, const char *group)
     }
 
     if ((ov = GetOverInfo(group)) != NULL) {
-	if (artBeg < artEnd - ov->ov_Head->oh_MaxArts) {
-	    artBeg = artEnd - ov->ov_Head->oh_MaxArts;
+	/* artEnd has the slot of artEnd - oh_MaxArts */
+	if (artBeg <= artEnd - ov->ov_Head->oh_MaxArts) {
+	    artBeg = artEnd - ov->ov_Head->oh_MaxArts + 1;
 	}
 	PutOverInfo(ov);
     } else {
@@ -448,7 +449,7 @@ SelectGroup(Connection *conn, const char *group)
 	conn->co_GroupName = zallocStr(&conn->co_MemPool, group);
     }
 
-    conn->co_ArtNo = artBeg;
+    conn->co_ArtNo = artno_low(artBeg, artEnd, conn->co_Numbering);
     conn->co_ArtBeg = artBeg;
     conn->co_ArtEnd = artEnd;
     return(0);
