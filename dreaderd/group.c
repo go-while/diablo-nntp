@@ -861,30 +861,16 @@ NNFeedOverview(Connection *conn)
 #ifdef SQLITE_READER_ENABLED
 	if (DOpts.ReaderOverLive && !large) {
 	    int result = OvWriterFinish(conn, art,
-		(conn->co_Flags & COF_WASCONTROL) ? (int)(line - art) : artLen);
-	    char logbuf[1024];
+		(conn->co_Flags & COF_WASCONTROL) ? (int)(line - art) : artLen, msgid);
 
-	    snprintf(logbuf, sizeof(logbuf), "%s sqlite-live %s", msgid,
-		result == 'O' ? "committed" : result == 'R' ? "refused" : "commit unconfirmed");
-	    LogCmd(conn, result == 'O' ? '+' : '-', logbuf);
-	    if (DRIncomingLogPat)
-		LogIncoming("%s %s %s", conn->co_Auth.dr_Host, result == 'O' ? "+" : "-", logbuf);
-	    if (result != 'O') {
-		err = 1;
-		conn->co_Auth.dr_PostFailCount++;
-		if (result == 'R') {
-		    if (conn->co_Flags & COF_IHAVE)
-			MBLogPrintf(conn, &conn->co_TMBuf, "437 Overview refused\r\n");
-		    else
-			MBLogPrintf(conn, &conn->co_TMBuf, "439 %s Overview refused\r\n", conn->co_IHaveMsgId);
-		} else if (conn->co_Flags & COF_IHAVE) {
-		    MBLogPrintf(conn, &conn->co_TMBuf, "436 Overview unavailable\r\n");
-		} else {
-		    /* A 439 would permanently discard this TAKETHIS. */
-		    MBLogPrintf(conn, &conn->co_TMBuf, "400 Overview unavailable\r\n");
-		    NNTerminate(conn);
-		}
-	    }
+	    zfreeStr(&conn->co_MemPool, &newsgroups);
+	    zfreeStr(&conn->co_MemPool, &xref);
+	    zfreeStr(&conn->co_MemPool, &control);
+	    zfreeStr(&conn->co_MemPool, &supers);
+	    MBFree(&conn->co_ArtBuf);
+	    if (result)
+		OvArticleDone(conn, msgid, result);
+	    return;
 	}
 #endif
 	if (large || (!err && skipped > 0 && skipped == numbered)) {
@@ -948,6 +934,51 @@ NNFeedOverview(Connection *conn)
     if (!ncmFetching && !(DOpts.ReaderOverLive && conn->co_Func == NNTerminate))
 	NNCommand(conn);
 }
+
+#ifdef SQLITE_READER_ENABLED
+/* The article buffer is gone. Keep only the two IDs and any NoCeM copy
+ * on the paused connection until the writer confirms or fails. */
+void
+OvArticleDone(Connection *conn, char *msgid, int result)
+{
+    char logbuf[1024];
+
+    snprintf(logbuf, sizeof(logbuf), "%s sqlite-live %s", msgid,
+	result == 'O' ? "committed" : result == 'R' ? "refused" : "commit unconfirmed");
+    LogCmd(conn, result == 'O' ? '+' : '-', logbuf);
+    if (DRIncomingLogPat)
+	LogIncoming("%s %s %s", conn->co_Auth.dr_Host, result == 'O' ? "+" : "-", logbuf);
+    if (result != 'O') {
+
+	conn->co_Auth.dr_PostFailCount++;
+	if (result == 'R') {
+	    if (conn->co_Flags & COF_IHAVE)
+		MBLogPrintf(conn, &conn->co_TMBuf, "437 Overview refused\r\n");
+	    else
+		MBLogPrintf(conn, &conn->co_TMBuf, "439 %s Overview refused\r\n", conn->co_IHaveMsgId);
+	} else if (conn->co_Flags & COF_IHAVE) {
+	    MBLogPrintf(conn, &conn->co_TMBuf, "436 Overview unavailable\r\n");
+	} else {
+	    /* A 439 would permanently discard this TAKETHIS. */
+	    MBLogPrintf(conn, &conn->co_TMBuf, "400 Overview unavailable\r\n");
+	    NNTerminate(conn);
+	}
+    } else {
+	conn->co_Auth.dr_PostCount++;
+	if (conn->co_Flags & COF_IHAVE)
+	    MBLogPrintf(conn, &conn->co_TMBuf, "235\r\n");
+	else
+	    MBLogPrintf(conn, &conn->co_TMBuf, "239 %s\r\n", conn->co_IHaveMsgId);
+    }
+    zfreeStr(&conn->co_MemPool, &conn->co_IHaveMsgId);
+    int fetching = NocemFeedEnd(conn, result == 'O', msgid);
+    zfreeStr(&conn->co_MemPool, &msgid);
+    if (TerminatePending)
+	MBFlush(conn, &conn->co_TMBuf);
+    else if (!fetching && conn->co_Func != NNTerminate)
+	NNCommand(conn);
+}
+#endif
 
 /* group already has a number in the list (an earlier name in Newsgroups) */
 static int

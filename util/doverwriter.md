@@ -22,7 +22,7 @@ Keep at least one separate reader fork. Run the normal configuration check befor
 
 ## Authority and failure handling
 
-The writer allocates local numbers and commits headers, crosspost membership, authorized cancellations, receipts and each group's bounds together with synchronous FULL. Each feed worker sends one bounded request per article and waits up to four seconds. Slow storage can delay other feeds on that same worker. CHECK probes the writer and defers with 431 when unavailable. After a lost commit reply, IHAVE returns 436. TAKETHIS ends the session with 400 so that the peer can retry. A successful response requires confirmation of the commit. Reoffer the identical article after reconnect. A conflicting retry is refused. Readers continue using committed data if the writer stops. Existing readers reload the range on GROUP. Each read page sees a committed state, so a long scan can span commits.
+The writer allocates local numbers and commits headers, crosspost membership, authorized cancellations, receipts and each group's bounds together with synchronous FULL. Each connection waits up to four seconds for a reply. The worker continues to serve other connections while a commit is pending. CHECK sends a fresh probe whenever there is room. It defers with 431 on failure or saturation. After a lost commit reply, IHAVE returns 436. TAKETHIS ends the session with 400 so that the peer can retry. A successful response requires confirmation of the commit. Reoffer the identical article after reconnect. A conflicting retry is refused. Readers continue using committed data if the writer stops. Existing readers reload the range on GROUP. Each read page sees a committed state, so a long scan can span commits.
 
 Local numbering deliberately differs from the native group files. Independent
 feeders can each get 239 and a new number for the same article in native
@@ -34,7 +34,19 @@ GROUP, LIST ACTIVE, NEWGROUPS, NEWNEWS, navigation and overview access use SQL w
 
 ## Sizing feed workers
 
-Each feed worker waits for its own commit reply before sending another offer. Pipelining more headers on one connection cannot fill a writer batch. With multiple active senders, compare several values of `readerfeedforks` while keeping the sender count and reader workload fixed. Divide offers by batches in the writer counters to see how many offers share a transaction during a clean run. The writer groups up to 16 ready offers without waiting for more. Check memory use, reader latency and backlog growth alongside throughput. Allow capacity to drain a queue after downtime.
+Each feed worker can have up to 32 writer requests in flight, one per
+connection, with at most 8 MiB of queued frame data. Budget separately
+for incoming NNTP buffers and any NoCeM copies. Admission requires room
+for a whole maximum frame. With no room the worker returns 431 for CHECK,
+436 for IHAVE or 400 and closes the TAKETHIS connection. It checks again
+after reading an article because other peers can use the remaining slots
+in the meantime. Clients should back off before reconnecting.
+
+Allow one extra descriptor per pending request. A DOW2 stream carries a
+single request and response. The worker tracks the request sequence and
+slot generation, retires the stream on completion or timeout and never
+replays it automatically. The writer serves up to 64 streams at once.
+Pipelining more headers on one connection cannot fill a writer batch. With multiple active senders, compare several values of `readerfeedforks` while keeping the sender count and reader workload fixed. Divide offers by batches in the writer counters to see how many offers share a transaction during a clean run. The writer groups up to 16 ready offers without waiting for more. Check memory use, reader latency and backlog growth alongside throughput. Allow capacity to drain a queue after downtime.
 
 ## Feeder recovery check
 

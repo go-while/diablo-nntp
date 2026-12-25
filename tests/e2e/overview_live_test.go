@@ -3,11 +3,15 @@ package e2e
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	testkit "github.com/go-while/nntp-testkit"
 	"github.com/go-while/nntp-testkit/client"
@@ -216,7 +220,7 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	py("-c", `import sqlite3,sys
 with sqlite3.connect(sys.argv[1]) as db:
     assert db.execute("UPDATE membership SET received=1 WHERE number IN (2199023255784,9223372036854775807)").rowcount==2`, db)
-	start()
+	stop = start()
 	startReader(t, s, s.Addr)
 	c = s.Reader(t)
 	testkit.WaitFor(t, testkit.Deadline(), "expiry of the last slave membership", func() bool {
@@ -253,4 +257,137 @@ with sqlite3.connect(sys.argv[1]) as db:
 	if !bytes.Equal(before, read(active)) {
 		t.Fatal("feed changed the active catalog")
 	}
+	c.ExpectCmd(205, "QUIT")
+	s.Proc.Stop()
+	stop()
+	// Hold individual DOW2 replies to control ordering within one process.
+	s.WriteFile(t, "diablo.config", live+db+"\nreaderfeedforks 1\nreaderthreads 48\nreadermaxartsize 1m\n")
+	startReader(t, s, s.Addr)
+	writerPressure(t, s, db)
+}
+
+// The real writer tests above establish commit visibility. Here the local
+// socket withholds replies, refuses articles and drops or delays probes.
+func writerPressure(t *testing.T, s *Site, db string) {
+	path := db + ".sock"
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err = os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	frame := func(id string) *net.UnixConn {
+		t.Helper()
+		l.SetDeadline(time.Now().Add(2 * time.Second))
+		w, err := l.AcceptUnix()
+		if err != nil {
+			t.Fatalf("missing frame for %q: %v", id, err)
+		}
+		t.Cleanup(func() { w.Close() })
+		w.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var hdr [24]byte
+		if _, err = io.ReadFull(w, hdr[:]); err != nil {
+			t.Fatal(err)
+		}
+		n := binary.BigEndian.Uint32(hdr[20:])
+		if string(hdr[:4]) != "DOW2" || n > 1<<20 || (n == 0) != (id == "") {
+			t.Fatalf("bad DOW2 header %x", hdr)
+		}
+		b := make([]byte, n)
+		if _, err = io.ReadFull(w, b); err != nil || (id != "" && !bytes.Contains(b, []byte("\x00"+id+"\x00"))) {
+			t.Fatalf("wrong frame for %q (%d bytes): %v", id, n, err)
+		}
+		return w
+	}
+	reply := func(w *net.UnixConn, r string) {
+		t.Helper()
+		if _, err := io.WriteString(w, r); err != nil {
+			t.Fatal(err)
+		}
+		w.Close()
+	}
+	first, second := s.Peer(t), s.Peer(t)
+	id := msgID(t)
+	first.MustSend("TAKETHIS " + id + "\r\n" + client.Stuff(newArticle(id, "e2e.test", "paused", "body")) + "CHECK " + id + "\r\n")
+	one := frame(id)
+	second.MustSend("CHECK " + id + "\r\n")
+	reply(frame(""), "O")
+	second.ExpectStatus(238, "probe while first offer waits")
+	if err := first.ExpectNoPending(50 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	reply(one, "R")
+	if line := first.ExpectStatus(439, "held offer"); !strings.Contains(line, id) {
+		t.Fatal(line)
+	}
+	reply(frame(""), "O")
+	first.ExpectStatus(238, "pipelined probe after refusal")
+	first.ExpectCmd(205, "QUIT")
+
+	// Establish all peers before starting the four-second deadlines.
+	peers := make([]*client.Conn, 32)
+	waits := make([]*net.UnixConn, len(peers))
+	for i := range peers {
+		peers[i] = s.Peer(t)
+	}
+	for i, p := range peers {
+		p.MustSend("CHECK " + id + "\r\n")
+		waits[i] = frame("")
+	}
+	second.ExpectCmd(431, "CHECK %s", id)
+	second.ExpectCmd(436, "IHAVE %s", id)
+	second.MustSend("TAKETHIS " + id + "\r\n" + client.Stuff(newArticle(id, "e2e.test", "busy", "body")))
+	second.ExpectStatus(400, "full queue closes streaming connection")
+	second.Close()
+	for i := len(peers) - 1; i >= 0; i-- {
+		if i%2 == 0 {
+			reply(waits[i], "O")
+			peers[i].ExpectStatus(238, "probe released")
+		} else {
+			waits[i].Close()
+			peers[i].ExpectStatus(431, "lost reply")
+		}
+	}
+
+	// Large frames require multiple writes on small Unix socket buffers.
+	// Sixteen of them leave less than a whole offer's admission budget,
+	// with half of the slot table still empty.
+	for i, p := range peers[:16] {
+		mid := msgID(t)
+		art := withHeaders(newArticle(mid, "e2e.test", "large", "body"), "X-Large: "+strings.Repeat("x", 470000))
+		p.MustSend("TAKETHIS " + mid + "\r\n" + client.Stuff(art))
+		waits[i] = frame(mid)
+	}
+	peers[16].ExpectCmd(436, "IHAVE %s", id)
+	for i, p := range peers[:16] {
+		reply(waits[i], "R")
+		p.ExpectStatus(439, "large frame")
+	}
+	for _, p := range peers[2:] {
+		p.ExpectCmd(205, "QUIT")
+	}
+
+	// A timeout releases the slot. A late reply to it must never complete
+	// the next offer even when the descriptor number was recycled.
+	p, q := peers[0], peers[1]
+	p.ExpectCmd(335, "IHAVE %s", id)
+	p.MustSend(client.Stuff(newArticle(id, "e2e.test", "timeout", "body")))
+	stale := frame(id)
+	q.MustSend("CHECK " + id + "\r\n")
+	reply(frame(""), "O")
+	q.ExpectStatus(238, "other client during deadline")
+	p.ExpectStatus(436, "unconfirmed commit")
+	q.MustSend("CHECK " + id + "\r\n")
+	now := frame("")
+	_, _ = io.WriteString(stale, "O")
+	stale.Close()
+	reply(now, "?")
+	q.ExpectStatus(431, "invalid answer after slot reuse")
+	q.ExpectCmd(205, "QUIT")
+	p.ExpectCmd(205, "QUIT")
 }

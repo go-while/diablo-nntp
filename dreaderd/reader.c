@@ -273,7 +273,7 @@ ReaderTask(int fd, const char *id)
 
 	if (TerminatePending) {
 	    if (TerminateTime == 0)
-		TerminateTime = time(NULL) + 2;
+		TerminateTime = time(NULL) + (DOpts.ReaderOverLive ? 4 : 2);
 	    if (TerminateTime < time(NULL) || !NumReaders)
 		CanTerminate = 1;
 	}
@@ -321,12 +321,26 @@ ReaderTask(int fd, const char *id)
 	    check_disconn_counter = 0;
 	}
 
-	sel_r = select(MaxFds, &rfds, &wfds, NULL, &tv);
+	int nfds = MaxFds;
+#ifdef SQLITE_READER_ENABLED
+	if (DOpts.ReaderOverLive)
+	    nfds = OvWriterSelect(nfds, &rfds, &wfds, &tv);
+#endif
+	sel_r = select(nfds, &rfds, &wfds, NULL, &tv);
 
 	gettimeofday(&CurTime, NULL);
 
 	if(sel_r < 0 && errno != EINTR)
 	    logit(LOG_CRIT, "select error: %s", strerror(errno));
+#ifdef SQLITE_READER_ENABLED
+	if (DOpts.ReaderOverLive) {
+	    if (sel_r < 0) {
+		FD_ZERO(&rfds);
+		FD_ZERO(&wfds);
+	    }
+	    OvWriterDispatch(&rfds, &wfds);
+	}
+#endif
 
 	/*
 	 * select is critical, don't make unnecessary system calls.  Only
@@ -627,7 +641,7 @@ ReaderTask(int fd, const char *id)
 			    (conn->co_RMBuf.mh_REof && 
 			    conn->co_TMBuf.mh_WEof &&
 			    conn->co_TMBuf.mh_MBuf == NULL) ||
-			    (TerminatePending &&
+			    (TerminatePending && !conn->co_OvRequest &&
 					!(conn->co_Flags & COF_MAYNOTCLOSE))
 			) {
 			    /*
@@ -1000,6 +1014,10 @@ DeleteConnection(Connection *conn)
 {
     MemPool *mpool = conn->co_MemPool;
 
+#ifdef SQLITE_READER_ENABLED
+    if (conn->co_OvRequest)
+	OvWriterDetach(conn);
+#endif
     NocemFeedEnd(conn, 0, NULL);	/* a NoCeM copy of an article cut off */
 
     if (conn->co_Desc->d_Type == THREAD_SPOOL) {
@@ -1077,6 +1095,10 @@ DeleteConnection(Connection *conn)
 void
 NNTerminate(Connection *conn)
 {
+#ifdef SQLITE_READER_ENABLED
+    if (conn->co_OvRequest)
+	OvWriterDetach(conn);
+#endif
     conn->co_Func = NNTerminate;
     conn->co_State = "term";
     conn->co_RMBuf.mh_REof = 1;

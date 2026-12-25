@@ -1,23 +1,43 @@
-/* One offer per connection. Only dedicated feed processes wait for the local
- * writer. A short reply, disconnect or timeout is an ambiguous commit. */
+/* One DOW2 stream per outstanding request. Each has exactly one reply,
+ * so a slow frame cannot hold up another stream. Never retry a write:
+ * a lost answer can mean the commit succeeded. */
 #include "defs.h"
 #include "overstore.h"
 
 #ifdef SQLITE_READER_ENABLED
 #include <sys/un.h>
-#include <poll.h>
 #include <stdint.h>
 #include <stdarg.h>
 #include <limits.h>
 
 #define FRAME 24
 #define MAX_REQUEST (1024 * 1024)
+#define NSLOTS 32
+#define MAX_QUEUED (8 * 1024 * 1024)
+#define TIMEOUT_MS 4000
 
 struct OvRequest {
     unsigned char *buf;
-    size_t used;
+    size_t used, sent;
     int failed;
+    char *id;
+    Connection *owner;
+    int fd, connecting, result;
+    uint64_t sequence, generation;
+    long long deadline;
 };
+
+struct OvSlot {
+    struct OvRequest *request;
+    uint64_t generation;
+    /* Snapshot the ticket, never dispatch by a descriptor alone. */
+    uint64_t selectedGeneration, selectedSequence;
+};
+
+static struct OvSlot slots[NSLOTS];
+static uint64_t sequence;
+static size_t queued;
+static int occupied;
 
 static long long
 millis(void)
@@ -28,54 +48,102 @@ millis(void)
     return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-static int
-ready(int fd, short events, long long end)
+int
+OvWriterAvailable(void)
 {
-    struct pollfd p;
-    long long now;
-    int r;
-
-    p.fd = fd;
-    p.events = events;
-    do {
-	now = millis();
-	if (now < 0 || now >= end)
-	    return 0;
-	r = poll(&p, 1, (int)(end - now));
-    } while (r < 0 && errno == EINTR);
-    return r > 0 && (p.revents & events);
+    /* An article can grow to MAX_REQUEST. Recheck at submission since
+     * another client can fill a slot while this one sends its article. */
+    return !TerminatePending && occupied < NSLOTS &&
+	queued <= MAX_QUEUED - MAX_REQUEST - FRAME;
 }
 
+static void
+release(struct OvRequest *r)
+{
+    if (r->owner) {
+	for (int i = 0; i < NSLOTS; ++i) {
+	    if (slots[i].request == r) {
+		slots[i].request = NULL;
+		--occupied;
+		queued -= r->used;
+		break;
+	    }
+	}
+	close(r->fd);
+	r->owner->co_OvRequest = NULL;
+    }
+    free(r->buf);
+    free(r);
+}
+
+void
+OvWriterDetach(Connection *conn)
+{
+    struct OvRequest *r = conn->co_OvRequest;
+    if (r && r->owner) {
+	zfreeStr(&conn->co_MemPool, &r->id);
+	release(r);
+    }
+}
+
+/* Called by the normal NNTP dispatch pass. Drop the ticket first because
+ * NNCommand may consume a pipelined command immediately. */
+static void
+complete(Connection *conn)
+{
+    struct OvRequest *r = conn->co_OvRequest;
+    char *id = r->id;
+    int check = r->used == FRAME;
+    int result = r->result;
+
+    release(r);
+    if (!check) {
+	OvArticleDone(conn, id, result);
+	return;
+    }
+    MBLogPrintf(conn, &conn->co_TMBuf, "%d %s\r\n", result == 'O' ? 238 : 431, id);
+    zfreeStr(&conn->co_MemPool, &id);
+    if (TerminatePending)
+	MBFlush(conn, &conn->co_TMBuf);
+    else
+	NNCommand(conn);
+}
+
+/* Zero means queued, with ownership of r and id transferred. */
 static int
-exchange(unsigned char *buf, size_t size)
+submit(Connection *conn, struct OvRequest *r, char *id)
 {
     struct sockaddr_un sun;
     struct stat st;
     uint64_t dev, ino;
-    long long end = millis();
-    int fd, i, error = 0, rc = 'T';
-    socklen_t len = sizeof(error);
-    ssize_t n;
-    unsigned char reply;
+    long long now = millis();
+    unsigned char *buf;
+    int i, fd;
 
+    if (now < 0 || !r || !r->buf || TerminatePending || occupied >= NSLOTS ||
+	r->used + FRAME > MAX_QUEUED - queued ||
+	strlen(DOpts.ReaderOverDb) + sizeof(".sock") > sizeof(sun.sun_path))
+	return 'T';
     memset(&sun, 0, sizeof(sun));
     sun.sun_family = AF_UNIX;
-    if (end < 0 || strlen(DOpts.ReaderOverDb) + sizeof(".sock") > sizeof(sun.sun_path))
-	return 'T';
-    end += 4000;
     snprintf(sun.sun_path, sizeof(sun.sun_path), "%s.sock", DOpts.ReaderOverDb);
     if (lstat(sun.sun_path, &st) || !S_ISSOCK(st.st_mode) ||
 	st.st_uid != geteuid() || (st.st_mode & 077))
 	return 'T';
+    buf = realloc(r->buf, FRAME + r->used);
+    if (!buf)
+	return 'T';
+    r->buf = buf;
     if ((fd = socket(AF_UNIX, SOCK_STREAM, 0)) < 0)
 	return 'T';
-    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
-	fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
-	goto out;
-    if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0 &&
-	(errno != EINPROGRESS || !ready(fd, POLLOUT, end) ||
-	 getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error))
-	goto out;
+    if (fd >= MAXFDS || fd >= FD_SETSIZE ||
+	fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
+	goto fail;
+    if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
+	if (errno != EINPROGRESS)
+	    goto fail;
+	r->connecting = 1;
+    }
     OvSqliteIdentity(&dev, &ino);
     memcpy(buf, "DOW2", 4);
     for (i = 0; i < 8; ++i) {
@@ -83,32 +151,125 @@ exchange(unsigned char *buf, size_t size)
 	buf[19-i] = (unsigned char)(ino >> (8*i));
     }
     for (i = 0; i < 4; ++i)
-	buf[23-i] = (unsigned char)(size >> (8*i));
-    size += FRAME;
-    while (size) {
-	if (!ready(fd, POLLOUT, end))
-	    goto out;
-	n = write(fd, buf, size);
-	if (n < 0 && (errno == EINTR || errno == EAGAIN))
-	    continue;
-	if (n <= 0)
-	    goto out;
-	size -= n;
-	buf += n;
+	buf[23-i] = (unsigned char)(r->used >> (8*i));
+    for (i = 0; i < NSLOTS; ++i) {
+	if (!slots[i].request) {
+	    r->generation = ++slots[i].generation;
+	    r->sequence = ++sequence;
+	    r->owner = conn;
+	    r->fd = fd;
+	    r->id = id;
+	    r->deadline = now + TIMEOUT_MS;
+	    r->used += FRAME;
+	    queued += r->used;
+	    ++occupied;
+	    slots[i].request = conn->co_OvRequest = r;
+	    NNWaitThread(conn);
+	    return 0;
+	}
     }
-    if (ready(fd, POLLIN, end) && read(fd, &reply, 1) == 1 &&
-	(reply == 'O' || reply == 'R'))
-	rc = reply;
-out:
+fail:
     close(fd);
-    return rc;
+    return 'T';
 }
 
 int
-OvWriterReady(void)
+OvWriterCheck(Connection *conn, const char *msgid)
 {
-    unsigned char buf[FRAME];
-    return exchange(buf, 0) == 'O';
+    struct OvRequest *r = calloc(1, sizeof(*r));
+    if (r) {
+	char *id = zallocStr(&conn->co_MemPool, msgid);
+	r->buf = malloc(FRAME);
+	if (!submit(conn, r, id))
+	    return 1;
+	zfreeStr(&conn->co_MemPool, &id);
+	release(r);
+    }
+    return 0;
+}
+
+int
+OvWriterSelect(int nfds, fd_set *rd, fd_set *wr, struct timeval *tv)
+{
+    if (occupied) {
+	long long now = millis();
+	long long delay = tv->tv_sec * 1000000LL + tv->tv_usec;
+	for (int i = 0; i < NSLOTS; ++i) {
+	    struct OvSlot *s = &slots[i];
+	    struct OvRequest *r = s->request;
+	    if (r) {
+		long long left = now < 0 || r->deadline <= now ? 0 : (r->deadline-now)*1000;
+		if (delay > left)
+		    delay = left;
+		s->selectedSequence = r->sequence;
+		s->selectedGeneration = r->generation;
+		FD_SET(r->fd, (r->sent < r->used ? wr : rd));
+		if (nfds <= r->fd)
+		    nfds = r->fd + 1;
+	    }
+	}
+	tv->tv_sec = delay / 1000000;
+	tv->tv_usec = delay % 1000000;
+    }
+    return nfds;
+}
+
+static int
+advance(struct OvRequest *r)
+{
+    ssize_t n;
+    unsigned char reply;
+
+    if (r->connecting) {
+	int error = 0;
+	socklen_t len = sizeof(error);
+	if (getsockopt(r->fd, SOL_SOCKET, SO_ERROR, &error, &len) || error)
+	    return 'T';
+	r->connecting = 0;
+    }
+    if (r->sent < r->used) {
+	n = write(r->fd, r->buf + r->sent, r->used - r->sent);
+	if (n > 0) {
+	    r->sent += n;
+	    return 0;
+	}
+    } else {
+	n = read(r->fd, &reply, 1);
+	if (n == 1 && (reply == 'O' || reply == 'R'))
+	    return reply;
+    }
+    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+	return 0;
+    return 'T';
+}
+
+void
+OvWriterDispatch(fd_set *rd, fd_set *wr)
+{
+    if (!occupied)
+	return;
+    long long now = millis();
+    for (int i = 0; i < NSLOTS; ++i) {
+	struct OvSlot *s = &slots[i];
+	struct OvRequest *r = s->request;
+	if (r) {
+	    int ready = FD_ISSET(r->fd, rd) || FD_ISSET(r->fd, wr);
+	    FD_CLR(r->fd, rd);
+	    FD_CLR(r->fd, wr);
+	    if (r->generation != s->selectedGeneration ||
+		r->sequence != s->selectedSequence || r->owner->co_OvRequest != r)
+		continue;
+	    if (now < 0 || now >= r->deadline)
+		r->result = 'T';
+	    else if (ready)
+		r->result = advance(r);
+	    if (r->result) {
+		r->owner->co_Func = complete;
+		/* Wake just this pass, without changing global write interest. */
+		FD_SET(r->owner->co_Desc->d_Fd, wr);
+	    }
+	}
+    }
 }
 
 static void
@@ -170,7 +331,7 @@ OvWriterCancel(Connection *conn, artno_t number, const char *group,
 }
 
 int
-OvWriterFinish(Connection *conn, const char *header, int len)
+OvWriterFinish(Connection *conn, const char *header, int len, char *id)
 {
     struct OvRequest *r = conn->co_OvRequest;
     int rc = 'T';
@@ -183,10 +344,11 @@ OvWriterFinish(Connection *conn, const char *header, int len)
 	else if (r->buf) {
 	    r->buf[FRAME + r->used++] = 0;
 	    memcpy(r->buf + FRAME + r->used, header, len);
-	    rc = exchange(r->buf, r->used + len);
+	    r->used += len;
+	    rc = submit(conn, r, id);
 	}
-	free(r->buf);
-	free(r);
+	if (rc)
+	    release(r);
     }
     return rc;
 }
