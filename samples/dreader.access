@@ -256,7 +256,8 @@
 #
 # The netremote option specifies a NetRemote server for username/pass
 # authentication.  This option needs to be enabled at compile time - see
-# lib/vendor.h
+# lib/vendor.h.  The server's answer is not encrypted and nothing ties it
+# to the request, so the network to that server must be a trusted one.
 #
 # The pam option specifies a PAM service for username/pass authentication.
 # This option needs to be enabled at compile time - see lib/vendor.h
