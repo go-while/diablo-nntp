@@ -862,6 +862,7 @@ TestHistoryOpenDuringDhisexpireFailure 3.17
 TestHistoryOpenWaitsForFastWriter 0.05
 TestHistoryReadOnlyWaitsForCreator 0.04
 TestHistoryRebuildArticleInText 5.00
+TestHistoryRebuildCutAndReadError 1.50
 TestHistoryRebuildCutByFewBytes 1.80
 TestHistoryRebuildCutLastArticle 13.80
 TestHistoryRebuildDamagedArticle 17.00

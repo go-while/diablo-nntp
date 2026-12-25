@@ -853,16 +853,20 @@ spoolArtBad(int fd, int bytes, int b, SpoolArtHdr *ah, int *next, char *tail, co
     left = bytes - *next;
     n = TAILNEXT + ((left < 2) ? left : 2);
     if (spoolPeek(fd, tail, n, *next - TAILNEXT) != n) {
-	/*
-	 * What comes next can be gone, as diablo cuts off an article that it
-	 * has taken back, or unreadable.  That is found out in its own turn.
-	 */
-	memcpy(tail + TAILNEXT, start, 2);	/* as if it were there */
 	if (spoolPeek(fd, tail, TAILNEXT, *next - TAILNEXT) != TAILNEXT) {
 	    LoadFailed = 1;
 	    *why = readError();
 	    return("cannot read the end of the article");
 	}
+	/*
+	 * The next article can be gone (taken back) or unreadable, which is
+	 * found out in its own turn.  This one is whole then if text stands
+	 * before its NUL: a newline, and no zero as in an article header.
+	 */
+	if (spoolPeek(fd, tail + TAILNEXT, n - TAILNEXT, *next) != n - TAILNEXT &&
+		tail[TAILNEXT - 2] == '\n' &&
+		memchr(tail, 0, TAILNEXT) == tail + TAILNEXT - 1)
+	    memcpy(tail + TAILNEXT, start, 2);	/* as if it were there */
     }
     if (tail[TAILNEXT - 1] != 0)
 	return("no NUL after the article");
