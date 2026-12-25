@@ -988,7 +988,11 @@ canLockDecide(OverInfo *ov, artno_t artNo, const char *ckey, const char **why)
 	*why = "Cancel-Key verified";
 	return(1);
     }
+#ifdef	CANLOCK_ENABLED
     *why = "refused, Cancel-Key does not match";
+#else
+    *why = "refused, Cancel-Key not checked: this build has no libcanlock";
+#endif
     return(-1);
 }
 
@@ -1077,9 +1081,11 @@ cancelGroupCmp(const void *a, const void *b)
 /*
  * cancelGroups() - the groups of the comma-separated Newsgroups list of a
  * cancel, in list order, each once (the first time it is named), in a
- * zalloc()ed array of *pn entries of which the first *png are used.  The
- * commas of groups are replaced by NULs (CtlCancel() puts them back); an
- * empty name is left out.  Names compare byte for byte, as the active file
+ * zalloc()ed array of *pn entries of which the first *png are used.  White
+ * space separates names as a comma does, as for the feed's own list
+ * (NormalizeNewsgroups(), D-621).  The separators after the names are
+ * replaced by NULs (CtlCancel() makes them commas); an empty name is left
+ * out.  Names compare byte for byte, as the active file
  * and the feed (ArtNumAssigned()) compare them.  A list may hold tens of
  * thousands of names, so the repeats are found by sorting (n log n), as
  * ListActiveGroups() does, not by comparing each name with all earlier ones.
@@ -1100,10 +1106,8 @@ cancelGroups(Connection *conn, char *groups, int *pn, int *png)
     if (groups == NULL)
 	return(NULL);
     for (p = groups; *p; ) {
-	char *e;
+	char *e = p + strcspn(p, ", \t");
 
-	for (e = p; *e && *e != ','; ++e)
-	    ;
 	if (e > p)
 	    ++n;
 	p = (*e) ? e + 1 : e;
@@ -1114,10 +1118,8 @@ cancelGroups(Connection *conn, char *groups, int *pn, int *png)
 	n = INT_MAX / (int)sizeof(CancelGroup);
     cg = zalloc(&conn->co_MemPool, n * sizeof(CancelGroup));
     for (i = 0, p = groups; *p && i < n; ) {
-	char *e;
+	char *e = p + strcspn(p, ", \t");
 
-	for (e = p; *e && *e != ','; ++e)
-	    ;
 	if (e > p)
 	    cg[i++].cg_Name = p;
 	if (*e) {
@@ -1897,7 +1899,8 @@ CtlNewGroup(Connection *conn, Control *ctl, const char **cmd, const char *body, 
 	    if (moderator == NULL && strncmp(body + i, "Group submission address:", 25) == 0)
 		moderator = zallocStrTrim(&conn->co_MemPool, body + i + 25, l - i - 25);
 	    if (lookFor && description == NULL) {
-		if (strncmp(body + i, cmd[1], cmd1Len) == 0) {
+		if (strncmp(body + i, cmd[1], cmd1Len) == 0 && l - i > cmd1Len &&
+		    (body[i + cmd1Len] == ' ' || body[i + cmd1Len] == '\t')) {
 		    description = zallocStrTrim(&conn->co_MemPool, body + i + cmd1Len, l - i - cmd1Len);
 		    lookFor = 0;
 		} else {
@@ -1914,7 +1917,8 @@ CtlNewGroup(Connection *conn, Control *ctl, const char **cmd, const char *body, 
     }
     if (description) {
 	SanitizeDescString(description);
-	KPDBWriteEncode(KDBActive, cmd[1], "GD", description, KP_LOCK_CONTINUE);
+	if (description[0])		/* blanks only: the name alone */
+	    KPDBWriteEncode(KDBActive, cmd[1], "GD", description, KP_LOCK_CONTINUE);
 	zfreeStr(&conn->co_MemPool, &description);
     }
 
