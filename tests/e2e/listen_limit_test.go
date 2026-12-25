@@ -20,8 +20,8 @@ func listenBacklogLimit() (int, string, error) {
 		key = "kern.ipc.soacceptqueue"
 		b, err = inspectionOutput("/sbin/sysctl", "-n", key)
 	case "netbsd":
-		key = "kern.somaxconn"
-		b, err = inspectionOutput("/sbin/sysctl", "-n", key)
+		// no sysctl for it: SOMAXCONN of <sys/socket.h>, fixed in the kernel
+		return 128, "SOMAXCONN", nil
 	case "solaris":
 		key = "tcp_conn_req_max_q"
 		b, err = inspectionOutput("/usr/sbin/ndd", "-get", "/dev/tcp", key)

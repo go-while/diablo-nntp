@@ -460,14 +460,16 @@ func TestReaderDNSAuthFdLimit(t *testing.T) {
 }
 
 // TestReaderDNSOverloadWarm: once the worker time is known (a first, spread flood), a sharp
-// burst of 150 new clients is refused by the admission estimate itself: at least half of
+// burst of 120 new clients is refused by the admission estimate itself: at least half of
 // the 400s come within 50 ms, well under one worker time (200 ms). The queue trim alone
-// would answer them only after the first worker time.
+// would answer them only after the first worker time. No more than 120, because the listen
+// queue of NetBSD holds 129 connections: past that a client waits 1 s for a TCP retransmit
+// when dreaderd does not run during the burst.
 func TestReaderDNSOverloadWarm(t *testing.T) {
 	s := startFloodReader(t, 100, nil)
 	countFlood(t, floodAt(t, s.Addr, 0, 40, 2*time.Second), 12*time.Second)
 	time.Sleep(6 * time.Second) // the queue drains; the worker time stays
-	res := floodAt(t, s.Addr, 1000, 150, 0)
+	res := floodAt(t, s.Addr, 1000, 120, 0)
 	countFlood(t, res, 12*time.Second)
 	busy, fast := 0, 0
 	for _, r := range res {
