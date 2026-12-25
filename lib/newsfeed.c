@@ -126,7 +126,7 @@ MemPool	*NFMemPool = NULL;
 const char *SaveHLabel = NULL;
 static int TextBinaryAll = 0;	/* the largest 'textbinary' of a complete load, see FeedTextBinaryMax() */
 static int textBinaryLoaded(void);
-static int textBinarySize(char *p);
+static int feedSize(char *p);
 int FeedDebug = 0;
 int UseSpamAlias = 0;
 int NewsFeedFailed = 0;		/* the last load could not read a file, see LoadNewsFeed() */
@@ -1665,12 +1665,12 @@ LoadNewsFeed(time_t t, int force, const char *hlabel)
 			}
 		    } else if (strcmp(s1, "minsize") == 0) {
 			if (nf && s2) {
-			    nf->nf_MinArtSize = bsizetol(s2);
+			    nf->nf_MinArtSize = feedSize(s2);
 			    err = 0;
 			}
 		    } else if (strcmp(s1, "maxsize") == 0) {
 			if (nf && s2) {
-			    nf->nf_MaxArtSize = bsizetol(s2);
+			    nf->nf_MaxArtSize = feedSize(s2);
 			    err = 0;
 			}
 		    } else if (strcmp(s1, "textbinary") == 0) {
@@ -1681,7 +1681,9 @@ LoadNewsFeed(time_t t, int force, const char *hlabel)
 				   "Newsfeed config line %d, textbinary does not apply to the %s label, ignored",
 				    lineNo, nf->nf_Label);
 			    } else {
-				nf->nf_TextBinary = textBinarySize(s2);
+				int n = feedSize(s2);
+
+				nf->nf_TextBinary = (n > 0) ? n : 0;
 			    }
 			    err = 0;
 			}
@@ -2418,9 +2420,9 @@ AltFeed(NewsFeed *nf, FILE *fi)
 	} else if (strcmp(s1, "delgroupany") == 0) {
 	    (void)MakeNodeAppList(&pgNode, &NFMemPool, s2, -2);
 	} else if (strcmp(s1, "maxsize") == 0) {
-	    nf->nf_MaxArtSize = bsizetol(s2);
+	    nf->nf_MaxArtSize = feedSize(s2);
 	} else if (strcmp(s1, "minsize") == 0) {
-	    nf->nf_MinArtSize = bsizetol(s2);
+	    nf->nf_MinArtSize = feedSize(s2);
 	}
     }
     if (ferror(fi)) {
@@ -2834,12 +2836,12 @@ FeedFilter(char *hlabel, const char *nglist, const char *npath, const char *dist
 }
 
 /*
- * A 'textbinary' size, with k, m and g as for bsizetol(), but in a double:
- * on a 32-bit long "2g" overflows there.  2g and more is a limit nothing
- * reaches, not off.
+ * A 'maxsize', 'minsize' or 'textbinary' size, with k, m and g as for
+ * bsizetol(), but in a double: on a 32-bit long "2g" overflows there.  2g
+ * and more is the largest int, not negative and not 0 (off).
  */
 static int
-textBinarySize(char *p)
+feedSize(char *p)
 {
     double n = (double)strtol(p, &p, 0);
 
@@ -2859,7 +2861,9 @@ textBinarySize(char *p)
     }
     if (n >= 2147483647.0)
 	return(0x7fffffff);
-    return((n > 0) ? (int)n : 0);
+    if (n <= -2147483647.0)
+	return(-0x7fffffff);
+    return((int)n);
 }
 
 /*
