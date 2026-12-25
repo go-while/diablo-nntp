@@ -211,7 +211,7 @@ SetTimeRestrict(TimeRestrict *tr, const char *yymmdd, const char *hhmmss, const 
      * yymmdd   = 2 digit year that conforms to NNTP spec
      *
      * All digits, no more and no less; month, day and time must exist.
-     * Seconds go to 60 (leap second, RFC 3977 7.3.2); mktime() carries it.
+     * Seconds go to 60 (leap second, RFC 3977 7.3.2), the next minute.
      * The two digit year keeps the old +/-50 years window around today (270101
      * is 2027), which is not RFC 3977's "past century" rule (a compatibility
      * exception).
@@ -277,25 +277,20 @@ SetTimeRestrict(TimeRestrict *tr, const char *yymmdd, const char *hhmmss, const 
 	}
     }
 
-    tmv.tm_isdst = -1;
-
-    t = mktime(&tmv);
-
-    /*
-     * don't use localtime, use gmt.  Figure out the GMT offset.
-     */
-
     if (gmt && strcasecmp(gmt, "GMT") == 0) {
-        struct tm lt = *localtime(&t);
-        struct tm gt = *gmtime(&t);
-        int dt =
-            (lt.tm_sec + lt.tm_min * 60 + lt.tm_hour * (60 * 60)) -
-            (gt.tm_sec + gt.tm_min * 60 + gt.tm_hour * (60 * 60));
-        if (lt.tm_year != gt.tm_year)
-            dt += (lt.tm_year > gt.tm_year) ? 24 * 60 * 60 : -24 * 60 * 60;
-        else if (lt.tm_yday != gt.tm_yday)
-            dt += (lt.tm_yday > gt.tm_yday) ? 24 * 60 * 60 : -24 * 60 * 60;
-        t += dt;
+	/*
+	 * Not through mktime(): it takes local time, and the hour may be the
+	 * one that the server's own zone skips when summer time starts.
+	 */
+	char buf[80];
+
+	snprintf(buf, sizeof(buf), "%d %.3s %d %02d:%02d:%02d GMT", tmv.tm_mday,
+	    &"JanFebMarAprMayJunJulAugSepOctNovDec"[3 * tmv.tm_mon],
+	    tmv.tm_year + 1900, tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+	t = parsedate(buf);
+    } else {
+	tmv.tm_isdst = -1;
+	t = mktime(&tmv);
     }
     tr->tr_Time = t;
     return(0);
