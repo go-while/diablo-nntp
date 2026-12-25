@@ -247,7 +247,8 @@ overHeaderScan(const char *r, int len, const char **pmv, int *pmlen,
     for (off = 0; off < len; off += l + 1) {
 	for (l = off; l < len; ++l) {
 	    if (r[l] == '\n' &&
-		(l + 1 >= len || l == off || (r[l+1] != ' ' && r[l+1] != '\t')))
+		(l + 1 >= len || l == off || (l == off + 1 && r[off] == '\r') ||
+		 (r[l+1] != ' ' && r[l+1] != '\t')))
 		break;
 	}
 	l -= off;

@@ -119,6 +119,9 @@ NNTPNewNews(Connection *conn, char **pptr)
     }
 }
 
+/* Bound the groups of a NEWNEWS pass: those with nothing to list end none. */
+#define NEWNEWS_PASS_GROUPS	100
+
 /*
  * NEWNEWS lists the groups of the list one after the other.  A group with
  * nothing to list (no such group, no overview, no article in range or in the
@@ -132,6 +135,8 @@ NNTPNewNews(Connection *conn, char **pptr)
 void
 NNListNewNews(Connection *conn)
 {
+    int groups = 0;
+
     for (;;) {
 	GroupList *gl;
 
@@ -145,6 +150,16 @@ NNListNewNews(Connection *conn)
 	    conn->co_GroupName = conn->co_SavedGroupName;
 	    conn->co_SavedGroupName = NULL;
 	    NNCommand(conn);
+	    return;
+	}
+	if (++groups > NEWNEWS_PASS_GROUPS) {
+	    /*
+	     * The next pass goes on here.  The walk is no idle time, as when
+	     * it was one pass; output the client does not take is.
+	     */
+	    if (conn->co_TMBuf.mh_MBuf == NULL)
+		conn->co_LastActiveTime = CurTime.tv_sec;
+	    FD_SET(conn->co_Desc->d_Fd, &WFds);
 	    return;
 	}
 	gl = conn->co_ListCacheGroups;
@@ -743,6 +758,7 @@ OutputOverview(Connection *conn, const char *res, int resLen, int artSize, int l
 	int hlen;
 	int hhlen;
 	int rleft;
+	int inBody = 0;
 	int printHdr = 0;
 	const char *rline;
 	char hch;
@@ -815,7 +831,8 @@ OutputOverview(Connection *conn, const char *res, int resLen, int artSize, int l
 	    for (rlen = 0; rline[rlen]; ++rlen) {
 		if (rline[rlen] != '\n')
 		    continue;
-		if (rline[rlen+1] == ' ' || rline[rlen+1] == '\t')/* multiln */
+		if (rlen > 0 && (rlen > 1 || rline[0] != '\r') && /* not the blank line */
+		    (rline[rlen+1] == ' ' || rline[rlen+1] == '\t'))/* multiln */
 		    continue;
 		++rlen;
 		break;
@@ -833,6 +850,24 @@ OutputOverview(Connection *conn, const char *res, int resLen, int artSize, int l
 
 	    if (rlen == 0)
 		break;
+
+	    /*
+	     * A bare LF ends the headers too, but WriteOverview() does not
+	     * see it: its Xref: is the last line of the body, or the one
+	     * before the first empty CR LF line there.  Only that line is
+	     * still a header.
+	     */
+	    if (rlen == 1 && rline[0] == '\n') {
+		if (hhlen != 4 || strncasecmp(hdr, "Xref", 4) != 0)
+		    break;
+		inBody = 1;
+	    }
+	    if (inBody && rlen < rleft &&
+		(rline[rlen] != '\r' || rline[rlen+1] != '\n')) {
+		rleft -= rlen;
+		rline += rlen;
+		continue;
+	    }
 
 	    /*
 	     * get just header portion, non inclusive of colon
