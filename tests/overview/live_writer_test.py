@@ -84,6 +84,20 @@ class Live(unittest.TestCase):
                              [b"O", b"R"])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_empty_slave_bounds(self):
+        with writer.owner(self.path) as (db, _):
+            for i, n in enumerate((2199023255784, 3199023255784)):
+                mid = b"<%d@test.invalid>" % i
+                writer.apply(db, article(mid, (b"G%d a" % n,)), 100)
+                self.assertEqual(db.execute("SELECT low,high,first FROM newsgroup WHERE id=1")
+                                 .fetchone(), (n, n, n))
+                self.assertEqual(writer.expire_batch(db, 101), (1, False))
+                self.assertEqual(db.execute("SELECT low,high,first FROM newsgroup WHERE id=1")
+                                 .fetchone(), (n + 1, n, n + 1))
+            writer.apply(db, article(), 102)
+            self.assertEqual(db.execute("SELECT low,high,first FROM newsgroup WHERE id=1")
+                             .fetchone(), (n + 1, n + 1, n + 1))
+
     def test_pinned_wal(self):
         with writer.owner(self.path) as (db, _), closing(sqlite3.connect(self.path)) as reader:
             reader.execute("BEGIN")

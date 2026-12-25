@@ -260,6 +260,11 @@ def apply(db, payload, now):
         if requested and db.execute("SELECT 1 FROM membership WHERE group_id=? AND number=?",
                                     (group, number)).fetchone():
             raise Refused
+        # An empty active group has a placeholder low, including high+1
+        # after expiry. A slave's first locator can skip trillions of
+        # numbers. Start both LIST and GROUP at the actual first row.
+        if high == 0 or low > high:
+            low = first = number
         if host != b"=":
             xref.extend(b" " + name + b":" + str(number).encode())
         db.execute("UPDATE newsgroup SET low=?,high=?,first=? WHERE id=?",

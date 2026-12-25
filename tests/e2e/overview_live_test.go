@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	testkit "github.com/go-while/nntp-testkit"
 	"github.com/go-while/nntp-testkit/client"
 )
 
@@ -19,7 +20,7 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	}
 	writer := filepath.Join(filepath.Dir(tool), "doverwriter.py")
 	st, spool := spoolStore(t)
-	s := NewReaderSite(t, ReaderOptions{Spool: spool, Config: map[string]string{"readercanlock": "all", "readerfeedforks": "2", "readergrouphash": "crc", "hash": "crc", "readerautoaddtoactive": "off"}, Files: map[string]string{"dcontrol.ctl": "cancel:*:*:doit,break\n"}})
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", "e2e.other", "e2e.wide"}, Config: map[string]string{"readercanlock": "all", "readerfeedforks": "2", "readergrouphash": "crc", "hash": "crc", "readerautoaddtoactive": "off"}, Files: map[string]string{"dcontrol.ctl": "cancel:*:*:doit,break\n"}})
 	seed := msgID(t)
 	feedReader(t, s, st, "e2e.test", newArticle(seed, "e2e.test", "seed", "hello"))
 	s.Proc.Stop()
@@ -126,7 +127,7 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	q.MustSend("TAKETHIS " + id + "\r\n" + client.Stuff(a) + "CHECK " + id + "\r\n")
 	q.ExpectStatus(400, "TAKETHIS while writer down")
 	q.Close()
-	start()
+	stop = start()
 	offer(235, a)
 	offer(437, newArticle(id, "e2e.test", "conflicting retry", "other"))
 	over("e2e.test", seed, id)
@@ -181,6 +182,48 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	right.ExpectCmd(205, "QUIT")
 	over("e2e.test", seed, replacement, race)
 	over("e2e.other", id, race)
+	c.ExpectCmd(205, "QUIT")
+	s.Proc.Stop()
+	s.WriteFile(t, "diablo.config", live+db+"\nreaderxrefslavehost "+PathHost+"\n")
+	startReader(t, s, s.Addr)
+	c = s.Reader(t)
+	wide := func(n string) {
+		t.Helper()
+		wid := msgID(t)
+		feedReader(t, s, st, "e2e.test", withHeaders(newArticle(wid, "e2e.wide", "slave", "body"), "Xref: "+PathHost+" e2e.wide:"+n))
+		if got := c.ExpectCmd(211, "GROUP e2e.wide"); strings.TrimSpace(got) != "211 1 "+n+" "+n+" e2e.wide" {
+			t.Errorf("first slave delivery GROUP %q", got)
+		}
+		c.ExpectCmd(215, "LIST ACTIVE e2e.wide")
+		if rows := c.ReadDotLines(); len(rows) != 1 || rows[0] != "e2e.wide "+n+" "+n+" y" {
+			t.Errorf("first slave delivery LIST %q", rows)
+		}
+		c.ExpectCmd(224, "OVER %s", n)
+		if rows := c.ReadDotLines(); len(rows) != 1 || !strings.Contains(rows[0], wid) {
+			t.Fatalf("slave OVER %q", rows)
+		}
+	}
+	wide("2199023255784")
+	c.ExpectCmd(205, "QUIT")
+	s.Proc.Stop()
+	stop()
+	// Age only the isolated fixture's membership while both processes
+	// are stopped. Let the normal writer retire the last row on restart.
+	py("-c", `import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("UPDATE membership SET received=1 WHERE number=2199023255784").rowcount==1`, db)
+	start()
+	startReader(t, s, s.Addr)
+	c = s.Reader(t)
+	testkit.WaitFor(t, testkit.Deadline(), "expiry of the last slave membership", func() bool {
+		_, got := c.Cmd("GROUP e2e.wide")
+		return strings.TrimSpace(got) == "211 0 2199023255785 2199023255784 e2e.wide"
+	})
+	c.ExpectCmd(215, "LIST ACTIVE e2e.wide")
+	if rows := c.ReadDotLines(); len(rows) != 1 || rows[0] != "e2e.wide 2199023255784 2199023255785 y" {
+		t.Fatalf("empty LIST %q", rows)
+	}
+	wide("3199023255784")
 	if !bytes.Equal(before, read(active)) {
 		t.Fatal("feed changed the active catalog")
 	}
