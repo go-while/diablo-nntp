@@ -232,12 +232,13 @@ MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSiz
 {
     SpoolArtHdr tah = { 0 };
 
-    /* the spool header knows: compresslvl can have changed since */
+    /* the article itself knows: compresslvl can have changed since */
     if (SpoolCompressed(H_SPOOL(h->exp)) ||
 		(pread(fd, &tah, sizeof(tah), h->boffset) == sizeof(tah) &&
-		(uint8)tah.Magic1 == STORE_MAGIC1 &&
+		(((uint8)tah.Magic1 == STORE_MAGIC1 &&
 		(uint8)tah.Magic2 == STORE_MAGIC2 &&
-		(tah.StoreType & STORETYPE_GZIP))) {
+		(tah.StoreType & STORETYPE_GZIP)) ||
+		((uint8)tah.Magic1 == 0x1f && (uint8)tah.Magic2 == 0x8b)))) {
 	off_t off = h->boffset;
 	const char *zmsg;
 	char *p;
