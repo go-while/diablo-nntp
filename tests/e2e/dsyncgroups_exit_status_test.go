@@ -90,7 +90,7 @@ func TestDsyncgroupsRefusalExitStatus(t *testing.T) {
 
 // TestDsyncgroupsHealthyExitStatus (D-351): runs that a cron job makes every hour, each of them
 // twice, on a file with the groups e2e.a and e2e.b. Every list has these two, a new group, and
-// names that no Diablo can have (as the lists of large servers do). Expected: the exit status
+// names that dsyncgroups refuses (as the lists of large servers do). Expected: the exit status
 // is 0 both times. Passes before D-351 too.
 func TestDsyncgroupsHealthyExitStatus(t *testing.T) {
 	lines := []string{"e2e.a 12 1 y", "e2e.b 10 1 m", "e2e.new 5 1 y",
@@ -114,5 +114,29 @@ func TestDsyncgroupsHealthyExitStatus(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestDsyncgroupsOldInvalidName (D-351): the file has e2e.old., made by a dsyncgroups that did
+// not check the names yet, and the remote lists it and e2e.bad.; both lines are refused and
+// hold back -D. Expected: status 0 while the remote lists e2e.old., 1 when it does not and
+// e2e.old. is kept for e2e.bad., and 0 when -w names e2e.old. alone: -D deletes it then.
+func TestDsyncgroupsOldInvalidName(t *testing.T) {
+	s, db := dsyncExitSite(t)
+	s.Run(t, "dkp", "-w", db, "e2e.old.", "S=y")
+	for _, tc := range []struct {
+		name, line, args string
+		status, live     int
+	}{
+		{"listed", "e2e.old. 10 1 y", "-a -D", 0, 1},
+		{"not listed", "", "-a -D", 1, 1},
+		{"not listed, -w", "", "-a -D -w e2e.old.", 0, 0},
+	} {
+		port := dsyncPeer{Active: []string{"e2e.a 10 1 y", "e2e.b 10 1 y", "e2e.bad. 10 1 y", tc.line}}.listen(t)
+		args := append([]string{"-h", "127.0.0.1", "-p", strconv.Itoa(port), "-f", db}, strings.Fields(tc.args)...)
+		out := dsyncRun(t, s, tc.status, args...)
+		if live, _, _ := kpRecords(t, db, "e2e.old."); len(live) != tc.live {
+			t.Errorf("%s: e2e.old. has %d records, want %d:\n%.2000s", tc.name, len(live), tc.live, out)
+		}
 	}
 }

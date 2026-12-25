@@ -1097,6 +1097,10 @@ processLine(char *cmd, char *wild, int *count, int *ok)
 	 * in dactive.kp and part of the overview file names
 	 */
 	if (ValidGroupName(group) < 0) {
+	    /* an older dsyncgroups may have made it: it is listed (pass 3: none is made) */
+	    grp = EnterGroup(3, group, -1, -1, -1, -1, -1, NULL, NULL);
+	    if (grp)
+		grp->gr_State |= GRF_FROMREMOTE;
 	    SanitizeString(group);
 	    printf("Invalid group name - skipping : %s\n", group);
 	    ++ListLinesDropped;
