@@ -89,6 +89,7 @@ Prototype void KPDBLock(KPDB *kpdb, const char *rec);
 Prototype void KPDBUnlock(KPDB *kpdb, const char *rec);
 Prototype int KPDBDelete(KPDB *kpdb, const char *key);
 Prototype int KPDBAppendCount(KPDB *kpdb);
+Prototype int KPDBSortMarked(KPDB *kpdb);
 
 void KPDBReSize(KPDB *kpdb);
 int KPDBValidate(KPDB *kpdb);
@@ -352,6 +353,8 @@ again:
 	     */
 	    if (kpdb->kp_ReSize == 0) {
 		struct stat pst;
+		int lockTries = 0;
+		int error;
 
 		if (hflock(kpdb->kp_Fd, 0, XLOCK_EX|XLOCK_NB) < 0) {
 		    dosort = 0;
@@ -360,10 +363,18 @@ again:
 			dosort = 2;	/* first locker, possible sort */
 		    hflock(kpdb->kp_Fd, 0, XLOCK_UN);
 		}
-		/* leave read lock: tells later openers not to sort */
-		if (hflock(kpdb->kp_Fd, 0, XLOCK_SH) < 0)
-		    logit(LOG_ERR, "KPDB read lock failed for %s: %s",
-			kpdb->kp_FileName, strerror(errno));
+		/*
+		 * Leave read lock: tells later openers not to sort, and
+		 * keeps dkp -t away.  No open without it.
+		 */
+		while (hflock(kpdb->kp_Fd, 0, XLOCK_SH) < 0) {
+		    if (errno != ENOLCK || ++lockTries >= KP_LOCK_TRIES) {
+			logit(LOG_ERR, "KPDB read lock failed for %s: %s",
+			    kpdb->kp_FileName, strerror(errno));
+			goto refused;
+		    }
+		    usleep(100000);
+		}
 		/*
 		 * dkp -t holds this lock while it renames a new file over
 		 * the old one.  With the lock, look whether ours is still
@@ -371,10 +382,14 @@ again:
 		 * we write into the old one is lost (D-255).  Not without
 		 * end: a file system may give a file no steady number.
 		 */
-		if (stat(kpdb->kp_FileName, &pst) == 0 &&
-		    (pst.st_dev != st.st_dev || pst.st_ino != st.st_ino) &&
-		    ++tries < KP_OPEN_TRIES
-		) {
+		error = (stat(kpdb->kp_FileName, &pst) < 0) ? errno : 0;
+		if (error || pst.st_dev != st.st_dev || pst.st_ino != st.st_ino) {
+		    if (++tries >= KP_OPEN_TRIES) {
+			logit(LOG_ERR, "KPDB open failed for %s: %s",
+			    kpdb->kp_FileName, error ? strerror(error) :
+			    "the open file is not the one with this name");
+			goto refused;
+		    }
 		    close(kpdb->kp_Fd);
 		    kpdb->kp_Fd = -1;
 		    dosort = -1;
@@ -427,6 +442,7 @@ again:
 		}
 	    }
 	}
+refused:
 	if (kpdb->kp_Lock4 == 0)
 	    hflock(kpdb->kp_Fd, 4, XLOCK_UN);
     }
@@ -446,7 +462,7 @@ KPDBReSort(KPDB *kpdb)
      * Remap if the size changed.  Not by a lookup: it would sort a table
      * that a killed sort left, and we would sort it a second time.
      */
-    aval = strtol(kpdb->kp_MapBase + A_OFF, NULL, 16);
+    aval = strtoul(kpdb->kp_MapBase + A_OFF, NULL, 16);
     if (aval != kpdb->kp_AppendSeq) {
 	kpdb->kp_AppendSeq = aval;
 	KPDBReSize(kpdb);
@@ -784,7 +800,7 @@ KPDBScanRows(KPDB *kpdb, int offset, int lockMe, int *preclen, int *pskip)
 	 * check if database grew and continue scan if appropriate
 	 */
 	{
-	    int aval = strtol(kpdb->kp_MapBase + A_OFF, NULL, 16);
+	    uint32 aval = strtoul(kpdb->kp_MapBase + A_OFF, NULL, 16);
 	    if (aval == kpdb->kp_AppendSeq)
 		break;
 	    kpdb->kp_AppendSeq = aval;
@@ -1100,7 +1116,7 @@ again:
     {
 	int copyOld = 0;
 	int delOff = -1;
-	int aval = 0;
+	uint32 aval = 0;
 	int cval = 0;
 	char astr[9];
 	char cstr[9];
@@ -1146,8 +1162,8 @@ again:
 	}
 
 	/* after the sort: it raises the counter too, and ours is one more */
-	aval = strtol(kpdb->kp_MapBase + A_OFF, NULL, 16);
-	sprintf(astr, "%08x", (int)(uint32)(aval + 1));
+	aval = strtoul(kpdb->kp_MapBase + A_OFF, NULL, 16);
+	sprintf(astr, "%08x", aval + 1);
 	sprintf(cstr, "%08x", (int)(uint32)(cval + 1));
 
 	/* Save the control fields after any resort, for error rollback. */
@@ -1361,7 +1377,7 @@ int KPDBLookupBinary(KPDB *kpdb, const char *key, int l, int b, int e);
  */
 #define KP_READ_TRIES	100
 
-static int
+int
 KPDBSortMarked(KPDB *kpdb)
 {
     char buf[8];
@@ -1507,7 +1523,7 @@ again:
 	int marked;
 
 	KP_LOAD_FENCE();
-	aval = strtol(kpdb->kp_MapBase + A_OFF, NULL, 16);
+	aval = strtoul(kpdb->kp_MapBase + A_OFF, NULL, 16);
 	marked = (strncmp(kpdb->kp_MapBase + C_OFF, "0FFFFFFF", 8) == 0);
 
 	if (kpdb->kp_Lock4 != 0) {
@@ -1532,7 +1548,7 @@ again:
      */
 
     if ((forceCheck >= 0 && found < 0) || forceCheck > 0) {
-	int aval = strtol(kpdb->kp_MapBase + A_OFF, NULL, 16);
+	uint32 aval = strtoul(kpdb->kp_MapBase + A_OFF, NULL, 16);
 	if (aval != kpdb->kp_AppendSeq) {
 	    kpdb->kp_AppendSeq = aval;
 	    KPDBReSize(kpdb);	/* PRIOR DATA POINTERS BECOME INVALID */
@@ -1869,7 +1885,7 @@ KPDBSort(KPDB *kpdb)
 	 * record that its writer did not announce, as it was killed before
 	 * it bumped the append sequence (D-585).
 	 */
-	sprintf(buf, "%08x", (int)((uint32)strtol(p + A_OFF, NULL, 16) + 1));
+	sprintf(buf, "%08x", (uint32)strtoul(p + A_OFF, NULL, 16) + 1);
 	if (KPDBWriteAt(kpdb->kp_Fd, buf, 8, A_OFF) < 0)
 	    KPDBFatalIO(kpdb, "sort sequence write");
     }
@@ -1884,6 +1900,6 @@ KPDBSort(KPDB *kpdb)
 int
 KPDBAppendCount(KPDB *kpdb)
 {
-    return strtol(kpdb->kp_MapBase + A_OFF, NULL, 16);
+    return (int)(uint32)strtoul(kpdb->kp_MapBase + A_OFF, NULL, 16);
 }
 

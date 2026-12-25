@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -86,11 +87,17 @@ func (h *trimHold) finish() {
 //     lock, the other one for the append lock, which the first has. Then the trim goes on. An
 //     article gets the number 301, and this number is in the new dactive.kp;
 //   - resize: "dkp -w" for a new group is the only program with the file open and maps it again.
-//     It keeps its lock there. If it gives it back and takes it again, the test runs a whole
-//     "dkp -t" between the two. The new group is in dactive.kp;
+//     It keeps its lock there: "dkp -t" finds the file in use (exit status 1, with -B 0), and
+//     the new group is in dactive.kp. If it gives the lock back and takes it again, the trim runs
+//     between the two;
+//   - swap, gone, nolock, nolock1: each time "dkp -w" asks for the shared lock, a new file has
+//     come in the place of dactive.kp, or the name is gone, or the lock fails with ENOLCK (nolock1:
+//     only the first time). The new group is in the file with the name, or dkp says that it
+//     cannot open the file;
 //   - sort: "dkp -t" has put the new file in place and has not sorted it yet. "dgrpctl newgroup"
 //     for a group that is there opens it: the group still has one record. The file was closed
-//     a moment before the trim, so that its time stamp does not ask for a sort;
+//     a moment before the trim, so that its time stamp does not ask for a sort. The file is
+//     sorted once, which the append sequence shows, by dgrpctl or, without it, by dkp;
 //   - otherfile: no other program, and a file with neither a control line nor a newline, which is
 //     no KP file. "dkp -t" leaves its text as it is.
 func TestActiveTrimOpener(t *testing.T) {
@@ -128,14 +135,44 @@ func TestActiveTrimOpener(t *testing.T) {
 		s := NewReaderSite(t, ReaderOptions{Spool: spool, NoStart: true})
 		db := filepath.Join(s.Dir, "dactive.kp")
 		w := startTrimHold(t, s, so, "resize", "dkp", "-w", db, "a.new", "NB=0000000001")
-		if w.reached() {
-			s.Run(t, "dkp", "-t", db)
+		if !w.reached() {
+			t.Fatalf("setup: dkp -w did not map the file again:\n%s", w.out.String())
+		}
+		if out, err := s.TryRun("dkp", "-t", "-B", db); err != nil || !strings.Contains(out, "is busy") {
+			t.Errorf("dkp -t -B while dkp -w has the file: %v, %q, want exit status 0 and busy", err, out)
+		}
+		out, err := s.TryRun("dkp", "-t", db)
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(out, "someone else is using it") {
+			t.Errorf("dkp -t while dkp -w has the file: %v, %q, want exit status 1 and in use", err, out)
 		}
 		w.finish()
 		if live, _, _ := kpRecords(t, db, "a.new"); len(live) != 1 {
 			t.Errorf("%d records of a.new in dactive.kp after dkp -w, want 1", len(live))
 		}
 	})
+
+	for _, step := range []string{"swap", "gone", "nolock", "nolock1"} {
+		t.Run(step, func(t *testing.T) {
+			_, spool := spoolStore(t)
+			s := NewReaderSite(t, ReaderOptions{Spool: spool, NoStart: true})
+			db := filepath.Join(s.Dir, "dactive.kp")
+			w := startTrimHold(t, s, so, step, "dkp", "-w", db, "a.new", "NB=0000000001")
+			w.finish()
+			if !w.reached() {
+				t.Fatalf("setup: dkp -w did not ask for the shared lock:\n%s", w.out.String())
+			}
+			written := false
+			if fileExists(db) {
+				live, _, _ := kpRecords(t, db, "a.new")
+				written = len(live) == 1
+			}
+			refused := strings.Contains(w.out.String(), "Unable to open KPDB")
+			if want := step == "nolock1"; written != want || refused == want {
+				t.Errorf("a.new in dactive.kp: %v, dkp -w refused: %v (%q), want %v and %v", written, refused, w.out.String(), want, !want)
+			}
+		})
+	}
 
 	t.Run("sort", func(t *testing.T) {
 		_, spool := spoolStore(t)
@@ -148,7 +185,9 @@ func TestActiveTrimOpener(t *testing.T) {
 		}
 		s.Run(t, "dkp", "-s", db)
 		s.Run(t, "dkp", "-x", db, "g.0")
-		kpPatch(t, db, 17, fmt.Sprintf("%08x", time.Now().Unix()+int64(testkit.Deadline()/time.Second)))
+		stamp := fmt.Sprintf("%08x", time.Now().Unix()+int64(testkit.Deadline()/time.Second))
+		kpPatch(t, db, 17, stamp)
+		seq, _ := kpCounters(t, db)
 
 		trim := startTrimHold(t, s, so, "sort", "dkp", "-t", db)
 		if !trim.reached() {
@@ -162,6 +201,13 @@ func TestActiveTrimOpener(t *testing.T) {
 			t.Errorf("%d records of g.1 after dgrpctl newgroup (%q), want 1:\n%s", len(live), out, strings.Join(live, "\n"))
 		}
 		trim.finish()
+		if after, _ := kpCounters(t, db); after != seq+1 {
+			t.Errorf("append sequence %d after dkp -t and dgrpctl, %d before, want one sort", after, seq)
+		}
+		s.Run(t, "dkp", "-t", db)
+		if after, _ := kpCounters(t, db); after != seq+2 {
+			t.Errorf("append sequence %d after one more dkp -t, %d before, want one sort", after, seq+1)
+		}
 	})
 
 	t.Run("otherfile", func(t *testing.T) {
@@ -181,10 +227,16 @@ func TestActiveTrimOpener(t *testing.T) {
 //
 //	TRIMHOLD=trim    after the lock at offset 0 that dkp -t takes first
 //	TRIMHOLD=sort    before the first lock at offset 4: for dkp -t, when it opens the new file
-//	TRIMHOLD=resize  before the second time that the shared lock at offset 0 is asked for
+//	TRIMHOLD=resize  before the shared lock at offset 0 is asked for a second time, or the file
+//	                 is mapped for reading a second time
 //	TRIMHOLD=open    as sort, but it only reports, and goes on to ask for the lock
 //
-// It reports with a line in TRIMHOLD_DIR/<step>.at and waits for TRIMHOLD_DIR/<step>.go.
+// It reports with a line in TRIMHOLD_DIR/<step>.at and waits for TRIMHOLD_DIR/<step>.go. These
+// do not wait, and report each time that the shared lock at offset 0 is asked for:
+//
+//	TRIMHOLD=swap    puts a copy of dactive.kp in its place, a new file
+//	TRIMHOLD=gone    removes the name
+//	TRIMHOLD=nolock  the lock fails with ENOLCK, with nolock1 only the first time
 const trimHoldSource = `#define _GNU_SOURCE
 #define __EXTENSIONS__
 #include <dlfcn.h>
@@ -194,6 +246,8 @@ const trimHoldSource = `#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 typedef int (*fcntl_fn)(int, int, ...);
@@ -220,10 +274,71 @@ hold(const char *step, int wait)
     }
 }
 
+static int held;
+
+/* a new file with the same content in the place of path */
+static void
+swap(const char *path)
+{
+    char tmp[4200], buf[8192];
+    size_t n;
+    FILE *in, *out;
+
+    snprintf(tmp, sizeof(tmp), "%s.swap", path);
+    if ((in = fopen(path, "r")) == NULL || (out = fopen(tmp, "w")) == NULL)
+	_exit(96);
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
+	fwrite(buf, 1, n, out);
+    fclose(in);
+    if (fclose(out) != 0 || rename(tmp, path) != 0)
+	_exit(95);
+}
+
+/* the program maps dactive.kp: at the second map that is only for reading it maps it again */
+static void
+mapped(int fd, int prot)
+{
+    static int maps;
+    const char *step = getenv("TRIMHOLD");
+    char path[4096];
+
+    if (fd < 0 || (prot & PROT_WRITE) || held || step == NULL || strcmp(step, "resize") != 0)
+	return;
+    fdpath(fd, path, sizeof(path));
+    if (strstr(path, "dactive.kp") != NULL && ++maps == 2) {
+	held = 1;
+	hold(step, 1);
+    }
+}
+
+void *
+mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+{
+    static void *(*real)(void *, size_t, int, int, int, off_t);
+
+    if (real == NULL)
+	real = (void *(*)(void *, size_t, int, int, int, off_t))dlsym(RTLD_NEXT, "mmap");
+    mapped(fd, prot);
+    return real(addr, len, prot, flags, fd, off);
+}
+
+#ifdef __GLIBC__	/* with _FILE_OFFSET_BITS=64 the program calls mmap64 */
+void *
+mmap64(void *addr, size_t len, int prot, int flags, int fd, off64_t off)
+{
+    static void *(*real)(void *, size_t, int, int, int, off64_t);
+
+    if (real == NULL)
+	real = (void *(*)(void *, size_t, int, int, int, off64_t))dlsym(RTLD_NEXT, "mmap64");
+    mapped(fd, prot);
+    return real(addr, len, prot, flags, fd, off);
+}
+#endif
+
 static int
 call(const char *name, int fd, int cmd, void *arg)
 {
-    static int done, shared;
+    static int shared;
     fcntl_fn real = (fcntl_fn)dlsym(RTLD_NEXT, name);
     const char *step = getenv("TRIMHOLD");
     struct flock *fl = arg;
@@ -232,7 +347,7 @@ call(const char *name, int fd, int cmd, void *arg)
 
     if (real == NULL)
 	real = (fcntl_fn)dlsym(RTLD_NEXT, "fcntl");
-    if (step == NULL || done || (cmd != F_SETLK && cmd != F_SETLKW) || fl->l_len != 4)
+    if (step == NULL || held || (cmd != F_SETLK && cmd != F_SETLKW) || fl->l_len != 4)
 	return real(fd, cmd, arg);
     fdpath(fd, path, sizeof(path));
     if (strstr(path, "dactive.kp") == NULL)
@@ -241,17 +356,27 @@ call(const char *name, int fd, int cmd, void *arg)
     if (cmd == F_SETLKW && fl->l_type == F_RDLCK && fl->l_start == 0) {
 	++shared;
 	if (strcmp(step, "resize") == 0 && shared == 2) {
-	    done = 1;
+	    held = 1;
 	    hold(step, 1);
+	} else if (strcmp(step, "swap") == 0) {
+	    hold(step, 0);
+	    swap(path);
+	} else if (strcmp(step, "gone") == 0) {
+	    hold(step, 0);
+	    unlink(path);
+	} else if (strcmp(step, "nolock") == 0 || (strcmp(step, "nolock1") == 0 && shared == 1)) {
+	    hold(step, 0);
+	    errno = ENOLCK;
+	    return -1;
 	}
     } else if (cmd == F_SETLKW && fl->l_type == F_WRLCK && fl->l_start == 4 &&
 	(strcmp(step, "sort") == 0 || strcmp(step, "open") == 0)) {
-	done = 1;
+	held = 1;
 	hold(step, step[0] == 's');
     }
     r = real(fd, cmd, arg);
     if (r == 0 && cmd == F_SETLK && fl->l_type == F_WRLCK && fl->l_start == 0 && strcmp(step, "trim") == 0) {
-	done = 1;
+	held = 1;
 	hold(step, 1);
     }
     return r;

@@ -252,7 +252,8 @@ main(int ac, char **av)
 	exit(0);
     }
 
-    if (forceSort) {
+    /* after a trim the first open has sorted, ours or another program's */
+    if (forceSort && (!trimMode || KPDBSortMarked(db))) {
 	KPDBReSort(db);
     }
 

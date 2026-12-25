@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -53,7 +54,8 @@ func kpCounters(t *testing.T, db string) (seq, count int64) {
 //     one, for z.last, the number 301;
 //   - write: no killed program. The sort raises the append sequence, and so does the append of
 //     the write that sorts, so it is two more after one "dkp -w" past the limit of 128 appends.
-//     A program that maps the file between the two still sees that there is more.
+//     A program that maps the file between the two still sees that there is more. The same from
+//     7fffffff on, which a program with a long of 32 bits once read as the highest number.
 func TestActiveSortAfterKilledWrite(t *testing.T) {
 	const group = "z.last" // last in the order: its place is on the line that dreaderd has not mapped
 	setup := func(t *testing.T) (*Site, *fakeserver.Store, string) {
@@ -110,15 +112,20 @@ func TestActiveSortAfterKilledWrite(t *testing.T) {
 
 	t.Run("write", func(t *testing.T) {
 		s, _, db := setup(t)
-		kpPatch(t, db, 26, "00000081") // 129 appends since the last sort
-		seq, _ := kpCounters(t, db)
-		s.Run(t, "dkp", "-w", db, "a.new", "NB=0000000001")
-		after, count := kpCounters(t, db)
-		if count != 1 {
-			t.Fatalf("setup: the write did not sort: %d appends since the last sort", count)
-		}
-		if after != seq+2 {
-			t.Errorf("append sequence %d after a write that sorts, %d before, want 2 more", after, seq)
+		for _, high := range []bool{false, true} {
+			if high {
+				kpPatch(t, db, 8, "7fffffff")
+			}
+			kpPatch(t, db, 26, "00000081") // 129 appends since the last sort
+			seq, _ := kpCounters(t, db)
+			s.Run(t, "dkp", "-w", db, fmt.Sprintf("a.new%v", high), "NB=0000000001")
+			after, count := kpCounters(t, db)
+			if count != 1 {
+				t.Fatalf("setup: the write did not sort: %d appends since the last sort", count)
+			}
+			if after != seq+2 {
+				t.Errorf("append sequence %x after a write that sorts, %x before, want 2 more", after, seq)
+			}
 		}
 	})
 }
