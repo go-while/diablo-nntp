@@ -78,9 +78,10 @@ Then the entry gets the place of the copy that is found.  That copy counts as
 loaded.  The entry of an expired or cancelled article always keeps its place.
 So does an entry whose place cannot be read.
 .PP
-An article that has a Bytes: header line and no body is entered as header-only,
-as diablo does for the articles of a header-only feed.  A control message from
-such a feed comes with its body and is entered as a whole article.
+An article that has a Bytes: header line and no body is entered as header-only.
+The feeder does the same for the articles of a header-only feed.  A control
+message from such a feed comes with its body.  It is entered as a whole
+article.
 .PP
 .B -a
 Instruction DILoadFromSpool to scan the entire spool.  This could take
