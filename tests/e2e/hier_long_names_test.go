@@ -127,7 +127,11 @@ func TestHierLongNameDgrpctl(t *testing.T) {
 				Active:     []string{"e2e.test 0 1 y", d229 + " 10 1 y", d230 + " 10 1 y"},
 				Newsgroups: []string{d229 + "\tAt the limit.", d230 + "\tOne over."},
 			}.listen(t)
-			out = s.Run(t, "dsyncgroups", "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-F", filepath.Join(s.Dir, "dactive.kp"), "-g", "-i")
+			refused := 0 // the exit status (D-351)
+			if hier {
+				refused = 1
+			}
+			out = dsyncRun(t, s, refused, "-h", "127.0.0.1", "-p", strconv.Itoa(port), "-F", filepath.Join(s.Dir, "dactive.kp"), "-g", "-i")
 			check("dsyncgroups -g", out, d229, true, "")
 			check("dsyncgroups -g", out, d230, !hier, "Not creating "+d230+": "+why+"\n")
 
@@ -184,7 +188,11 @@ func TestHierLongNameDsyncgroupsFile(t *testing.T) {
 				if tc.args != nil {
 					args = append(args, tc.args[0], filepath.Join(s.Dir, tc.args[1]))
 				}
-				out := s.Run(t, "dsyncgroups", append(args, "-g", "-i")...)
+				refused := 1 // the exit status (D-351)
+				if tc.made {
+					refused = 0
+				}
+				out := dsyncRun(t, s, refused, append(args, "-g", "-i")...)
 				r, _ := s.TryRun("dkp", "-r", filepath.Join(s.Dir, tc.kp), g240)
 				has := strings.HasPrefix(strings.TrimSpace(r), "key ")
 				refusal := "Not creating " + g240 + ": " + longRefused(240, layout) + "\n"
