@@ -16,11 +16,11 @@ import (
 	testkit "github.com/go-while/nntp-testkit"
 )
 
-// compressSite is a reader that was fed 12 articles of e2e.test (four data files, e4) and is
+// compressTwoSite is a reader that was fed 12 articles of e2e.test (four data files, e4) and is
 // stopped. dexpire.ctl lets -z compress the two older files: F1 keeps the two newest plain, and all
 // four are made two hours old for Z1. plain are the names of the data files below the group home,
 // oldest articles first; restore writes the given ones back as they were, without their .gz.
-func compressSite(t *testing.T) (s *Site, home string, plain []string, restore func(names ...string)) {
+func compressTwoSite(t *testing.T) (s *Site, home string, plain []string, restore func(names ...string)) {
 	t.Helper()
 	st, spool := spoolStore(t)
 	s = NewReaderSite(t, ReaderOptions{Spool: spool, Files: map[string]string{"dexpire.ctl": "e2e.*:x30:e4:F1:Z1\n"}})
@@ -97,7 +97,7 @@ func compressDiffer(a, b map[string]string) (names []string) {
 
 // TestDexpireoverCompressAlone (D-374): `dexpireover -z` without another action compresses what
 // `-y -z` compresses and changes nothing else.
-// Input: compressSite; `-y -z` as the pattern, then the two files it compressed are put back and
+// Input: compressTwoSite; `-y -z` as the pattern, then the two files it compressed are put back and
 // the expire time is set to about a second, so that an expire takes all 12 articles (shown with
 // `-y -n`). Then `-z -n` and `-z`, both without -y.
 // Expected: -z -n: exit status 0, "2 files would be compressed", no file changed. -z: exit status
@@ -105,7 +105,7 @@ func compressDiffer(a, b map[string]string) (names []string) {
 // with the same content, the over file, the two newer data files and dactive.kp are unchanged.
 // Fails before the fix: both runs print the usage text and exit 1.
 func TestDexpireoverCompressAlone(t *testing.T) {
-	s, home, plain, restore := compressSite(t)
+	s, home, plain, restore := compressTwoSite(t)
 	before := compressState(t, s, home)
 
 	out := s.Run(t, "dexpireover", "-y", "-z")
@@ -151,14 +151,14 @@ func TestDexpireoverCompressAlone(t *testing.T) {
 
 // TestDexpireoverCompressDryRunNameTaken (D-411): with -n, a data file that cannot be compressed
 // because its .gz name is taken is reported as the real run reports it, and not counted.
-// Input: compressSite, with a .gz file beside the oldest data file; `-y -z -n`, then `-y -z -v`.
+// Input: compressTwoSite, with a .gz file beside the oldest data file; `-y -z -n`, then `-y -z -v`.
 // Expected: both print the same lines for the data files, "Unable to compress" for the oldest one
 // among them. -n: exit status 0, "1 files would be compressed", no file changed. Without -n: exit
 // status 1, "Compressed 1 files", "Compression failed for 1 files", the oldest file and its .gz
 // unchanged.
 // Fails before the fix: -n has no "Unable to compress" line and says "2 files would be compressed".
 func TestDexpireoverCompressDryRunNameTaken(t *testing.T) {
-	s, home, plain, _ := compressSite(t)
+	s, home, plain, _ := compressTwoSite(t)
 	var gz bytes.Buffer
 	w := gzip.NewWriter(&gz)
 	w.Write([]byte("in the way"))
