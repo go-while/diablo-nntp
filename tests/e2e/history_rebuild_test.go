@@ -754,6 +754,19 @@ func TestHistoryRebuildHeaderOnly(t *testing.T) {
 		}
 		p.ExpectCmd(205, "QUIT")
 	})
+	// The body is in a bad block of the disk from its first byte on (spoolReadSource), and only the end can be read.
+	t.Run("unreadable body", func(t *testing.T) {
+		s := NewSite(t, SiteOptions{NoStart: true})
+		id, so := msgID(t), preloadShim(t, "spoolread", withMark(spoolReadSource))
+		text := rebuildText(id, "Bytes: 812")
+		rebuildWrite(t, s, fmt.Sprintf("D.%08x/B.0001", rebuildSlot()), rebuildArt(text, false))
+		s.Env = append(s.Env, lockFaultEnv(so), "SHIM_MARK="+filepath.Join(t.TempDir(), "mark"),
+			fmt.Sprintf("SHIM_AT=%d", 24+strings.Index(text, "\n\n")+1)) // the empty line
+		list, stderr, exit := rebuildRun(t, s, s.Dir, "-Q", "-a")
+		if exit != 0 || stderr != "" || !strings.Contains(list, "\t"+id+"\te2e.test\t \t \t0\t") {
+			t.Errorf("exit status %d, standard error %q, listed %q, want the article as a whole one", exit, stderr, list)
+		}
+	})
 }
 
 // rebuildLongerRest is a file whose last article is followed by the end of a longer one that was in
