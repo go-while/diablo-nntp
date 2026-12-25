@@ -6,6 +6,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/go-while/nntp-testkit/client"
 )
 
 // TestDexpireoverRewriteBesideCompress (D-608): `dexpireover -R` runs while `dexpireover -z`
@@ -101,5 +104,79 @@ func TestFeedBesideCompress(t *testing.T) {
 	}
 	if after := readOver(t, s, "e2e.test", 13); !slices.Equal(after, got) {
 		t.Errorf("OVER after the compression:\n%q\nbefore\n%q", after, got)
+	}
+}
+
+// holdIndexAfterData makes holdMissingOpen hold another open(): the first one of the target after the
+// first data file of compressSite() was opened. The target is opened only when the hold ends.
+var holdIndexAfterData = strings.NewReplacer(
+	"static int\nhold_open(", "static int data;\n\nstatic int\nhold_open(",
+	"(fd < 0 ? e == ENOENT : (flags & O_ACCMODE) == O_RDWR)", "data",
+	"            usleep(10000);\n    }\n", `            usleep(10000);
+        close(fd);
+        fd = real(path, flags, mode);
+        e = errno;
+    }
+    if (strcmp(base ? base + 1 : path, "d.0.e2e.test") == 0)
+        data = 1;
+`).Replace(holdMissingOpen)
+
+// TestDexpireoverCompressAfterRewrite (D-608): `dexpireover -R` changes the size of the data files
+// while `dexpireover -z` looks at one of them. Setup: compressSite(), then dexpire.ctl asks for
+// files of 8 numbers and F2, which leaves the file from number 0 on plain; with the old files of 4
+// numbers it does not. A preloaded open() holds `dexpireover -z -v` before it opens the index again
+// for that file; `dexpireover -y -R -v` runs to its end. Expected: the held run exits 0 and
+// compresses nothing, the file stays plain, and OVER gives the rows of before.
+func TestDexpireoverCompressAfterRewrite(t *testing.T) {
+	s, data, _, rows := compressSite(t, "hierarchy")
+	s.WriteFile(t, "dexpire.ctl", "*:x30:e8:F2:Z0\n")
+	resume := pauseOverviewRename(t, s, preloadShim(t, "hold-index-open", holdIndexAfterData), "o.0.e2e.test", "-z", "-v")
+	if out, err := s.TryRun("dexpireover", "-y", "-R", "-v"); err != nil || !strings.Contains(out, "Rebuilt") {
+		t.Fatalf("dexpireover -R beside the held run: %v\n%s", err, out)
+	}
+	ageFile(t, data)
+	out, err := resume()
+	if err != nil || !strings.Contains(out, "not compressed: the group was rewritten") || strings.Contains(out, "Compressed 1 files") {
+		t.Errorf("dexpireover -z after the rewrite: %v, want exit 0 and nothing compressed\n%s", err, out)
+	}
+	if _, err := os.Stat(data); err != nil {
+		t.Errorf("the plain data file: %v", err)
+	}
+	restartReader(t, s)
+	if got := readOver(t, s, "e2e.test", len(rows)); !slices.Equal(got, rows) {
+		t.Errorf("OVER changed:\nbefore %q\nafter  %q", rows, got)
+	}
+}
+
+// TestLateArticleBesideCompress (D-608): a late article whose number belongs to the data file that
+// `dexpireover -z` compresses waits for that file, and is in the overview then. Setup: Xref slave,
+// articles 100 to 111 without 102; a preloaded rename() holds `dexpireover -z -v` at the file of 100
+// to 103, and 102 comes in. Expected: the held run compresses the file, 102 is accepted, and OVER
+// lists all twelve.
+func TestLateArticleBesideCompress(t *testing.T) {
+	_, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{Spool: spool,
+		Config: map[string]string{"readerxrefslavehost": PathHost, "readergrouphash": "hierarchy"},
+		Files:  map[string]string{"dexpire.ctl": "*:x30:e4:F1:Z1\n"}})
+	ids := make([]string, 12)
+	p := s.dialFrom(t, PeerIP)
+	for i := range ids {
+		if ids[i] = msgID(t); i != 2 {
+			overviewLateIhave(t, p, ids[i], overviewLateXref(ids[i], "e2e.test", 100+i))
+		}
+	}
+	data := filepath.Join(strings.TrimSpace(s.Run(t, "dpath", "group")), "e2e", "d.100.e2e.test")
+	ageFile(t, data)
+	resume := pauseOverviewRename(t, s, preloadShim(t, "hold-late-rename", interruptOverviewRename), filepath.Base(data)+".gz", "-z", "-v")
+	p.ExpectCmd(335, "IHAVE %s", ids[2])
+	p.MustSend(client.Stuff(overviewLateXref(ids[2], "e2e.test", 102)))
+	time.Sleep(300 * time.Millisecond) // the feed gets to the lock of the data file
+	if out, err := resume(); err != nil || !strings.Contains(out, "Compressed 1 files") {
+		t.Errorf("the held compression: %v\n%s", err, out)
+	}
+	p.ExpectStatus(235, "IHAVE of the late article")
+	_, over := overviewLateOver(t, s, "e2e.test", 100, 111)
+	if missing, n := overviewLateMissing(over, 100, ids); n != 0 {
+		t.Errorf("OVER does not list %s", missing)
 	}
 }

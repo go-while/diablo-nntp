@@ -103,6 +103,8 @@ func compressDiffer(a, b map[string]string) (names []string) {
 // Expected: -z -n: exit status 0, "2 files would be compressed", no file changed. -z: exit status
 // 0, "Compressed 2 files", the group home as after `-y -z`: the two older data files are .gz files
 // with the same content, the over file, the two newer data files and dactive.kp are unchanged.
+// Last, dactive.kp gets the mark of a sort that is due, which the first program to open it does: -z -n
+// and -z leave NB, NE, CTS and LMTS of the group as they are then too.
 // Fails before the fix: both runs print the usage text and exit 1.
 func TestDexpireoverCompressAlone(t *testing.T) {
 	s, home, plain, restore := compressTwoSite(t)
@@ -146,6 +148,25 @@ func TestDexpireoverCompressAlone(t *testing.T) {
 	}
 	if got := compressDiffer(want, compressState(t, s, home)); len(got) != 0 {
 		t.Errorf("after dexpireover -z these files are not as after -y -z: %q\n%s", got, out)
+	}
+
+	fields := kpFields(t, s, "e2e.test")
+	for _, args := range [][]string{{"-z", "-n"}, {"-z"}} {
+		restore(plain[:2]...)
+		kp := s.ReadFile(t, "dactive.kp")
+		s.WriteFile(t, "dactive.kp", kp[:26]+"0FFFFFFF"+kp[34:]) // the count of appends since the last sort
+		if out, err := s.TryRun("dexpireover", args...); err != nil {
+			t.Errorf("dexpireover %q with a sort due: %v\n%s", args, err, out)
+		}
+		if kp = s.ReadFile(t, "dactive.kp"); kp[26:34] != "00000000" {
+			t.Errorf("dexpireover %q did not sort dactive.kp: %q", args, kp[:34])
+		}
+		got := kpFields(t, s, "e2e.test")
+		for _, f := range []string{"NB", "NE", "CTS", "LMTS"} {
+			if got[f] != fields[f] {
+				t.Errorf("dexpireover %q with a sort due: %s is %q, want %q", args, f, got[f], fields[f])
+			}
+		}
 	}
 }
 

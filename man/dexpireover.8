@@ -281,8 +281,8 @@ Part of \-a.
 .PP
 Compress overview data files with gzip, as the Z and F options in
 dexpire.ctl allow.
-This option can be given alone: then no headers are expired, and the active
-file is not updated.
+This option can be given alone: then no headers are expired, and the fields
+of the groups in the active file (NB, NE, CTS, LMTS) are not updated.
 Like every run, it still removes data files that hold only articles outside
 the range of the group and, without -w, the files of groups that are not in
 the active file.

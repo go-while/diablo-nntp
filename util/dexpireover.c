@@ -948,6 +948,15 @@ groupGone(Group *group, const char *what)
     group->gr_State &= ~GRF_MODIFIED;
 }
 
+/* How many article numbers one data file of the index holds. */
+static int
+overDataEntries(const OverHead *oh)
+{
+    int de = oh->oh_Version < 3 ? OD_HARTS : oh->oh_DataEntries;
+
+    return((de <= 0 || (de & (de - 1)) != 0) ? OD_HARTS : de);
+}
+
 /* Open the current index under the structural lock. The caller closes it. */
 static int
 openGroupOverview(Group *group, OverHead *oh)
@@ -2597,6 +2606,13 @@ again:
 		    printf("Overview %s not compressed: over file replaced or not usable\n", path);
 		return;
 	    }
+	    if (overDataEntries(&oh) != dataEntries) {
+		/* -R changed the size of the data files since dataFileStale() */
+		if (VerboseOpt > 0)
+		    printf("Overview %s not compressed: the group was rewritten\n", path);
+		close(ovFd);
+		return;
+	    }
 	    (void)GetOverExpire(group->gr_GroupName, &save);
 	    if (DebugOpt)
 		printf("No .gz on %s artBase %lld\n", path, artBase);
@@ -2760,9 +2776,7 @@ dataFileStale(Group *group, artno_t artBase, const char *path, int *dataEntries,
     fd = openGroupOverview(group, &oh);
     if (fd < 0)
 	return(-1);
-    de = oh.oh_Version < 3 ? OD_HARTS : oh.oh_DataEntries;
-    if (de <= 0 || (de & (de - 1)) != 0)
-	de = OD_HARTS;
+    de = overDataEntries(&oh);
     if (dataEntries)
 	*dataEntries = de;
     if (removeFile && ForReal) {
