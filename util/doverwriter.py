@@ -449,16 +449,20 @@ def run(db, identity, listener, maintenance=None):
                 for key, _ in selector.select(0.25):
                     client = key.fileobj
                     if client is listener:
-                        try:
-                            client, _ = listener.accept()
-                        except BlockingIOError:
-                            continue
-                        if len(clients) >= MAX_CLIENTS:
-                            client.close()
-                            continue
-                        client.setblocking(False)
-                        clients[client] = bytearray(), time.monotonic() + CLIENT_TIMEOUT
-                        selector.register(client, selectors.EVENT_READ)
+                        # Admit the already queued peers together. Accepting
+                        # just one per turn can serialize complete one-shot
+                        # requests even when many workers are waiting.
+                        for _ in range(MAX_CLIENTS):
+                            try:
+                                client, _ = listener.accept()
+                            except BlockingIOError:
+                                break
+                            if len(clients) >= MAX_CLIENTS:
+                                client.close()
+                                break
+                            client.setblocking(False)
+                            clients[client] = bytearray(), time.monotonic() + CLIENT_TIMEOUT
+                            selector.register(client, selectors.EVENT_READ)
                         continue
                     try:
                         payload = receive(client)

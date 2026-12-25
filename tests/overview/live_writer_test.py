@@ -2,7 +2,10 @@
 """DOVS live writer, including a real dropped response and process restart."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
+import ast
+import os
+import signal
 from pathlib import Path
 import socket
 import sqlite3
@@ -164,6 +167,36 @@ class Live(unittest.TestCase):
             client.sendall(prefix[6:] + body)
             if not lost:
                 return client.recv(1)
+
+    def test_backlog_batches_without_waiting(self):
+        # Stage a real burst while the process is parked. No timing guesses
+        # about overlap between clients or how long a disk commit takes.
+        st = self.path.stat()
+        with self.server() as proc, ExitStack() as stack:
+            proc.send_signal(signal.SIGSTOP)
+            clients = []
+            try:
+                _, status = os.waitpid(proc.pid, os.WUNTRACED)
+                self.assertTrue(os.WIFSTOPPED(status))
+                for i in range(2 * writer.MAX_BATCH + 1):
+                    client = stack.enter_context(socket.socket(socket.AF_UNIX))
+                    clients.append(client)
+                    client.settimeout(8)
+                    client.connect(str(self.path) + ".sock")
+                    body = article(b"<burst%d@test.invalid>" % i)
+                    client.sendall(writer.FRAME.pack(b"DOW2", st.st_dev, st.st_ino, len(body)) + body)
+            finally:
+                proc.send_signal(signal.SIGCONT)
+            for client in clients:
+                self.assertEqual(client.recv(1), b"O")
+            proc.terminate()
+            self.assertEqual(proc.wait(timeout=8), 0)
+            totals = ast.literal_eval(proc.stdout.read().decode().splitlines()[-1].split(" ", 1)[1])
+            self.assertEqual(totals["accepted"], len(clients))
+            self.assertEqual(totals["batches"], 3)
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(),
+                                 (2 * len(clients),))
 
     def test_lost_reply_and_recovery(self):
         with self.server() as proc:
