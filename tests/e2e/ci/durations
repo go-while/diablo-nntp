@@ -31,6 +31,7 @@ TestAccessNoLineNoStart 0.94
 TestAccessStopOtherRealm 0.07
 TestAccessUndefinedNames 0.10
 TestActiveSortKilled 3.30
+TestAddRealmOtherLines 0.56
 TestAdmActsync 0.04
 TestAdmBiweeklyAtrim 0.15
 TestAdmBiweeklyAtrimBusy 0.12
@@ -901,6 +902,7 @@ TestISCControlNewgroup 4.44
 TestISCControlOldKey 0.01
 TestISCControlPGPVerify 0.26
 TestISCControlRmgroup 4.61
+TestIgnoreAuthInfoLine 0.61
 TestKPDBBlankLine 0.10
 TestKPDBConcurrentUpdate 0.03
 TestKPDBInterruptedSortResorts 0.88
@@ -1450,3 +1452,4 @@ TestReaderXPatMaxLenOption 0.06
 TestReaderListDeletedRowsYield 10
 TestReaderListDeletedRowsMixed 4
 TestSpoolReadNotMapped 1
+TestUnconfirmedNameNotLogged 0.33
