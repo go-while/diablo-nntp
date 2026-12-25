@@ -121,6 +121,12 @@ get a dup or reject return code for that message-id for 30 seconds.
 .PP
 Specifies the path to the external spamfilter. The path must be fully
 qualified.
+Diablo serves no feed while it waits for the answer of the filter.  The filter
+has 60 seconds for each article, to read it and to answer.  After that Diablo
+logs an error, kills the filter and every program that the filter started (it
+closes the connection to a filter on another host) and goes on.  The article
+is not judged then: feeds with nospam and feeds with onlyspam both get it.
+Diablo starts the filter again for a later article.
 .PP
 .B \-h reportedhostname
 .PP
