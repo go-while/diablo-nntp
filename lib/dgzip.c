@@ -49,6 +49,7 @@
 
 
 Prototype int diablo_minigzip(char *file);
+Prototype int gzipNameFree(const char *outname, int ifd, off_t size);
 Prototype int RestoreOverviewData(const char *file);
 Prototype int dominigzip(int ifd, int ofd, const char *outbase, uint32_t mtime, off_t *osize);
 Prototype int SpoolGunzip(int fd, off_t off, const SpoolArtHdr *ah, char *buf, const char **msg);
@@ -288,7 +289,7 @@ diablo_minigzip(char *file)
  * run left which was stopped before it removed the plain file (D-594).
  * Else -1, with errno EEXIST or the errno of stat().
  */
-static int
+int
 gzipNameFree(const char *outname, int ifd, off_t size)
 {
 	char data[32768], plain[32768];

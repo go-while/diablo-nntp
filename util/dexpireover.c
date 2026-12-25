@@ -2632,12 +2632,16 @@ again:
 			    printf("Overview %s compressing\n", path);
 		        }
 			if (!ForReal) {
-			    /* as diablo_minigzip() finds a name that is taken */
+			    /* the check of the name that diablo_minigzip() makes */
+			    int rfd = open(path, O_RDONLY | O_NONBLOCK);
+
 			    snprintf(why, sizeof(why), "%s.gz", path);
-			    if (stat(why, &st) == 0 || errno != ENOENT)
+			    if (rfd < 0 || gzipNameFree(why, rfd, st.st_size) < 0)
 				printf("Unable to compress %s\n", path);
 			    else
 				CompressEligible++;
+			    if (rfd >= 0)
+				close(rfd);
 			} else {
 			    int r;
 			    lockTempFiles();
