@@ -679,6 +679,7 @@ NNArticleRetrieveByArtNo(Connection *conn, artno_t artNo, int current)
     artno_t endNo=0;
     artno_t low;
     artno_t high;
+    artno_t saveArtNo = conn->co_ArtNo;
 
     if (DebugOpt)
 	printf("ArtNo %lld\n", artNo);
@@ -758,6 +759,7 @@ NNArticleRetrieveByArtNo(Connection *conn, artno_t artNo, int current)
 	MBLogPrintf(conn, &conn->co_TMBuf, "420 Current article number is invalid\r\n");
 	NNCommand(conn);
     } else {
+	conn->co_ArtNo = saveArtNo;	/* only an article moves it (RFC 3977 6.2.1.2) */
 	MBLogPrintf(conn, &conn->co_TMBuf, "423 No such article number in this group\r\n");
 	NNCommand(conn);
     }
