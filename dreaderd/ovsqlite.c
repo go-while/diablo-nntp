@@ -135,6 +135,12 @@ OvSqliteOpen(int checkOnly)
 	why = "expected a regular file";
 	goto out;
     }
+    /* A worker retry must still open the file validated by the parent. */
+    if (DOpts.ReaderOverLive && !checkOnly &&
+	(st.st_dev != device || st.st_ino != inode)) {
+	why = "live database replaced since startup";
+	goto out;
+    }
     device = st.st_dev;
     inode = st.st_ino;
     for (i = 0; !DOpts.ReaderOverLive && suffix[i]; ++i) {
@@ -154,6 +160,12 @@ OvSqliteOpen(int checkOnly)
 	why = error ? strerror(error) : sqlite3_errmsg(db);
 	goto out;
     }
+    /* Concurrent first opens after a writer exit can contend for WAL
+     * recovery. Wait only at startup, never in the request loop. */
+    if (DOpts.ReaderOverLive && sqlite3_busy_timeout(db, 1000) != SQLITE_OK) {
+	why = sqlite3_errmsg(db);
+	goto out;
+    }
     if (!scalar("SELECT application_id=0x444f5653 FROM pragma_application_id", "1") ||
 	!scalar("PRAGMA user_version", DOpts.ReaderOverLive ? "2" : "1") ||
 	!scalar("PRAGMA journal_mode", DOpts.ReaderOverLive ? "wal" : "delete") ||
@@ -170,6 +182,10 @@ OvSqliteOpen(int checkOnly)
     }
     if (checkOnly && !catalogMatches()) {
 	why = "active groups or bounds differ from snapshot";
+	goto out;
+    }
+    if (DOpts.ReaderOverLive && sqlite3_busy_timeout(db, 0) != SQLITE_OK) {
+	why = sqlite3_errmsg(db);
 	goto out;
     }
     ok = 1;

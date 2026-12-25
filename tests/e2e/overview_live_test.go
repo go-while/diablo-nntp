@@ -65,28 +65,7 @@ func TestSQLiteLiveOverview(t *testing.T) {
 			t.Fatalf("%s not guarded: %v %s", name, err, out)
 		}
 	}
-	start := func() func() {
-		cmd := exec.Command(writer, "serve", db, "--retention-days", "30")
-		cmd.Stderr = os.Stderr
-		out, err := cmd.StdoutPipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		stop := func() {
-			if cmd.ProcessState == nil {
-				cmd.Process.Kill()
-				cmd.Wait()
-			}
-		}
-		t.Cleanup(stop)
-		if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || !strings.HasPrefix(line, "READY") {
-			t.Fatalf("writer: %q %v", line, err)
-		}
-		return stop
-	}
+	start := func() func() { return startOverviewWriter(t, writer, db) }
 	s.WriteFile(t, "dreader.access", strings.Replace(DefaultReaderAccess, "readerdef rp\n", "readerdef rp\n    allownewnews yes\n", 1))
 	stop := start()
 	startReader(t, s, s.Addr)
@@ -264,6 +243,8 @@ with sqlite3.connect(sys.argv[1]) as db:
 	s.WriteFile(t, "diablo.config", live+db+"\nreaderfeedforks 1\nreaderthreads 48\nreadermaxartsize 1m\n")
 	startReader(t, s, s.Addr)
 	writerPressure(t, s, db)
+	s.Proc.Stop()
+	t.Run("locked-open", func(t *testing.T) { writerLockedOpen(t, s, db) })
 }
 
 // The real writer tests above establish commit visibility. Here the local
@@ -390,4 +371,125 @@ func writerPressure(t *testing.T, s *Site, db string) {
 	q.ExpectStatus(431, "invalid answer after slot reuse")
 	q.ExpectCmd(205, "QUIT")
 	p.ExpectCmd(205, "QUIT")
+}
+
+func startOverviewWriter(t *testing.T, writer, db string) func() {
+	t.Helper()
+	cmd := exec.Command(writer, "serve", db, "--retention-days", "30")
+	cmd.Stderr = os.Stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stop := func() {
+		if cmd.ProcessState == nil {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	}
+	t.Cleanup(stop)
+	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "READY DOVS 2 WAL FULL\n" {
+		t.Fatalf("writer: %q %v", line, err)
+	}
+	return stop
+}
+
+// Gate child opens after the parent's configuration check. The shim only
+// coordinates startup. SQLite itself provides the exclusive lock and error.
+func writerLockedOpen(t *testing.T, s *Site, db string) {
+	const gate = `
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
+typedef struct sqlite3 sqlite3;
+int sqlite3_open_v2(const char *path,sqlite3 **db,int flags,const char *vfs)
+{
+    static pid_t parent;
+    int (*next)(const char *,sqlite3 **,int,const char *) = dlsym(RTLD_NEXT,"sqlite3_open_v2");
+    if (!parent)
+        parent=getpid();
+    if (getpid()!=parent) {
+        int fd=open(getenv("OV_WAITING"),O_CREAT|O_WRONLY,0600);
+        if (fd>=0) close(fd);
+        for (int i=0;i<1000 && access(getenv("OV_GO"),F_OK);++i)
+            usleep(10000);
+    }
+    return next(path,db,flags,vfs);
+}
+`
+	waiting, goFile := db+".waiting", db+".go"
+	s.Env = append(s.Env, lockFaultEnv(preloadShim(t, "ovgate", gate)), "OV_WAITING="+waiting, "OV_GO="+goFile)
+	startReaderNoWait(t, s)
+	testkit.WaitFor(t, 5*time.Second, "workers ready to open SQLite", func() bool { _, err := os.Stat(waiting); return err == nil })
+	hold := exec.Command("python3", "-c", `import sqlite3,sys
+d=sqlite3.connect(sys.argv[1])
+d.execute("PRAGMA locking_mode=EXCLUSIVE")
+d.execute("BEGIN EXCLUSIVE")
+print("locked",flush=True)
+sys.stdin.read()
+d.close()`, db)
+	hold.Stderr = os.Stderr
+	release, err := hold.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := hold.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = hold.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		release.Close()
+		if hold.ProcessState == nil {
+			hold.Wait()
+		}
+	}()
+	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "locked\n" {
+		t.Fatalf("holding lock: %q %v", line, err)
+	}
+	if err = os.WriteFile(goFile, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	greeting := func() string {
+		t.Helper()
+		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(PeerIP)}, Timeout: 3 * time.Second}
+		c, err := d.Dial("tcp4", s.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.SetReadDeadline(time.Now().Add(4 * time.Second))
+		line, err := bufio.NewReader(c).ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		return line
+	}
+	if line := greeting(); line != "400 Overview unavailable\r\n" {
+		t.Fatalf("locked: %q", line)
+	}
+	if !strings.Contains(generalLog(s), "readeroverdb "+db+": database is locked") {
+		t.Fatal("missing lock diagnostic")
+	}
+	release.Close()
+	if err = hold.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	testkit.WaitFor(t, 10*time.Second, "same live file reopened", func() bool {
+		line := greeting()
+		if strings.HasPrefix(line, "200 ") || strings.HasPrefix(line, "201 ") {
+			return true
+		}
+		if line != "400 Overview unavailable\r\n" {
+			t.Fatalf("retry: %q", line)
+		}
+		return false
+	})
 }

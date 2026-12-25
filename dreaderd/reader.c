@@ -53,6 +53,9 @@ int   *ReaderSlotAry;
 int   TerminatePending = 0;
 int   CanTerminate = 0;
 time_t   TerminateTime = 0;
+#ifdef SQLITE_READER_ENABLED
+static double LiveRetryAt;	/* failed worker startup, no clients admitted */
+#endif
 static int InitialPending;	/* clients that may still get the
 				 * readerinitialtimeout 400 (counted by
 				 * the last check, plus those added since) */
@@ -243,8 +246,11 @@ ReaderTask(int fd, const char *id)
     LoadExpireCtl(1);
 #ifdef SQLITE_READER_ENABLED
     if (DOpts.ReaderOverSqlite && !OvSqliteOpen(0)) {
-	sleep(60);
-	exit(1);
+	if (!DOpts.ReaderOverLive) {
+	    sleep(60);
+	    exit(1);
+	}
+	LiveRetryAt = MonoMs() + 5000;
     }
 #endif
 
@@ -886,6 +892,21 @@ HandleReaderMsg(ForkDesc *desc)
 	    RTStatusBase(conn->co_Desc->d_Slot, "ACTV %-10s %-30s", vsbuf, hsbuf);
 
 	    StatusUpdate(conn, "(startup)");
+#ifdef SQLITE_READER_ENABLED
+	    /* An initial open failure is logged by OvSqliteOpen. While
+	     * unavailable refuse connections explicitly, without running
+	     * commands on an uninitialized overview handle. */
+	    if (LiveRetryAt) {
+		if (MonoMs() >= LiveRetryAt)
+		    LiveRetryAt = OvSqliteOpen(0) ? 0 : MonoMs() + 5000;
+		if (LiveRetryAt) {
+		    conn->co_Auth.dr_ResultFlags &= ~DR_REQUIRE_DNS;
+		    MBLogPrintf(conn, &conn->co_TMBuf, "400 Overview unavailable\r\n");
+		    NNTerminate(conn);
+		    continue;
+		}
+	    }
+#endif
 	    if (conn->co_Auth.dr_ResultFlags & DR_REQUIRE_DNS) {
 		NNAuthDone(conn);
 	    } else {
