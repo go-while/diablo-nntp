@@ -1300,7 +1300,7 @@ again:
 	     */
 	    r = (read(ov->ov_OFd, &oh, sizeof(oh)) != sizeof(oh));
 	    if (r == 0 && oh.oh_ByteOrder != OH_BYTEORDER) {
-		if (oh.oh_ByteOrder != 0)	/* 0: header not written yet */
+		if (oh.oh_ByteOrder != 0)	/* 0: maybe not written yet */
 		    logit(LOG_CRIT, "Incorrect overview byte order for %s (%s)",
 								group, path);
 		r = -1;
@@ -1337,12 +1337,17 @@ again:
 		if (fstat(ov->ov_OFd, &st) < 0)
 		    st.st_size = 0;
 		lseek(ov->ov_OFd, 0L, 0);
-		if (read(ov->ov_OFd, &oh, sizeof(oh)) != sizeof(oh) ||
+		r = (read(ov->ov_OFd, &oh, sizeof(oh)) != sizeof(oh));
+		if (r != 0 ||
 		    oh.oh_ByteOrder != OH_BYTEORDER ||
 		    (off_t)st.st_size - (off_t)oh.oh_HeadSize < (off_t)sizeof(OverArt)
 		) {
 		    OverExpire save;
 
+		    /* still 0 with the lock held: lost, not on its way */
+		    if (r == 0 && oh.oh_ByteOrder == 0)
+			logit(LOG_CRIT, "Incorrect overview byte order for %s (%s)",
+								group, path);
 		    GetOverExpire(group, &save);
 
 		    /*

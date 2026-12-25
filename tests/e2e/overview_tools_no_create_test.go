@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -134,31 +135,59 @@ func TestOverviewToolsRootThenFeed(t *testing.T) {
 }
 
 // TestOverviewToolsHeaderNotWritten (D-410): dreaderd gives a new overview index its size and then
-// writes the header, so a tool that opens the index in between reads a header of zeros.
-// "dcancel -r" and "dgrpctl masscancel" must not log that as "Incorrect overview byte order" (at
-// LOG_CRIT). An index written with the other byte order is still logged. In both cases the tool
-// writes the header, as nobody holds the lock, and exits 0.
+// writes the header, all under the lock at offset 0, so a tool that opens the index in between
+// reads a header of zeros. "dcancel -r" and "dgrpctl masscancel" must not log that as "Incorrect
+// overview byte order" (at LOG_CRIT). Here the test holds the lock over zeros, waits until the tool
+// waits for it (so it has read them; needs /proc/locks), and writes the header: no line. Zeros while
+// nobody holds the lock are a lost header, and an index can have the other byte order: the tool
+// writes the header anew and logs the line once. It always exits 0.
 func TestOverviewToolsHeaderNotWritten(t *testing.T) {
 	const msg = "Incorrect overview byte order for e2e.test "
-	swapped := overHead("e2e.test")
+	good := overHead("e2e.test")
+	swapped := slices.Clone(good)
 	binary.NativeEndian.PutUint32(swapped[4:], bits.ReverseBytes32(0xF1E2D3C4))
+	slots := make([]byte, 512*32)
 	for _, tc := range []struct {
 		name   string
 		head   []byte
+		held   bool
 		logged int
-	}{{"zeros", make([]byte, len(swapped)), 0}, {"swapped", swapped, 1}} {
+	}{
+		{"being-made", make([]byte, len(good)), true, 0},
+		{"zeros", make([]byte, len(good)), false, 1},
+		{"swapped", swapped, false, 1},
+	} {
 		for prog, args := range map[string][]string{"dcancel": {"-r"}, "dgrpctl": {"masscancel", "e2e.test"}} {
 			t.Run(tc.name+"/"+prog, func(t *testing.T) {
+				if tc.held && runtime.GOOS != "linux" {
+					t.Skip("needs /proc/locks to see that the tool waits for the lock")
+				}
 				s, home := overSite(t, map[string]string{"readergrouphash": "hierarchy"})
 				over := filepath.Join(home, "e2e", "o.0.e2e.test")
-				writeOver(t, over, append(slices.Clone(tc.head), make([]byte, 512*32)...))
+				writeOver(t, over, append(slices.Clone(tc.head), slots...))
 				in := "e2e.test:1\n"
 				if prog == "dgrpctl" {
 					in = "<none@e2e.test>\n"
 				}
-				if out, err := runWith(t, s, in, nil, prog, args...); err != nil {
-					t.Errorf("%s: %v\n%s", prog, err, out)
+				if tc.held {
+					expiryLock(t, over, 0)
 				}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					if out, err := runWith(t, s, in, nil, prog, args...); err != nil {
+						t.Errorf("%s: %v\n%s", prog, err, out)
+					}
+				}()
+				if tc.held {
+					waits := expiryEventually(20, func() bool { return expiryWaits(t, over) })
+					// the close at the end of the write also gives the lock back (POSIX)
+					writeOver(t, over, append(slices.Clone(good), slots...))
+					if !waits {
+						t.Errorf("%s does not wait for the lock", prog)
+					}
+				}
+				<-done
 				if l := generalLog(s); strings.Count(l, msg) != tc.logged {
 					t.Errorf("%q is logged %d times, want %d:\n%s", msg, strings.Count(l, msg), tc.logged, l)
 				}
