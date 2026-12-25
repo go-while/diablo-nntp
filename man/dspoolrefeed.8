@@ -76,8 +76,8 @@ The article then counts as gone.
 If the initial read of the spool header fails, the article counts as gone
 without a separate message.
 On a spool object with
-.BR compresslvl ,
-the same counts and messages apply to uncompressed articles.
+.B compresslvl
+above 0, the same counts and messages apply to uncompressed articles.
 At the end, the counts of written and left-out entries go to standard
 error.
 .SH OPTIONS
@@ -165,7 +165,9 @@ The spool header of an article says whether it is compressed.
 .B compresslvl
 in
 .B dspool.ctl
-can have changed since it was stored.
+can have changed since it was stored, so articles stored with another
+.B compresslvl
+are read too.
 .PP
 On a large spool every article's header is read once; run it at a quiet
 time, or limit it with
