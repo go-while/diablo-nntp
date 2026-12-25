@@ -2620,7 +2620,12 @@ again:
 			    printf("Overview %s compressing\n", path);
 		        }
 			if (!ForReal) {
-			    CompressEligible++;
+			    /* as diablo_minigzip() finds a name that is taken */
+			    snprintf(why, sizeof(why), "%s.gz", path);
+			    if (stat(why, &st) == 0 || errno != ENOENT)
+				printf("Unable to compress %s\n", path);
+			    else
+				CompressEligible++;
 			} else {
 			    int r;
 			    lockTempFiles();

@@ -148,3 +148,53 @@ func TestDexpireoverCompressAlone(t *testing.T) {
 		t.Errorf("after dexpireover -z these files are not as after -y -z: %q\n%s", got, out)
 	}
 }
+
+// TestDexpireoverCompressDryRunNameTaken (D-411): with -n, a data file that cannot be compressed
+// because its .gz name is taken is reported as the real run reports it, and not counted.
+// Input: compressSite, with a .gz file beside the oldest data file; `-y -z -n`, then `-y -z -v`.
+// Expected: both print the same lines for the data files, "Unable to compress" for the oldest one
+// among them. -n: exit status 0, "1 files would be compressed", no file changed. Without -n: exit
+// status 1, "Compressed 1 files", "Compression failed for 1 files", the oldest file and its .gz
+// unchanged.
+// Fails before the fix: -n has no "Unable to compress" line and says "2 files would be compressed".
+func TestDexpireoverCompressDryRunNameTaken(t *testing.T) {
+	s, home, plain, _ := compressSite(t)
+	var gz bytes.Buffer
+	w := gzip.NewWriter(&gz)
+	w.Write([]byte("in the way"))
+	w.Close()
+	if err := os.WriteFile(filepath.Join(home, plain[0]+".gz"), gz.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := compressState(t, s, home)
+	perFile := func(out string) (lines []string) {
+		for _, l := range strings.Split(out, "\n") {
+			if strings.HasPrefix(l, "Overview ") || strings.HasPrefix(l, "Unable to compress ") {
+				lines = append(lines, l)
+			}
+		}
+		return lines
+	}
+	unable := "Unable to compress " + home + plain[0]
+
+	dry, err := s.TryRun("dexpireover", "-y", "-z", "-n")
+	if err != nil || !slices.Contains(perFile(dry), unable) || !strings.Contains(dry, "1 files would be compressed") {
+		t.Errorf("dexpireover -y -z -n: %v, want exit status 0, %q and \"1 files would be compressed\":\n%s", err, unable, dry)
+	}
+	if got := compressDiffer(before, compressState(t, s, home)); len(got) != 0 {
+		t.Errorf("dexpireover -y -z -n changed %q", got)
+	}
+
+	out, err := s.TryRun("dexpireover", "-y", "-z", "-v")
+	if err == nil || !strings.Contains(out, "Compressed 1 files") || !strings.Contains(out, "Compression failed for 1 files") {
+		t.Errorf("dexpireover -y -z -v: %v, want exit status 1, one file compressed and one failed:\n%s", err, out)
+	}
+	if d, r := perFile(dry), perFile(out); !slices.Equal(d, r) {
+		t.Errorf("the lines for the data files differ:\nwith -n    %q\nwithout -n %q", d, r)
+	}
+	changed := []string{"/dexpireover.lock", plain[1], plain[1] + ".gz"}
+	slices.Sort(changed)
+	if got := compressDiffer(before, compressState(t, s, home)); !slices.Equal(got, changed) {
+		t.Errorf("dexpireover -y -z -v changed %q, want %q", got, changed)
+	}
+}
