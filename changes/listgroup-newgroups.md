@@ -1,1 +1,0 @@
-- `dreaderd`: for a client that uses `XNUMBERING rfc3977`, `LISTGROUP` of a group with articles above 2147483647 now lists 2147483647 at most once, for the article that `STAT 2147483647` gives. Before, it came once for each article from that number on (D-444).
