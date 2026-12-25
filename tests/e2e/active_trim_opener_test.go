@@ -86,7 +86,8 @@ func (h *trimHold) finish() {
 //     reader and its feed process have opened the old file; the first of them waits for that
 //     lock, the other one for the append lock, which the first has. Then the trim goes on. An
 //     article gets the number 301, and this number is in the new dactive.kp;
-//   - resize: "dkp -w" for a new group is the only program with the file open and maps it again.
+//   - resize: "dkp -w" for a new group has the file open while another one adds a group. Then it is
+//     the only program with the file open and maps it again.
 //     It keeps its lock there: "dkp -t" finds the file in use (exit status 1, with -B 0), and
 //     the new group is in dactive.kp. If it gives the lock back and takes it again, the trim runs
 //     between the two;
@@ -137,6 +138,13 @@ func TestActiveTrimOpener(t *testing.T) {
 		s := NewReaderSite(t, ReaderOptions{Spool: spool, NoStart: true})
 		db := filepath.Join(s.Dir, "dactive.kp")
 		w := startTrimHold(t, s, so, "resize", "dkp", "-w", db, "a.new", "NB=0000000001")
+		w.step = "opened"
+		if !w.reached() {
+			t.Fatalf("setup: dkp -w ended without the lock:\n%s", w.out.String())
+		}
+		s.Run(t, "dkp", "-w", db, "b.new", "NB=0000000001")
+		touch(t, filepath.Join(w.dir, "opened.go"))
+		w.step = "resize"
 		if !w.reached() {
 			t.Fatalf("setup: dkp -w did not map the file again:\n%s", w.out.String())
 		}
@@ -261,7 +269,7 @@ func TestActiveTrimOpener(t *testing.T) {
 //	TRIMHOLD=trim    after the lock at offset 0 that dkp -t takes first
 //	TRIMHOLD=sort    before the first lock at offset 4: for dkp -t, when it opens the new file
 //	TRIMHOLD=resize  before the shared lock at offset 0 is asked for a second time, or the file
-//	                 is mapped for reading a second time
+//	                 is mapped for reading a second time; before that it waits as with opened
 //	TRIMHOLD=open    as sort, but it only reports, and goes on to ask for the lock
 //	TRIMHOLD=opened  after the first unlock at offset 4, the end of the open; it reports each
 //	                 later lock there too, without a wait
@@ -416,9 +424,10 @@ call(const char *name, int fd, int cmd, void *arg)
     if (strcmp(step, "opened") == 0 && fl->l_type == F_WRLCK && fl->l_start == 4 && opened)
 	hold(step, 0);
     r = real(fd, cmd, arg);
-    if (r == 0 && strcmp(step, "opened") == 0 && fl->l_type == F_UNLCK && fl->l_start == 4 && !opened) {
+    if (r == 0 && fl->l_type == F_UNLCK && fl->l_start == 4 && !opened &&
+	(strcmp(step, "opened") == 0 || strcmp(step, "resize") == 0)) {
 	opened = 1;
-	hold(step, 1);
+	hold("opened", 1);
     }
     if (r == 0 && cmd == F_SETLK && fl->l_type == F_WRLCK && fl->l_start == 0 && strcmp(step, "trim") == 0) {
 	held = 1;
