@@ -76,6 +76,7 @@ openProg(LogInfo *LI, const char *prog)
     int cerr = 0;
     ssize_t n;
 
+    LI->Pid = -1;	/* forget the one before, also when pipe() fails */
     if (pipe(fds) < 0) {
 	syslog(LOG_ERR, "log unable to pipe(): %s", strerror(errno));
 	LI->UseSyslog = 1;
