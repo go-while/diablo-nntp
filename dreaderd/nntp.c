@@ -427,8 +427,9 @@ SelectGroup(Connection *conn, const char *group)
     }
 
     if ((ov = GetOverInfo(group)) != NULL) {
-	if (artBeg < artEnd - ov->ov_Head->oh_MaxArts) {
-	    artBeg = artEnd - ov->ov_Head->oh_MaxArts;
+	/* artEnd has the slot of artEnd - oh_MaxArts */
+	if (artBeg <= artEnd - ov->ov_Head->oh_MaxArts) {
+	    artBeg = artEnd - ov->ov_Head->oh_MaxArts + 1;
 	}
 	PutOverInfo(ov);
     } else {

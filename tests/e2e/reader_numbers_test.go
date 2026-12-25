@@ -272,3 +272,64 @@ func TestReaderHdrTab(t *testing.T) {
 		}
 	}
 }
+
+// TestReaderFullGroupLowMark (D-635): a group with two articles more than its index has slots (8):
+// the last two have overwritten the first two.
+// Setup: the articles from 1 on, and from 2147483649 on.
+// Input: GROUP, LISTGROUP, OVER 1- and STAT without a number, of the low mark and of the number
+// below it; in the second group OVER 1- with XNUMBERING rfc3977 too, where the low mark is the only
+// article that the client can read.
+// Expected: GROUP counts the eight articles that are there, and the low mark is the first of them.
+// **Fails** without the fix: GROUP counts nine from the second article on, and STAT and OVER of
+// that number find nothing.
+func TestReaderFullGroupLowMark(t *testing.T) {
+	const slots, n = 8, 10
+	for _, first := range []int64{1, 2147483649} {
+		t.Run(strconv.FormatInt(first, 10), func(t *testing.T) {
+			st, spool := spoolStore(t)
+			s := NewReaderSite(t, ReaderOptions{Spool: spool, Files: map[string]string{"dexpire.ctl": fmt.Sprintf("*:x30:a%d\n", slots)}})
+			s.Run(t, "dgrpctl", "adjust", "e2e.test", "NE", "="+strconv.FormatInt(first-1, 10))
+			s.Run(t, "dgrpctl", "adjust", "e2e.test", "NB", "="+strconv.FormatInt(first, 10))
+			ls := &largeSite{s: s, first: first}
+			var arts [][]string
+			var numbers []string
+			for i := range n {
+				ls.ids = append(ls.ids, msgID(t))
+				arts = append(arts, newArticle(ls.ids[i], "e2e.test", subjectOf(i), "body"))
+				if i >= n-slots {
+					numbers = append(numbers, strconv.FormatInt(ls.no(i), 10))
+				}
+			}
+			feedReader(t, s, st, "e2e.test", arts...)
+			largeGroupHigh(t, s, ls.no(n-1))
+
+			c := ls.conn(t)
+			defer c.Close()
+			group := fmt.Sprintf("211 %d %d %d e2e.test", slots, ls.no(n-slots), ls.no(n-1))
+			if _, line := c.Cmd("GROUP e2e.test"); line != group {
+				t.Errorf("GROUP e2e.test: %q, want %q", line, group)
+			}
+			if code, line := c.Cmd("STAT"); code != 223 {
+				t.Errorf("STAT after GROUP: %q, want 223", line)
+			}
+			ls.wantStat(t, c, fmt.Sprintf("STAT %s", numbers[0]), n-slots)
+			c.ExpectCmd(423, "STAT %d", ls.no(n-slots-1))
+			if _, line := c.Cmd("LISTGROUP e2e.test"); line != group+" list follows" {
+				t.Errorf("LISTGROUP e2e.test: %q, want %q", line, group+" list follows")
+			}
+			if got := c.ReadDotLines(); !slices.Equal(got, numbers) {
+				t.Errorf("LISTGROUP e2e.test: %q, want %q", got, numbers)
+			}
+			c.ExpectCmd(224, "OVER 1-")
+			ls.wantOver(t, "OVER 1-", c.ReadDotLines(), 2, 3, 4, 5, 6, 7, 8, 9)
+			if first > 1 {
+				c.ExpectCmd(203, "XNUMBERING rfc3977")
+				want := []string{"2147483647 " + ls.ids[n-slots]}
+				if code, got := overviewList(t, c, "OVER 1-"); code != 224 || !slices.Equal(got, want) {
+					t.Errorf("OVER 1- with XNUMBERING rfc3977: %d with %q, want %q", code, got, want)
+				}
+			}
+			c.ExpectCmd(205, "QUIT")
+		})
+	}
+}
