@@ -1,12 +1,12 @@
 package e2e
 
 import (
+	"errors"
 	"fmt"
 	testkit "github.com/go-while/nntp-testkit"
 	"github.com/go-while/nntp-testkit/fakeserver"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -93,84 +93,100 @@ end
 // or in a quiet feed one that an earlier run has renamed. The realtime dnewslink counts too: with
 // maxparallel 1 a realtime feed has one for the backlog beside it, as samples/dnewsfeeds says, but
 // never more. While it still sends the file that an earlier run has renamed, no second one is
-// started: the backlog gets that connection. When it has ended, a new one is started. A lock that
-// cannot be asked for (the shim fails F_GETLK) counts as held.
+// started: the backlog gets that connection. When it has ended, a new one is started, and nothing
+// else with -J; but not while the others have all connections. If it ends between the two passes of
+// a run, its place stays free for that one. A batch dnewslink is not taken for it because of the
+// pid. A lock that cannot be asked for (the shim fails F_GETLK) counts as held.
 // **Fails** on main but for the controls: only the busy files among the first ones counted, and none
 // for the start of the realtime dnewslink.
 func TestMaxParallelCountsBusy(t *testing.T) {
+	const rt1, rt2, rt = "realtime on\n    maxparallel 1", "realtime on\n    maxparallel 2", " realtime " + OutLabel
+	pid := fmt.Sprint(os.Getpid(), " 0") // the test has the locks of the batch ones
 	for _, c := range []struct {
 		name, opts string
 		files      int    // queue files with a number once this run has renamed the active one
 		quiet      bool   // nothing new: the active file is empty and stays
-		again      string // a second run: the realtime dnewslink "runs", still busy with the file, or has "ended"
-		busy, want []int
-		realtime   bool // the realtime dnewslink is started
-		fail       bool // F_GETLK fails
+		busy       []int  // the queue files that are locked
+		seen       string // the pid of the realtime dnewslink before, and the number of its file
+		fail       bool   // F_GETLK fails
+		j          string // "-J": the realtime one has retired, dspoolout is to start the next one
+		again      string // a second run: the realtime one "runs", still busy with the file, or has "ended"
+		want       string // what is started: the numbers of the queue files, and the realtime one
 	}{
-		{"maxparallel 2, two run", "maxparallel 2", 6, false, "", []int{1, 3}, nil, false, false},
-		{"maxparallel 2, one runs", "maxparallel 2", 6, false, "", []int{5}, []int{0}, false, false},
-		{"control: maxparallel 3, one runs", "maxparallel 3", 6, false, "", []int{1}, []int{0, 2}, false, false},
-		{"control: maxparallel 1, no answer", "maxparallel 1", 6, false, "", []int{0}, nil, false, true},
-		{"realtime, maxparallel 2", "realtime on\n    maxparallel 2", 6, false, "", []int{5}, []int{0}, false, false},
-		{"realtime, maxparallel 1, two run", "realtime on\n    maxparallel 1", 6, false, "", []int{1, 5}, nil, false, false},
-		{"control: realtime, maxparallel 1", "realtime on\n    maxparallel 1", 6, false, "", []int{5}, []int{0}, false, false},
-		{"realtime, maxparallel 1, still at an older file", "realtime on\n    maxparallel 1", 1, false, "runs", []int{0}, []int{1}, false, false},
-		{"realtime, maxparallel 2, still at an older file", "realtime on\n    maxparallel 2", 1, false, "runs", []int{0}, []int{1}, false, false},
-		{"control: realtime, maxparallel 1, ended", "realtime on\n    maxparallel 1", 1, false, "ended", []int{0}, []int{0}, true, false},
-		{"control: realtime, maxparallel 2, ended", "realtime on\n    maxparallel 2", 1, false, "ended", []int{0}, []int{0}, true, false},
-		{"quiet, maxparallel 1, the last one is no realtime one", "realtime on\n    maxparallel 1", 6, true, "", []int{5}, nil, false, false},
-		{"quiet, maxparallel 2, two run", "realtime on\n    maxparallel 2", 2, true, "", []int{0, 1}, nil, false, false},
-		{"control: quiet, maxparallel 2, one runs", "realtime on\n    maxparallel 2", 2, true, "", []int{0}, nil, true, false},
-		{"control: quiet, maxparallel 1, one runs", "realtime on\n    maxparallel 1", 1, true, "", []int{0}, nil, true, false},
+		{name: "maxparallel 2, two run", opts: "maxparallel 2", files: 6, busy: []int{1, 3}},
+		{name: "maxparallel 2, one runs", opts: "maxparallel 2", files: 6, busy: []int{5}, want: " 0"},
+		{name: "control: maxparallel 3, one runs", opts: "maxparallel 3", files: 6, busy: []int{1}, want: " 0 2"},
+		{name: "control: maxparallel 1, no answer", opts: "maxparallel 1", files: 6, busy: []int{0}, fail: true},
+		{name: "realtime, maxparallel 2", opts: rt2, files: 6, busy: []int{5}, want: " 0"},
+		{name: "realtime, maxparallel 2, ends during the run", opts: rt2, files: 3, busy: []int{0, 2}, again: "ends"},
+		{name: "realtime, maxparallel 1, two run", opts: rt1, files: 6, busy: []int{1, 5}},
+		{name: "control: realtime, maxparallel 1", opts: rt1, files: 6, busy: []int{5}, want: " 0"},
+		{name: "realtime, maxparallel 1, still at an older file", opts: rt1, files: 1, busy: []int{0}, again: "runs", want: " 1"},
+		{name: "realtime, maxparallel 2, still at an older file", opts: rt2, files: 1, busy: []int{0}, again: "runs", want: " 1"},
+		{name: "control: realtime, maxparallel 1, ended", opts: rt1, files: 1, busy: []int{0}, again: "ended", want: " 0" + rt},
+		{name: "control: realtime, maxparallel 2, ended", opts: rt2, files: 1, busy: []int{0}, again: "ended", want: " 0" + rt},
+		{name: "quiet, maxparallel 1, the last one is no realtime one", opts: rt1, files: 6, quiet: true, busy: []int{5}},
+		{name: "quiet, maxparallel 2, two run", opts: rt2, files: 2, quiet: true, busy: []int{0, 1}},
+		{name: "control: quiet, maxparallel 2, one runs", opts: rt2, files: 2, quiet: true, busy: []int{0}, want: rt},
+		{name: "control: quiet, maxparallel 1, one runs", opts: rt1, files: 1, quiet: true, busy: []int{0}, want: rt},
+		{name: "-J, maxparallel 2, two run", opts: rt2, files: 2, quiet: true, busy: []int{0, 1}, j: "-J"},
+		{name: "control: -J, maxparallel 2, one runs", opts: rt2, files: 6, quiet: true, busy: []int{5}, j: "-J", want: rt},
+		{name: "control: no answer now nor for the realtime one before", opts: rt1, files: 1, quiet: true, busy: []int{0}, seen: "-1 0", fail: true, want: rt},
+		{name: "a batch one has the pid of the realtime one before", opts: rt1, files: 2, quiet: true, busy: []int{1}, seen: pid, want: rt},
+		{name: "control: a batch one has its pid and later its file", opts: rt1, files: 1, quiet: true, seen: pid, again: "file", want: rt},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			peer := newHoldPeer(t)
 			s, dir := d425Site(t, peer, "    "+c.opts+"\n")
-			active := filepath.Join(dir, OutLabel)
+			hold := func(n int) { queueGapHold(t, filepath.Join(dir, fmt.Sprintf("%s.S%05d", OutLabel, n))) }
+			args := []string{c.j + OutLabel, "-n"}
 			if c.quiet {
 				d425Backlog(t, dir, c.files)
-				if err := os.Truncate(active, 0); err != nil {
-					t.Fatal(err)
-				}
+				s.WriteFile(t, "dqueue/"+OutLabel, "")
+				s.WriteFile(t, "dqueue/."+OutLabel+".seq", fmt.Sprintf("0 %d 0 %s\n", c.files, c.seen))
 			} else {
 				d425Backlog(t, dir, c.files-1)
 			}
 			var stop func()
 			for _, n := range c.busy {
 				if c.quiet || n != c.files-1 {
-					queueGapHold(t, fmt.Sprintf("%s.S%05d", active, n))
+					hold(n)
 					continue
 				}
 				// the realtime dnewslink, which keeps the file: the peer never answers
 				cmd, _, done := startDnewslink(t, s, nil, "-r", "-b"+OutLabel, "-h", "127.0.0.1", "-P", strconv.Itoa(peer.Port()))
 				testkit.WaitFor(t, 10*time.Second, "the realtime dnewslink", func() bool { return peer.Open() > 0 })
 				stop = func() { _ = cmd.Process.Kill(); <-done }
+				if c.again == "ends" { // instead of the flush between the two passes
+					kill := fmt.Sprintf("kill -9 %d\nwhile kill -0 %[1]d 2>/dev/null; do :; done\n", cmd.Process.Pid)
+					dbin := filepath.Join(s.Dir, "dbin")
+					if err := errors.Join(os.Remove(dbin), os.Symlink(fakeBin(t, s, map[string]string{"dicmd": kill}), dbin)); err != nil {
+						t.Fatal(err)
+					}
+					args = args[:1]
+				}
 			}
 			if c.fail {
 				s.Env = append(s.Env, lockFaultEnv(preloadShim(t, "getlkfail", getlkSleepSource)), "GETLKSLEEP=fail")
 			}
-			out := s.Run(t, "dspoolout", "-n")
-			if c.again != "" {
-				if c.again == "ended" {
-					stop()
-				}
-				if err := os.WriteFile(active, d425Entry(c.files), 0o644); err != nil {
-					t.Fatal(err)
-				}
-				out = s.Run(t, "dspoolout", "-n")
+			out := s.Run(t, "dspoolout", args...)
+			if c.again == "ended" {
+				stop()
+			} else if c.again == "file" {
+				hold(0)
 			}
-			var got []int
+			if c.again != "" && c.again != "ends" {
+				s.WriteFile(t, "dqueue/"+OutLabel, string(d425Entry(c.files)))
+				out = s.Run(t, "dspoolout", args...)
+			}
+			got := ""
 			for _, l := range strings.Split(out, "\n") {
-				var n int
-				if _, err := fmt.Sscanf(l, d425RunBatch+"%d", &n); err == nil {
-					got = append(got, n)
+				if l, ok := strings.CutPrefix(l, "dspoolout: run"); ok {
+					got += strings.Replace(l, OutLabel+".S0000", "", 1)
 				}
 			}
-			if !slices.Equal(got, c.want) {
-				t.Errorf("a dnewslink is started at the queue files %d, want %d:\n%s", got, c.want, out)
-			}
-			if got := strings.Contains(out, d425RunRealtime); got != c.realtime {
-				t.Errorf("a realtime dnewslink is started: %v, want %v:\n%s", got, c.realtime, out)
+			if got != c.want {
+				t.Errorf("dspoolout starts%s, want%s:\n%s", got, c.want, out)
 			}
 		})
 	}
