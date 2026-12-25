@@ -23,7 +23,7 @@ func TestSQLiteLiveOverview(t *testing.T) {
 		t.Skip("requires SQLite and offline converter")
 	}
 	st, spool := spoolStore(t)
-	s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", "e2e.other", "e2e.wide", "e2e.limit"}, Config: map[string]string{"readercanlock": "all", "readerfeedforks": "2", "readergrouphash": "crc", "hash": "crc", "readerautoaddtoactive": "off"}, Files: map[string]string{"dcontrol.ctl": "cancel:*:*:doit,break\n"}})
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", "e2e.other", "e2e.wide", "e2e.limit", "control.cancel"}, Config: map[string]string{"readercanlock": "all", "readerfeedforks": "2", "readergrouphash": "crc", "hash": "crc", "readerautoaddtoactive": "off"}, Files: map[string]string{"dcontrol.ctl": "cancel:*:*:doit,break\n"}})
 	writer := filepath.Join(s.Bin, "doverwriter")
 	seed := msgID(t)
 	feedReader(t, s, st, "e2e.test", newArticle(seed, "e2e.test", "seed", "hello"))
@@ -86,6 +86,43 @@ func TestSQLiteLiveOverview(t *testing.T) {
 		}
 	}
 	over("e2e.test", seed)
+	// The cancel is filed in its own target group. The next article must
+	// work on that same connection, and both must be visible to a reader.
+	const ctl = "control.cancel"
+	var stored []string
+	for _, method := range []string{"TAKETHIS", "IHAVE"} {
+		t.Run(method, func(t *testing.T) {
+			peer := s.dialFrom(t, PeerIP)
+			defer peer.Close()
+			send := func(mid string, article []string) {
+				t.Helper()
+				if method == "IHAVE" {
+					peer.ExpectCmd(335, "IHAVE %s", mid)
+					peer.MustSend(client.Stuff(article))
+					peer.ExpectStatus(235, mid)
+				} else {
+					peer.MustSend("TAKETHIS " + mid + "\r\n" + client.Stuff(article))
+					peer.ExpectStatus(239, mid)
+				}
+			}
+			self, next := msgID(t), msgID(t)
+			send(self, withHeaders(newArticle(self, ctl, "self", "body"), "Control: cancel "+self))
+			send(next, newArticle(next, ctl, "after", "body"))
+			peer.ExpectCmd(205, "QUIT")
+			stored = append(stored, self, next)
+		})
+	}
+	if t.Failed() {
+		return
+	}
+	if len(stored) > 0 {
+		over(ctl, stored...)
+		// Ignoring the self-cancel must leave an independent Supersedes in force.
+		both := msgID(t)
+		feedReader(t, s, st, ctl, withHeaders(newArticle(both, ctl, "both", "body"),
+			"Control: cancel "+both, "Supersedes: "+stored[0]))
+		over(ctl, append(stored[1:], both)...)
+	}
 	id := msgID(t)
 	a := newArticle(id, "e2e.test,e2e.other", "crosspost", "first", "last")
 	p := s.dialFrom(t, PeerIP)

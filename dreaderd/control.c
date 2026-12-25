@@ -1573,6 +1573,24 @@ CtlCancel(Connection *conn, Control *ctl, const char **cmd, const char *art, con
     const char *firstPart = NULL;
     size_t glen;
 
+#ifdef SQLITE_READER_ENABLED
+    /*
+     * A live cancel is applied after its own article is inserted. Recording
+     * that same ID as absent would make every retry conflict with itself.
+     * Ignore just this action, leaving any other Supersedes intact.
+     */
+    if (DOpts.ReaderOverLive && conn->co_IHaveMsgId &&
+	strcmp(cmd[1], conn->co_IHaveMsgId) == 0) {
+	char logbuf[1024];
+
+	snprintf(logbuf, sizeof(logbuf), "%s cancels itself, not run", cmd[1]);
+	LogCmd(conn, '-', logbuf);
+	if (DRIncomingLogPat != NULL)
+	    LogIncoming("%s - %s%s", conn->co_Auth.dr_Host, "", logbuf);
+	return(NULL);
+    }
+#endif
+
     /*
      * readercanlock none (readersupersedelock none for a supersede) executes no cancel or supersede (as INN's docancels
      * none): refuse it here, before the overview of its groups is scanned
