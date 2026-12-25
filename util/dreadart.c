@@ -388,9 +388,10 @@ DumpArticle(char *fname, History *h, const char *msgid)
 	}
 	if ((uint8)ah.Magic1 == (uint8)STORE_MAGIC1 &&
 				(uint8)ah.Magic2 == (uint8)STORE_MAGIC2) {
-	    /* data from disk: the lengths must fit the article */
+	    /* data from disk: the lengths and the format must fit the article */
 	    if ((uint8)ah.HeadLen > artSize ||
-			ah.ArtHdrLen > (uint32)artSize - (uint8)ah.HeadLen) {
+			ah.ArtHdrLen > (uint32)artSize - (uint8)ah.HeadLen ||
+			!SpoolFormatOk(ptr, artSize, 0)) {
 		if (rv == 0)
 		    fprintf(LogFo, " badArtHeader");
 		rv = 1;
