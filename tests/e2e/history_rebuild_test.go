@@ -634,7 +634,8 @@ func rebuildLongerRest(a [][]byte) []rebuildPiece {
 
 // spoolReadSource is an LD_PRELOAD library: a buffer whose size is a multiple of the page size gets
 // a page behind it that cannot be read, so a read past its end ends the program. When a spool file
-// (/B.xxxx) is read into such a buffer, it marks that (SHIM_MARK).
+// (/B.xxxx) is read into such a buffer, it marks that (SHIM_MARK). With NO_GUARD defined it leaves the
+// buffers alone, for programs that call realloc().
 //
 // When byte SHIM_AT of the spool file B.0001 is read, it first cuts the file to SHIM_CUT bytes, as the
 // feeder cuts off an article that it has taken back. Without SHIM_CUT that byte is in a bad block of
@@ -660,6 +661,7 @@ const spoolReadSource = `#define _GNU_SOURCE
 static char *base[SLOTS];
 static size_t size[SLOTS];
 
+#ifndef NO_GUARD
 void *
 malloc(size_t len)
 {
@@ -700,6 +702,7 @@ free(void *p)
 	real = (void (*)(void *))dlsym(RTLD_NEXT, "free");
     real(p);
 }
+#endif
 
 static void
 guarded(int fd, char *buf)
@@ -999,6 +1002,96 @@ func TestHistoryRebuildCutAndReadError(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestHistoryRebuildArticleTakenBack (D-570): when two peers send the same article at the same time,
+// the feeder takes the second copy back, and writes the next article over it or cuts the file off
+// there. A history that diloadfromspool makes before that can get the entry of this copy. The next
+// run finds the other copy and must put its place into the entry: the feeder does not find the article
+// at the old one. The same when the length of an entry is wrong, or when the copy has lost its end.
+// An entry whose article is still at its place stays (it has a NUL in a line before its Message-ID).
+func TestHistoryRebuildArticleTakenBack(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		before, later []string // the articles in B.0001 at the first run and after it
+	}{
+		{"longer article there", []string{"first", "back"}, []string{"first", "longer"}},
+		{"article of the same length there", []string{"first", "back"}, []string{"first", "same"}},
+		{"cut off", []string{"first", "back"}, []string{"first"}},
+		{"file gone", []string{"first", "back"}, nil},
+		{"still there", []string{"first", "back"}, []string{"first", "back"}},
+		{"end lost", []string{"first", "back"}, []string{"first", "lost"}},
+		{"wrong length", []string{"first", "longer"}, []string{"first", "same"}},
+	} {
+		for _, gz := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/gzip %v", c.name, gz), func(t *testing.T) {
+				ids := rebuildIDs(t, 3)
+				id := map[string]string{"first": ids[0], "back": ids[1], "good": ids[1], "same": ids[2], "longer": ids[2], "lost": ids[1]}
+				text := make(map[string]string)
+				for name, fill := range map[string]int{"first": 0, "back": 100, "good": 150, "longer": 200,
+					"same": 100 + 2*(len(ids[1])-len(ids[2]))} { // the id is in the text twice
+					text[name] = rebuildText(id[name], "X-Fill: "+strings.Repeat("x", fill))
+				}
+				text["lost"] = text["back"]
+				text["back"] = strings.Replace(text["back"], "Subject: r", "Subject: \x00", 1)
+				if len(text["same"]) != len(text["back"]) {
+					t.Fatal("setup: the lengths are not the same")
+				}
+				s := NewSite(t, SiteOptions{NoStart: true, Setup: PrimeHostCache})
+				dir := fmt.Sprintf("D.%08x/", rebuildSlot())
+				hist := filepath.Join(s.Dir, "dhistory")
+				os.Remove(hist)
+				var want map[string]string // the entries of the articles that are in the spool
+				run := func(loaded string, args []string, files ...[]string) {
+					t.Helper()
+					want = make(map[string]string)
+					lost := 0                              // articles without their end, reported with two lines
+					for i := len(files) - 1; i >= 0; i-- { // the entry of the first file counts
+						name, off := fmt.Sprintf("%sB.%04x", dir, i+1), 0
+						var arts [][]byte
+						for _, a := range files[i] {
+							b := rebuildArt(text[a], gz)
+							if a == "lost" {
+								clear(b[len(b)-20:])
+								lost++
+							} else {
+								want[id[a]] = fmt.Sprintf("[%s off=%d len=%d", name, off, 24+len(text[a]))
+							}
+							arts = append(arts, b)
+							off += len(b)
+						}
+						rebuildWrite(t, s, name, arts...)
+						if arts == nil {
+							os.Remove(filepath.Join(s.Dir, "spool", "news", name))
+						}
+					}
+					stdout, stderr, exit := rebuildRun(t, s, s.Dir, append(args, "-a", "-q", "-F", hist)...)
+					if exit != 0 || strings.Count(stderr, "\n") != 2*lost || !strings.Contains(stdout, "diload: "+loaded) {
+						t.Errorf("exit status %d, %q, %q, want %d lines and %q", exit, stderr, stdout, 2*lost, loaded)
+					}
+					for id, w := range want {
+						f := strings.Fields(rebuildLookup(s, hist, id) + " x x x x x x x")
+						if e := strings.Join([]string{f[0], f[5], f[6]}, " "); e != w {
+							t.Errorf("%s has the entry %q, want %q", id, e, w)
+						}
+					}
+				}
+				run("", []string{"-f"}, c.before)
+				again := []string{"-f", "-u"}
+				if gz {
+					again = nil // on a history as diablo has it open
+				}
+				run("", again, c.later, []string{"good"})
+				run("0/", again, c.later, []string{"good"})
+				rebuildStart(t, s)
+				for id := range want {
+					if reply, whole := rebuildServed(t, s, id); !whole {
+						t.Errorf("%s is not served: %s", id, reply)
+					}
+				}
+			})
+		}
 	}
 }
 

@@ -447,7 +447,7 @@ InflateArticle(int fd, char *fname, off_t offset, const SpoolArtHdr *ah, int *ar
 	baseLen = need;
     }
     bcopy(ah, base, ah->HeadLen);
-    if (SpoolGunzip(fd, offset + ah->HeadLen, base + ah->HeadLen, ah->ArtLen) < 0) {
+    if (SpoolGunzip(fd, offset + ah->HeadLen, ah, base + ah->HeadLen, NULL) < 0) {
 	fprintf(stderr, "Unable to uncompress the article at %lld in %s\n",
 						(long long)offset, fname);
 	return(NULL);

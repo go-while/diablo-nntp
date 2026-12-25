@@ -145,6 +145,7 @@ TestCheckgroupsVerifyDgpBlocks 0.38
 TestCheckgroupsVerifySkipped 0.06
 TestCheckgroupsVerifyTakesGroups 1.86
 TestChecksumListNotRejectedAsBinary 0.05
+TestCompressedArticleBeforeBadBlock 0.05
 TestCompressedOverviewFullTempKeepsReader 10.06
 TestConfigLongLine 0.00
 TestConfigPathPercent 0.01
@@ -161,6 +162,7 @@ TestControlMailRuleTempFile 0.59
 TestControlWithoutFromNoFdLeak 1.59
 TestCtypeHighByteInCacheHeader 0.06
 TestCtypeHighByteInGroupDesc 0.01
+TestD359GzipMagicError 0.01
 TestD371DgrpctlListGroupHashFileIter 0.16
 TestD371DreadoverIter 0.21
 TestD371DreadoverIterZeroControl 0.14
@@ -862,6 +864,7 @@ TestHistoryOpenDuringDhisexpireFailure 3.17
 TestHistoryOpenWaitsForFastWriter 0.05
 TestHistoryReadOnlyWaitsForCreator 0.04
 TestHistoryRebuildArticleInText 5.00
+TestHistoryRebuildArticleTakenBack 0.90
 TestHistoryRebuildCutAndReadError 1.50
 TestHistoryRebuildCutByFewBytes 1.80
 TestHistoryRebuildCutLastArticle 13.80
