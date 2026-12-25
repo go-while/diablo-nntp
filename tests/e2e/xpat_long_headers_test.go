@@ -31,8 +31,9 @@ func xpatHeaderSite(t *testing.T, config map[string]string, headers []string) *S
 // times "a", "b". From its 221 to its end another client of the same reader process asks for the DATE
 // again and again. The XPAT must list the articles 20, 40 and 60, and at least 10 DATEs must be answered
 // before it ends: a pass of XPAT takes two of these articles, so there are about 30 passes. The number of
-// answers does not depend on the speed of the host. (A USE_OVER_MADVISE build, off by default, ends a pass
-// only with a window of the overview, and answers fewer.)
+// answers does not depend on the speed of the host. With the pauses below, 10 of them need 50 ms; the XPAT
+// took 1.9 seconds on the fastest test host. (The 10 does not hold for a USE_OVER_MADVISE build, which is off
+// by default: it ends a pass only with a window of the overview, and answers fewer.)
 //
 // Then an XPAT of three articles with a pattern of 1802 bytes (readerxpatmaxlen 2000), for which one
 // article alone is more than a pass allows: it must end and list the article 20.
