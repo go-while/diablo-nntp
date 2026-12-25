@@ -557,6 +557,13 @@ DoExpire(int fd, int hsize, int rsize)
 	}
 
 	if (n == 0) {
+	    /*
+	     * From here on output that nobody reads any more must not end
+	     * the run: it would leave the history marked dead, or the new one
+	     * in use without a backup.
+	     */
+	    rsignal(SIGPIPE, SIG_IGN);
+
 	    /* what can still be found out while the old history is in use */
 	    if (DonePause == 0 && UseNewHistory) {
 		struct stat st;
@@ -1025,8 +1032,7 @@ CopyNew(void)
  * in place; after the rename the new one is installed, and the run goes on
  * to its normal end (only the copy of a backup can still be ended by them,
  * see CopyBackup()).  A rename that fails still marks the old history
- * alive, in Fail().  SIGPIPE is ignored too: output that nobody reads any
- * more must not end the run before the backup is copied.
+ * alive, in Fail().
  */
 void
 InstallNew(void)
@@ -1034,7 +1040,6 @@ InstallNew(void)
     rsignal(SIGINT, SIG_IGN);
     rsignal(SIGHUP, SIG_IGN);
     rsignal(SIGTERM, SIG_IGN);
-    rsignal(SIGPIPE, SIG_IGN);
     if (rename(FileCopy ? InstallTmp : NewFileName, FileName) == -1)
 	Fail(NewFileName, "Unable to rename new history");
     DeadFd = -1;	/* replaced: not for Fail() to mark alive either */
