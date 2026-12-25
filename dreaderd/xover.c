@@ -481,7 +481,13 @@ NNStartListOverview(Connection *conn, const char *hdr, const char *ran, const ch
 	}
 
 	/* Protect against some overflow modes around 2^31 with RFC3977... */
-	{
+	if (conn->co_Numbering == CON_RFC3977) {
+	    /* 2^31-1 is one article, in a group above it the low mark */
+	    artno_t top = artno_input(conn->co_ArtBeg, conn->co_ArtEnd, 0x7FFFFFFFLL, CON_RFC3977);
+
+	    if (conn->co_ListEndNo > top)
+		conn->co_ListEndNo = top;
+	} else {
 	    artno_t xlb = artno_art(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_ListBegNo, conn->co_Numbering);
 	    artno_t xle = artno_art(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_ListEndNo, conn->co_Numbering);
 

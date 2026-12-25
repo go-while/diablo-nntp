@@ -1,0 +1,1 @@
+- `dreaderd`: a client that uses `XNUMBERING rfc3977` sees one article, 2147483647, in a group that lies above that number as a whole: the low mark of the group. `OVER`, `XOVER`, `XZVER`, `HDR`, `XHDR` and `XPAT` now list it also for a range that starts below it (`OVER 1-`, `OVER 1-2147483647`). Before, the list was empty (D-610).
