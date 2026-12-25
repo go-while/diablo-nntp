@@ -257,7 +257,8 @@
 #
 # The netremote option specifies a NetRemote server for username/pass
 # authentication.  This option needs to be enabled at compile time - see
-# lib/vendor.h
+# lib/vendor.h.  The server's answer is not encrypted and nothing ties it
+# to the request, so the network to that server must be a trusted one.
 #
 # The pam option specifies a PAM service for username/pass authentication.
 # This option needs to be enabled at compile time - see lib/vendor.h
@@ -552,9 +553,11 @@ end
 #
 # The following algorithm is used for matching:
 #
-# - If we are authenticating, then the first matching pattern and auth
-#   method applies
-# - Otherwise last matching pattern applies
+# - If we are authenticating, then the last matching pattern and auth
+#   method applies (a later matching line without auth replaces it, and
+#   the login is refused unless its readerdef has ignoreauthinfo)
+# - Otherwise last matching pattern that needs no login applies, or the
+#   first one that needs a login if there is no other
 #
 #access [identuser@]hostpattern		areader
 #access [identuser@]db:[type_]dbfile	areader

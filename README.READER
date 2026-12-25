@@ -451,7 +451,9 @@
     diablo.config (see samples/diablo.config).  The default, require-auth,
     is INN's docancels default: only articles that carry a Cancel-Lock can be
     withdrawn, and only with a matching key.  Set 'readercanlock all' for the
-    old behaviour (every cancel executed).
+    old behaviour (every cancel executed).  An executed cancel takes the
+    article out of the overview (groups and article numbers) only: by its
+    Message-ID it can be read as long as a spool or the reader cache has it.
 
     An article with a Supersedes header is always accepted and stored,
     whatever readercanlock is set to.  The article it replaces is removed

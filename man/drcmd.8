@@ -70,7 +70,11 @@ prints statistics per virtual server.
 ]
 \- without arguments, prints the current reader settings of diablo.config;
 with a directive, prints that one; with a directive and a value, changes it
-in the running server.  Options shown with a '*' cannot be changed while
+in the main process of the running server.  Reader, feed and DNS processes
+that already run keep the old value: to change it for them, change
+diablo.config and restart dreaderd.  readerdnswait, readerdnsqueue,
+readerdnscachettl and readerdnscachenegttl are used by the main process
+itself and count at once.  Options shown with a '*' cannot be changed while
 the server is running.
 .PP
 .B pause
