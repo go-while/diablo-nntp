@@ -423,7 +423,7 @@ dumpInDetStats(FILE *fo, char *hostname, FeedStats *fs, int raw)
     if (fs->RecStats.TimeStart == 0)
 	return;
     if (raw)
-	fprintf(fo, "INFEEDDETAIL %-20s secs=%u ihave=%d chk=%d takethis=%d rec=%d acc=%d ref=%d precom=%d postcom=%d his=%d badmsgid=%d ifilthash=%d rej=%d ctl=%d failsafe=%d misshdrs=%d tooold=%d grpfilt=%d intspamfilt=%d extspamfilt=%d incfilter=%d nospool=%d ioerr=%d notinactv=%d pathtab=%d ngtab=%d posdup=%d hdrerr=%d toosmall=%d incompl=%d nul=%d nobytes=%d proto=%d msgidmis=%d err=%d toobig=%d recbytes=%.0f accbytes=%.0f rejbytes=%.0f\n",
+	fprintf(fo, "INFEEDDETAIL %-20s secs=%u ihave=%u chk=%u takethis=%u rec=%u acc=%u ref=%u precom=%u postcom=%u his=%u badmsgid=%u ifilthash=%u rej=%u ctl=%u failsafe=%u misshdrs=%u tooold=%u grpfilt=%u intspamfilt=%u extspamfilt=%u incfilter=%u nospool=%u ioerr=%u notinactv=%u pathtab=%u ngtab=%u posdup=%u hdrerr=%u toosmall=%u incompl=%u nul=%u nobytes=%u proto=%u msgidmis=%u err=%u toobig=%u recbytes=%.0f accbytes=%.0f rejbytes=%.0f\n",
 				hostname,
 				(int)(time(NULL) - fs->RecStats.TimeStart),
 				fs->RecStats.Stats[STATS_IHAVE],
@@ -466,7 +466,7 @@ dumpInDetStats(FILE *fo, char *hostname, FeedStats *fs, int raw)
 				fs->RecStats.RejectedBytes
 	);
     else
-	fprintf(fo, "INFEEDDETAIL %-20s secs=%u ihave=%d chk=%d takethis=%d rec=%d acc=%d ref=%d precom=%d postcom=%d his=%d badmsgid=%d ifilthash=%d rej=%d ctl=%d failsafe=%d misshdrs=%d tooold=%d grpfilt=%d intspamfilt=%d extspamfilt=%d incfilter=%d nospool=%d ioerr=%d notinactv=%d pathtab=%d ngtab=%d posdup=%d hdrerr=%d toosmall=%d incompl=%d nul=%d nobytes=%d proto=%d msgidmis=%d err=%d toobig=%d recbytes=%s accbytes=%s rejbytes=%s\n",
+	fprintf(fo, "INFEEDDETAIL %-20s secs=%u ihave=%u chk=%u takethis=%u rec=%u acc=%u ref=%u precom=%u postcom=%u his=%u badmsgid=%u ifilthash=%u rej=%u ctl=%u failsafe=%u misshdrs=%u tooold=%u grpfilt=%u intspamfilt=%u extspamfilt=%u incfilter=%u nospool=%u ioerr=%u notinactv=%u pathtab=%u ngtab=%u posdup=%u hdrerr=%u toosmall=%u incompl=%u nul=%u nobytes=%u proto=%u msgidmis=%u err=%u toobig=%u recbytes=%s accbytes=%s rejbytes=%s\n",
 				hostname,
 				(int)(time(NULL) - fs->RecStats.TimeStart),
 				fs->RecStats.Stats[STATS_IHAVE],
@@ -578,7 +578,7 @@ dumpSpoolDetStats(FILE *fo, char *hostname, FeedStats *fs, int raw)
     if (fs->SpoolStats.TimeStart == 0)
 	return;
     if (raw)
-	fprintf(fo, "SPOOLDETAIL %-20s secs=%u con=%u stat=%u statmiss=%d statexp=%d staterr=%d article=%u articlemiss=%d articleexp=%d articleerr=%d articlepro=%d head=%u headmiss=%d headexp=%d headerr=%d headpro=%d body=%u bodymiss=%d bodyexp=%d bodyerr=%d bodypro=%d bytes=%.0f\n",
+	fprintf(fo, "SPOOLDETAIL %-20s secs=%u con=%u stat=%u statmiss=%u statexp=%u staterr=%u article=%u articlemiss=%u articleexp=%u articleerr=%u articlepro=%u head=%u headmiss=%u headexp=%u headerr=%u headpro=%u body=%u bodymiss=%u bodyexp=%u bodyerr=%u bodypro=%u bytes=%.0f\n",
 				hostname,
 				(int)(time(NULL) - fs->SpoolStats.TimeStart),
 				fs->SpoolStats.ConnectCnt,
@@ -604,7 +604,7 @@ dumpSpoolDetStats(FILE *fo, char *hostname, FeedStats *fs, int raw)
 				fs->SpoolStats.ArtsBytesSent
 		);
     else
-	fprintf(fo, "SPOOLDETAIL %-20s secs=%u con=%u stat=%u statmiss=%d statexp=%d staterr=%d article=%u articlemiss=%d articleexp=%d articleerr=%d articlepro=%d head=%u headmiss=%d headexp=%d headerr=%d headpro=%d body=%u bodymiss=%d bodyexp=%d bodyerr=%d bodypro=%d bytes=%s\n",
+	fprintf(fo, "SPOOLDETAIL %-20s secs=%u con=%u stat=%u statmiss=%u statexp=%u staterr=%u article=%u articlemiss=%u articleexp=%u articleerr=%u articlepro=%u head=%u headmiss=%u headexp=%u headerr=%u headpro=%u body=%u bodymiss=%u bodyexp=%u bodyerr=%u bodypro=%u bytes=%s\n",
 				hostname,
 				(int)(time(NULL) - fs->SpoolStats.TimeStart),
 				fs->SpoolStats.ConnectCnt,

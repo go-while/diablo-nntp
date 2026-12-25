@@ -5336,7 +5336,7 @@ LogSession(void)
 {
     time_t t = time(NULL);
     int32 dt = t - SessionMark;
-    int32 nuse;
+    uint32 nuse;
 
     nuse = Stats.RecStats.Stats[STATS_CHECK] +
 					Stats.RecStats.Stats[STATS_IHAVE];
