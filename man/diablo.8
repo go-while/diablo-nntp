@@ -127,11 +127,11 @@ feeds.  New connections and dicmd get no answer in that time.  The filter has
 and goes on.  It kills the filter program and all processes in its process
 group (SIGKILL).  If the filter is on a TCP port, Diablo closes the
 connection.  The time to connect to a TCP port is not part of the 60 seconds.
-That article is not judged.  Feeds with nospam and feeds with onlyspam both
-get it.  Diablo starts the filter again after a pause of 5 minutes.  If the
-filter fails in another way, the pause is at most 15 minutes.  The log gives
-the length of the pause.  Articles that Diablo handles during the pause are
-not judged either.
+An article that the filter did not answer in time is not judged.  Feeds with
+nospam and feeds with onlyspam both get it.  Diablo starts the filter again
+after a pause of 5 minutes.  If the filter fails in another way, the pause is
+at most 15 minutes.  The log gives the length of the pause.  Articles that
+Diablo handles during the pause are not judged either.
 .PP
 .B \-h reportedhostname
 .PP
