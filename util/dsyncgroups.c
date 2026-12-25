@@ -319,12 +319,16 @@ main(int ac, char **av)
 	    if (*ptr == 0)
 		ptr = av[++i];
 	    if ((p = strrchr(ptr, ':')) != NULL) {
-		*p++ = 0;
-		BindPort = p;
-		BindHost = strdup(SanitiseAddr(ptr));
-	    } else {  
-		BindHost = strdup(SanitiseAddr(ptr));
+		struct in6_addr a;
+		int whole = strchr(p, ']') != NULL || inet_pton(AF_INET6, ptr, &a) == 1;
+
+		*p = 0;
+		if (whole && inet_pton(AF_INET6, ptr, &a) != 1)
+		    *p = ':';	/* [::1] or ::1: the colon is the address's (D-597) */
+		else
+		    BindPort = p + 1;
 	    }
+	    BindHost = strdup(SanitiseAddr(ptr));
 	    break;
 	case 'C':
 	    if (*ptr == 0)
