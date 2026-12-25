@@ -2,9 +2,11 @@ package e2e
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -65,7 +67,7 @@ func TestReaderHtpasswdAuth(t *testing.T) {
 
 	write := func(lines ...string) {
 		t.Helper()
-		// replace the file by rename, as htpasswd does: a login never sees a half-written file
+		// replace the file by rename: a login never sees a half-written file
 		tmp := htfile + ".new"
 		if err := os.WriteFile(tmp, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -230,5 +232,89 @@ access ` + PeerIP + ` feed
 			t.Errorf("logged in through a script that cannot start: %s", line)
 		}
 		c.Close()
+	}
+}
+
+// htCacheDriver loads the script as a dreaderd worker does and runs the steps on standard input
+// in one interpreter, with a clock that the steps set: "edit MTIME LINE" writes LINE into the
+// file in place (same inode) and sets its mtime, "login NOW USER PASS" prints the answer.
+const htCacheDriver = `
+use strict; use warnings;
+our $now = 0;
+BEGIN { no warnings 'once'; *CORE::GLOBAL::time = sub () { $now } }
+my ($script, $file) = @ARGV;
+@ARGV = ('-f', $file);
+do $script or die "$script: ", $@ || $!;
+while (<STDIN>) {
+    chomp;
+    my ($op, $t, @w) = split / /;
+    if ($op eq 'edit') {
+	open(my $fh, '>', $file) or die "$file: $!";
+	print $fh "$w[0]\n";
+	close($fh) or die "$file: $!";
+	utime($t, $t, $file) or die "$file: $!";
+    } else {
+	$now = $t;
+	print checkuser(@w), "\n";
+    }
+}
+`
+
+// TestHtpasswdAuthCache: when contrib/htpasswd-auth.pl may use its copy of the password file.
+// Setup: the script in one perl, a file with one user that is rewritten in place with the same
+// size, and times that the test sets (mtime with utime, the clock of the script), so nothing
+// depends on the speed of the host. Input: logins before and after a second edit in the same
+// second, with the clock right, with an mtime in the future and with a clock that was set back.
+// Expected: a login never gets the contents before the last edit (D-370); a file that was at
+// least 2 seconds old when it was loaded is not read again. Skipped without perl.
+func TestHtpasswdAuthCache(t *testing.T) {
+	if _, err := exec.LookPath("perl"); err != nil {
+		t.Skip("no perl")
+	}
+	script := filepath.Join(filepath.Dir(bin(t)), "contrib", "htpasswd-auth.pl")
+	if _, err := os.Stat(script); err != nil {
+		t.Skip("no contrib/htpasswd-auth.pl next to DIABLO_BIN: " + err.Error())
+	}
+	const m = 1700000000 // the second of the edits
+	const yes, no = "100 Success", "0"
+	edit := func(mtime int, user string) string {
+		return fmt.Sprintf("edit %d %s:%s", mtime, user, htVectors[1].hash)
+	}
+	login := func(now int, user string) string { return fmt.Sprintf("login %d %s %s", now, user, htPass) }
+	for _, tc := range []struct {
+		name  string
+		steps []string
+		want  []string // the answers of the logins
+	}{
+		{"two edits in one second", []string{
+			edit(m, "old"), login(m, "old"), edit(m, "new"), login(m+5, "old"), login(m+5, "new"),
+		}, []string{yes, no, yes}},
+		{"mtime in the future", []string{
+			edit(m+3600, "old"), login(m, "old"), edit(m+3600, "new"), login(m+1, "old"), login(m+1, "new"),
+			edit(m+3600, "old"), login(m+3700, "new"), login(m+3700, "old"),
+		}, []string{yes, no, yes, no, yes}},
+		{"clock set back to the second of the mtime", []string{
+			edit(m, "old"), login(m+9, "old"), edit(m, "new"), login(m, "old"), login(m, "new"),
+			edit(m, "old"), login(m+9, "new"), login(m+9, "old"),
+		}, []string{yes, no, yes, no, yes}},
+		// the last edit cannot happen with a right clock: it shows that the file was not read
+		{"stable file stays cached", []string{
+			edit(m, "old"), login(m+1, "old"), login(m+2, "old"), edit(m, "new"), login(m+9, "old"), login(m+9, "new"),
+		}, []string{yes, yes, yes, no}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command("perl", "-e", htCacheDriver, script, filepath.Join(t.TempDir(), "htpasswd"))
+			cmd.Env = append(os.Environ(), "LC_ALL=C") // no warning about a missing locale
+			cmd.Stdin = strings.NewReader(strings.Join(tc.steps, "\n") + "\n")
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
+			if err != nil || stderr.Len() > 0 {
+				t.Fatalf("perl: %v\n%s", err, stderr.String())
+			}
+			if got := strings.Split(strings.TrimSpace(string(out)), "\n"); !slices.Equal(got, tc.want) {
+				t.Errorf("steps:\n%s\nanswers %q, want %q", strings.Join(tc.steps, "\n"), got, tc.want)
+			}
+		})
 	}
 }
