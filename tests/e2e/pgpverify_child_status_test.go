@@ -356,7 +356,7 @@ const (
 )
 
 // TestPgpverifyV3KeyMD5Refused: signatures by version 3 (PGP 2.x) keys and signatures made with
-// MD5 are insecure. gpgv 2.1 and later check neither, but gpgv 1.4 checks both, so pgpverify
+// MD5 are insecure. gpgv 2.1 and later check neither, but gpgv 1.4 before 1.4.20 checks both, so pgpverify
 // refuses them whatever the verifier: exit 2, nothing printed, the reason on standard error.
 // The test host has no gpgv1, so a stand-in gpgv1 (pgpvGpgv1) prints the status lines GnuPG 1.4
 // writes (its VALIDSIG line has the fields of 2.x's: doc/DETAILS and g10/mainproc.c of 1.4).
