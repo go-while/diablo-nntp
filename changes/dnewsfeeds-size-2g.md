@@ -1,0 +1,1 @@
+- diablo: `maxsize` and `minsize` of `2g` and more in dnewsfeeds are a limit that no article reaches. Before, the number did not fit: with `maxsize 2g` or `3g` the feed got no article at all, `minsize 2g` had no effect, and `4g` was no limit for both. A `minsize` of `2g` or more now keeps every article from the feed, as it says (D-292).
