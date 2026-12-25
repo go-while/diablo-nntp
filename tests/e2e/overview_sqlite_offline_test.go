@@ -86,6 +86,7 @@ func testOfflineOverviewSQLite(t *testing.T, tool, layout, hash string) {
 	})
 	var articles [][]string
 	var cancelID string
+	var firstID string
 	for number := 1; number <= 72; number++ {
 		if number == 2 {
 			continue
@@ -94,6 +95,7 @@ func testOfflineOverviewSQLite(t *testing.T, tool, layout, hash string) {
 		groups := "e2e.test"
 		xref := fmt.Sprintf("Xref: %s e2e.test:%d", PathHost, number)
 		if number == 1 {
+			firstID = id
 			groups += ",e2e.other"
 			xref += " e2e.other:" + crosspostNumber
 		}
@@ -329,6 +331,9 @@ with sqlite3.connect(sys.argv[1]) as db:
 `
 	if out, err := exec.Command("python3", "-c", sparseBounds, database, crosspostNumber).CombinedOutput(); err != nil {
 		t.Fatalf("sparse bounds and number: %v\n%s", err, out)
+	}
+	if os.Getenv("E2E_SQLITE_READER") == "1" && layout == "crc" && hash == "crc" {
+		testSQLiteSnapshotReader(t, s, database, firstID, crosspostNumber)
 	}
 	if after := overviewFileHashes(t, snapshot); !maps.Equal(before, after) {
 		t.Errorf("offline conversion or verification changed the native source")
