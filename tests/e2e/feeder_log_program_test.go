@@ -165,7 +165,7 @@ waitpid(pid_t pid, int *status, int options)
 func TestFeederLogProgramPidAgain(t *testing.T) {
 	so, dir := preloadShim(t, "pidagain", syslogFileSource+pidAgainSource), t.TempDir()
 	pidFile, sys := filepath.Join(dir, "pid"), filepath.Join(dir, "syslog")
-	prog := pgpvScript(t, dir, "logprog", "echo $$ > "+pidFile, "read -r l", "exit 7")
+	prog := pgpvScript(t, dir, "logprog", "echo $$ > "+pidFile, "read -r l", `echo "$l" >> `+sys, "exit 7")
 	s := NewSite(t, SiteOptions{Env: []string{lockFaultEnv(so), "SYSLOG_FILE=" + sys},
 		Config: map[string]string{"path_incominglog": "|" + prog}})
 	p := s.Peer(t)
@@ -186,9 +186,12 @@ func TestFeederLogProgramPidAgain(t *testing.T) {
 		fifo, err = os.OpenFile(hosts, os.O_WRONLY|syscall.O_NONBLOCK, 0)
 		return err == nil
 	})
-	feedQueueArticle(t, p)
-	time.Sleep(500 * time.Millisecond) // the main process logs it
-	fifo.Close()                       // the rebuild ends
+	defer fifo.Close()
+	id := feedQueueArticle(t, p)
+	if !outqWithin(10*time.Second, func() bool { b, _ := os.ReadFile(sys); return strings.Contains(string(b), id) }) {
+		t.Errorf("the main process does not log the second article while the host cache is made")
+	}
+	fifo.Close() // the rebuild ends
 	if err := os.Remove(hosts); err != nil {
 		t.Fatal(err)
 	}
