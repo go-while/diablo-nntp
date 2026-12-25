@@ -448,7 +448,7 @@ SelectGroup(Connection *conn, const char *group)
 	conn->co_GroupName = zallocStr(&conn->co_MemPool, group);
     }
 
-    conn->co_ArtNo = artBeg;
+    conn->co_ArtNo = artno_low(artBeg, artEnd, conn->co_Numbering);
     conn->co_ArtBeg = artBeg;
     conn->co_ArtEnd = artEnd;
     if (artEnd < artBeg)

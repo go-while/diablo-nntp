@@ -805,7 +805,7 @@ NNTPListGroup(Connection *conn, char **pptr)
     }
 
     /* the range, in the client's numbering: n, n- or n-m */
-    beg = conn->co_ArtBeg;
+    beg = artno_low(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_Numbering);
     end = conn->co_ArtEnd;
     if (range != NULL) {
 	char *p;

@@ -277,13 +277,15 @@ FinishOverviewDotNewline(Connection *conn)
 /*
  * badRange() - a range that is no "n", "n-" or "n-m" of numbers that fit in
  *		an artno_t (artno_parse()) and are not above the RFC 3977
- *		limit in that numbering.  strtoll() takes a sign, so "+2" and
- *		"-0" are numbers here, as in OVER.
+ *		limit in that numbering, nor too large for artno_input() in
+ *		window numbering.  strtoll() takes a sign, so "+2" and "-0"
+ *		are numbers here, as in OVER.
  */
 static int
 badRange(Connection *conn, const char *ran)
 {
-    artno_t max = (conn->co_Numbering == CON_RFC3977) ? 0x7FFFFFFFLL : LL_MAX;
+    artno_t max = (conn->co_Numbering == CON_RFC3977) ? 0x7FFFFFFFLL :
+	LL_MAX - (conn->co_ArtEnd - artno_ne(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_Numbering));
     char *p;
     char *q;
     artno_t v;
@@ -489,13 +491,12 @@ NNStartListOverview(Connection *conn, const char *hdr, const char *ran, const ch
 		conn->co_ListEndNo = top;
 	    if (top > 0x7FFFFFFFLL && conn->co_ListBegNo < top)
 		conn->co_ListBegNo = top;
-	} else {
-	    artno_t xlb = artno_art(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_ListBegNo, conn->co_Numbering);
-	    artno_t xle = artno_art(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_ListEndNo, conn->co_Numbering);
+	} else if (conn->co_Numbering == CON_WINDOW) {
+	    /* artno_art() has one number for all articles below the low mark of GROUP */
+	    artno_t low = artno_low(conn->co_ArtBeg, conn->co_ArtEnd, CON_WINDOW);
 
-	    if ((xle - xlb) < (conn->co_ListEndNo - conn->co_ListBegNo)) {
-		conn->co_ListEndNo = conn->co_ListBegNo + (xle - xlb);
-	    }
+	    if (conn->co_ListBegNo < low)
+		conn->co_ListBegNo = low;
 	}
 
 	NNStartListOverviewRange(conn);
