@@ -162,6 +162,10 @@ main(int ac, char **av)
 	    break;			/* cut off by a read error */
 	if (len > 0 && buf[len - 1] == '\r')
 	    buf[--len] = 0;
+	if (ReaderCancel && strlen(buf) < (size_t)len) {
+	    printf("Invalid line, a NUL byte follows %s\n", buf);
+	    continue;
+	}
 	msgid = buf;
 	while (isspace((unsigned char)*msgid))
 	    msgid++;
@@ -1138,7 +1142,8 @@ CancelOverArt(OverInfo *ov, artno_t artNo)
 	GroupBegNo = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "-1"), NULL, 10);
 	ov->ov_endNo = strtoll(KPDBGetField(rec, recLen, "NE", NULL, "-1"), NULL, 10);
 	/* as ArtNoWindow() in dreaderd: no two numbers 2^31 apart */
-	if (GroupBegNo < ov->ov_endNo - 0x7FFFFFFFLL)
+	if (ov->ov_endNo > LLONG_MIN + 0x7FFFFFFFLL &&
+				GroupBegNo < ov->ov_endNo - 0x7FFFFFFFLL)
 	    GroupBegNo = ov->ov_endNo - 0x7FFFFFFFLL;
 	if (artNo < GroupBegNo || artNo > ov->ov_endNo) {
 	    KPDBUnlock(KDBActive, rec);

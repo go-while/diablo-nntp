@@ -29,34 +29,24 @@ import (
 // number are taken for 0.
 func TestDcancelReaderNumber(t *testing.T) {
 	s, _, over := overReaderSite(t)
-	before, err := os.ReadFile(over)
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := mustRead(t, over)
 	refused := func(line, want string) {
 		t.Helper()
 		out, code := dcancelStatus(t, s, line+"\n", "-r")
 		if code != 0 || !strings.Contains(out, want) {
 			t.Errorf("dcancel -r %q: exit %d, want 0 and %q:\n%s", line, code, want, out)
 		}
-		after, err := os.ReadFile(over)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if bytes.Equal(before, after) {
-			return
-		}
-		t.Errorf("dcancel -r %q changed the index:\n%s", line, out)
-		// for the next line; not truncated, dreaderd has the file mapped
-		f, err := os.OpenFile(over, os.O_WRONLY, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.WriteAt(before, 0); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.Close(); err != nil {
-			t.Fatal(err)
+		if mustRead(t, over) != before {
+			t.Errorf("dcancel -r %q changed the index:\n%s", line, out)
+			// for the next line; not truncated, dreaderd has the file mapped
+			f, err := os.OpenFile(over, os.O_WRONLY, 0)
+			if err == nil {
+				_, err = f.WriteAt([]byte(before), 0)
+				err = errors.Join(err, f.Close())
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	for _, n := range []string{"1x", "abc", "", "-1", "0x1", "1\rjunk", "18446744073709551617"} {
@@ -64,8 +54,12 @@ func TestDcancelReaderNumber(t *testing.T) {
 	}
 	long := strings.Repeat(" ", 32767-len("e2e.test:1")) + "e2e.test:1x"
 	refused(long, "Invalid article number in e2e.test:1x\n")
+	refused("e2e.test:1\x00x", "Invalid line, a NUL byte follows e2e.test:1\n")
 	refused("e2e.test:0", "Unable to cancel 0 in e2e.test: not in the group's range 1-1\n")
 	refused("e2e.test:2147483649", "Unable to cancel 2147483649 in e2e.test: not in the group's range 1-1\n")
+
+	s.Run(t, "dgrpctl", "adjust", "e2e.test", "NE", "=-9223372036854775808")
+	refused("e2e.test:1", "Unable to cancel 1 in e2e.test: not in the group's range 1--9223372036854775808\n")
 
 	s.Run(t, "dgrpctl", "adjust", "e2e.test", "NE", "=2147483649")
 	s.Run(t, "dgrpctl", "adjust", "e2e.test", "NB", "=2147483649")
@@ -77,8 +71,8 @@ func TestDcancelReaderNumber(t *testing.T) {
 	feedRaw(t, s, []string{id}, [][]string{newArticle(id, "e2e.test", "high number", "body")}, false)
 	largeGroupHigh(t, s, 2147483649)
 	old := before
-	if before, err = os.ReadFile(over); err != nil || bytes.Equal(before, old) {
-		t.Fatalf("setup: the index has no new record: %v", err)
+	if before = mustRead(t, over); before == old {
+		t.Fatal("setup: the index has no new record")
 	}
 	refused("e2e.test:1", "Unable to cancel 1 in e2e.test: not in the group's range 2-2147483649\n")
 	refused("e2e.test:2147483648", "Unable to cancel 2147483648 in e2e.test\n")
@@ -88,8 +82,8 @@ func TestDcancelReaderNumber(t *testing.T) {
 		!strings.Contains(out, "2147483649 in e2e.test cancelled") {
 		t.Errorf("dcancel -r of the article's own number: exit %d:\n%s", code, out)
 	}
-	if after, err := os.ReadFile(over); err != nil || bytes.Equal(before, after) {
-		t.Errorf("the article is still in the index: %v", err)
+	if mustRead(t, over) == before {
+		t.Error("the article is still in the index")
 	}
 }
 
@@ -189,11 +183,11 @@ func TestDcancelInputReadError(t *testing.T) {
 	cmd.Dir, cmd.Env = s.Dir, append(os.Environ(), s.Env...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, &out, &out
 	must(cmd.Start())
-	_, err = peer.Write([]byte("e2e.other:1\n"))
+	// One write, which comes as one piece: when the first line is done, dcancel has read the part too.
+	_, err = peer.Write([]byte("e2e.other:1\ne2e.test:1"))
 	must(err)
 	testkit.WaitFor(t, 30*time.Second, "the first line to be done", func() bool { return mustRead(t, other) != beforeOther })
-	_, err = peer.Write([]byte("e2e.test:1"))
-	must(errors.Join(err, peer.(*net.TCPConn).SetLinger(0), peer.Close()))
+	must(errors.Join(peer.(*net.TCPConn).SetLinger(0), peer.Close()))
 	var ee *exec.ExitError
 	if err := cmd.Wait(); !errors.As(err, &ee) || ee.ExitCode() != 1 || !strings.Contains(out.String(), "Cannot read the input: ") {
 		t.Errorf("dcancel -r: %v, want exit status 1 and \"Cannot read the input\":\n%s", err, &out)
