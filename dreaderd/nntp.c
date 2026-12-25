@@ -10,6 +10,7 @@
  */
 
 #include "defs.h"
+#include "overstore.h"
 
 Prototype void NNTPQuit(Connection *conn, char **pptr);
 Prototype void NNTPAuthInfo(Connection *conn, char **pptr);
@@ -422,6 +423,13 @@ SelectGroup(Connection *conn, const char *group)
      * Handle range fixup
      */
 
+#ifdef SQLITE_READER_ENABLED
+    if (DOpts.ReaderOverSqlite) {
+	if (!OvSqliteBounds(group, &artBeg, artEnd))
+	    return(-1);
+	goto selected;
+    }
+#endif
     if (artBeg > artEnd) {
 	artBeg = artEnd;
     }
@@ -440,6 +448,9 @@ SelectGroup(Connection *conn, const char *group)
 	artBeg = 1;
     }
 
+#ifdef SQLITE_READER_ENABLED
+selected:
+#endif
     GroupStats(conn);
     conn->co_ClientGroupCount++;
 
@@ -521,7 +532,7 @@ NNTPLast(Connection *conn, char **pptr)
      * NE may have moved since (D-344).
      */
     window = ArtNoWindow(conn->co_GroupName, &low, &high);
-    if (conn->co_ArtNo > conn->co_ArtEnd &&
+    if (!DOpts.ReaderOverSqlite && conn->co_ArtNo > conn->co_ArtEnd &&
 	(ov = GetOverInfo(conn->co_GroupName)) != NULL) {
 	maxArts = ov->ov_Head->oh_MaxArts;
 	PutOverInfo(ov);
@@ -589,9 +600,11 @@ NNTPNext(Connection *conn, char **pptr)
      */
     window = ArtNoWindow(conn->co_GroupName, &low, &high);
     /* no index, no article: look for it once, not again for each number */
-    if ((ov = GetOverInfo(conn->co_GroupName)) == NULL)
-	window = -1;
-    PutOverInfo(ov);
+    if (!DOpts.ReaderOverSqlite) {
+	if ((ov = GetOverInfo(conn->co_GroupName)) == NULL)
+	    window = -1;
+	PutOverInfo(ov);
+    }
     while (artno_art(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_ArtNo, conn->co_Numbering) < artno_ne(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_Numbering)) {
 	const char *ovdata;
 	const char *msgid;
