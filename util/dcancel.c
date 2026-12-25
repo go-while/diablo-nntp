@@ -39,6 +39,7 @@ int RemoveCount = 0;
 int ReaderCount = 0;
 int UnExpire = 0;
 KPDB *KDBActive;
+artno_t GroupBegNo;	/* NB of the group GetOverInfo() opened last */
 
 void
 Usage(void)
@@ -154,7 +155,7 @@ main(int ac, char **av)
 	msgid = buf;
 	while (isspace((unsigned char)*msgid))
 	    msgid++;
-	strtok(msgid, " \t\n");
+	strtok(msgid, " \t\r\n");
 	if (HistoryCancel && !ForReal) {
 	    /* -n: report only, leave history alone */
 	    if (HistoryLookup(msgid, &h) == 0) {
@@ -306,6 +307,7 @@ CancelReader(char *grpinfo)
 {
 	OverInfo *ov;
 	char *group;
+	char *end;
 	artno_t artno;
 
 	group = strchr(grpinfo, ':');
@@ -314,14 +316,27 @@ CancelReader(char *grpinfo)
 		return;
 	}
 	*group++ = '\0';
-	artno = atoll(group);
+	errno = 0;
+	artno = strtoll(group, &end, 10);
+	if (!isdigit((unsigned char)*group) || *end != '\0' || errno != 0) {
+		printf("Invalid article number in %s:%s\n", grpinfo, group);
+		return;
+	}
 	group = grpinfo;
 	if (!ForReal) {
 	    printf("Would cancel %lld in %s\n", (long long)artno, group);
 	    return;
 	}
 	ov = GetOverInfo(group);
-	if (CancelOverArt(ov, artno)) {
+	/*
+	 * The index keeps 31 bits of a number, so one outside the group's
+	 * range can match the record of another article.
+	 */
+	if (ov != NULL && (artno < GroupBegNo || artno > ov->ov_endNo)) {
+		printf("Unable to cancel %lld in %s: not in the group's range %lld-%lld\n",
+		    (long long)artno, group, (long long)GroupBegNo,
+		    (long long)ov->ov_endNo);
+	} else if (CancelOverArt(ov, artno)) {
 		printf("%lld in %s cancelled\n", artno, group);
 	} else {
 		printf("Unable to cancel %lld in %s\n", artno, group);
@@ -852,6 +867,7 @@ GetOverInfo(const char *group)
 		return(NULL);
 	    }
 	    iter = strtol(KPDBGetField(rec, recLen, "ITER", NULL, "0"), NULL, 10);
+	    GroupBegNo = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "-1"), NULL, 10);
 	    endNo = strtoll(KPDBGetField(rec, recLen, "NE", NULL, "-1"), NULL, 10);
 	    KPDBUnlock(KDBActive, rec);
 	}

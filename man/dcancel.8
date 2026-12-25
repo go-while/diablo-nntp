@@ -84,7 +84,9 @@ queued for an outgoing feed may still be sent.
 .B \-r
 cancels the article in the reader's overview (header index) for the
 group, so dreaderd no longer lists or serves it there.  It does not touch
-the feeder.
+the feeder.  The number must be a whole decimal number within the group's
+range (NB to NE in the reader's active file); dcancel reports any other one
+and cancels nothing for that line.
 .SH OPTIONS
 .TP
 .B \-a
@@ -109,7 +111,8 @@ history, spool files or reader overview.
 Report the cancellations requested without changing the history,
 spool or reader overview.  With \fB\-a\fP or \fB\-s\fP, list candidate
 spool files without checking whether diablo still writes to one or a
-retained article would move.
+retained article would move.  With \fB\-r\fP, the group's range is not
+checked.
 .TP
 .BR \-v [\fIn\fP]
 Be more verbose, optionally with a level.
