@@ -160,7 +160,7 @@ void
 filter_failed(char *reason, char *fpath)
 {
 	int delay;
-	time_t now = time(NULL);
+	time_t now = filterNow();
 
 	if (filter_timed_out) {
 		filter_timed_out = 0;
@@ -176,7 +176,7 @@ filter_failed(char *reason, char *fpath)
 		delay = filter_fail_count * filter_fail_count;
 		delay = (delay > 900) ? 900 : delay;
 	}
-	filter_try_again = time(NULL) + delay;
+	filter_try_again = now + delay;
 	logit(LOG_ERR, "diab-filter(%s): filter failed, %s, sleeping for %d seconds\n", fpath, reason, delay);
 }
 
@@ -200,7 +200,7 @@ DiabFilterClose(int dowait)
 		filter_fd_stdout = -1;
 	}
 	if (dowait && filter_pid) {
-		for (loop = 0; loop < 10; loop++) {
+		for (loop = 0; loop <= 10; loop++) {
 			if ((rval = waitpid(filter_pid, &status, WNOHANG)) < 0) {
 				logit(LOG_ERR, "External filter waitpid for %d failed: %m", filter_pid);
 				filter_pid = 0;
@@ -208,6 +208,8 @@ DiabFilterClose(int dowait)
 			}
 			if (rval == 0) {
 				/* still running: status is not set */
+				if (loop == 10)
+					break;
 				if (dowait == 2)
 					usleep(100000);
 				else
@@ -231,7 +233,7 @@ DiabFilterClose(int dowait)
 			sleep(1);
 		}
 		if (dowait == 2) {
-			time_t now = time(NULL);
+			time_t now = filterNow();
 
 			if (filter_try_again < now + FILTER_ALIVE_PAUSE)
 				filter_try_again = now + FILTER_ALIVE_PAUSE;
@@ -254,7 +256,7 @@ open_filter_program(char *fpath)
 	pid_t newpid;
 
 	if (filter_try_again) {
-		if (time(NULL) < filter_try_again) {
+		if (filterNow() < filter_try_again) {
 			return;
 		}
 		filter_try_again = 0;
@@ -276,11 +278,15 @@ open_filter_program(char *fpath)
 		if (fcntl(filter_fd_stdout, F_SETFD, 1) < 0) {
 			logit(LOG_ERR, "fcntl filter stdout: %m");
 		}
+		filter_pid = 0;
+
+		/* a write that blocks would have no time limit */
 		if (fcntl(filter_fd_stdin, F_SETFL, O_NONBLOCK) < 0) {
 			logit(LOG_ERR, "fcntl filter nonblock: %m");
+			filter_failed("cant set nonblocking", fpath);
+			DiabFilterClose(0);
+			return;
 		}
-
-		filter_pid = 0;
 
 		/* "Woohoo!" */
 		logit(LOG_NOTICE, "filter connected to remote filter");
@@ -296,6 +302,17 @@ open_filter_program(char *fpath)
 		filter_failed("cant create pipe", fpath);
 		close(stdinfds[0]);
 		close(stdinfds[1]);
+		return;
+	}
+
+	/* before the fork: a write that blocks would have no time limit */
+	if (fcntl(stdinfds[1], F_SETFL, O_NONBLOCK) < 0) {
+		logit(LOG_ERR, "fcntl filter nonblock: %m");
+		filter_failed("cant set nonblocking", fpath);
+		close(stdinfds[0]);
+		close(stdinfds[1]);
+		close(stdoutfds[0]);
+		close(stdoutfds[1]);
 		return;
 	}
 
@@ -358,10 +375,6 @@ open_filter_program(char *fpath)
 	if (fcntl(filter_fd_stdout, F_SETFD, 1) < 0) {
 		logit(LOG_ERR, "fcntl filter stdout: %m");
 	}
-	if (fcntl(filter_fd_stdin, F_SETFL, O_NONBLOCK) < 0) {
-		logit(LOG_ERR, "fcntl filter nonblock: %m");
-	}
-
 	filter_pid = newpid;
 
 	/* "Woohoo!" */

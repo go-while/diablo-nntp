@@ -5,6 +5,7 @@ package e2e
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -51,34 +52,129 @@ func logWithin(s *Site, d time.Duration, text string) bool {
 	return outqWithin(d, func() bool { return strings.Contains(generalLog(s), text) })
 }
 
-// clockAheadSource is an LD_PRELOAD shim: time() is 301 s ahead while the file $CLOCKAHEAD exists.
-const clockAheadSource = `#include <stdlib.h>
+// filterShimSource is an LD_PRELOAD shim for diablo. While the file exists, $FILTERSHIM.wall puts
+// the wall clock (time()) ahead by the seconds in it, $FILTERSHIM.mono does the same with
+// CLOCK_MONOTONIC, and $FILTERSHIM.nonblock makes fcntl(F_SETFL) fail.
+const filterShimSource = `#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
+
+/* <time.h> of NetBSD renames the function: the libc symbol has the same new name */
+#ifdef __NetBSD__
+#define GETTIME_NAME "__clock_gettime50"
+#else
+#define GETTIME_NAME "clock_gettime"
+#endif
+
+typedef int (*fcntl_fn)(int, int, ...);
+typedef int (*gettime_fn)(clockid_t, struct timespec *);
+
+/* the number in $FILTERSHIM<ext>, -1 when there is no such file */
+static long
+shim(const char *ext)
+{
+    char name[4200], buf[32];
+    ssize_t n;
+    int fd;
+
+    snprintf(name, sizeof(name), "%s%s", getenv("FILTERSHIM"), ext);
+    if ((fd = open(name, O_RDONLY)) < 0)
+	return(-1);
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    buf[n > 0 ? n : 0] = 0;
+    return(atol(buf));
+}
+
+static int
+gettime(clockid_t id, struct timespec *ts)
+{
+    return(((gettime_fn)dlsym(RTLD_NEXT, GETTIME_NAME))(id, ts));
+}
+
+int
+clock_gettime(clockid_t id, struct timespec *ts)
+{
+    int r = gettime(id, ts), e = errno;
+    long n;
+
+    if (r == 0 && id == CLOCK_MONOTONIC && (n = shim(".mono")) > 0)
+	ts->tv_sec += n;
+    errno = e;
+    return(r);
+}
 
 time_t
 time(time_t *p)
 {
-    const char *f = getenv("CLOCKAHEAD");
     struct timespec now;
+    int e = errno;
+    long n;
 
-    clock_gettime(CLOCK_REALTIME, &now);
-    if (f != NULL && access(f, F_OK) == 0)
-	now.tv_sec += 301;
-    if (p != 0)
+    gettime(CLOCK_REALTIME, &now);
+    if ((n = shim(".wall")) > 0)
+	now.tv_sec += n;
+    if (p != NULL)
 	*p = now.tv_sec;
+    errno = e;
     return(now.tv_sec);
+}
+
+static int
+call(const char *name, int fd, int cmd, void *arg)
+{
+    fcntl_fn real = (fcntl_fn)dlsym(RTLD_NEXT, name);
+
+    if (real == NULL)
+	real = (fcntl_fn)dlsym(RTLD_NEXT, "fcntl");
+    if (cmd == F_SETFL && shim(".nonblock") >= 0) {
+	errno = EINVAL;
+	return(-1);
+    }
+    return(real(fd, cmd, arg));
+}
+
+int
+fcntl(int fd, int cmd, ...)
+{
+    va_list va;
+    void *arg;
+
+    va_start(va, cmd);
+    arg = va_arg(va, void *);
+    va_end(va);
+    return(call("fcntl", fd, cmd, arg));
+}
+
+int
+fcntl64(int fd, int cmd, ...)
+{
+    va_list va;
+    void *arg;
+
+    va_start(va, cmd);
+    arg = va_arg(va, void *);
+    va_end(va);
+    return(call("fcntl64", fd, cmd, arg));
 }
 `
 
-// clockAhead returns the environment for the shim, and a function that puts the clock ahead, so
-// that a pause of the filter is over.
-func clockAhead(t *testing.T) (env []string, ahead func()) {
+// filterShim returns the environment that loads the shim, and set, which writes $FILTERSHIM.<what>.
+func filterShim(t *testing.T) (env []string, set func(what string, n int)) {
 	t.Helper()
-	so := preloadShim(t, "clockahead", clockAheadSource)
-	f := filepath.Join(t.TempDir(), "ahead")
-	return []string{lockFaultEnv(so), "CLOCKAHEAD=" + f}, func() {
-		if err := os.WriteFile(f, nil, 0o644); err != nil {
+	so := preloadShim(t, "filtershim", filterShimSource)
+	base := filepath.Join(t.TempDir(), "shim")
+	return []string{lockFaultEnv(so), "FILTERSHIM=" + base}, func(what string, n int) {
+		t.Helper()
+		// in one step: diablo reads it at any time
+		err := os.WriteFile(base+".new", []byte(strconv.Itoa(n)), 0o644)
+		if err = errors.Join(err, os.Rename(base+".new", base+"."+what)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -89,9 +185,10 @@ func clockAhead(t *testing.T) (env []string, ahead func()) {
 // as failed and must go on with the feeds soon: from the line "filter failed, read" in the
 // general log to "is still running" it may take 5 s (it is 1 s, and 10 s before the fix), and
 // the article is then in the queues of both feeds, not judged. No new filter may run beside the
-// old one for 10 s: an article 2 s later is not judged, and one after the pause is.
+// old one for 10 s: an article 5 s later is not judged, and one after the pause is. The test
+// puts the clocks ahead for that; a step of the wall clock must not end the pause.
 func TestFilterFailedNotWaitedFor(t *testing.T) {
-	env, ahead := clockAhead(t)
+	env, set := filterShim(t)
 	s := filterSite(t, firstRunFilter(`article
     exec >&-
     while [ -e @home@/filter.first ]; do sleep 1; done`), "", nil, env...)
@@ -112,13 +209,14 @@ func TestFilterFailedNotWaitedFor(t *testing.T) {
 			t.Errorf("the article is not in the queue of %s", label)
 		}
 	}
-	time.Sleep(2 * time.Second)
+	set("wall", 1000)
+	set("mono", 5)
 	early, spam := msgID(t), msgID(t)
 	injectLines(t, s, early, newArticle(early, "e2e.test", "spam", "body"))
 	if !outqWithin(10*time.Second, func() bool { return queued(t, s, OutLabel, early)[0] }) {
 		t.Error("a new filter was started beside the one that still runs")
 	}
-	ahead()
+	set("mono", 11)
 	injectLines(t, s, spam, newArticle(spam, "e2e.test", "spam", "body"))
 	if !outqWithin(10*time.Second, func() bool { return queued(t, s, "spamonly", spam)[0] }) {
 		t.Error("the spam article after the pause is not in the onlyspam feed")
@@ -144,13 +242,15 @@ const filterHangs = `sh -c 'echo $$ > @home@/filter.pid; while [ -e @home@/filte
 
 // remoteFilter is a filter on a TCP port. It reads the first article and answers on that
 // connection only when late is closed, with 335; on every later connection it answers at once
-// by the subject. It returns the address as feederfilter takes it.
+// by the subject. At the end of the test it lets go of the first one, also when the test failed
+// before late. It returns the address as feederfilter takes it.
 func remoteFilter(t *testing.T, late <-chan struct{}) string {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = l.Close() })
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done); _ = l.Close() })
 	go func() {
 		for n := 0; ; n++ {
 			c, err := l.Accept()
@@ -166,7 +266,11 @@ func remoteFilter(t *testing.T, late <-chan struct{}) string {
 						answer = "435 spam\r\n"
 					case ".":
 						if n == 0 {
-							<-late
+							select {
+							case <-late:
+							case <-done:
+								return
+							}
 							answer = "335\r\n"
 						}
 						if _, err := c.Write([]byte(answer)); err != nil {
@@ -192,8 +296,9 @@ func injectOnConn(p *client.Conn, id string, lines []string) {
 // TestFilterHangs (D-220): the external filter does not answer for the first article. The peer
 // sends that one and a second one ("ham") on one connection. The master must give the filter up
 // after 60 s (the test waits 100 s), name the article in the log and go on: the second article
-// reaches the nospam feed. A third one ("spam") 2 s later is not judged, as the filter gets a
-// pause of 300 s. A fourth one ("spam"), after the pause, must get its own verdict from the new
+// reaches the nospam feed. The filter then gets a pause of 300 s, and the test puts the clocks
+// ahead: a third article ("spam") 280 s later is not judged, also when the wall clock makes a step
+// of 1000 s, and a fourth one ("spam"), after the pause, must get its own verdict from the new
 // filter and reach only the onlyspam feed. The cases, at the same time:
 //   - no answer: the filter reads the article, then hangs;
 //   - does not read: it hangs at once, and the article (325 KB) does not fit in the pipe;
@@ -217,7 +322,7 @@ func TestFilterHangs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			env, ahead := clockAhead(t)
+			env, set := filterShim(t)
 			conf := map[string]string{}
 			if tc.filter == "" {
 				conf["feederfilter"] = remoteFilter(t, late)
@@ -225,6 +330,7 @@ func TestFilterHangs(t *testing.T) {
 			s := filterSite(t, tc.filter, "", conf, env...)
 			first, ham, early, spam := msgID(t), msgID(t), msgID(t), msgID(t)
 			p := s.Peer(t)
+			start := time.Now()
 			injectOnConn(p, first, newArticle(first, "e2e.test", "spam", tc.body...))
 			injectOnConn(p, ham, newArticle(ham, "e2e.test", "ham", "body"))
 			if !logWithin(s, 100*time.Second, "filter failed, "+tc.failed) {
@@ -233,15 +339,19 @@ func TestFilterHangs(t *testing.T) {
 			if tc.filter == "" {
 				close(late)
 			}
+			if d := time.Since(start); d < 59*time.Second {
+				t.Errorf("the master gave the filter up after %.1f s, want 60 s", d.Seconds())
+			}
 			if log := generalLog(s); !hungLine.MatchString(log) || !strings.Contains(log, "sleeping for 300 seconds") {
 				t.Errorf("the general log does not name the article or the pause of 300 s:\n%s", log)
 			}
-			time.Sleep(2 * time.Second)
+			set("wall", 1000)
+			set("mono", 280)
 			injectOnConn(p, early, newArticle(early, "e2e.test", "spam", "body"))
 			if !outqWithin(10*time.Second, func() bool { return queued(t, s, OutLabel, early)[0] }) {
-				t.Error("the spam article 2 s after the filter was given up is not in the nospam feed: there was no pause")
+				t.Error("the spam article 280 s after the filter was given up is not in the nospam feed: the pause was shorter")
 			}
-			ahead()
+			set("mono", 301)
 			injectOnConn(p, spam, newArticle(spam, "e2e.test", "spam", "body"))
 			if !outqWithin(20*time.Second, func() bool { return queued(t, s, "spamonly", spam)[0] }) {
 				t.Errorf("the spam article after the filter was given up is not in the onlyspam feed")
@@ -280,4 +390,35 @@ func TestFilterHangs(t *testing.T) {
 			t.Errorf("the slow filter was taken as failed:\n%s", log)
 		}
 	})
+}
+
+// TestFilterNotNonblocking (D-220): diablo cannot make its end of the pipe or the connection to the
+// filter nonblocking (a preloaded library refuses it). A write could then block without a limit, so
+// that filter must not be used: the article, too big for the pipe of a filter that never reads,
+// goes to both feeds, not judged, and so does the next one. Fails without the check: the master
+// waits in write(), or for the answer of the filter on a TCP port.
+func TestFilterNotNonblocking(t *testing.T) {
+	for _, tc := range []struct{ name, filter string }{{"program", firstRunFilter(filterHangs)}, {"remote", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, set := filterShim(t)
+			conf := map[string]string{}
+			if tc.filter == "" {
+				conf["feederfilter"] = remoteFilter(t, nil)
+			}
+			s := filterSite(t, tc.filter, "", conf, env...)
+			p := s.Peer(t)
+			big, next := msgID(t), msgID(t)
+			set("nonblock", 1) // now: the connection of the peer is there
+			injectOnConn(p, big, newArticle(big, "e2e.test", "ham", hexLines(1, 5000)...))
+			injectOnConn(p, next, newArticle(next, "e2e.test", "ham", "body"))
+			for _, label := range []string{OutLabel, "spamonly"} {
+				if !outqWithin(10*time.Second, func() bool { return !slices.Contains(queued(t, s, label, big, next), false) }) {
+					t.Errorf("queued for %s: %v, want both", label, queued(t, s, label, big, next))
+				}
+			}
+			if log := generalLog(s); !strings.Contains(log, "filter failed, cant set nonblocking") {
+				t.Errorf("the general log does not say why there is no filter:\n%s", log)
+			}
+		})
+	}
 }
