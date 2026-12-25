@@ -188,6 +188,7 @@ NNTPGroup(Connection *conn, char **pptr)
     char *group = parseword(pptr, " \t");
     artno_t dispArtBeg;
     artno_t dispArtEnd;
+    int empty;
 
     ++conn->co_Auth.dr_GrpCount;
 
@@ -198,7 +199,7 @@ NNTPGroup(Connection *conn, char **pptr)
 	NNCommand(conn);
 	return;
     }
-    if (SelectGroup(conn, group) < 0) {
+    if ((empty = SelectGroup(conn, group)) < 0) {
 	MBLogPrintf(conn, &conn->co_TMBuf, "411 No such group %s\r\n", ReplyEcho(group));
 	NNCommand(conn);
 	return;
@@ -207,7 +208,7 @@ NNTPGroup(Connection *conn, char **pptr)
     dispArtEnd = artno_ne(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_Numbering);
 
     MBLogPrintf(conn, &conn->co_TMBuf, "211 %lld %lld %lld %s\r\n",
-	dispArtEnd - dispArtBeg + 1, dispArtBeg, dispArtEnd, group
+	empty ? 0LL : dispArtEnd - dispArtBeg + 1, dispArtBeg, dispArtEnd, group
     );
     NNCommand(conn);
 }
@@ -387,7 +388,7 @@ ArtNoWindow(const char *group, artno_t *pbeg, artno_t *pend)
 #ifdef SQLITE_READER_ENABLED
     if (DOpts.ReaderOverLive) {
 	KPDBUnlock(KDBActive, rec);
-	if (!OvSqliteNumbers(group, &artBeg, &artEnd, 0))
+	if (!OvSqliteNumbers(group, &artBeg, &artEnd, NULL))
 	    return -1;
 	goto clamp;
     }
@@ -409,13 +410,15 @@ clamp:
  * SelectGroup() - make group the current group, as GROUP and LISTGROUP do:
  *		   check the reader's group access, read the active record,
  *		   fix up the range and set the current article to the first.
- *		   Returns 0, or -1 if there is no such group (for this
- *		   reader).
+ *		   Returns -1 for no such group, 1 for a known empty live
+ *		   group, 0 otherwise. Keep the empty count even if the
+ *		   client's numbering mode clamps both ends to one value.
  */
 int
 SelectGroup(Connection *conn, const char *group)
 {
     int recLen;
+    int empty = 0;
     artno_t artBeg;
     artno_t artEnd;
     const char *rec;
@@ -436,7 +439,7 @@ SelectGroup(Connection *conn, const char *group)
 
 #ifdef SQLITE_READER_ENABLED
     if (DOpts.ReaderOverSqlite) {
-	if (DOpts.ReaderOverLive ? !OvSqliteNumbers(group, &artBeg, &artEnd, 1) :
+	if (DOpts.ReaderOverLive ? !OvSqliteNumbers(group, &artBeg, &artEnd, &empty) :
 	    !OvSqliteBounds(group, &artBeg, artEnd))
 	    return(-1);
 	goto selected;
@@ -474,9 +477,9 @@ selected:
     conn->co_ArtNo = artBeg;
     conn->co_ArtBeg = artBeg;
     conn->co_ArtEnd = artEnd;
-    if (artEnd < artBeg)
+    if (empty || artEnd < artBeg)
 	conn->co_ArtNo = 0;	/* empty: no current article */
-    return(0);
+    return(empty);
 }
 
 /*

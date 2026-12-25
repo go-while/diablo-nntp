@@ -20,7 +20,7 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	}
 	writer := filepath.Join(filepath.Dir(tool), "doverwriter.py")
 	st, spool := spoolStore(t)
-	s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", "e2e.other", "e2e.wide"}, Config: map[string]string{"readercanlock": "all", "readerfeedforks": "2", "readergrouphash": "crc", "hash": "crc", "readerautoaddtoactive": "off"}, Files: map[string]string{"dcontrol.ctl": "cancel:*:*:doit,break\n"}})
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", "e2e.other", "e2e.wide", "e2e.limit"}, Config: map[string]string{"readercanlock": "all", "readerfeedforks": "2", "readergrouphash": "crc", "hash": "crc", "readerautoaddtoactive": "off"}, Files: map[string]string{"dcontrol.ctl": "cancel:*:*:doit,break\n"}})
 	seed := msgID(t)
 	feedReader(t, s, st, "e2e.test", newArticle(seed, "e2e.test", "seed", "hello"))
 	s.Proc.Stop()
@@ -187,15 +187,15 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	s.WriteFile(t, "diablo.config", live+db+"\nreaderxrefslavehost "+PathHost+"\n")
 	startReader(t, s, s.Addr)
 	c = s.Reader(t)
-	wide := func(n string) {
+	slave := func(group, n string) {
 		t.Helper()
 		wid := msgID(t)
-		feedReader(t, s, st, "e2e.test", withHeaders(newArticle(wid, "e2e.wide", "slave", "body"), "Xref: "+PathHost+" e2e.wide:"+n))
-		if got := c.ExpectCmd(211, "GROUP e2e.wide"); strings.TrimSpace(got) != "211 1 "+n+" "+n+" e2e.wide" {
+		feedReader(t, s, st, group, withHeaders(newArticle(wid, group, "slave", "body"), "Xref: "+PathHost+" "+group+":"+n))
+		if got := c.ExpectCmd(211, "GROUP %s", group); strings.TrimSpace(got) != "211 1 "+n+" "+n+" "+group {
 			t.Errorf("first slave delivery GROUP %q", got)
 		}
-		c.ExpectCmd(215, "LIST ACTIVE e2e.wide")
-		if rows := c.ReadDotLines(); len(rows) != 1 || rows[0] != "e2e.wide "+n+" "+n+" y" {
+		c.ExpectCmd(215, "LIST ACTIVE %s", group)
+		if rows := c.ReadDotLines(); len(rows) != 1 || rows[0] != group+" "+n+" "+n+" y" {
 			t.Errorf("first slave delivery LIST %q", rows)
 		}
 		c.ExpectCmd(224, "OVER %s", n)
@@ -203,7 +203,9 @@ func TestSQLiteLiveOverview(t *testing.T) {
 			t.Fatalf("slave OVER %q", rows)
 		}
 	}
-	wide("2199023255784")
+	const largest = "9223372036854775807"
+	slave("e2e.wide", "2199023255784")
+	slave("e2e.limit", largest)
 	c.ExpectCmd(205, "QUIT")
 	s.Proc.Stop()
 	stop()
@@ -211,7 +213,7 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	// are stopped. Let the normal writer retire the last row on restart.
 	py("-c", `import sqlite3,sys
 with sqlite3.connect(sys.argv[1]) as db:
-    assert db.execute("UPDATE membership SET received=1 WHERE number=2199023255784").rowcount==1`, db)
+    assert db.execute("UPDATE membership SET received=1 WHERE number IN (2199023255784,9223372036854775807)").rowcount==2`, db)
 	start()
 	startReader(t, s, s.Addr)
 	c = s.Reader(t)
@@ -223,7 +225,29 @@ with sqlite3.connect(sys.argv[1]) as db:
 	if rows := c.ReadDotLines(); len(rows) != 1 || rows[0] != "e2e.wide 2199023255784 2199023255785 y" {
 		t.Fatalf("empty LIST %q", rows)
 	}
-	wide("3199023255784")
+	// Saturating a watermark must not turn zero remaining rows into
+	// one current article. Exercise the storage and display limits.
+	empty := func(group, limit string) {
+		t.Helper()
+		want := "211 0 " + limit + " " + limit + " " + group
+		if got := c.ExpectCmd(211, "GROUP %s", group); strings.TrimSpace(got) != want {
+			t.Errorf("empty GROUP %q, want %q", got, want)
+		}
+		if got := c.ExpectCmd(211, "LISTGROUP"); strings.TrimSpace(got) != want+" list follows" {
+			t.Errorf("empty LISTGROUP %q", got)
+		}
+		if got := c.ReadDotLines(); len(got) != 0 {
+			t.Fatalf("unexpected article numbers %q", got)
+		}
+		if code, line := c.Cmd("STAT"); code != 420 {
+			t.Errorf("empty STAT %q", line)
+		}
+	}
+	empty("e2e.limit", largest)
+	c.ExpectCmd(203, "XNUMBERING rfc3977")
+	empty("e2e.wide", "2147483647")
+	c.ExpectCmd(203, "XNUMBERING rfc977")
+	slave("e2e.wide", "3199023255784")
 	if !bytes.Equal(before, read(active)) {
 		t.Fatal("feed changed the active catalog")
 	}

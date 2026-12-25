@@ -26,6 +26,14 @@ The writer allocates local numbers and commits headers, crosspost membership, au
 
 GROUP, LIST ACTIVE, NEWGROUPS, NEWNEWS, navigation and overview access use SQL watermarks. Native dactive.kp NB and NE remain at conversion. With this configuration dexpireover, dgrpctl, doverctl, dcancel, dsyncgroups and dreadover refuse to run. Do not use another configuration to modify the files. drcmd status and shutdown remain available, runtime configuration changes require a restart. Posting and group-changing controls are disabled. The reader evaluates feed policy and Cancel-Lock, the writer applies authorized cancels and Supersedes after checking the exact target. Operators needing changing catalogs or native administration should retain legacy mode.
 
+## Sizing feed workers
+
+Each feed worker waits for its own commit reply before sending another offer. Pipelining more headers on one connection cannot fill a writer batch. With multiple active senders, compare several values of `readerfeedforks` while keeping the sender count and reader workload fixed. Divide offers by batches in the writer counters to see how many offers share a transaction during a clean run. The writer groups up to 16 ready offers without waiting for more. Check memory use, reader latency and backlog growth alongside throughput. Allow capacity to drain a queue after downtime.
+
+## Feeder recovery check
+
+A batch run of `dnewslink -H` can exit successfully with deferred entries still in its queue. Monitor the queue depth and the age of the oldest pending offer. Preserve the queue and the corresponding spool articles. After the writer is available again, resume normal batch delivery and check that the pending IDs drain. If a link drops after commit but before the sender receives 239, the sender can still have a committed ID queued. The writer recognizes an identical replay without allocating another number. For a test crosspost, verify that OVER lists its Message-ID once in each group and that BODY returns the expected article from the spool. Check permanent refusals separately, even when the queue is empty.
+
 ## Recovery
 
 Stop feeds first. Let active requests finish, stop dreaderd, then stop the writer. Back up via the SQLite backup interface or take a consistent offline copy with any sidecars. Keep the matching active catalog. Never remove WAL files for recovery. After a crash, restart under the same account with the same files and check integrity and foreign keys before reopening a suspect database. Preserve queued offers until readback. A switch back to native requires restoring the matching native backup and replaying subsequent traffic including controls. A configuration change alone loses access to all post-conversion updates. No reverse migration is provided.

@@ -439,7 +439,7 @@ NNListActiveScan(Connection *conn)
 		    artno_t nb = strtoll(KPDBGetField(rec, conn->co_ListRecLen, "NB", NULL, "0"), NULL, 10);
 
 #ifdef SQLITE_READER_ENABLED
-		    if (DOpts.ReaderOverLive && !OvSqliteNumbers(grpbuf, &nb, &ne, 0)) {
+		    if (DOpts.ReaderOverLive && !OvSqliteNumbers(grpbuf, &nb, &ne, NULL)) {
 			if (lockrec)
 			    KPDBUnlock(KDBActive, rec);
 			goto next;
@@ -476,7 +476,7 @@ NNListActiveScan(Connection *conn)
 			    artno_t ne = strtoll(KPDBGetField(rec, conn->co_ListRecLen, "NE", NULL, "0"), NULL, 10);
 			    artno_t nb = strtoll(KPDBGetField(rec, conn->co_ListRecLen, "NB", NULL, "0"), NULL, 10);
 #ifdef SQLITE_READER_ENABLED
-			    if (DOpts.ReaderOverLive && !OvSqliteNumbers(grpbuf, &nb, &ne, 0)) {
+			    if (DOpts.ReaderOverLive && !OvSqliteNumbers(grpbuf, &nb, &ne, NULL)) {
 				if (lockrec)
 				    KPDBUnlock(KDBActive, rec);
 				goto next;
@@ -792,6 +792,7 @@ NNTPListGroup(Connection *conn, char **pptr)
     char *range = (group != NULL) ? parseword(pptr, " \t") : NULL;
     artno_t beg;
     artno_t end;
+    int empty;
 
     if (group != NULL) {
 	if (strlen(group) >= MAXGNAME || parseword(pptr, " \t") != NULL) {
@@ -804,7 +805,7 @@ NNTPListGroup(Connection *conn, char **pptr)
 	    NNCommand(conn);
 	    return;
 	}
-	if (SelectGroup(conn, group) < 0) {
+	if ((empty = SelectGroup(conn, group)) < 0) {
 	    MBLogPrintf(conn, &conn->co_TMBuf, "411 No such group %s\r\n", ReplyEcho(group));
 	    NNCommand(conn);
 	    return;
@@ -813,7 +814,7 @@ NNTPListGroup(Connection *conn, char **pptr)
 	MBLogPrintf(conn, &conn->co_TMBuf, "412 No newsgroup selected\r\n");
 	NNCommand(conn);
 	return;
-    } else if (SelectGroup(conn, conn->co_GroupName) < 0) {
+    } else if ((empty = SelectGroup(conn, conn->co_GroupName)) < 0) {
 	MBLogPrintf(conn, &conn->co_TMBuf, "411 No such group %s\r\n", conn->co_GroupName);
 	NNCommand(conn);
 	return;
@@ -870,7 +871,7 @@ NNTPListGroup(Connection *conn, char **pptr)
 	artno_t ne = artno_ne(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_Numbering);
 
 	MBLogPrintf(conn, &conn->co_TMBuf, "211 %lld %lld %lld %s list follows\r\n",
-	    ne - nb + 1, nb, ne, conn->co_GroupName);
+	    empty ? 0LL : ne - nb + 1, nb, ne, conn->co_GroupName);
     }
     /*
      * The end is inclusive: "end + 1" wrapped negative for an end of

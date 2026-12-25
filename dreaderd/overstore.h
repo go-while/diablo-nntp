@@ -91,7 +91,7 @@ int OvWriterFinish(Connection *, const char *, int);
 void OvWriterCancel(Connection *, artno_t, const char *, const char *, const char *);
 int OvSqliteCancelTarget(const char *, const char *, artno_t *, char *, OverStorePoint *);
 void OvSqliteIdentity(uint64_t *dev, uint64_t *ino);
-int OvSqliteNumbers(const char *group, artno_t *low, artno_t *high, int selected);
+int OvSqliteNumbers(const char *group, artno_t *low, artno_t *high, int *empty);
 int OvSqliteSeek(const char *group, artno_t *cursor, artno_t limit, int forward);
 int OvSqliteBounds(const char *group, artno_t *low, artno_t high);
 int OvSqlitePoint(const char *group, artno_t number, OverStorePoint *point);

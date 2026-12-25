@@ -92,7 +92,10 @@ openStatements(void)
 	    "SELECT low FROM origin WHERE name=? AND low=? AND high=?" :
 	    "SELECT first FROM newsgroup WHERE name=? AND low=? AND high=?") &&
 	(!DOpts.ReaderOverLive ||
-	 prepare(&numbers, "SELECT low,high,first FROM newsgroup WHERE name=?")) &&
+	 prepare(&numbers, "SELECT low,high,first,CASE "
+	    "WHEN first=high AND high=9223372036854775807 THEN "
+	    "NOT EXISTS (SELECT 1 FROM membership WHERE group_id=g.id AND number=g.high) "
+	    "ELSE low>high OR first>high END FROM newsgroup g WHERE name=?")) &&
 	prepare(&lookup,
 	    "SELECT m.number,m.received,m.article_size,m.lines,"
 	    "CASE WHEN m.received>=?4 THEN (SELECT header FROM article WHERE id=m.article_id) END,"
@@ -221,7 +224,7 @@ OvSqliteCancelTarget(const char *group, const char *target, artno_t *number,
     const char *hex, *data;
     artno_t low, high;
 
-    if (!OvSqliteNumbers(group, &low, &high, 0))
+    if (!OvSqliteNumbers(group, &low, &high, NULL))
 	return sqlite3_errcode(db) == SQLITE_OK ? 0 : -1;
     if (prepare(&s, "SELECT m.number,hex(a.digest),a.header FROM newsgroup g "
 	    "CROSS JOIN article a INDEXED BY article_by_message_id "
@@ -271,14 +274,19 @@ OvSqliteBounds(const char *group, artno_t *low, artno_t high)
 }
 
 /* In live mode dactive.kp owns policy only. Read both watermarks from
- * one committed SQLite row, including on an established NNTP connection. */
+ * one committed SQLite row, including on an established NNTP connection.
+ * A group selection also needs the first visible number and empty state.
+ * At LLONG_MAX there is no high + 1 to distinguish an empty group from
+ * one last article. Resolve that tie in the same statement. */
 int
-OvSqliteNumbers(const char *group, artno_t *low, artno_t *high, int selected)
+OvSqliteNumbers(const char *group, artno_t *low, artno_t *high, int *empty)
 {
     int found = key(numbers, 1, group) && sqlite3_step(numbers) == SQLITE_ROW;
 
     if (found) {
-	*low = sqlite3_column_int64(numbers, selected ? 2 : 0);
+	*low = sqlite3_column_int64(numbers, empty ? 2 : 0);
+	if (empty)
+	    *empty = sqlite3_column_int(numbers, 3);
 	*high = sqlite3_column_int64(numbers, 1);
     }
     finish(numbers);
