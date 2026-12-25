@@ -1120,6 +1120,17 @@ DiabloServer(int lfd)
 			bzero(&PidAry[i], sizeof(PidAry[0]));
 		    }
 		}
+
+		/* the program of a "|prog" log that ended on its own (D-445) */
+		{
+		    char how[32];
+
+		    if (WIFEXITED(status))
+			snprintf(how, sizeof(how), "exit status %d", WEXITSTATUS(status));
+		    else
+			snprintf(how, sizeof(how), "signal %d", WTERMSIG(status));
+		    (void)LogProgEnded(pid, how);
+		}
 	    }
 
 	    if (pid < 0 && errno != ECHILD)

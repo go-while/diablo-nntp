@@ -1,0 +1,1 @@
+- diablo: when the program of a piped general or incoming log (`path_generallog |/path/prog`) ends on its own, diablo's main process notices it, sends the lines of that log to syslog and starts the program again about ten seconds later, as dreaderd does. Before, it went on writing into the pipe of the program that had ended, and these lines were lost without a message (D-445).
