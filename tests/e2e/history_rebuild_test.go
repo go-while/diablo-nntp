@@ -626,7 +626,7 @@ func TestHistoryRebuildFeederPlaces(t *testing.T) {
 	}
 }
 
-// TestHistoryRebuildHeaderOnly (D-569): what the feeder took from a header-only feed (MODE HEADFEED)
+// TestHistoryRebuildHeaderOnly (D-569): an article without a body from a header-only feed (MODE HEADFEED)
 // is header-only in a new history too: the entry is the same as before, the feeder answers 430 to
 // ARTICLE and gives the header, and the list of -Q says so. The others stay whole, also one without
 // a body, and one with a body and a Bytes: line.
