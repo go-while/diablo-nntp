@@ -132,11 +132,11 @@ Prototype GroupList *ListActiveGroups(Connection *conn, char *pat);
 
 int ActiveCacheValid(KPDB *kpdb);
 void ActiveCacheMarkValid(KPDB *kpdb);
-activeCacheEnt *ActiveCacheFind(activeCacheEnt *ac, int cts);
+activeCacheEnt *ActiveCacheFind(activeCacheEnt *ac, time_t cts);
 activeCacheEnt *ActiveCacheGetNext(activeCacheEnt *ac);
 void ActiveCacheInsertHelper(activeCacheEnt **acp, activeCacheEnt *parent,
-			     char *newGroup, int newCts);
-void ActiveCacheInsert(activeCacheEnt **acp, char *newGroup, int newCts);
+			     char *newGroup, time_t newCts);
+void ActiveCacheInsert(activeCacheEnt **acp, char *newGroup, time_t newCts);
 
 /*
  * Active file cache -- locks, last-updated, and actual cache
@@ -339,7 +339,7 @@ NNListActiveScan(Connection *conn)
 	int glen;
 	int match;
 	int lockrec;
-	int cts_int = 0;
+	time_t cts_time = 0;
 	const char *cts = NULL;
 	const char *group;
 	char grpbuf[MAXGNAME];
@@ -442,9 +442,9 @@ NNListActiveScan(Connection *conn)
 	    if (conn->co_ArtMode == COM_NEWGROUPS && lockrec) {
 		cts = KPDBGetField(rec, conn->co_ListRecLen, "CTS", NULL, NULL);
 		if (cts) {
-		    cts_int = (int)strtoul(cts, NULL, 16);
+		    cts_time = (time_t)strtoul(cts, NULL, 16);
 		    if (conn->co_ListCacheMode == ACMODE_WRITE)
-			ActiveCacheInsert(&activeCache, grpbuf, cts_int);
+			ActiveCacheInsert(&activeCache, grpbuf, cts_time);
 		}
 	    }
 
@@ -485,10 +485,7 @@ NNListActiveScan(Connection *conn)
 		    }
 		} else if (conn->co_ArtMode == COM_NEWGROUPS) {
 		    if (cts) {
-			int dt;
-
-			dt = cts_int - (int)conn->co_TimeRestrict.tr_Time;
-			if (dt > 0) {
+			if (cts_time > conn->co_TimeRestrict.tr_Time) {
 			    int flen;
 			    const char *flags = KPDBGetField(rec, conn->co_ListRecLen, "S", &flen, "n");
 			    artno_t ne = strtoll(KPDBGetField(rec, conn->co_ListRecLen, "NE", NULL, "0"), NULL, 10);
@@ -1027,7 +1024,7 @@ ActiveCacheFreeMain(void)
 }
 
 activeCacheEnt *
-ActiveCacheFind(activeCacheEnt *ac, int cts)
+ActiveCacheFind(activeCacheEnt *ac, time_t cts)
 {
     activeCacheEnt *tryLeft;
 
@@ -1051,7 +1048,7 @@ ActiveCacheGetNext(activeCacheEnt *ac)
 
 void
 ActiveCacheInsertHelper(activeCacheEnt **acp, activeCacheEnt *parent,
-			char *newGroup, int newCts)
+			char *newGroup, time_t newCts)
 {
     if (*acp == NULL) {
 	struct activeCacheEnt *newEnt =
@@ -1107,7 +1104,7 @@ ActiveCacheInsertHelper(activeCacheEnt **acp, activeCacheEnt *parent,
 }
 
 void
-ActiveCacheInsert(activeCacheEnt **acp, char *newGroup, int newCts)
+ActiveCacheInsert(activeCacheEnt **acp, char *newGroup, time_t newCts)
 {
     if (*acp == NULL) {
 	*acp = (struct activeCacheEnt *)zalloc(&activeCache_MemPool,
