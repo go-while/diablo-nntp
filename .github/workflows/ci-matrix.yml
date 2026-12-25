@@ -76,6 +76,8 @@ jobs:
   # row equal to the first row of the full list below.
   hosted:
     name: hosted (${{ matrix.name }})
+    env:
+      E2E_SQLITE_READER: ${{ matrix.name == 'ubuntu-24.04' && '1' || '0' }}
     needs: mode
     strategy:
       fail-fast: false
@@ -108,7 +110,7 @@ jobs:
       # Installs build packages, creates the news user, builds with RADIUS off
       # (Linux has no BSD libradius). E2E_NO_CANLOCK=1 builds Cancel-Lock out.
       - name: Build
-        run: sudo E2E_FAKE_SENDMAIL=1 E2E_NO_CANLOCK=${{ matrix.no_canlock }} E2E_NETREMOTE=${{ matrix.netremote || '0' }} tests/e2e/ci/build-on-host
+        run: sudo E2E_SQLITE_READER="$E2E_SQLITE_READER" E2E_FAKE_SENDMAIL=1 E2E_NO_CANLOCK=${{ matrix.no_canlock }} E2E_NETREMOTE=${{ matrix.netremote || '0' }} tests/e2e/ci/build-on-host
 
       - name: Build log
         if: always()
@@ -120,6 +122,7 @@ jobs:
         working-directory: tests/e2e
         env:
           DIABLO_BIN: ${{ github.workspace }}/dbin
+          DIABLO_OVERVIEW_TOOL: ${{ matrix.name == 'ubuntu-24.04' && format('{0}/util/doverstore.py', github.workspace) || '' }}
           NNTP_TEST_DEADLINE: 30s
           E2E_STARTUP_DIAGNOSTICS: ${{ matrix.os == 'ubuntu-24.04-arm' && '1' || '0' }}
           E2E_STARTUP_DIAGNOSTICS_DIR: ${{ github.workspace }}/startup-diagnostics
@@ -300,7 +303,7 @@ jobs:
             chmod -R a+rX .
             cd tests/e2e
             # dbin is at the repo root ($root/dbin), two levels up from here.
-            su -m news -c "env DIABLO_BIN=$root/dbin NNTP_TEST_DEADLINE=30s ./ci/run-shards ./e2e.test -test.v -test.count=1 -test.timeout=1200s"
+            su -m news -c "env E2E_SQLITE_READER=0 DIABLO_BIN=$root/dbin NNTP_TEST_DEADLINE=30s ./ci/run-shards ./e2e.test -test.v -test.count=1 -test.timeout=1200s"
 
   # illumos (OmniOS): best effort, same shape as FreeBSD via build-on-host
   # (pkg install gcc13 + gnu-make, create the news user, build with gmake and
@@ -352,7 +355,7 @@ jobs:
             # This action skips copyback when its VM script fails. Save the
             # test status, copy captures back, then fail on the host below.
             rc=0
-            su news -c "DIABLO_BIN=$root/dbin NNTP_TEST_DEADLINE=30s E2E_STARTUP_DIAGNOSTICS=1 E2E_STARTUP_DIAGNOSTICS_DIR=$root/startup-diagnostics ./ci/run-shards ./e2e.test -test.v -test.count=1 -test.timeout=1200s" || rc=$?
+            su news -c "E2E_SQLITE_READER=0 DIABLO_BIN=$root/dbin NNTP_TEST_DEADLINE=30s E2E_STARTUP_DIAGNOSTICS=1 E2E_STARTUP_DIAGNOSTICS_DIR=$root/startup-diagnostics ./ci/run-shards ./e2e.test -test.v -test.count=1 -test.timeout=1200s" || rc=$?
             printf '%s\n' "$rc" > "$root/startup-diagnostics/test-status"
             chmod -R a+rX "$root/startup-diagnostics"
 
@@ -467,6 +470,6 @@ jobs:
             netstat_diag() { echo "=== netstat -s -p tcp ($1) ==="; netstat -s -p tcp || true; /sbin/sysctl net.inet.ip.anonportalgo.selected || true; }
             netstat_diag before
             rc=0
-            su -m news -c "env TMPDIR=/var/tmp DIABLO_BIN=$root/dbin NNTP_TEST_DEADLINE=30s ./ci/run-shards ./e2e.test -test.v -test.count=1 -test.timeout=1200s" || rc=$?
+            su -m news -c "env TMPDIR=/var/tmp E2E_SQLITE_READER=0 DIABLO_BIN=$root/dbin NNTP_TEST_DEADLINE=30s ./ci/run-shards ./e2e.test -test.v -test.count=1 -test.timeout=1200s" || rc=$?
             netstat_diag after
             exit $rc
