@@ -4542,9 +4542,22 @@ readline(int fd, char *buf, int size, time_t t)
 	     * same file again.  The input of -p is not a queue file of ours.
 	     */
 	    static ino_t logged;
+	    int error = errno;
+	    struct stat st;
 
-	    if (CurSt.st_ino != logged)
-		dl_logit("Cannot read the queue file: %s, keeping it", strerror(errno));
+	    /*
+	     * dl_logit() puts CurrentBatchFile before the text.  After a
+	     * rotation that is the new active file, not the one we read:
+	     * give the inode number then.
+	     */
+	    if (CurSt.st_ino == logged)
+		;
+	    else if (stat(CurrentBatchFile, &st) == 0 &&
+		st.st_dev == CurSt.st_dev && st.st_ino == CurSt.st_ino)
+		dl_logit("Cannot read the queue file: %s, keeping it", strerror(error));
+	    else
+		dl_logit("Cannot read a queue file whose name has changed or cannot be checked (inode %llu): %s, keeping it",
+		    (unsigned long long)CurSt.st_ino, strerror(error));
 	    logged = CurSt.st_ino;
 	    QueueReadError = 1;
 	}

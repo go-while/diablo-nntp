@@ -75,7 +75,7 @@ func queueReadLog(t *testing.T, s *Site, want int) []string {
 	t.Helper()
 	var lines []string
 	for _, l := range strings.Split(generalLog(s), "\n") {
-		if strings.Contains(l, "Cannot read the queue file") {
+		if strings.Contains(l, "Cannot read the queue file") || strings.Contains(l, "Cannot read a queue file") {
 			lines = append(lines, l)
 			if !strings.Contains(strings.ToLower(l), strings.ToLower(syscall.EIO.Error())) {
 				t.Errorf("the log line does not have the system error (%v): %s", syscall.EIO, l)
@@ -125,10 +125,13 @@ func queueReadCount(t *testing.T, s *Site, ids []string, got ...*collector) {
 //   - "one error that passes": only at the second read;
 //   - "while the rest is copied": the peer ends the session after 20 articles, and the second
 //     read, for the new file with the entries that were not sent, fails;
-//   - "at the end": a file with 5 articles, the read that looks for more fails.
+//   - "at the end": a file with 5 articles, the read after them fails;
+//   - "after the end": the same file over IHAVE, where no reply is open at the end of the file.
+//     The second read finds the end, and the third one, which looks once more before the file
+//     is removed, fails.
 //
 // The controls are the same without an error. Fails on main: the file is removed ("in the
-// batch", "at the end") or replaced by a copy without the entries that were not read ("while the
+// batch", "at the end", "after the end") or replaced by a copy without the entries that were not read ("while the
 // rest is copied"), and nothing is logged.
 func TestDnewslinkQueueReadError(t *testing.T) {
 	for _, c := range []struct {
@@ -136,14 +139,17 @@ func TestDnewslinkQueueReadError(t *testing.T) {
 		fail    bool
 		lasting bool
 		n       int
-		drop    int // the peer answers the CHECK after so many with 400, 0: never
+		drop    int    // the peer answers the CHECK after so many with 400, 0: never
+		call    int    // the read that fails
+		opt     string // a further option
 	}{
-		{"control", false, false, 300, 0},
-		{"control, the rest is copied", false, false, 300, 20},
-		{"in the batch", true, true, 300, 0},
-		{"one error that passes", true, false, 300, 0},
-		{"while the rest is copied", true, true, 300, 20},
-		{"at the end", true, true, 5, 0},
+		{"control", false, false, 300, 0, 0, "-nop"},
+		{"control, the rest is copied", false, false, 300, 20, 0, "-nop"},
+		{"in the batch", true, true, 300, 0, 2, "-nop"},
+		{"one error that passes", true, false, 300, 0, 2, "-nop"},
+		{"while the rest is copied", true, true, 300, 20, 2, "-nop"},
+		{"at the end", true, true, 5, 0, 2, "-nop"},
+		{"after the end", true, true, 5, 0, 3, "-i"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := NewSite(t, SiteOptions{NoStart: true})
@@ -162,7 +168,7 @@ func TestDnewslinkQueueReadError(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), testkit.Deadline())
 				defer cancel()
 				cmd := exec.CommandContext(ctx, filepath.Join(s.Bin, "dnewslink"), "-h", "127.0.0.1",
-					"-b", OutLabel+".S%05d", "-S", "0", "-N", "2", "-P", strconv.Itoa(peer.Port()), "-D")
+					"-b", OutLabel+".S%05d", "-S", "0", "-N", "2", "-P", strconv.Itoa(peer.Port()), "-D", c.opt)
 				cmd.Dir = filepath.Join(s.Dir, "dqueue")
 				cmd.Env = append(append(os.Environ(), s.Env...), env...)
 				if out, err := cmd.CombinedOutput(); err != nil {
@@ -174,7 +180,7 @@ func TestDnewslinkQueueReadError(t *testing.T) {
 
 			var env []string
 			if c.fail {
-				env = queueReadEnv(queueReadShim(t, c.lasting), "/"+OutLabel+".S00000", 2, mark)
+				env = queueReadEnv(queueReadShim(t, c.lasting), "/"+OutLabel+".S00000", c.call, mark)
 			}
 			first := run(c.drop, env...)
 			if exists(file + ".tmp") {
@@ -186,7 +192,7 @@ func TestDnewslinkQueueReadError(t *testing.T) {
 				}
 				queueReadKept(t, file, queue)
 				for _, l := range queueReadLog(t, s, 1) {
-					if !strings.Contains(l, file) {
+					if !strings.Contains(l, file+" Cannot read the queue file: ") {
 						t.Errorf("the log line does not name %s: %s", file, l)
 					}
 				}
@@ -252,7 +258,8 @@ func TestDspooloutQueueReadError(t *testing.T) {
 // TestDnewslinkRealtimeQueueReadError (D-579): the same for a realtime dnewslink (-r).
 //   - "rotated": dspoolout has renamed the active file. dnewslink has sent all it has read and
 //     looks once more for lines that diablo still wrote, and that read fails: the renamed file
-//     stays for a batch run, and dnewslink goes on with the new active file.
+//     stays for a batch run, and dnewslink goes on with the new active file. The log line gives
+//     the inode number of the renamed file.
 //   - "active": every read of the active file but the first one fails. dnewslink ends its pass
 //     and opens the same file again until its -N is used up, but waits for the time of -w before
 //     that, one second at least; the file stays, and the log has one line, not one for each pass.
@@ -298,17 +305,28 @@ func TestDnewslinkRealtimeQueueReadError(t *testing.T) {
 			}
 		}
 		taken("an article of the first file", ids...)
+		old := dnlQueue(t, s, "rt")
 		q.rotate()
-		taken("the article of the new active file", q.add("B.0001"))
+		later := q.add("B.0001")
+		taken("the article of the new active file", later)
 		if !exists(mark) {
 			t.Fatal("the read error was not raised")
 		}
-		for _, id := range ids {
-			if f := outqFilesWith(t, s, id); len(f) != 1 || f[0] != "rt.S00000" {
-				t.Errorf("%s is in the queue files %q, want rt.S00000, which was not read to its end", id, f)
+		queueReadKept(t, filepath.Join(q.dir, "rt.S00000"), old)
+		if want := "D.00000001/B.0001 " + later + " 300,100\n"; dnlQueue(t, s, "rt") != want {
+			t.Errorf("the new active file has %q, want %q", dnlQueue(t, s, "rt"), want)
+		}
+		// the line begins with the name of the new active file, so it has to tell the file by its inode
+		st, err := os.Stat(filepath.Join(q.dir, "rt.S00000"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf("Cannot read a queue file whose name has changed or cannot be checked (inode %d): ", st.Sys().(*syscall.Stat_t).Ino)
+		for _, l := range queueReadLog(t, s, 1) {
+			if !strings.Contains(l, want) {
+				t.Errorf("the log line does not have %q: %s", want, l)
 			}
 		}
-		queueReadLog(t, s, 1)
 	})
 
 	for _, c := range []struct {
