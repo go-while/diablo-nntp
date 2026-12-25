@@ -6273,8 +6273,8 @@ ArticleFile(History *h, off_t *pbpos)
 	     */
 
 	    sleep(1);
-	    if (openErr == ENOSPC || openErr == EIO || openErr == EMFILE ||
-		openErr == ENFILE
+	    if (openErr == ENOSPC || openErr == EDQUOT || openErr == EIO ||
+		openErr == EMFILE || openErr == ENFILE
 	    ) {
 		break;
 	    }
