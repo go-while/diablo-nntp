@@ -853,6 +853,7 @@ TestFilterFailedNotWaitedFor 1.02
 TestFilterLabelsGrouprefLimits 0.05
 TestFilterUnreadArticlesJudged 5.52
 TestFilterHangs 63.24
+TestFilterNotNonblocking 1
 TestGeneralLogNotWritable 0.03
 TestGroupCreateCheckgroupsMeanwhileControl 0.28
 TestGroupCreateCheckgroupsMeanwhileDgrpctl 0.21
