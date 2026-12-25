@@ -55,6 +55,10 @@ func kpCounters(t *testing.T, db string) (seq, count int64) {
 //   - wrapped: "dkp -r" has opened the file before the killed write, and has not looked for a
 //     group yet. The append sequence is ffffffff, so that it is 0 after the sort. dkp finds
 //     z.last;
+//   - lookup, append: two killed programs. The new group a.new is the first in the order, and the
+//     sort after it is killed too, when it has written the offsets: the marker is set, and the
+//     append sequence is the old one. "dkp -r a.new", or a "dkp -w" that makes a record longer, has
+//     opened the file before all this and finishes the sort. All groups are found then, once each;
 //   - write: no killed program. The sort raises the append sequence, and so does the append of
 //     the write that sorts, so it is two more after one "dkp -w" past the limit of 128 appends.
 //     A program that maps the file between the two still sees that there is more. The same from
@@ -130,6 +134,34 @@ func TestActiveSortAfterKilledWrite(t *testing.T) {
 			t.Errorf("dkp -r %s, which is in the file: %q", group, r.out.String())
 		}
 	})
+
+	for name, args := range map[string][]string{"lookup": {"-r", "a.new"}, "append": {"-w", "e2e.test", "S=longer"}} {
+		t.Run(name, func(t *testing.T) {
+			so := preloadShim(t, "trimhold", trimHoldSource)
+			s, _, db := setup(t)
+			s.Run(t, "dkp", "-w", db, group, "NE=0000000001")
+			s.Run(t, "dkp", "-s", db)
+			r := startTrimHold(t, s, so, "opened", "dkp", append([]string{args[0], db}, args[1:]...)...)
+			if !r.reached() {
+				t.Fatalf("setup: dkp ended without the lock:\n%s", r.out.String())
+			}
+			seq, _ := kpCounters(t, db)
+			kpPatch(t, db, fileSize(t, db), "+00000000.0000:a.new NE=0000000300\n")
+			s.Run(t, "dkp", "-s", db)
+			kpPatch(t, db, 8, fmt.Sprintf("%08x", seq))
+			kpPatch(t, db, 26, "0FFFFFFF")
+			r.finish()
+			if name == "lookup" && !strings.Contains(r.out.String(), "NE=0000000300") {
+				t.Errorf("dkp -r a.new, which is in the file: %q", r.out.String())
+			}
+			for _, g := range []string{"a.new", "e2e.test", group} {
+				live, _, _ := kpRecords(t, db, g)
+				if out := s.Run(t, "dkp", "-r", db, g); len(live) != 1 || !strings.Contains(out, "NE=") {
+					t.Errorf("%s after %v: records %q, dkp -r: %q", g, args, live, out)
+				}
+			}
+		})
+	}
 
 	t.Run("write", func(t *testing.T) {
 		s, _, db := setup(t)

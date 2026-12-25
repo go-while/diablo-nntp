@@ -1147,13 +1147,16 @@ again:
 	 * Bump aaaaaaaa and cccccccc, resort if necessary (we are already
 	 * holding the exclusive lock for the resort).
 	 *
-	 * If we are going to resort, we must resize our map if the database
-	 * has grown so force a check in KPDBLookup().
+	 * If we are going to resort, map all of the file first: it may have
+	 * grown, also by a record that was never announced, as its writer
+	 * was killed before it bumped the append sequence (D-585).
 	 */
 
 	cval = strtol(kpdb->kp_MapBase + C_OFF, NULL, 16);
+	if (cval > kpdb->kp_ResortLimit)
+	    KPDBReSize(kpdb);
 
-	if (KPDBLookup(kpdb, key, 0, (cval > kpdb->kp_ResortLimit)) == 0) {
+	if (KPDBLookup(kpdb, key, 0, 0) == 0) {
 	    copyOld = 1;
 	    if (createOnly) {
 		/*
@@ -1542,6 +1545,7 @@ again:
 
 	if (kpdb->kp_Lock4 != 0) {
 	    if (marked && aval == kpdb->kp_AppendSeq && KPDBSortMarked(kpdb)) {
+		KPDBReSize(kpdb);	/* all of it, see KPDBWriteMode() */
 		KPDBSort(kpdb);
 		goto again;
 	    }
