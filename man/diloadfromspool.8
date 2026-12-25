@@ -72,12 +72,11 @@ nothing is missing, or for the article that is being written: to get that one
 into a new history, run the program again a little later (with \-f, add \-u).
 .PP
 An article that already has an entry counts as a duplicate, and the entry
-stays.  Only when the article is not at the place in its entry any more, the
-entry gets the place of the copy that is found.  This puts an entry right that
-was made for a copy that the feeder has taken back since, as the article
-came from two peers at the same time: the feeder then writes the next article
-over that copy.  The entry of an expired or cancelled article always stays, and
-so does one whose place cannot be read.
+stays.  But when the article is no longer at the place in its entry, the entry
+gets the place of the copy that is found.  This can happen when two peers sent
+the article at the same time.  The feeder then takes one copy back and writes
+the next article over it.  The entry of an expired or cancelled article always
+stays.  An entry whose place cannot be read stays too.
 .PP
 .B -a
 Instruction DILoadFromSpool to scan the entire spool.  This could take
