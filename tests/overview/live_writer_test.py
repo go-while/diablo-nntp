@@ -84,6 +84,39 @@ class Live(unittest.TestCase):
                              [b"O", b"R"])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_pinned_wal(self):
+        with writer.owner(self.path) as (db, _), closing(sqlite3.connect(self.path)) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM membership").fetchone()
+            self.assertEqual(writer.commit_batch(db, [article()]), [b"O"])
+            self.assertTrue(writer.wal_blocked(db, 1))
+            self.assertFalse(writer.wal_blocked(db))
+            reader.rollback()
+            self.assertFalse(writer.wal_blocked(db, 1))
+            self.assertEqual(reader.execute("SELECT count(*) FROM membership").fetchone(), (2,))
+
+    def test_expire_while_reading(self):
+        with writer.owner(self.path) as (db, _), closing(sqlite3.connect(self.path)) as reader:
+            writer.apply(db, article(), 100)
+            writer.apply(db, article(b"<live@test.invalid>", (b"G0 a",)), 101)
+            reader.execute("BEGIN")
+            self.assertEqual(reader.execute("SELECT count(*) FROM membership").fetchone(), (3,))
+            self.assertEqual(writer.expire_batch(db, 100), (0, False))
+            self.assertEqual(writer.expire_batch(db, 101, 1), (1, True))
+            self.assertEqual(db.execute("SELECT count(*) FROM article").fetchone(), (2,))
+            self.assertEqual(writer.expire_batch(db, 101), (1, False))
+            self.assertEqual(db.execute("SELECT count(*) FROM article").fetchone(), (1,))
+            self.assertEqual(reader.execute("SELECT count(*) FROM membership").fetchone(), (3,))
+            reader.rollback()
+            self.assertEqual(reader.execute("SELECT low,high,first FROM newsgroup ORDER BY id")
+                             .fetchall(), [(2, 2, 2), (2, 1, 2)])
+            self.assertEqual(reader.execute("SELECT count(*) FROM receipt").fetchone(), (1,))
+            self.assertEqual(writer.commit_batch(db, [article()]), [b"O"])
+            self.assertEqual(reader.execute("SELECT high FROM newsgroup ORDER BY id").fetchall(),
+                             [(3,), (2,)])
+            self.assertEqual(reader.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(reader.execute("PRAGMA foreign_key_check").fetchall(), [])
+
     def test_commit_failure(self):
         with writer.owner(self.path) as (db, _):
             db.set_authorizer(lambda op, arg, *rest: sqlite3.SQLITE_DENY
@@ -97,7 +130,7 @@ class Live(unittest.TestCase):
 
     @contextmanager
     def server(self):
-        proc = subprocess.Popen([sys.executable, writer.__file__, "serve", self.path],
+        proc = subprocess.Popen([sys.executable, writer.__file__, "serve", self.path, "--retention-days", "30"],
                                 stdout=subprocess.PIPE)
         try:
             self.assertEqual(proc.stdout.readline(), b"READY DOVS 2 WAL FULL\n")

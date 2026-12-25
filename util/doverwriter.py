@@ -302,9 +302,71 @@ def commit_batch(db, payloads):
     return replies
 
 
+def expire_batch(db, cutoff, limit=256):
+    """Retire at most limit memberships and limit keys per table, atomically."""
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        rows = db.execute(
+            "SELECT group_id,number,article_id FROM membership INDEXED BY membership_time "
+            "WHERE received<? ORDER BY received LIMIT ?", (cutoff, limit)).fetchall()
+        db.executemany("DELETE FROM membership WHERE group_id=? AND number=?",
+                       ((group, number) for group, number, _ in rows))
+        for article in {row[2] for row in rows}:
+            release_article(db, article)
+        for group in {row[0] for row in rows}:
+            refresh_low(db, group)
+        more = len(rows) == limit
+        for table in ("receipt", "suppressed"):
+            cursor = db.execute(
+                f"DELETE FROM {table} WHERE message_id IN (SELECT message_id FROM {table} "
+                "WHERE received<? ORDER BY received LIMIT ?)", (cutoff, limit))
+            more |= cursor.rowcount == limit
+        db.execute("COMMIT")
+        return len(rows), more
+    except sqlite3.Error:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+
+
+class Retention:
+    def __init__(self, days):
+        self.seconds = days * 86400
+        self.due = 0
+
+    def __call__(self, db, now):
+        if now < self.due:
+            return 0
+        count, more = expire_batch(db, int(time.time()) - self.seconds)
+        # One bounded transaction per event-loop turn, even with a backlog.
+        self.due = now if more else now + 30
+        return count
+
+
+def wal_blocked(db, limit=64 * 1024 * 1024):
+    # journal_size_limit only takes effect when the WAL can be reset. A
+    # reader pinning an old snapshot can prevent that indefinitely.
+    size = db.execute("PRAGMA page_size").fetchone()[0]
+    busy, pages, copied = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    if pages < 0 or busy:
+        return True
+    if pages * size < limit:
+        return False
+    if copied < pages:
+        return True
+    # A reader of the newest pages can still prevent a rewind.
+    db.execute("PRAGMA busy_timeout=0")
+    try:
+        return db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] != 0
+    finally:
+        db.execute("PRAGMA busy_timeout=1000")
+
+
 def run(db, identity, listener, maintenance=None):
     """One bounded frame and one reply per connection. Never wait to fill a batch."""
     stopping = False
+    blocked = False
+    next_check = 0
     clients = {}
     totals = dict(offers=0, batches=0, accepted=0, refused=0, retries=0, expired=0)
 
@@ -326,7 +388,8 @@ def run(db, identity, listener, maintenance=None):
         if not ready:
             return
         started = time.monotonic()
-        replies = commit_batch(db, [payload for _, payload in ready])
+        replies = ([RETRY] * len(ready) if blocked else
+                   commit_batch(db, [payload for _, payload in ready]))
         totals["offers"] += len(ready)
         totals["batches"] += 1
         for (client, _), reply in zip(ready, replies):
@@ -351,7 +414,7 @@ def run(db, identity, listener, maintenance=None):
             close_client(client, RETRY)
             return
         if not size:
-            close_client(client, OK)  # health check of this exact database
+            close_client(client, RETRY if blocked else OK)  # this exact database
             return
         chunk = client.recv(min(65536, FRAME.size + size - len(buf)))
         if not chunk:
@@ -369,6 +432,13 @@ def run(db, identity, listener, maintenance=None):
         report = time.monotonic() + 60
         try:
             while not stopping:
+                now = time.monotonic()
+                if now >= next_check:
+                    pressure = wal_blocked(db)
+                    if pressure != blocked:
+                        print("DOVS WAL", "paused" if pressure else "resumed", flush=True)
+                    blocked = pressure
+                    next_check = now + 1
                 ready = []
                 size = 0
                 for key, _ in selector.select(0.25):
@@ -403,7 +473,7 @@ def run(db, identity, listener, maintenance=None):
                 for client, (_, deadline) in list(clients.items()):
                     if now >= deadline:
                         close_client(client, RETRY)
-                if maintenance:
+                if maintenance and not blocked:
                     totals["expired"] += maintenance(db, now)
                 if now >= report:
                     print("DOVS", totals, flush=True)
@@ -440,13 +510,18 @@ def main():
     init.add_argument("database", type=Path)
     daemon = commands.add_parser("serve", help="run foreground writer as the reader account")
     daemon.add_argument("database", type=Path)
+    policy = daemon.add_mutually_exclusive_group(required=True)
+    policy.add_argument("--retention-days", type=int, help="retire older memberships and receipts")
+    policy.add_argument("--keep-all", action="store_true", help="no expiry, including pre-cancels")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         if args.action == "init":
             initialize(args.snapshot, args.database)
         else:
-            serve(args.database)
+            if not args.keep_all and not 1 <= args.retention_days <= 36500:
+                raise ValueError("retention-days must be in 1..36500")
+            serve(args.database, None if args.keep_all else Retention(args.retention_days))
     except (ValueError, OSError, sqlite3.Error) as error:
         parser.exit(1, f"doverwriter: {error}\n")
 

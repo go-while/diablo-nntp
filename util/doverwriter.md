@@ -1,0 +1,45 @@
+# Operating the DOVS v2 online writer
+
+This is an opt-in staging configuration. It requires local storage with SQLite locking, Unix sockets and WAL support, Python 3.9 or later with sqlite3, and a reader built with `./configure --with-sqlite`. Keep the Python tools together. Standard builds continue to use the native overview.
+
+## Cutover
+
+1. Stop the feeds, reader, group administration and native expiry on this site. Freeze and back up the matching active file, expire policy and group tree. Retain the upstream feed queue for replay. Follow doverstore.md to convert and verify a closed v1 snapshot. Do not ignore missing indexes.
+2. As the account running the reader, create a private 0700 directory on local storage. Budget for the converted database, the live copy, the additional indexes, the WAL and free space for recovery. Use an absolute short path with room for .sock in a Unix socket address. No shared writable path, aliases, hard links or live replacements.
+3. Run `python3 util/doverwriter.py init /snapshot/overview.sqlite /var/lib/news/private/live.db` once. The original snapshot stays unchanged. The live copy uses user_version 2. A snapshot reader rejects this file. A live reader rejects a v1 snapshot.
+4. Configure the service manager to run the writer in the foreground as news, with a restrictive umask, standard output and error captured, and restart on failure with backoff. Wait for READY DOVS 2 WAL FULL before starting dreaderd. The service owns the database, its adjacent lock file and the .sock endpoint. A second writer must fail to acquire the lock. Never unlink the lock.
+5. Give dreaderd a private working copy of the exact corresponding dactive.kp and dexpire.ctl. The active file supplies the frozen group names, moderation and access policy. Startup compares original bounds with the migration catalog. Use the same news account and set
+
+```
+readeroverstore sqlite-live
+readeroverdb /var/lib/news/private/live.db
+readerautoaddtoactive off
+readerxover on
+readerfeedforks 2
+```
+
+Keep at least one separate reader fork. Run the normal configuration check before admitting feeds. Spool access remains necessary to read bodies. Confirm a known crosspost with GROUP and OVER in both groups after its successful feed reply, then compare LIST ACTIVE and NEWNEWS. Monitor actual accepted, refused and retry counts, queue depth, commit latency, disk space and WAL growth.
+
+## Authority and failure handling
+
+The writer allocates local numbers and commits headers, crosspost membership, authorized cancellations, receipts and each group's bounds together with synchronous FULL. Each feed worker sends one bounded request per article and waits up to four seconds. Slow storage can delay other feeds on that same worker. CHECK probes the writer and defers with 431 when unavailable. After a lost commit reply, IHAVE returns 436. TAKETHIS ends the session with 400 so that the peer can retry. A successful response requires confirmation of the commit. Reoffer the identical article after reconnect. A conflicting retry is refused. Readers continue using committed data if the writer stops. Existing readers reload the range on GROUP. Each read page sees a committed state, so a long scan can span commits.
+
+GROUP, LIST ACTIVE, NEWGROUPS, NEWNEWS, navigation and overview access use SQL watermarks. Native dactive.kp NB and NE remain at conversion. With this configuration dexpireover, dgrpctl, doverctl, dcancel, dsyncgroups and dreadover refuse to run. Do not use another configuration to modify the files. drcmd status and shutdown remain available, runtime configuration changes require a restart. Posting and group-changing controls are disabled. The reader evaluates feed policy and Cancel-Lock, the writer applies authorized cancels and Supersedes after checking the exact target. Operators needing changing catalogs or native administration should retain legacy mode.
+
+## Recovery
+
+Stop feeds first. Let active requests finish, stop dreaderd, then stop the writer. Back up via the SQLite backup interface or take a consistent offline copy with any sidecars. Keep the matching active catalog. Never remove WAL files for recovery. After a crash, restart under the same account with the same files and check integrity and foreign keys before reopening a suspect database. Preserve queued offers until readback. A switch back to native requires restoring the matching native backup and replaying subsequent traffic including controls. A configuration change alone loses access to all post-conversion updates. No reverse migration is provided.
+
+## Retention and service command
+
+Example service command for a site retaining thirty days globally
+
+```
+python3 util/doverwriter.py serve /var/lib/news/private/live.db --retention-days 30
+```
+
+Choose the number deliberately. Expiry applies immediately, including to imported records, and cannot be undone. The service uses receipt time in UTC seconds and a strict older-than test. It retires at most 256 memberships and up to 256 entries from each auxiliary table per transaction. Shared headers survive until the last reference is removed. Low bounds advance past removed records without lowering high bounds. A partial cancel invalidates the original successful receipt. A retry of that article cannot restore the removed group. Once all memberships and the receipt have aged out, offering it again can create a new article number.
+
+The reader's group read-age policy may hide additional rows. Physical deletion uses a single site-wide retention period, independent of dexpire.ctl. A backlog can take several passes to drain. Space freed inside SQLite can be reused without reducing file size. Use `--keep-all` instead only with an explicit capacity plan, since that keeps receipts and early cancels indefinitely as well as articles. Use a single local writer only. This service does not provide replication or failover.
+
+Watch for `DOVS WAL paused`. Once a second the writer checks the WAL. At 64 MiB of pages, if a reader prevents checkpoint or reset, it defers feeds and pauses expiry until the WAL can be reset. This is a soft threshold and does not cap total disk use. The log shows `DOVS WAL resumed` on recovery. Investigate long read transactions and disk capacity if the pause persists. A failed maintenance transaction stops the writer for the supervisor to report. A failed feed transaction rolls back and requests retry. Do not retry permanent refusals blindly.

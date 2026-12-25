@@ -55,7 +55,7 @@ func TestSQLiteLiveOverview(t *testing.T) {
 		}
 	}
 	start := func() func() {
-		cmd := exec.Command("python3", writer, "serve", db)
+		cmd := exec.Command("python3", writer, "serve", db, "--retention-days", "30")
 		cmd.Stderr = os.Stderr
 		out, err := cmd.StdoutPipe()
 		if err != nil {
@@ -158,9 +158,25 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	c.ExpectCmd(423, "STAT 3")
 	c.ExpectCmd(205, "QUIT")
 	s.Proc.Stop()
+	s.WriteFile(t, "diablo.config", live+db+"\nreadercanlock require-auth\n")
 	startReader(t, s, s.Addr)
 	c = s.Reader(t)
 	over("e2e.test", seed, replacement)
+	feedReader(t, s, st, "e2e.test", cancelArticle(t, replacement, "e2e.test"))
+	over("e2e.test", seed, replacement)
+	// Pipeline the same offer from two independent peers. Both must see
+	// the result of one allocation, even across separate feed workers.
+	left, right := s.dialFrom(t, PeerIP), s.dialFrom(t, PeerIP)
+	race := msgID(t)
+	packet := "TAKETHIS " + race + "\r\n" + client.Stuff(newArticle(race, "e2e.test,e2e.other", "simultaneous", "body"))
+	left.MustSend(packet)
+	right.MustSend(packet)
+	left.ExpectStatus(239, "first delivery")
+	right.ExpectStatus(239, "same delivery")
+	left.ExpectCmd(205, "QUIT")
+	right.ExpectCmd(205, "QUIT")
+	over("e2e.test", seed, replacement, race)
+	over("e2e.other", id, race)
 	if !bytes.Equal(before, read(active)) {
 		t.Fatal("feed changed the active catalog")
 	}
