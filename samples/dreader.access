@@ -551,8 +551,8 @@ end
 #
 # The following algorithm is used for matching:
 #
-# - If we are authenticating, then the first matching pattern and auth
-#   method applies
+# - If we are authenticating, then the last matching pattern and auth
+#   method applies (a later matching line without auth replaces it)
 # - Otherwise last matching pattern applies
 #
 #access [identuser@]hostpattern		areader
