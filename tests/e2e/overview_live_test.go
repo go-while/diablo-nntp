@@ -60,6 +60,28 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	s.WriteFile(t, "diablo.config", live+snap+"\n")
 	rejectSnapshot(t, s, "readeroverdb")
 	s.WriteFile(t, "diablo.config", live+db+"\n")
+	t.Run("readernocem", func(t *testing.T) {
+		s.WriteFile(t, "diablo.config", live+db+"\nreadernocem on\n")
+		defer s.WriteFile(t, "diablo.config", live+db+"\n")
+		rejectSnapshot(t, s, "sqlite-live does not support readernocem")
+	})
+	t.Run("dnocem", func(t *testing.T) {
+		// No notices, signatures or keys are needed to open an empty queue.
+		queue := t.TempDir()
+		run := func(opts string) (string, error) {
+			return runWith(t, s, "", nil, "dnocem", opts, "-Q", queue,
+				"-c", "/dev/null", "-k", "/dev/null", "-G", filepath.Join(s.Bin, "dnocem"))
+		}
+		if out, err := run("-hr"); err == nil || !strings.Contains(out, "sqlite-live") {
+			t.Fatalf("dnocem reader mode: %v %s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(queue, ".lock")); !os.IsNotExist(err) {
+			t.Fatalf("dnocem reached reader queue: %v", err)
+		}
+		if out, err := run("-hp"); err != nil {
+			t.Fatalf("dnocem feeder mode: %v %s", err, out)
+		}
+	})
 	for _, name := range []string{"dgrpctl", "dexpireover", "dcancel", "doverctl", "dsyncgroups", "dreadover"} {
 		if out, err := runWith(t, s, "", nil, name, "-h"); err == nil || !strings.Contains(out, "sqlite-live") {
 			t.Fatalf("%s not guarded: %v %s", name, err, out)

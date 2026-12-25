@@ -688,7 +688,10 @@ main(int ac, char **av)
 	}
 	if (!DOpts.ReaderOverLive)
 	    DOpts.ReaderFeedForks = 0;
-	else if (!DOpts.ReaderFeedForks || DOpts.ReaderAutoAddToActive || DOpts.ReaderXOverMode != 1) {
+	else if (DOpts.ReaderNocem) {
+	    fprintf(stderr, "sqlite-live does not support readernocem\n");
+	    exit(1);
+	} else if (!DOpts.ReaderFeedForks || DOpts.ReaderAutoAddToActive || DOpts.ReaderXOverMode != 1) {
 	    fprintf(stderr, "sqlite-live requires separate feed forks, a fixed active catalog and full overview\n");
 	    exit(1);
 	}
