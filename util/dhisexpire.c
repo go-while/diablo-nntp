@@ -259,6 +259,11 @@ main(int ac, char **av)
 
     if (sigaction(SIGHUP, NULL, &sa) == 0 && sa.sa_handler == SIG_IGN)
 	HupIgnored = 1;
+    /*
+     * Output that nobody reads any more must not end the run: that could leave
+     * the history marked dead, or the new one in use without a backup.
+     */
+    rsignal(SIGPIPE, SIG_IGN);
 
     NewFileName[0] = 0;
     OldFileName[0] = 0;
@@ -557,13 +562,6 @@ DoExpire(int fd, int hsize, int rsize)
 	}
 
 	if (n == 0) {
-	    /*
-	     * From here on output that nobody reads any more must not end
-	     * the run: it would leave the history marked dead, or the new one
-	     * in use without a backup.
-	     */
-	    rsignal(SIGPIPE, SIG_IGN);
-
 	    /* what can still be found out while the old history is in use */
 	    if (DonePause == 0 && UseNewHistory) {
 		struct stat st;
