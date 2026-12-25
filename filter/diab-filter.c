@@ -38,6 +38,14 @@
  */
 #define FILTER_TIMEOUT	60
 
+/*
+ * Seconds without a filter after one that hung (each start can cost the
+ * master FILTER_TIMEOUT), and at least after one that failed but still runs
+ * (it may be saving its state).
+ */
+#define FILTER_HUNG_PAUSE	300
+#define FILTER_ALIVE_PAUSE	10
+
 Prototype int DiabFilter(char *fpath, char *loc, int wireformat);
 Prototype void DiabFilter_freeMem(void);
 Prototype void DiabFilterClose(int dowait);
@@ -55,6 +63,8 @@ int filter_fail_count = 0;
 time_t filter_try_again = 0;
 time_t filter_last_fail = 0;
 pid_t filter_pid = 0;
+static int filter_timed_out = 0;	/* for filter_failed() */
+static char *filter_loc = NULL;		/* the article, for the log */
 
 int filter_abufsiz = 0;
 int filter_nbufsiz = 0;
@@ -82,7 +92,7 @@ filterNow(void)
  * program is killed then: one that hangs does not see that its pipes are
  * closed.  Something still has the other end of the pipe open, so the process
  * group is still that of the filter, also if the main loop has reaped the
- * filter itself.
+ * filter itself.  Only a program that left the group (setsid) lives on.
  */
 static int
 filterWait(int fd, int events, time_t end)
@@ -99,8 +109,9 @@ filterWait(int fd, int events, time_t end)
 	if (r < 0 && errno != EINTR)
 	    return(-1);
     }
-    logit(LOG_ERR, "External filter took more than %d seconds for an article",
-	FILTER_TIMEOUT);
+    logit(LOG_ERR, "External filter did not answer within %d seconds for article %s, closing it",
+	FILTER_TIMEOUT, filter_loc);
+    filter_timed_out = 1;
     if (filter_pid > 0)
 	kill(-filter_pid, SIGKILL);
     errno = ETIMEDOUT;
@@ -151,15 +162,20 @@ filter_failed(char *reason, char *fpath)
 	int delay;
 	time_t now = time(NULL);
 
-	/* Yeah, yeah, it's hokey. */
-	if (now - filter_last_fail < 300) {
-		filter_fail_count++;
+	if (filter_timed_out) {
+		filter_timed_out = 0;
+		delay = FILTER_HUNG_PAUSE;
 	} else {
-		filter_fail_count--;
+		/* Yeah, yeah, it's hokey. */
+		if (now - filter_last_fail < 300) {
+			filter_fail_count++;
+		} else {
+			filter_fail_count--;
+		}
+		filter_last_fail = now;
+		delay = filter_fail_count * filter_fail_count;
+		delay = (delay > 900) ? 900 : delay;
 	}
-	filter_last_fail = now;
-	delay = filter_fail_count * filter_fail_count;
-	delay = (delay > 900) ? 900 : delay;
 	filter_try_again = time(NULL) + delay;
 	logit(LOG_ERR, "diab-filter(%s): filter failed, %s, sleeping for %d seconds\n", fpath, reason, delay);
 }
@@ -168,7 +184,7 @@ filter_failed(char *reason, char *fpath)
  * dowait 0: only close.  1: at the end of diablo, wait up to 10 s for the
  * filter to end by itself.  2: the filter failed and the master has feeds to
  * serve: wait up to 1 s, for the log.  One that takes longer is left to the
- * wait3() of the master.
+ * wait3() of the master, and the next one is not started at once beside it.
  */
 void 
 DiabFilterClose(int dowait)
@@ -214,7 +230,16 @@ DiabFilterClose(int dowait)
 			}
 			sleep(1);
 		}
-		logit(LOG_ERR, "filter failed to exit");
+		if (dowait == 2) {
+			time_t now = time(NULL);
+
+			if (filter_try_again < now + FILTER_ALIVE_PAUSE)
+				filter_try_again = now + FILTER_ALIVE_PAUSE;
+			logit(LOG_ERR, "External filter (pid %d) is still running 1 second after it failed, no new one for %d seconds",
+				(int)filter_pid, (int)(filter_try_again - now));
+		} else {
+			logit(LOG_ERR, "filter failed to exit");
+		}
 		filter_pid = 0;
 		return;
 	}
@@ -486,6 +511,7 @@ DiabFilter(char *fpath, char *loc, int wireformat)
 	nbytes = nptr - filter_nbuf;
 
 	/* Send the article to the filter ... */
+	filter_loc = loc;
 	end = filterNow() + FILTER_TIMEOUT;
 	if ((rval = writeAll(filter_fd_stdin, filter_nbuf, nbytes, end)) != nbytes) {
 		logit(LOG_ERR, "filter write failure: wanted to write %d, wrote %d: %m", nbytes, rval);
