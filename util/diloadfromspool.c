@@ -69,7 +69,7 @@ static void loadDirectory(char *dpath, int gmt, uint16 spoolobj);
 static void artFailed(const char *fpath, uint16 spoolobj, int b, int rest, const char *what, const char *why);
 static int spoolPeek(int fd, void *buf, int len, int off);
 static int spoolArtStart(const char *p, int left);
-static const char *spoolArtBad(int fd, int bytes, int b, SpoolArtHdr *ah, int *next, char *tail);
+static const char *spoolArtBad(int fd, int bytes, int b, SpoolArtHdr *ah, int *next, char *tail, const char **why);
 
 void
 Usage(void)
@@ -477,6 +477,16 @@ spoolOfName(const char *name, int gmt, uint16 spoolobj)
 }
 
 /*
+ * readError() - why could something not be read?  EINVAL is a file that ended
+ *		 before (spoolPeek(), SpoolRead()).
+ */
+static const char *
+readError(void)
+{
+    return((errno == EINVAL) ? "the file got shorter" : strerror(errno));
+}
+
+/*
  * readFailed() - report a directory or file of the spool that cannot be
  *		  read, with errno.  The rest is still loaded, but the exit
  *		  status is 1.  One that is gone since it was listed is no
@@ -491,7 +501,7 @@ readFailed(const char *path, uint16 spoolobj)
 	return;
     }
     fprintf(stderr, "Unable to read %s (spool %02d): %s\n", path, spoolobj,
-							strerror(errno));
+							readError());
     LoadFailed = 1;
 }
 
@@ -806,10 +816,10 @@ spoolArtStart(const char *p, int left)
  *		   writes it, whose lengths fit each other and the file, and a
  *		   NUL at its end.  Returns NULL if there is one, with its
  *		   header in *ah, the offset after its NUL in *next and its
- *		   end in tail[TAILSIZE], else what is wrong.
+ *		   end in tail[TAILSIZE], else what is wrong (and *why).
  */
 static const char *
-spoolArtBad(int fd, int bytes, int b, SpoolArtHdr *ah, int *next, char *tail)
+spoolArtBad(int fd, int bytes, int b, SpoolArtHdr *ah, int *next, char *tail, const char **why)
 {
     static const uint8 start[4] = {
 	STORE_MAGIC1, STORE_MAGIC2, STOREAPI_REVISION, sizeof(SpoolArtHdr)
@@ -823,6 +833,7 @@ spoolArtBad(int fd, int bytes, int b, SpoolArtHdr *ah, int *next, char *tail)
     bzero(ah, sizeof(*ah));
     if (spoolPeek(fd, ah, n, b) != n) {
 	LoadFailed = 1;
+	*why = readError();
 	return("cannot read the article header");
     }
     if (!spoolArtStart((const char *)ah, left))
@@ -851,8 +862,10 @@ spoolArtBad(int fd, int bytes, int b, SpoolArtHdr *ah, int *next, char *tail)
      */
     if (have >= TAILNEXT)
 	left = have - TAILNEXT;
-    else if (spoolPeek(fd, tail, TAILNEXT, *next - TAILNEXT) != TAILNEXT)
+    else if (spoolPeek(fd, tail, TAILNEXT, *next - TAILNEXT) != TAILNEXT) {
+	*why = readError();
 	return("cannot read the end of the article");
+    }
     if (tail[TAILNEXT - 1] != 0)
 	return("no NUL after the article");
     /*
@@ -906,8 +919,8 @@ ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spool
 	 * left out.  It gets no entry here, and with a new history the
 	 * feeder takes its articles again when a peer offers them.
 	 */
-	if ((what = spoolArtBad(fd, bytes, b, &ah, &next, tail)) != NULL) {
-	    artFailed(dpath, spoolobj, b, 1, what, NULL);
+	if ((what = spoolArtBad(fd, bytes, b, &ah, &next, tail, &why)) != NULL) {
+	    artFailed(dpath, spoolobj, b, 1, what, why);
 	    break;
 	}
 	arthdrlen = ah.ArtHdrLen;
@@ -921,7 +934,7 @@ ScanSpoolFileNew(int fd, int bytes, int gmt, int iter, char *dpath, uint16 spool
 	artbase = (char *)malloc((size_t)len + 1);
 	if (artbase == NULL || spoolPeek(fd, artbase, len, b + ah.HeadLen) != len) {
 	    LoadFailed = 1;
-	    artFailed(dpath, spoolobj, b, 0, "cannot read the article", strerror(errno));
+	    artFailed(dpath, spoolobj, b, 0, "cannot read the article", readError());
 	    free(artbase);
 	    b = next;
 	    continue;

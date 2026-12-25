@@ -944,8 +944,10 @@ func TestHistoryRebuildFileCut(t *testing.T) {
 					at += 24
 				}
 				s.Env = append(s.Env, lockFaultEnv(so), "SHIM_MARK="+mark, fmt.Sprintf("SHIM_AT=%d", at))
+				why := " error" // "Input/output error" or "I/O error"
 				if how == "cut" {
 					s.Env = append(s.Env, fmt.Sprintf("SHIM_CUT=%d", len(arts[0])))
+					why = ": the file got shorter"
 				}
 				hist := filepath.Join(s.Dir, "new")
 				for i, args := range [][]string{{"-Q", "-a"}, {"-a", "-F", hist}} {
@@ -958,8 +960,8 @@ func TestHistoryRebuildFileCut(t *testing.T) {
 					if exit != 1 {
 						t.Errorf("%s: exit status %d, want 1", args[0], exit)
 					}
-					if f := rebuildFailed(stderr); len(f) != 1 || !strings.HasPrefix(f[0], failed) {
-						t.Errorf("%s: reported %q, want one line %q...", args[0], f, failed)
+					if f := rebuildFailed(stderr); len(f) != 1 || !strings.HasPrefix(f[0], failed) || !strings.HasSuffix(f[0], why) {
+						t.Errorf("%s: reported %q, want one line %q...%q", args[0], f, failed, why)
 					}
 					if i == 0 {
 						for j, name := range map[int]string{0: "B.0001", 2: "B.0002"} {
