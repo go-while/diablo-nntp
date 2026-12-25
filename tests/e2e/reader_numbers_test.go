@@ -199,3 +199,43 @@ func TestReaderWindowWideGroup(t *testing.T) {
 	}
 	c.ExpectCmd(205, "QUIT")
 }
+
+// TestReaderListHeadersForms (D-616): LIST HEADERS without an argument, with MSGID and with RANGE.
+// Expected (RFC 3977 8.6.2): ":" for any header in all three; :bytes and :lines after it for RANGE
+// only, as HDR answers them by Message-ID for an article of the selected group alone. HDR takes
+// each of the listed names in that form.
+// **Fails** without the fix: RANGE does not list the two, MSGID lists nothing.
+func TestReaderListHeadersForms(t *testing.T) {
+	st, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{Spool: spool})
+	id := msgID(t)
+	feedReader(t, s, st, "e2e.test", newArticle(id, "e2e.test", "list headers", "body"))
+	c := s.Reader(t)
+	defer c.ExpectCmd(205, "QUIT")
+	for _, tc := range []struct {
+		cmd  string
+		want []string
+	}{
+		{"LIST HEADERS", []string{":"}},
+		{"LIST HEADERS MSGID", []string{":"}},
+		{"LIST HEADERS RANGE", []string{":", ":bytes", ":lines"}},
+	} {
+		c.ExpectCmd(215, "%s", tc.cmd)
+		if got := c.ReadDotLines(); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %q, want %q", tc.cmd, got, tc.want)
+		}
+	}
+	// no group is selected: the forms that LIST HEADERS MSGID names, and one that it does not
+	c.ExpectCmd(225, "HDR Subject %s", id)
+	if got := c.ReadDotLines(); len(got) != 1 || got[0] != "0 list headers" {
+		t.Errorf("HDR Subject %s: %q", id, got)
+	}
+	c.ExpectCmd(503, "HDR :bytes %s", id)
+	waitGroupCount(t, c, "1")
+	for _, name := range []string{":bytes", ":lines"} {
+		c.ExpectCmd(225, "HDR %s 1", name)
+		if got := c.ReadDotLines(); len(got) != 1 || !strings.HasPrefix(got[0], "1 ") || !IsDigits(got[0][2:]) {
+			t.Errorf("HDR %s 1: %q, want a number", name, got)
+		}
+	}
+}
