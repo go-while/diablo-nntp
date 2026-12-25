@@ -77,8 +77,9 @@ func queueReadLog(t *testing.T, s *Site, want int) []string {
 	for _, l := range strings.Split(generalLog(s), "\n") {
 		if strings.Contains(l, "Cannot read the queue file") || strings.Contains(l, "Cannot read a queue file") {
 			lines = append(lines, l)
-			if !strings.Contains(strings.ToLower(l), strings.ToLower(syscall.EIO.Error())) {
-				t.Errorf("the log line does not have the system error (%v): %s", syscall.EIO, l)
+			// the second text is that of musl and illumos
+			if !strings.Contains(l, "Input/output error") && !strings.Contains(l, "I/O error") {
+				t.Errorf("the log line does not have the system error (EIO): %s", l)
 			}
 		}
 	}
@@ -285,49 +286,52 @@ func TestDnewslinkRealtimeQueueReadError(t *testing.T) {
 		return cmd
 	}
 
-	t.Run("rotated", func(t *testing.T) {
-		peer, got := newPeer(t, &fakeserver.PeerOptions{})
-		s := NewSite(t, SiteOptions{NoStart: true})
-		q := newRtQueue(t, s)
-		ids := []string{q.add("B.0001"), q.add("B.0001")}
-		mark := filepath.Join(s.Dir, "readfail.mark")
-		// -r2: dnewslink looks at the file every two seconds. Its first read after the rename is
-		// at the end of the file and finds the new active file; the second one looks for more.
-		cmd := start(t, s, peer.Port(), queueReadEnv(queueReadShim(t, true), "/rt.S00000", 2, mark), "-r2", "-N", "100")
-		t.Cleanup(func() {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+	// call 1: the first read after the rename fails, before dnewslink has seen the new active file
+	for _, call := range []int{2, 1} {
+		t.Run("rotated, read "+strconv.Itoa(call), func(t *testing.T) {
+			peer, got := newPeer(t, &fakeserver.PeerOptions{})
+			s := NewSite(t, SiteOptions{NoStart: true})
+			q := newRtQueue(t, s)
+			ids := []string{q.add("B.0001"), q.add("B.0001")}
+			mark := filepath.Join(s.Dir, "readfail.mark")
+			// -r2: dnewslink looks at the file every two seconds. Its first read after the rename is
+			// at the end of the file and finds the new active file; the second one looks for more.
+			cmd := start(t, s, peer.Port(), queueReadEnv(queueReadShim(t, true), "/rt.S00000", call, mark), "-r2", "-w", "1", "-N", "100")
+			t.Cleanup(func() {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			})
+			taken := func(what string, ids ...string) {
+				t.Helper()
+				if !outqWithin(30*time.Second, func() bool { return outqTaken(got, ids...) }) {
+					t.Fatalf("%s did not reach the peer, which has %q\n%s", what, got.list(), generalLog(s))
+				}
+			}
+			taken("an article of the first file", ids...)
+			old := dnlQueue(t, s, "rt")
+			q.rotate()
+			later := q.add("B.0001")
+			taken("the article of the new active file", later)
+			if !exists(mark) {
+				t.Fatal("the read error was not raised")
+			}
+			queueReadKept(t, filepath.Join(q.dir, "rt.S00000"), old)
+			if want := "D.00000001/B.0001 " + later + " 300,100\n"; dnlQueue(t, s, "rt") != want {
+				t.Errorf("the new active file has %q, want %q", dnlQueue(t, s, "rt"), want)
+			}
+			// the line begins with the name of the new active file, so it has to tell the file by its inode
+			st, err := os.Stat(filepath.Join(q.dir, "rt.S00000"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := fmt.Sprintf("Cannot read a queue file whose name has changed or cannot be checked (inode %d): ", st.Sys().(*syscall.Stat_t).Ino)
+			for _, l := range queueReadLog(t, s, 1) {
+				if !strings.Contains(l, want) {
+					t.Errorf("the log line does not have %q: %s", want, l)
+				}
+			}
 		})
-		taken := func(what string, ids ...string) {
-			t.Helper()
-			if !outqWithin(30*time.Second, func() bool { return outqTaken(got, ids...) }) {
-				t.Fatalf("%s did not reach the peer, which has %q\n%s", what, got.list(), generalLog(s))
-			}
-		}
-		taken("an article of the first file", ids...)
-		old := dnlQueue(t, s, "rt")
-		q.rotate()
-		later := q.add("B.0001")
-		taken("the article of the new active file", later)
-		if !exists(mark) {
-			t.Fatal("the read error was not raised")
-		}
-		queueReadKept(t, filepath.Join(q.dir, "rt.S00000"), old)
-		if want := "D.00000001/B.0001 " + later + " 300,100\n"; dnlQueue(t, s, "rt") != want {
-			t.Errorf("the new active file has %q, want %q", dnlQueue(t, s, "rt"), want)
-		}
-		// the line begins with the name of the new active file, so it has to tell the file by its inode
-		st, err := os.Stat(filepath.Join(q.dir, "rt.S00000"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		want := fmt.Sprintf("Cannot read a queue file whose name has changed or cannot be checked (inode %d): ", st.Sys().(*syscall.Stat_t).Ino)
-		for _, l := range queueReadLog(t, s, 1) {
-			if !strings.Contains(l, want) {
-				t.Errorf("the log line does not have %q: %s", want, l)
-			}
-		}
-	})
+	}
 
 	for _, c := range []struct {
 		delay  string

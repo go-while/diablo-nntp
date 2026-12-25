@@ -95,6 +95,55 @@ func TestDspooloutQueueGap(t *testing.T) {
 	}
 }
 
+// TestDspooloutFirstQueueFileStat (D-586): in three dspoolout runs stat() of fake.S00000, the
+// first queue file, fails with an I/O error. The file is there, so its number has to stay the
+// first one, while the queue file of each run is sent. The run after them, without the error,
+// sends fake.S00000. Fails on main: the first number went up, and no run looked at the file again.
+func TestDspooloutFirstQueueFileStat(t *testing.T) {
+	if glibcBefore(2, 33) {
+		t.Skip("the shim interposes stat(), which glibc before 2.33 does not export (programs call __xstat)")
+	}
+	so := preloadShim(t, "statfail", statFailSource)
+	peer, got := newPeer(t, &fakeserver.PeerOptions{})
+	s, dir := d425Site(t, peer, "    maxparallel 2\n")
+	dnlSpool(t, s)
+	first := queueReadLines(t, filepath.Join(dir, OutLabel+".S00000"), 1, 3)
+	d425Seq(t, dir, 0, 1)
+	run := func() string {
+		t.Helper()
+		out := s.Run(t, "dspoolout")
+		testkit.WaitFor(t, testkit.Deadline(), "the end of dnewslink", func() bool {
+			return len(sitePids(t, s, "dnewslink")) == 0 && len(sitePids(t, s, "dspoolout")) == 0
+		})
+		return out
+	}
+	env, mark := s.Env, filepath.Join(s.Dir, "stat")
+	s.Env = append(slices.Clone(env), lockFaultEnv(so), "STATFAIL_PATH="+OutLabel+".S00000", "STATFAIL_MARK="+mark)
+	for n := 1; n <= 3; n++ {
+		ids := queueReadLines(t, filepath.Join(dir, OutLabel), 10*n, 10*n)
+		out := run()
+		if !outqTaken(got, ids...) {
+			t.Errorf("run %d did not send the queue file it made:\n%s", n, out)
+		}
+		var beg, end int
+		b, err := os.ReadFile(filepath.Join(dir, "."+OutLabel+".seq"))
+		if _, serr := fmt.Sscanf(string(b), "%d %d", &beg, &end); err != nil || serr != nil {
+			t.Fatalf("the sequence file: %v, %v: %q", err, serr, b)
+		}
+		if beg != 0 || end != n+1 {
+			t.Errorf("after run %d the sequence numbers are %d to %d, want 0 to %d", n, beg, end, n+1)
+		}
+	}
+	if !exists(mark) {
+		t.Fatal("the error of stat() was not raised")
+	}
+	s.Env = env
+	out := run()
+	if !outqTaken(got, first...) || exists(filepath.Join(dir, OutLabel+".S00000")) {
+		t.Errorf("the run after the error did not send %s.S00000:\n%s", OutLabel, out)
+	}
+}
+
 // TestDspooloutQueueGapRealtime (D-586): a realtime feed whose dnewslink has ended, for example
 // with the server. fake.S00000 has stayed, 40 numbers are in use: the realtime dnewslink must
 // be started again. The control: with three queue files it is not, the feed is behind.
