@@ -1105,6 +1105,7 @@ sharing: they contain system/process names and test-site log contents.
 | `TestAdmHourlyExpire` | adm/hourly.expire, dexpire | the script expires an article older than `keeptime` |
 | `TestAdmDailyAtrim` | adm/daily.atrim, adm/rot | the script rotates the logs |
 | `TestFeederMaxAcceptAge` | diablo | the age limit of incoming articles (default from remember): an article dated 2001 or 2100 is rejected; `feedermaxacceptage 0`, `-r 0` and `remember 0` turn it off; a limit set after remember 0 applies; an unparseable Date is not checked |
+| `TestFeederMaxconnectEndedSession` | diablo | D-623: a limit of one connection for each address, by `maxconnect` in diablo.config or by `maxconnect` of the label in dnewsfeeds. A second connection beside an open session gets the 502 of that limit. The session ends with QUIT, and a preloaded library keeps its process, which has closed its pipe, from being gone. When `dicmd status` says `Forks=0`, the next connection gets 200, and one beside it the 502 again. **Fails** on main 9ba175c8 in both cases: the connection after the QUIT gets the 502 |
 | `TestFeederStrictDate` | diablo | strict and lax handling of unreadable Date values, age checks for old dates, and strict mode with the age limit disabled |
 | `TestParseDateRFC` | didate | RFC-style formats, time zones, leap-year validation, two-digit years and local-time handling |
 | `TestDhisexpireRemember` | dhisexpire, diload | history entries of expired articles older than remember are dropped, those of articles on the spool are kept; `-r 0` keeps every entry |
