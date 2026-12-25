@@ -170,3 +170,97 @@ func TestReaderNextLastNoIndex(t *testing.T) {
 	}
 	c.ExpectCmd(205, "QUIT")
 }
+
+// TestReaderCurrentNumberNewArticle (D-631): an article that came after GROUP and was selected
+// by its number is the current article.
+//
+// Setup: one connection and four groups. When GROUP is sent, three of them have two articles
+// (the numbers 1 and 2; with XNUMBERING rfc3977 the two below 2147483647; with XNUMBERING
+// window 2999999998 and 2999999999, which the client sees as 1999999998 and 1999999999), and
+// e2e.empty has none: there each command without a number answers 420.
+// Input: one more article is fed, and "STAT n" with its number answers 223. In the window group
+// n is 3000000000, where a new GROUP would begin to show other numbers.
+// Expected, each after "STAT n": STAT, HEAD, BODY and ARTICLE without a number give article n,
+// OVER and HDR list it, NEXT answers 421, and LAST gives the article before it, or 422 in
+// e2e.empty. All numbers are counted as in the reply to GROUP.
+//
+// Before, each command without a number, NEXT and LAST answered 420.
+func TestReaderCurrentNumberNewArticle(t *testing.T) {
+	groups := []struct {
+		name, mode string
+		first      int64 // number of the first article
+		have       int64 // articles when GROUP is sent
+		minus      int64 // what the client sees less
+	}{
+		{"e2e.two", "rfc977", 1, 2, 0},
+		{"e2e.empty", "rfc977", 1, 0, 0},
+		{"e2e.limit", "rfc3977", 2147483645, 2, 0},
+		{"e2e.window", "window", 2999999998, 2, 1000000000},
+	}
+	var names []string
+	for _, g := range groups {
+		names = append(names, g.name)
+	}
+	st, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: names})
+	conn := s.Reader(t)
+	for _, g := range groups {
+		t.Run(g.name, func(t *testing.T) {
+			c := conn.For(t)
+			feed := func() string {
+				t.Helper()
+				id := msgID(t)
+				feedReader(t, s, st, g.name, newArticle(id, g.name, "subject", "body"))
+				return id
+			}
+			s.Run(t, "dgrpctl", "adjust", g.name, "NE", fmt.Sprintf("=%d", g.first-1))
+			s.Run(t, "dgrpctl", "adjust", g.name, "NB", fmt.Sprintf("=%d", g.first))
+			var last string
+			for range g.have {
+				last = feed()
+			}
+			n := int(g.first + g.have - g.minus) // the number of the new article
+			c.ExpectCmd(203, "XNUMBERING %s", g.mode)
+			want := fmt.Sprintf("211 %d %d %d %s", g.have, n-int(g.have), n-1, g.name)
+			testkit.WaitFor(t, testkit.Deadline(), want, func() bool {
+				_, line := c.Cmd("GROUP %s", g.name)
+				return line == want
+			})
+			if g.have == 0 {
+				for _, cmd := range []string{"STAT", "HEAD", "BODY", "ARTICLE", "OVER", "HDR Subject", "NEXT", "LAST"} {
+					c.ExpectCmd(420, "%s", cmd)
+				}
+			}
+
+			id := feed()
+			stat := fmt.Sprintf("STAT %d", n)
+			testkit.WaitFor(t, testkit.Deadline(), stat, func() bool {
+				code, _ := c.Cmd("%s", stat)
+				return code == 223
+			})
+			for _, cmd := range numCmds {
+				wantArticle(t, c, stat, 223, n, id, false)
+				wantArticle(t, c, cmd.name, cmd.code, n, id, cmd.block)
+			}
+			for _, r := range []struct {
+				cmd  string
+				code int
+			}{{"OVER", 224}, {"HDR Subject", 225}} {
+				if code, line := c.Cmd("%s", r.cmd); code != r.code {
+					t.Errorf("%s: %q, want %d", r.cmd, line, r.code)
+				} else if l := c.ReadDotLines(); len(l) != 1 || strings.Fields(l[0])[0] != fmt.Sprint(n) {
+					t.Errorf("%s: %q, want article %d", r.cmd, l, n)
+				}
+			}
+			if code, line := c.Cmd("NEXT"); code != 421 {
+				t.Errorf("NEXT: %q, want 421", line)
+			}
+			if g.have > 0 {
+				wantArticle(t, c, "LAST", 223, n-1, last, false)
+			} else if code, line := c.Cmd("LAST"); code != 422 {
+				t.Errorf("LAST: %q, want 422", line)
+			}
+		})
+	}
+	conn.ExpectCmd(205, "QUIT")
+}

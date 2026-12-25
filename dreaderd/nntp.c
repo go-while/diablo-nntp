@@ -457,14 +457,19 @@ SelectGroup(Connection *conn, const char *group)
 /*
  * NoCurrentArticle() - the selected group has no current article (it is
  *			empty, or the current number is outside it): RFC 3977
- *			answers 420 then.
+ *			answers 420 then.  A number above the range of GROUP
+ *			is an article that came since, if NE is as high now.
  */
 int
 NoCurrentArticle(Connection *conn)
 {
-    return(conn->co_ArtEnd < conn->co_ArtBeg ||
-	   conn->co_ArtNo < conn->co_ArtBeg ||
-	   conn->co_ArtNo > conn->co_ArtEnd);
+    artno_t low;
+    artno_t high;
+
+    return(conn->co_ArtNo < conn->co_ArtBeg ||
+	   (conn->co_ArtNo > conn->co_ArtEnd &&
+	    (ArtNoWindow(conn->co_GroupName, &low, &high) < 0 ||
+	     conn->co_ArtNo > high)));
 }
 
 /*
