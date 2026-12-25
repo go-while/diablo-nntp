@@ -70,6 +70,7 @@ Prototype KPDB *KPDBOpen(const char *fileName, int oflags);
 Prototype void KPDBClose(KPDB *kpdb);
 Prototype KPDB *KPDBReOpen(KPDB *kpdb);
 Prototype void KPDBReSort(KPDB *kpdb);
+Prototype void KPDBReSortIf(KPDB *kpdb, int onlyMarked);
 Prototype const char *KPDBRead(KPDB *kpdb, const char *key, const char *tok, int lockMe, int *plen, const char *def);
 Prototype const char *KPDBReadRecord(KPDB *kpdb, const char *key, int lockMe, int *preclen);
 Prototype int KPDBReadRecordOff(KPDB *kpdb, const char *key, int lockMe, int *preclen);
@@ -438,6 +439,12 @@ again:
 		    }
 		    if (dosort == 1 && nosort == 0)
 			KPDBSort(kpdb);
+		    /*
+		     * What the map holds, as nobody appends beside our lock:
+		     * a sequence that stays 0 can be the one after ffffffff.
+		     */
+		    if (nosort == 0)
+			kpdb->kp_AppendSeq = strtoul(kpdb->kp_MapBase + A_OFF, NULL, 16);
 		    kpdb->kp_CloseMe = 0;
 		}
 	    }
@@ -451,25 +458,32 @@ refused:
     return(kpdb);
 }
 
+/*
+ * KPDBReSortIf() - sort the database, with onlyMarked only when the marker
+ *		    of a sort is still there with the lock: another program
+ *		    may have been in the middle of its sort.
+ */
+void
+KPDBReSortIf(KPDB *kpdb, int onlyMarked)
+{
+    KPDBLockRec(kpdb, 4);		/* open sanity/sort */
+    ++kpdb->kp_Lock4;
+    if (!onlyMarked || KPDBSortMarked(kpdb)) {
+	/*
+	 * Map all of the file.  Not by a lookup: it would sort a table
+	 * that a killed sort left, and we would sort it a second time.
+	 */
+	KPDBReSize(kpdb);
+	KPDBSort(kpdb);
+    }
+    hflock(kpdb->kp_Fd, 4, XLOCK_UN);	/* open sanity/sort */
+    --kpdb->kp_Lock4;
+}
+
 void
 KPDBReSort(KPDB *kpdb)
 {
-    uint32 aval;
-
-    KPDBLockRec(kpdb, 4);		/* open sanity/sort */
-    ++kpdb->kp_Lock4;
-    /*
-     * Remap if the size changed.  Not by a lookup: it would sort a table
-     * that a killed sort left, and we would sort it a second time.
-     */
-    aval = strtoul(kpdb->kp_MapBase + A_OFF, NULL, 16);
-    if (aval != kpdb->kp_AppendSeq) {
-	kpdb->kp_AppendSeq = aval;
-	KPDBReSize(kpdb);
-    }
-    KPDBSort(kpdb);
-    hflock(kpdb->kp_Fd, 4, XLOCK_UN);	/* open sanity/sort */
-    --kpdb->kp_Lock4;
+    KPDBReSortIf(kpdb, 0);
 }
 
 /*

@@ -52,6 +52,9 @@ func kpCounters(t *testing.T, db string) (seq, count int64) {
 //     there, gives 211;
 //   - article: the feed process that had an article for a group that is not there gives the next
 //     one, for z.last, the number 301;
+//   - wrapped: "dkp -r" has opened the file before the killed write, and has not looked for a
+//     group yet. The append sequence is ffffffff, so that it is 0 after the sort. dkp finds
+//     z.last;
 //   - write: no killed program. The sort raises the append sequence, and so does the append of
 //     the write that sorts, so it is two more after one "dkp -w" past the limit of 128 appends.
 //     A program that maps the file between the two still sees that there is more. The same from
@@ -107,6 +110,24 @@ func TestActiveSortAfterKilledWrite(t *testing.T) {
 		feed(group)
 		if ne := deepRevNE(t, db, group); ne != "0000000301" {
 			t.Errorf("NE=%s of %s after an article, want 0000000301", ne, group)
+		}
+	})
+
+	t.Run("wrapped", func(t *testing.T) {
+		so := preloadShim(t, "trimhold", trimHoldSource)
+		s, _, db := setup(t)
+		kpPatch(t, db, 8, "ffffffff")
+		r := startTrimHold(t, s, so, "opened", "dkp", "-r", db, group)
+		if !r.reached() {
+			t.Fatalf("setup: dkp -r ended without the lock:\n%s", r.out.String())
+		}
+		killedWriteAndSort(t, s, db)
+		if seq, _ := kpCounters(t, db); seq != 0 {
+			t.Fatalf("setup: append sequence %x after the sort, want 0", seq)
+		}
+		r.finish()
+		if !strings.Contains(r.out.String(), "NE=0000000300") {
+			t.Errorf("dkp -r %s, which is in the file: %q", group, r.out.String())
 		}
 	})
 

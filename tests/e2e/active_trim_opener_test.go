@@ -98,6 +98,8 @@ func (h *trimHold) finish() {
 //     for a group that is there opens it: the group still has one record. The file was closed
 //     a moment before the trim, so that its time stamp does not ask for a sort. The file is
 //     sorted once, which the append sequence shows, by dgrpctl or, without it, by dkp;
+//   - twosorts: "dkp -t" has opened and sorted the new file. "dkp -s" is in the middle of its own
+//     sort, so the marker is set, when "dkp -t" goes on. That makes two sorts, not three;
 //   - otherfile: no other program, and a file with neither a control line nor a newline, which is
 //     no KP file. "dkp -t" leaves its text as it is.
 func TestActiveTrimOpener(t *testing.T) {
@@ -215,6 +217,32 @@ func TestActiveTrimOpener(t *testing.T) {
 		}
 	})
 
+	t.Run("twosorts", func(t *testing.T) {
+		_, spool := spoolStore(t)
+		s := NewReaderSite(t, ReaderOptions{Spool: spool, NoStart: true})
+		db := filepath.Join(s.Dir, "dactive.kp")
+		s.Run(t, "dkp", "-s", db)
+		seq, _ := kpCounters(t, db)
+		trim := startTrimHold(t, s, so, "opened", "dkp", "-t", db)
+		if !trim.reached() {
+			t.Fatalf("setup: dkp -t ended without the lock:\n%s", trim.out.String())
+		}
+		sort := startTrimHold(t, s, so, "mark", "dkp", "-s", db)
+		if !sort.reached() {
+			t.Fatalf("setup: dkp -s ended without a sort:\n%s", sort.out.String())
+		}
+		touch(t, filepath.Join(trim.dir, "opened.go"))
+		testkit.WaitFor(t, testkit.Deadline(), "dkp -t at its next lock", func() bool {
+			b, _ := os.ReadFile(filepath.Join(trim.dir, "opened.at"))
+			return bytes.Count(b, []byte("\n")) >= 2
+		})
+		sort.finish()
+		trim.finish()
+		if after, _ := kpCounters(t, db); after != seq+2 {
+			t.Errorf("append sequence %d after dkp -t and dkp -s, %d before, want two sorts", after, seq)
+		}
+	})
+
 	t.Run("otherfile", func(t *testing.T) {
 		db := filepath.Join(t.TempDir(), "dactive.kp")
 		const text = "+00000000.0000:a.group.name NB=0000000001 NE=0000000300"
@@ -235,6 +263,9 @@ func TestActiveTrimOpener(t *testing.T) {
 //	TRIMHOLD=resize  before the shared lock at offset 0 is asked for a second time, or the file
 //	                 is mapped for reading a second time
 //	TRIMHOLD=open    as sort, but it only reports, and goes on to ask for the lock
+//	TRIMHOLD=opened  after the first unlock at offset 4, the end of the open; it reports each
+//	                 later lock there too, without a wait
+//	TRIMHOLD=mark    in a sort, after the marker is set: before the file is mapped for writing
 //
 // It reports with a line in TRIMHOLD_DIR/<step>.at and waits for TRIMHOLD_DIR/<step>.go. These
 // do not wait, and report each time that the shared lock at offset 0 is asked for:
@@ -299,7 +330,10 @@ swap(const char *path)
 	_exit(95);
 }
 
-/* the program maps dactive.kp: at the second map that is only for reading it maps it again */
+/*
+ * the program maps dactive.kp: at the second map that is only for reading it maps it again, and
+ * a sort maps it for writing
+ */
 static void
 mapped(int fd, int prot)
 {
@@ -307,10 +341,10 @@ mapped(int fd, int prot)
     const char *step = getenv("TRIMHOLD");
     char path[4096];
 
-    if (fd < 0 || (prot & PROT_WRITE) || held || step == NULL || strcmp(step, "resize") != 0)
+    if (fd < 0 || held || step == NULL || strcmp(step, (prot & PROT_WRITE) ? "mark" : "resize") != 0)
 	return;
     fdpath(fd, path, sizeof(path));
-    if (strstr(path, "dactive.kp") != NULL && ++maps == 2) {
+    if (strstr(path, "dactive.kp") != NULL && (++maps == 2 || (prot & PROT_WRITE))) {
 	held = 1;
 	hold(step, 1);
     }
@@ -343,7 +377,7 @@ mmap64(void *addr, size_t len, int prot, int flags, int fd, off64_t off)
 static int
 call(const char *name, int fd, int cmd, void *arg)
 {
-    static int shared;
+    static int shared, opened;
     fcntl_fn real = (fcntl_fn)dlsym(RTLD_NEXT, name);
     const char *step = getenv("TRIMHOLD");
     struct flock *fl = arg;
@@ -379,7 +413,13 @@ call(const char *name, int fd, int cmd, void *arg)
 	held = 1;
 	hold(step, step[0] == 's');
     }
+    if (strcmp(step, "opened") == 0 && fl->l_type == F_WRLCK && fl->l_start == 4 && opened)
+	hold(step, 0);
     r = real(fd, cmd, arg);
+    if (r == 0 && strcmp(step, "opened") == 0 && fl->l_type == F_UNLCK && fl->l_start == 4 && !opened) {
+	opened = 1;
+	hold(step, 1);
+    }
     if (r == 0 && cmd == F_SETLK && fl->l_type == F_WRLCK && fl->l_start == 0 && strcmp(step, "trim") == 0) {
 	held = 1;
 	hold(step, 1);
