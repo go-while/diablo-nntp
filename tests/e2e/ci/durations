@@ -796,8 +796,13 @@ TestFeedSpamAliasLongPathElements 0.24
 TestFeedStatsHostLock 3.06
 TestFeedStatsLockFailure 0.26
 TestFeedWriteLongFirstPathElement 0.68
+TestFeederDuplicateHeaderReason 0.02
+TestFeederHeaderTooBigReason 0.56
+TestFeederLongCommandLine 0.02
 TestFeederNewPeerBrokenQueue 0.14
 TestFeederOtherLabelsBrokenQueue 0.52
+TestFeederPipedLogProgramEnds 21.23
+TestFeederQuotaTryAgain 10.06
 TestFeederStdinBrokenQueue 0.08
 TestFeederStoredDotLines 0.99
 TestFilterBadRecordPassesLogged 10.03
