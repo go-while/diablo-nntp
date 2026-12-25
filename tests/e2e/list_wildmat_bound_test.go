@@ -500,7 +500,7 @@ func TestReaderListDeletedRowsMixed(t *testing.T) {
 // (pool runs with the mixed data: 1-4 DATEs, medians 0.26-2.4 ms, one run on main counted as
 // ok).
 //
-// The longest wait is logged, not asserted. The test VMs of the mbox-mo1 pool have a CPU quota
+// The longest wait is logged, not asserted. The VMs it was measured on have a CPU quota
 // of 50 ms per 100 ms for each vCPU (libvirt cputune): a vCPU that runs more than 50 ms in a
 // period is paused for the rest of it, and a DATE that waits on the reader then waits up to
 // about 50 ms. The reader shares the vCPUs with the test's own DATE loop and the Go runtime; in
