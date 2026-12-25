@@ -277,7 +277,8 @@ FinishOverviewDotNewline(Connection *conn)
 /*
  * badRange() - a range that is no "n", "n-" or "n-m" of numbers that fit in
  *		an artno_t (artno_parse()) and are not above the RFC 3977
- *		limit in that numbering.
+ *		limit in that numbering.  strtoll() takes a sign, so "+2" and
+ *		"-0" are numbers here, as in OVER.
  */
 static int
 badRange(Connection *conn, const char *ran)
