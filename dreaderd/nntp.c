@@ -541,6 +541,7 @@ NNTPNext(Connection *conn, char **pptr)
     artno_t low;
     artno_t high;
     int window;
+    OverInfo *ov;
 
     if (parseword(pptr, " \t") != NULL) {
 	MBLogPrintf(conn, &conn->co_TMBuf, "501 Usage error\r\n");
@@ -564,6 +565,10 @@ NNTPNext(Connection *conn, char **pptr)
      * NE may have moved since (D-344).
      */
     window = ArtNoWindow(conn->co_GroupName, &low, &high);
+    /* no index, no article: look for it once, not again for each number */
+    if ((ov = GetOverInfo(conn->co_GroupName)) == NULL)
+	window = -1;
+    PutOverInfo(ov);
     while (artno_art(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_ArtNo, conn->co_Numbering) < artno_ne(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_Numbering)) {
 	const char *ovdata;
 	const char *msgid;

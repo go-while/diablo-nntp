@@ -1,7 +1,11 @@
 package e2e
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -107,6 +111,62 @@ func TestReaderCurrentNumberAfter423(t *testing.T) {
 				wantArticle(t, c, "STAT", 223, 5, ids[5], false)
 			})
 		}
+	}
+	c.ExpectCmd(205, "QUIT")
+}
+
+// TestReaderNextLastNoIndex (D-293): NEXT in a group with a range and no overview index looks
+// the index up once, not once for each number.
+//
+// Setup: two groups that never had an article, with NE set to 2000 (dgrpctl adjust), so
+// GROUP gives the numbers 976 to 2000. e2e.none has no over.* file; in e2e.dir a directory
+// has its name, so each time dreaderd opens it one line is logged, which counts the opens.
+// Input for both: NEXT, STAT 2000, LAST, NEXT. Expected: 421, 423, 422, 421, STAT without a number
+// 420, no index is made, and in e2e.dir at most one open for each command.
+//
+// Before, NEXT opened it 1024 times, and so did LAST, which began at the 2000 of the 423.
+func TestReaderNextLastNoIndex(t *testing.T) {
+	_, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.none", "e2e.dir"}})
+	home := strings.TrimSpace(s.Run(t, "dpath", "group"))
+	index := func(group string) string {
+		f := strings.Fields(s.Run(t, "dgrpctl", "listgrouphashfile", group))
+		if len(f) != 2 || !strings.HasPrefix(filepath.Base(f[0]), "over.0.") {
+			t.Fatalf("dgrpctl listgrouphashfile %s: %q", group, f)
+		}
+		return filepath.Join(home, f[0])
+	}
+	if err := os.MkdirAll(index("e2e.dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	c := s.Reader(t)
+	for _, group := range []string{"e2e.none", "e2e.dir"} {
+		s.Run(t, "dgrpctl", "adjust", group, "NE", "=2000")
+		if line := c.ExpectCmd(211, "GROUP %s", group); line != "211 1025 976 2000 "+group {
+			t.Fatalf("GROUP %s: %q, want 211 1025 976 2000", group, line)
+		}
+		opens := func() int { return logLines(s, "Error on overview open/create for group e2e.dir:") }
+		for _, r := range []struct {
+			code int
+			cmd  string
+		}{{421, "NEXT"}, {423, "STAT 2000"}, {422, "LAST"}, {421, "NEXT"}, {420, "STAT"}} {
+			before := opens()
+			if code, line := c.Cmd("%s", r.cmd); code != r.code {
+				t.Errorf("%s in %s: %q, want %d", r.cmd, group, line, r.code)
+			}
+			n := opens() - before
+			t.Logf("%s in %s: %d opens logged", r.cmd, group, n)
+			if n > 1 {
+				t.Errorf("%s in %s: dreaderd opened the index %d times, want once at most", r.cmd, group, n)
+			}
+			if group == "e2e.dir" && r.cmd == "NEXT" && n == 0 {
+				t.Errorf("NEXT in e2e.dir: no open in the log, the count shows nothing")
+			}
+		}
+	}
+	if _, err := os.Stat(index("e2e.none")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the index of e2e.none: %v, want none made", err)
 	}
 	c.ExpectCmd(205, "QUIT")
 }
