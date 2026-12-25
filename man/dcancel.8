@@ -62,8 +62,17 @@ history is copied at its original offset without adding a history entry.
 Removing only final articles or emptying
 a file is allowed when no retained article moves.  An emptied file is
 removed, and history entries are updated after a successful rewrite or
-removal.  Rewriting spool
-files while diablo is writing to them is not recommended.
+removal.
+.PP
+A spool file that diablo still has open for writing is refused too.
+dcancel says "diablo still writes to it" and goes on with the other
+files.  diablo normally closes such a file after 10 to 20 minutes on a
+busy connection, and after 10 seconds on a quiet one.  Give the Message-ID to
+.B dcancel \-s
+again later.  By then diablo may have added articles behind it in the
+file, and dcancel refuses the file for these, as above.  While dcancel
+rewrites a file, diablo writes new articles to another one.
+.PP
 If the feeder reuses a removed article's offset in the same spool file,
 an outgoing queue entry for the removed article can point to the new one.
 .B \-a
@@ -99,7 +108,8 @@ history, spool files or reader overview.
 .B \-n
 Report the cancellations requested without changing the history,
 spool or reader overview.  With \fB\-a\fP or \fB\-s\fP, list candidate
-spool files without checking whether a retained article would move.
+spool files without checking whether diablo still writes to one or a
+retained article would move.
 .TP
 .BR \-v [\fIn\fP]
 Be more verbose, optionally with a level.
@@ -117,7 +127,7 @@ Print the version and exit.
 or option combination,
 when a history entry could not be updated, when the spool directory could
 not be entered, and when a spool file could not be rewritten: it could
-not be opened, the new file could not be created, an article in it could
+not be opened or locked, the new file could not be created, an article in it could
 not be read, uncompressed or written, or had no Message-ID, or the
 rewritten file could not be renamed into place
 (or the emptied one removed).  If a selected article cannot be
@@ -126,8 +136,9 @@ The old file then stays as it was, and
 its articles are not removed.  These spool failures do not undo history
 cancellation already done by \fB\-a\fP.
 .PP
-2 when at least one spool file was left unchanged because a retained
-article would move and no other error occurred.  This applies with
+2 when at least one spool file was left unchanged because diablo
+still writes to it or a retained article would move, and no other error
+occurred.  This applies with
 or without \fB\-h\fP, including \fB\-a\fP.  An error that gives
 status 1 takes precedence over a refusal in any file.
 .PP

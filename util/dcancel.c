@@ -32,7 +32,8 @@ HistoryList *CancelList = NULL;
 int CancelCount = 0;
 int HistoryFailed = 0;	/* a history update failed: exit 1 */
 int SpoolFailed = 0;	/* a spool operation failed: exit 1 */
-int SpoolRefused = 0;	/* a retained article would move: exit 2 unless an error wins */
+int SpoolRefused = 0;	/* a spool file is in use or a retained article would move:
+			   exit 2 unless an error wins */
 int RewriteCount = 0;
 int RemoveCount = 0;
 int ReaderCount = 0;
@@ -504,6 +505,7 @@ rewriteFile(HistoryList *hl_file)
     hash_t hv;
     HistoryList *pend = NULL;	/* history entries to store after the rename */
     HistoryList *pl;
+    struct stat sb;
     
     /*
      * Get the article filename and open it
@@ -512,7 +514,8 @@ rewriteFile(HistoryList *hl_file)
 
     printf("Rewriting: %s\n", opath);
 
-    if ((oldf = open(opath, O_RDONLY)) == -1) {
+again:
+    if ((oldf = open(opath, O_RDWR)) == -1) {	/* a write lock needs it */
 	if (errno == ENOENT) {
 	    /*
 	     * No such file (dexpire removes whole spool directories and
@@ -525,6 +528,30 @@ rewriteFile(HistoryList *hl_file)
 	fprintf(stderr, "Cannot open %s : %s\n", opath, strerror(errno));
 	SpoolFailed = 1;
 	return;
+    }
+
+    /*
+     * Take the lock that diablo holds on a spool file while it may append
+     * to it (see ArticleFile()), and keep it until the new file is in
+     * place.  Without it, an article that diablo adds between our copy and
+     * the rename is lost.  A diablo that opened the old file meanwhile
+     * finds it removed once it has the lock, and takes another one.
+     */
+    if (xflock(oldf, XLOCK_EX|XLOCK_NB) < 0) {
+	if (errno == EAGAIN || errno == EACCES) {
+	    fprintf(stderr, "Refusing to rewrite %s: diablo still writes to it; spool file unchanged\n",
+								opath);
+	    SpoolRefused = 1;
+	} else {
+	    fprintf(stderr, "Cannot lock %s : %s\n", opath, strerror(errno));
+	    SpoolFailed = 1;
+	}
+	close(oldf);
+	return;
+    }
+    if (fstat(oldf, &sb) == 0 && sb.st_nlink == 0) {
+	close(oldf);		/* replaced or removed before we had the lock */
+	goto again;
     }
 
     /*
@@ -700,7 +727,6 @@ rewriteFile(HistoryList *hl_file)
 	    pend = pl;
 	}
     }
-    close(oldf);
     if (close(newf) < 0) {
 	/*
 	 * A failed close can mean that the copy is incomplete (EIO, a
@@ -712,7 +738,6 @@ rewriteFile(HistoryList *hl_file)
     }
     if (eof == 1) {
 	if (ForReal) {
-	    struct stat sb;
 	    if (stat(npath, &sb) == 0 && sb.st_size == 0) {
 		/* every article was cancelled: the old file goes */
 		if (remove(npath) < 0) {
@@ -754,6 +779,7 @@ rewriteFile(HistoryList *hl_file)
 	else
 	    SpoolFailed = 1;
     }
+    close(oldf);		/* and the lock with it */
 }
 
 void
