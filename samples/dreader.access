@@ -553,8 +553,10 @@ end
 # The following algorithm is used for matching:
 #
 # - If we are authenticating, then the last matching pattern and auth
-#   method applies (a later matching line without auth replaces it)
-# - Otherwise last matching pattern applies
+#   method applies (a later matching line without auth replaces it, and
+#   the login is refused unless its readerdef has ignoreauthinfo)
+# - Otherwise last matching pattern that needs no login applies, or the
+#   first one that needs a login if there is no other
 #
 #access [identuser@]hostpattern		areader
 #access [identuser@]db:[type_]dbfile	areader
