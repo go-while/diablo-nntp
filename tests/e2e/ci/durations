@@ -1238,6 +1238,7 @@ TestReaderFullSlotsRefusedLog 11
 TestReaderFullSlotsTwoListeners 1
 TestReaderFullSlotsVserverLimit 1.2
 TestReaderFullSlotsWaitLimit 2
+TestReaderFullGroupLowMark 0.10
 TestReaderGeneralLogOwner 0.00
 TestReaderPipedLogKept 1.20
 TestStartWithoutUserChange 7.00
@@ -1329,6 +1330,7 @@ TestReaderHashHierLongGroupName 0.05
 TestReaderHtpasswdAuth 0.46
 TestReaderHtpasswdNoFile 0.12
 TestReaderHdrBytes 0.03
+TestReaderHdrTab 0.04
 TestReaderIdleSessionTimeoutOneReply 3.56
 TestReaderIdleTimeoutMidArticle 5.57
 TestReaderIdleTimeoutNocemFetch 42.01
@@ -1490,6 +1492,8 @@ TestReaderWaitingPipedLog 2
 TestReaderWaitingSentAndClosed 6
 TestReaderWaitingSlotChanges 4
 TestReaderWelcomeLong 0.22
+TestReaderWindowRange 0.12
+TestReaderWindowWideGroup 0.06
 TestReaderXPatDeepStars 0.14
 TestReaderXPatUnterminatedClass 0.06
 TestRejectArtsWithBareCR 0.10
@@ -1601,6 +1605,7 @@ TestReaderXoverBadRange 0.03
 TestReaderXoverRanges 0.03
 TestReaderListDeletedRowsYield 10
 TestReaderListDeletedRowsMixed 4
+TestReaderListHeadersForms 0.04
 TestSpoolReadNotMapped 1
 TestDexpireoverCleanupNextCompression 0.15
 TestDexpireoverCompressAlone 1.49
