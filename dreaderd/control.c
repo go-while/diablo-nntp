@@ -1926,7 +1926,8 @@ CtlNewGroup(Connection *conn, Control *ctl, const char **cmd, const char *body, 
     }
     if (description) {
 	SanitizeDescString(description);
-	KPDBWriteEncode(KDBActive, cmd[1], "GD", description, KP_LOCK_CONTINUE);
+	if (description[0])		/* blanks only: the name alone */
+	    KPDBWriteEncode(KDBActive, cmd[1], "GD", description, KP_LOCK_CONTINUE);
 	zfreeStr(&conn->co_MemPool, &description);
     }
 
