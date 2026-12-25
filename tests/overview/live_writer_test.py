@@ -2,7 +2,8 @@
 """DOVS live writer, including a real dropped response and process restart."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack, redirect_stderr
+from io import StringIO
 import ast
 import os
 import signal
@@ -133,6 +134,69 @@ class Live(unittest.TestCase):
                              [(3,), (2,)])
             self.assertEqual(reader.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
             self.assertEqual(reader.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def recovery_batch(self):
+        # Large enough to force page allocation even with the smaller
+        # records and all indexes already in the database.
+        return [article(b"<small@test.invalid>"),
+                article(b"<large@test.invalid>", extra=(b"X-Test: " + b"a"*800 + b"\r\n") * 500)]
+
+    def check_recovery(self):
+        with writer.owner(self.path) as (db, _):
+            self.assertEqual(db.execute("SELECT high FROM newsgroup ORDER BY id").fetchall(),
+                             [(1,), (1,)])
+            self.assertEqual(db.execute("SELECT message_id FROM receipt").fetchall(),
+                             [(b"<one@test.invalid>",)])
+            self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(), (2,))
+            self.assertEqual(db.execute("SELECT count(*) FROM article").fetchone(), (1,))
+            for _ in range(2):
+                self.assertEqual(writer.commit_batch(db, self.recovery_batch()), [b"O", b"O"])
+            self.assertEqual(db.execute("SELECT high FROM newsgroup ORDER BY id").fetchall(),
+                             [(3,), (3,)])
+            self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(), (6,))
+            self.assertEqual(db.execute("SELECT count(*) FROM receipt").fetchone(), (3,))
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_full_during_batch(self):
+        with writer.owner(self.path) as (db, _):
+            self.assertEqual(writer.commit_batch(db, [article()]), [b"O"])
+            cap = db.execute("PRAGMA page_count").fetchone()[0] + 4
+            self.assertEqual(db.execute(f"PRAGMA max_page_count={cap}").fetchone(), (cap,))
+            trace = []
+            db.set_trace_callback(lambda s: trace.append(s) if s == "RELEASE offer" else None)
+            errors = StringIO()
+            with redirect_stderr(errors):
+                self.assertEqual(writer.commit_batch(db, self.recovery_batch()), [b"T", b"T"])
+            self.assertIn("database or disk is full", errors.getvalue())
+            self.assertEqual(trace, ["RELEASE offer"])
+            self.assertFalse(db.in_transaction)
+        self.check_recovery()
+
+    def test_crash_before_commit(self):
+        with writer.owner(self.path) as (db, _):
+            self.assertEqual(writer.commit_batch(db, [article()]), [b"O"])
+        # The child uses the real transaction routine. Stop at COMMIT
+        # preparation after both savepoints have been released. A small
+        # page cache ensures uncommitted pages reach the WAL first.
+        child = """
+import os, signal, sqlite3, sys
+from pathlib import Path
+from live_writer_test import writer, Live
+with writer.owner(Path(sys.argv[1])) as (db, _):
+    db.execute("PRAGMA cache_size=8")
+    def gate(op, name, *rest):
+        if op == sqlite3.SQLITE_TRANSACTION and name == "COMMIT":
+            os.kill(os.getpid(), signal.SIGKILL)
+        return sqlite3.SQLITE_OK
+    db.set_authorizer(gate)
+    writer.commit_batch(db, Live().recovery_batch())
+"""
+        proc = subprocess.run([sys.executable, "-B", "-c", child, self.path],
+                              cwd=Path(__file__).parent, timeout=15)
+        self.assertEqual(proc.returncode, -signal.SIGKILL)
+        self.assertGreater(Path(str(self.path) + "-wal").stat().st_size, 32)
+        self.check_recovery()
 
     def test_commit_failure(self):
         with writer.owner(self.path) as (db, _):
