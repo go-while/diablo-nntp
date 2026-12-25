@@ -1055,6 +1055,7 @@ TestNewnewsLegacyDistributions 0.06
 TestNewsfeedsGoneNewConnection 0.30
 TestNewsfeedsReload 115.00
 TestNewsfeedsReloadOnIdleOffers 48.91
+TestNewsfeedsSize2g 0.01
 TestNewsgroupsEmptyEntry 0.06
 TestNewsgroupsEmptyEntryActive 0.05
 TestNewsgroupsEmptyEntryNotCounted 0.04
