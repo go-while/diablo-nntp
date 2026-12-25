@@ -195,9 +195,10 @@ func TestReaderIdleTimeoutQueuedReply(t *testing.T) {
 	// bytes), so the idle time runs with the reply still queued.
 	time.Sleep(time.Until(sent.Add(time.Second)))
 	if runtime.GOOS == "linux" {
-		if tx, _ := tcpQueues(nc.RemoteAddr().(*net.TCPAddr).Port, nc.LocalAddr().(*net.TCPAddr).Port); tx <= 0 {
-			t.Fatalf("dreaderd's side of the connection has %d bytes unsent: the reply is not held back, the test has lost its trigger", tx)
-		}
+		testkit.WaitFor(t, 15*time.Second, "unsent bytes on dreaderd's side of the connection (the reply is held back)", func() bool {
+			tx, _ := tcpQueues(nc.RemoteAddr().(*net.TCPAddr).Port, nc.LocalAddr().(*net.TCPAddr).Port)
+			return tx > 0
+		})
 	}
 	testkit.WaitFor(t, 75*time.Second, "the idle timeout in general.log", func() bool {
 		return strings.Contains(generalLog(s), "timeout idle 127.0.0.3")
