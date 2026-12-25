@@ -828,7 +828,6 @@ spoolArtBad(int fd, int bytes, int b, SpoolArtHdr *ah, int *next, char *tail, co
     int gz;
     int i;
     int n = (left < sizeof(*ah)) ? left : sizeof(*ah);
-    int have;
 
     bzero(ah, sizeof(*ah));
     if (spoolPeek(fd, ah, n, b) != n) {
@@ -853,18 +852,17 @@ spoolArtBad(int fd, int bytes, int b, SpoolArtHdr *ah, int *next, char *tail, co
     *next = b + ah->StoreLen + gz;
     left = bytes - *next;
     n = TAILNEXT + ((left < 2) ? left : 2);
-    have = spoolPeek(fd, tail, n, *next - TAILNEXT);
-    if (have != n)
-	LoadFailed = 1;
-    /*
-     * What comes next can be gone now, as diablo cuts off an article that
-     * it has taken back, or cannot be read.  This one is still whole then.
-     */
-    if (have >= TAILNEXT)
-	left = have - TAILNEXT;
-    else if (spoolPeek(fd, tail, TAILNEXT, *next - TAILNEXT) != TAILNEXT) {
-	*why = readError();
-	return("cannot read the end of the article");
+    if (spoolPeek(fd, tail, n, *next - TAILNEXT) != n) {
+	/*
+	 * What comes next can be gone, as diablo cuts off an article that it
+	 * has taken back, or unreadable.  That is found out in its own turn.
+	 */
+	memcpy(tail + TAILNEXT, start, 2);	/* as if it were there */
+	if (spoolPeek(fd, tail, TAILNEXT, *next - TAILNEXT) != TAILNEXT) {
+	    LoadFailed = 1;
+	    *why = readError();
+	    return("cannot read the end of the article");
+	}
     }
     if (tail[TAILNEXT - 1] != 0)
 	return("no NUL after the article");

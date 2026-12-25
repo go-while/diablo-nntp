@@ -825,8 +825,8 @@ func TestHistoryRebuildReadsInsideFile(t *testing.T) {
 
 // badPlaceSource is an LD_PRELOAD library: when byte SHIM_AT of the spool file B.0001 is read, it
 // first cuts the file to SHIM_CUT bytes, as the feeder cuts off an article that it has taken back.
-// Without SHIM_CUT that byte is in a bad block of the disk: each read() and pread() over it gives EIO
-// and nothing of the bytes before it (as on ZFS and FreeBSD). The first time is marked (SHIM_MARK).
+// Without SHIM_CUT that byte is in a bad block of the disk: each read over it (SHIM_ONCE: the first)
+// gives EIO, nothing of the bytes before it (as on ZFS and FreeBSD). The first is marked (SHIM_MARK).
 const badPlaceSource = `#define _GNU_SOURCE
 #define __EXTENSIONS__
 #include <dlfcn.h>
@@ -855,6 +855,8 @@ bad(int fd, long long off, size_t len)
 	return 0;
     if (!done++)
 	shim_mark("bad place: %d", cut ? truncate(path, (off_t)atoll(cut)) : 0);
+    else if (getenv("SHIM_ONCE") != NULL)
+	return 0;
     errno = EIO;
     return cut == NULL;
 }
@@ -906,7 +908,7 @@ __pread64_chk(int fd, void *buf, size_t len, off64_t off, size_t buflen)
 // TestHistoryRebuildFileCut (D-570): while diloadfromspool reads a spool file, the feeder cuts its
 // last article off, or a bad block of the disk is found there (badPlaceSource). The article before it
 // and the one of the next file are found. The last one is not: one line says so, and the exit status
-// is 1.
+// is 1. When only one read ahead fails, every article is found and the exit status is 0.
 func TestHistoryRebuildFileCut(t *testing.T) {
 	so := preloadShim(t, "badplace", withMark(badPlaceSource))
 	fill := make([]byte, 2000)
@@ -916,14 +918,16 @@ func TestHistoryRebuildFileCut(t *testing.T) {
 		name string
 		head []string // more header lines
 		gz   bool
-		data bool // it happens at the text of the last article, not at its spool header
+		data bool   // it happens at the text of the last article, not at its spool header
+		end  string // more text
 	}{
-		{"behind a short article", nil, false, false},
-		{"behind a short compressed article", nil, true, false},
-		{"behind a long article", long, false, false},
-		{"behind a long compressed article", long, true, false},
-		{"in the header lines", nil, false, true},
-		{"in the compressed data", nil, true, true},
+		{"behind a short article", nil, false, false, ""},
+		{"behind a short compressed article", nil, true, false, ""},
+		{"behind a long article", long, false, false, ""},
+		{"behind a long compressed article", long, true, false, ""},
+		{"behind text like a spool header", nil, false, false, "\xff\x99\x01\x18\x01\n"},
+		{"in the header lines", nil, false, true, ""},
+		{"in the compressed data", nil, true, true, ""},
 	} {
 		for _, how := range []string{"cut", "read error"} {
 			t.Run(c.name+"/"+how, func(t *testing.T) {
@@ -934,7 +938,7 @@ func TestHistoryRebuildFileCut(t *testing.T) {
 				var arts [][]byte
 				var size []int
 				for _, id := range ids {
-					text := rebuildText(id, c.head...)
+					text := rebuildText(id, c.head...) + c.end
 					arts, size = append(arts, rebuildArt(text, c.gz)), append(size, 24+len(text))
 				}
 				at := len(arts[0])
@@ -982,6 +986,12 @@ func TestHistoryRebuildFileCut(t *testing.T) {
 						}
 					} else if e := fmt.Sprintf(" off=0 len=%d ", size[i]); !strings.Contains(entry, e) {
 						t.Errorf("article %d: the history has %q, want %q", i+1, entry, e)
+					}
+				}
+				if how == "read error" && !c.data {
+					s.Env = append(s.Env, "SHIM_ONCE=1")
+					if stdout, stderr, exit := rebuildRun(t, s, s.Dir, "-Q", "-a"); strings.Count(stdout, "SOUT\t") != 3 || exit != 0 || stderr != "" || len(shimMarked(mark, "bad place: 0")) != 3 {
+						t.Errorf("one read error: exit status %d, standard error %q, listed %q, want all three", exit, stderr, stdout)
 					}
 				}
 			})
