@@ -796,22 +796,22 @@ typedef struct OverExpire {
 typedef struct SentStats {
     time_t	TimeStart;
     time_t	DeltaStart;
-    int		ConnectCnt;
-    int		OfferedCnt;
-    int		AcceptedCnt;
-    int		RefusedCnt;
-    int		RejectedCnt;
-    int		DeferredCnt;
-    int		DeferredFailCnt;
+    unsigned int ConnectCnt;
+    unsigned int OfferedCnt;
+    unsigned int AcceptedCnt;
+    unsigned int RefusedCnt;
+    unsigned int RejectedCnt;
+    unsigned int DeferredCnt;
+    unsigned int DeferredFailCnt;
     double	RejectedBytes;
     double	AcceptedBytes;
-    int		ConnectTotal;
-    int		OfferedTotal;
-    int		AcceptedTotal;
-    int		RefusedTotal;
-    int		RejectedTotal;
-    int		DeferredTotal;
-    int		DeferredFailTotal;
+    unsigned int ConnectTotal;
+    unsigned int OfferedTotal;
+    unsigned int AcceptedTotal;
+    unsigned int RefusedTotal;
+    unsigned int RejectedTotal;
+    unsigned int DeferredTotal;
+    unsigned int DeferredFailTotal;
     double	RejectedBytesTotal;
     double	AcceptedBytesTotal;
 } SentStats;
@@ -860,8 +860,8 @@ typedef struct SentStats {
 
 typedef struct RecStats {
     time_t	TimeStart;
-    int		ConnectCnt;
-    int		Stats[STATS_NSLOTS];
+    unsigned int ConnectCnt;
+    unsigned int Stats[STATS_NSLOTS];
     double	ReceivedBytes;
     double	AcceptedBytes;
     double	RejectedBytes;
@@ -890,8 +890,8 @@ typedef struct RecStats {
 
 typedef struct SpoolStats {
     time_t	TimeStart;
-    int		ConnectCnt;
-    int		Arts[STATS_S_NSLOTS];
+    unsigned int ConnectCnt;
+    unsigned int Arts[STATS_S_NSLOTS];
     double	ArtsBytesSent;
 } SpoolStats;
 
