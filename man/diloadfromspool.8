@@ -71,6 +71,10 @@ line behind the last article of a file though nothing is missing, or for the
 article that is being written: to get that one into a new history, run the
 program again a little later (with \-f, add \-u).
 .PP
+An article that has a Bytes: header line and no body is entered as header-only,
+as diablo does for the articles of a header-only feed.  A control message from
+such a feed comes with its body and is entered as a whole article.
+.PP
 .B -a
 Instruction DILoadFromSpool to scan the entire spool.  This could take
 a long time but since each spool file contains multiple articles, not as
