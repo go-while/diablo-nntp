@@ -60,6 +60,9 @@ new-dhistory-file
 This program is used to remove stale history entries by doing a
 complete history rebuild. This process is required on a regular basis
 (usually weekly) to prevent the history file from growing too big.
+Run it (with ``-a'') after a power loss as well: hash chains of the
+history can then lead nowhere, so that older entries are not found, and
+the rebuild repairs them.
 This program has been written to prevent any downtime to the server,
 apart from a short pause at the end while the history file is
 switched over (if the ``-a'' option is used). Incoming connections
