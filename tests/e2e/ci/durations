@@ -954,6 +954,7 @@ TestHostCacheEndEndsLabel 0.01
 TestHostCacheLongLabel 0.01
 TestHostCacheNoLockFile 0.02
 TestHostCacheRebuildReleasesListeners 0.14
+TestHtpasswdAuthCache 0.05
 TestIncomingFilterTextBinary 1.44
 TestInitRcdFreeBSD 0.00
 TestInitSysV 2.52
