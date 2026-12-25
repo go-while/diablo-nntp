@@ -40,8 +40,8 @@ end
 `
 
 // filterSite starts a site whose feederfilter is the shell script filter (@home@ replaced),
-// with the extra diablo.config settings conf.
-func filterSite(t *testing.T, filter, spoolCtl string, conf map[string]string) *Site {
+// with the extra diablo.config settings conf and the environment env.
+func filterSite(t *testing.T, filter, spoolCtl string, conf map[string]string, env ...string) *Site {
 	t.Helper()
 	config := map[string]string{"feederfilter": "@home@/filter"}
 	maps.Copy(config, conf)
@@ -49,6 +49,7 @@ func filterSite(t *testing.T, filter, spoolCtl string, conf map[string]string) *
 		Config:    config,
 		Newsfeeds: filterNewsfeeds,
 		SpoolCtl:  spoolCtl,
+		Env:       env,
 		Setup: func(tb testing.TB, s *Site) {
 			if err := os.WriteFile(filepath.Join(s.Dir, "filter"), []byte(s.expand(filter)), 0o755); err != nil {
 				tb.Fatal(err)
