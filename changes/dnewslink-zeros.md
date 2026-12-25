@@ -1,0 +1,1 @@
+- `dnewslink` no longer sends an article of which only zeros are left in the spool file, for example after a crash of the machine. It logs `damaged article` and counts it as `bad`. `diablo` and `dreadart` already refuse such an article.
