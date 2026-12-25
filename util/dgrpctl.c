@@ -23,6 +23,7 @@ OverInfo * GetOverInfo(const char *group);
 const OverArt * GetOverArt(OverInfo *ov, artno_t artno, off_t *ppos);
 
 KPDB *KDBActive;
+static int NoOverIndex = 0;	/* GetOverInfo(): the group has no index yet */
 
 /*
  * The active file is the reader's (D-334): the default, or -s with the server
@@ -366,7 +367,10 @@ GrpCtlMassCancel(char *group)
     }
 
     if ((rec = KPDBReadRecord(KDBActive, group, 0, &recLen)) != NULL) {
-	if ((ov = GetOverInfo(group)) != NULL) {
+	ov = GetOverInfo(group);
+	if (NoOverIndex)
+	    return;			/* nothing to cancel: not an error */
+	if (ov != NULL) {
 	    if ((rec = KPDBReadRecord(KDBActive, group, KP_LOCK, &recLen)) != NULL) {
 		artno_t artBeg;
 		artno_t artEnd;
@@ -1293,15 +1297,16 @@ again:
 	    ov->ov_OFd = -1;
 	    if (snprintf(path, sizeof(path), "%s/%s", PatExpand(GroupHomePat),
 				gfname) >= (int)sizeof(path)) {
-		errno = ENAMETOOLONG;
 		logit(LOG_ERR, "Overview path too long for group %s", group);
-	    } else if (MakeGroupDirectory(path) == -1)
-		logit(LOG_ERR, "Error on overview dir open/create: %s (%s)",
-						path, strerror(errno));
-	    else
-		ov->ov_OFd = xopen(O_RDWR|O_CREAT, 0644, "%s", path);
+		errno = ENAMETOOLONG;
+	    } else
+		ov->ov_OFd = xopen(O_RDWR, 0, "%s", path);
 	}
-	if (ov->ov_OFd < 0) {
+	if (ov->ov_OFd < 0 && errno == ENOENT) {
+	    /* no index yet: a group without articles, only the feed makes it */
+	    NoOverIndex = 1;
+	    ov = NULL;
+	} else if (ov->ov_OFd < 0) {
 	    logit(LOG_ERR, "Error on overview open/create for group %s: %s (%s)",
 						group, path, strerror(errno));
 	    ov = NULL;
@@ -1339,7 +1344,8 @@ again:
 	     */
 	    r = (read(ov->ov_OFd, &oh, sizeof(oh)) != sizeof(oh));
 	    if (r == 0 && oh.oh_ByteOrder != OH_BYTEORDER) {
-		logit(LOG_CRIT, "Incorrect overview byte order for %s (%s)",
+		if (oh.oh_ByteOrder != 0)	/* 0: maybe not written yet */
+		    logit(LOG_CRIT, "Incorrect overview byte order for %s (%s)",
 								group, path);
 		r = -1;
 	    }
@@ -1375,12 +1381,17 @@ again:
 		if (fstat(ov->ov_OFd, &st) < 0)
 		    st.st_size = 0;
 		lseek(ov->ov_OFd, 0L, 0);
-		if (read(ov->ov_OFd, &oh, sizeof(oh)) != sizeof(oh) ||
+		r = (read(ov->ov_OFd, &oh, sizeof(oh)) != sizeof(oh));
+		if (r != 0 ||
 		    oh.oh_ByteOrder != OH_BYTEORDER ||
 		    (off_t)st.st_size - (off_t)oh.oh_HeadSize < (off_t)sizeof(OverArt)
 		) {
 		    OverExpire save;
 
+		    /* still 0 with the lock held: lost, not on its way */
+		    if (r == 0 && oh.oh_ByteOrder == 0)
+			logit(LOG_CRIT, "Incorrect overview byte order for %s (%s)",
+								group, path);
 		    GetOverExpire(group, &save);
 
 		    /*
