@@ -565,7 +565,7 @@ func nextChunkSite(t *testing.T) (s *Site, ids []string, bad string, q []string)
 	return
 }
 
-// TestD347GzipTrailerNextChunk: a spool article of about 40 KB whose gzip trailer is not in the
+// TestD347GzipTrailerNextChunk: a spool article of about 40 KB whose gzip trailer is not wholly in the
 // 16 KB input piece that holds the end of its deflate data (nextChunkSite), with its CRC32
 // changed. A gzread() of the article's whole length stopped when the output was full; zlib, on
 // every version, checks the trailer only once it has read it, so the whole article came back and
