@@ -1,0 +1,1 @@
+- `dreaderd`: a `NEWNEWS` over many groups no longer keeps the other clients of its reader process waiting until all groups are looked at. After 100 groups the other clients get their turn, and the list goes on after that. The reply is the same (D-250).
