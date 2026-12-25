@@ -10,7 +10,7 @@
 
 #include "defs.h"
 
-Prototype DirectFileAccess* NewDFA(Connection *conn, int lf, int offset, int size);
+Prototype DirectFileAccess* NewDFA(Connection *conn, int lf, long offset, long size);
 Prototype void DelDFA(Connection *conn);
 Prototype void NNSendLocalArticle(Connection *conn);
 
@@ -24,7 +24,7 @@ DirectFileAccess* dfa_Trash = NULL;
 
 /* Alloc dfa struct */
 DirectFileAccess*
-NewDFA(Connection *conn, int lf, int offset, int size)
+NewDFA(Connection *conn, int lf, long offset, long size)
 {
     ServReq *sreq = conn->co_SReq;
     DirectFileAccess* el=NULL;
@@ -50,9 +50,12 @@ NewDFA(Connection *conn, int lf, int offset, int size)
      * got through, and the client was left waiting for the rest of a body
      * that had already started.  Once the response has started there is no
      * clean way to fail it, so refuse the file here and let the caller fall
-     * back to fetching the article from the spool server.
+     * back to fetching the article from the spool server.  dfa_Size is an
+     * int: a value over INT_MAX is refused too (a spool file ends at
+     * SPOOL_MAX_FILE_SIZE).
      */
-    if (offset < 0 || size < 0 || fstat(lf, &st) != 0 ||
+    if (offset < 0 || size < 0 || offset > INT_MAX || size > INT_MAX ||
+        fstat(lf, &st) != 0 ||
         st.st_size < (off_t)offset + (off_t)size) {
       logit(LOG_ERR, "NewDFA : spool file ends before the end of article %s",
           sreq->sr_MsgId);
@@ -129,6 +132,20 @@ DFADataWrite(ServReq *sreq, const void *data, int len)
 }
 
 /*
+ * Write out what is held back of a Path or Xref line as the file has it: its
+ * name (dfa_Field) and what follows the colon (dfa_PBuf).
+ */
+static void
+DFAHeldOut(ServReq *sreq, DirectFileAccess *dfa)
+{
+    if (!dfa->dfa_POut)
+      DFADataWrite(sreq, dfa->dfa_Field, 5) ;
+    DFADataWrite(sreq, dfa->dfa_PBuf, dfa->dfa_PLen) ;
+    dfa->dfa_PLen = 0 ;
+    dfa->dfa_POut = 1 ;
+}
+
+/*
  * What follows "Path:" in the line is in dfa_PBuf: the white space right after
  * the colon (up to DFA_PATHWS characters, dfa_PLead of them) and then the
  * first characters of the value, or all of the line when it ends sooner.  Put
@@ -148,12 +165,12 @@ DFAPathDecide(ServReq *sreq, DirectFileAccess *dfa, const char *vs)
 
     if (n > 0 && !(n > vsl && strncmp(p, vs, vsl) == 0 && p[vsl] == '!')) {
       if (!dfa->dfa_POut)
-          DFADataWrite(sreq, " ", 1) ;
+          DFADataWrite(sreq, "Path: ", 6) ;
       DFADataWrite(sreq, vs, vsl) ;
       DFADataWrite(sreq, "!", 1) ;
       DFADataWrite(sreq, p, n) ;
     } else {
-      DFADataWrite(sreq, dfa->dfa_PBuf, dfa->dfa_PLen) ;
+      DFAHeldOut(sreq, dfa) ;
     }
     dfa->dfa_PLen = 0 ;
 }
@@ -226,13 +243,15 @@ NNSLA_Loop(Connection *conn)
           return;
       }
 
+      dfa->dfa_Size -= rs ;
       switch (NNCopyLocalArticle(conn, rs)) {
           case BLOCK_OK :
-              dfa->dfa_Size -= rs ;
               if (!dfa->dfa_Size) {
-                  /* an article that ends inside a Path header: what was held back goes out */
+                  /* an article that ends inside a Path or Xref header: what was held back goes out */
                   if (dfa->dfa_InHdr == PATHCHK && sreq->sr_CConn)
                           DFAPathDecide(sreq, dfa, sreq->sr_CConn->co_Auth.dr_VServerDef->vs_ClusterName) ;
+                  if (dfa->dfa_InHdr == WRDDEL)
+                          DFAHeldOut(sreq, dfa) ;
                   if (sreq->sr_CConn)
                           MBCopy(&sreq->sr_CConn->co_ArtBuf, &sreq->sr_CConn->co_TMBuf);
                   if (sreq->sr_Cache) {
@@ -352,18 +371,32 @@ NNCopyLocalArticle(Connection *conn, int rs)
                   dfa->dfa_LF = 0 ;
               ptr = i + 1 ;
               break ;
-          case WRDDEL : /* header, drop current word & copy til the end of line */
-              /* Fast read, halt on end of buffer/word */
-              while ( (i<rs) && (dfa->dfa_Buffer[i]!=' ') && (dfa->dfa_Buffer[i]!='\t')
-                      && (dfa->dfa_Buffer[i]!='\r') && (dfa->dfa_Buffer[i]!='\n') )
-                  i++ ;
+          case WRDDEL : /* Xref: header, up to the first word after the host */
+              /*
+               * As NNSpoolResponse2() does: this site's name takes the place of the
+               * host and of the white space around it; a line with nothing after
+               * the host is left alone.  So all of it is held back until that is
+               * known; a line with more than dfa_PBuf holds is left alone too.
+               * dfa_PLead is 0 in front of the host, 1 inside it, 2 after it.
+               */
               ptr = i ;
-              if (i==rs) { /* end of buffer: the word may go on in the next one */
-                  i-- ; /* the i++ below must leave i at rs, not past it */
-                  break ;
+              if (dfa->dfa_Buffer[i] == '\n' || dfa->dfa_PLen >= DFA_PATHBUF) {
+                  DFAHeldOut(sreq, dfa) ;
+                  dfa->dfa_InHdr = HDRCPY ;
+                  continue ;
               }
-              dfa->dfa_LF = 0 ;
-              /* fall through */
+              if ((isspace((unsigned char)dfa->dfa_Buffer[i]) != 0) == (dfa->dfa_PLead == 1)
+                   && ++dfa->dfa_PLead == 3) {
+                  vs = sreq->sr_CConn->co_Auth.dr_VServerDef->vs_ClusterName ;
+                  DFADataWrite(sreq, "Xref: ", 6) ;
+                  DFADataWrite(sreq, vs, strlen(vs)) ;
+                  DFADataWrite(sreq, " ", 1) ;
+                  dfa->dfa_InHdr = HDRCPY ;
+                  continue ;
+              }
+              dfa->dfa_PBuf[dfa->dfa_PLen++] = dfa->dfa_Buffer[i] ;
+              ptr = i + 1 ;
+              break ;
           case MAX_HDR_CC : /* stop checking, just copy line */
               dfa->dfa_InHdr = HDRCPY ;
               /* fall through */
@@ -409,11 +442,8 @@ NNCopyLocalArticle(Connection *conn, int rs)
                       const char *vs = sreq->sr_CConn->co_Auth.dr_VServerDef->vs_ClusterName ;
                       int white = isspace((unsigned char)dfa->dfa_Buffer[i]) ;
 
-                      if (dfa->dfa_PInLead && white && dfa->dfa_PLen >= DFA_PATHWS) {
-                          DFADataWrite(sreq, dfa->dfa_PBuf, dfa->dfa_PLen) ;
-                          dfa->dfa_PLen = 0 ;
-                          dfa->dfa_POut = 1 ;
-                      }
+                      if (dfa->dfa_PInLead && white && dfa->dfa_PLen >= DFA_PATHWS)
+                          DFAHeldOut(sreq, dfa) ;
                       if (dfa->dfa_PInLead && !white) {
                           dfa->dfa_PInLead = 0 ;
                           dfa->dfa_PLead = dfa->dfa_PLen ;
@@ -488,40 +518,30 @@ NNCopyLocalArticle(Connection *conn, int rs)
               break ;
           case 0x05 : /* 6th char of line */
               switch (dfa->dfa_Buffer[i]) {
-                  case ' ' :
-                      if (!sreq->sr_CConn->co_Auth.dr_VServerDef->vs_NoXrefHostUpdate
-                           && *(vs=sreq->sr_CConn->co_Auth.dr_VServerDef->vs_ClusterName)
-                           && (strncasecmp(dfa->dfa_Field, "Xref:",5) == 0)
-                         ) {
-                          /* copying up to the space */
-                          DFADataWrite(sreq, dfa->dfa_Buffer+ptr, i-ptr+1) ;
-                          ptr = i + 1 ;
-                          /* We just replace hostname in Xref, maybe we should
-                           * replace the full line with overview content ? */
-                          DFADataWrite(sreq, vs, strlen(vs)) ;
+                  default : /* no more check... */
+                      vs = sreq->sr_CConn->co_Auth.dr_VServerDef->vs_ClusterName ;
+                      if (*vs && !sreq->sr_CConn->co_Auth.dr_VServerDef->vs_NoXrefHostUpdate
+                           && strncasecmp(dfa->dfa_Field, "Xref:", 5) == 0) {
                           dfa->dfa_InHdr = WRDDEL ;
                           dfa->dfa_Flag = dfa->dfa_Flag | FLAG_XREF ;
-                          break ;
+                      } else if (*vs && !sreq->sr_CConn->co_Auth.dr_VServerDef->vs_NoReadPath
+                           && strncasecmp(dfa->dfa_Field, "Path:", 5) == 0) {
+                          dfa->dfa_InHdr = PATHCHK ;
+                          dfa->dfa_Flag = dfa->dfa_Flag | FLAG_PATH ;
                       }
-                      /* fall through */
-                  default : /* no more check... */
-                      if (!sreq->sr_CConn->co_Auth.dr_VServerDef->vs_NoReadPath
-                           && *(vs=sreq->sr_CConn->co_Auth.dr_VServerDef->vs_ClusterName)
-                           && (strncasecmp(dfa->dfa_Field, "Path:",5) == 0)
-                         ) {
+                      if (dfa->dfa_InHdr < 0) {
                           /*
-                           * This site's name goes in front of the path, unless it is the
-                           * first element already (DFAPathDecide).  What follows the colon,
-                           * this character too, is held back (PATHCHK); only "Path:" goes out.
+                           * This site's name goes into the line, or it is left alone: that
+                           * depends on what follows the colon (this character too).  Until
+                           * it is known the line is held back, with its name, which is in
+                           * the buffer (see the end of this function).
                            */
-                          if (i-ptr) DFADataWrite(sreq, dfa->dfa_Buffer+ptr, i-ptr) ;
+                          if (i-5-ptr) DFADataWrite(sreq, dfa->dfa_Buffer+ptr, i-5-ptr) ;
                           ptr = i ;
                           dfa->dfa_PLen = 0 ;
                           dfa->dfa_PLead = 0 ;
                           dfa->dfa_PInLead = 1 ;
                           dfa->dfa_POut = 0 ;
-                          dfa->dfa_InHdr = PATHCHK ;
-                          dfa->dfa_Flag = dfa->dfa_Flag | FLAG_PATH ;
                           continue ;
                       }
                       dfa->dfa_InHdr = HDRCPY ;
@@ -564,6 +584,19 @@ NNCopyLocalArticle(Connection *conn, int rs)
       }
 
       i++ ;
+    }
+
+    /*
+     * The buffer ends in the first 5 characters of a header line, which may be
+     * the name of a Path or Xref line: they are read again, with the rest of
+     * the line.  (The dot of a line that starts with one is out already.)
+     */
+    if (dfa->dfa_InHdr > 0 && dfa->dfa_InHdr <= 5 && dfa->dfa_Field[0] != '.' && dfa->dfa_Size > 0) {
+      if (rs <= dfa->dfa_InHdr || lseek(dfa->dfa_Fd, -(off_t)dfa->dfa_InHdr, SEEK_CUR) < 0)
+          return BLOCK_ERROR ;
+      i -= dfa->dfa_InHdr ;
+      dfa->dfa_Size += dfa->dfa_InHdr ;
+      dfa->dfa_InHdr = 0 ;
     }
 
     if (i-ptr) DFADataWrite(sreq, dfa->dfa_Buffer+ptr, i-ptr) ;
