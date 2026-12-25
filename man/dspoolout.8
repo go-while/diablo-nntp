@@ -112,6 +112,8 @@ option (read the old format) is ignored, with an error of the same kind.
 Start realtime workers for every realtime feed, also when its queue is
 long (normally only when two or fewer queue files are waiting, or for a
 feed with nobatch, see REALTIME FEEDS).
+A realtime worker is not started while as many batch workers of the feed
+are sending as maxparallel says, or two with maxparallel 1.
 .PP
 .B \-Q tos
 No longer used: set the IP type-of-service value for the dnewslink

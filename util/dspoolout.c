@@ -543,6 +543,7 @@ QueueFiles(const char *spoolFile, int seq, int endSeq, int max, int *next)
  *		 seq up to, but not including, endSeq that a dnewslink has
  *		 locked.  The test takes no lock itself (F_GETLK): a
  *		 dnewslink that came to the file just then would skip it.
+ *		 When the test fails, the file counts as locked.
  */
 static int
 QueueBusy(const char *spoolFile, int seq, int endSeq)
@@ -559,7 +560,7 @@ QueueBusy(const char *spoolFile, int seq, int endSeq)
 	    continue;
 	fl.l_type = F_WRLCK;
 	fl.l_whence = SEEK_SET;
-	if (fcntl(fd, F_GETLK, &fl) == 0 && fl.l_type != F_UNLCK)
+	if (fcntl(fd, F_GETLK, &fl) < 0 || fl.l_type != F_UNLCK)
 	    ++count;
 	close(fd);
     }
@@ -888,7 +889,8 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 	 * queue file that a dnewslink has locked is one of them, wherever
 	 * it is (D-595).  So is the realtime dnewslink: one running now
 	 * (it holds the lock on the active queue file, or on the one
-	 * rotated last) or one started below.  At least one batch
+	 * that pass 1 has rotated) or one started below, unless the batch
+	 * dnewslinks have all the connections.  At least one batch
 	 * dnewslink is kept for the backlog, so with maxparallel 1 a
 	 * realtime label still has two connections.  A realtime dnewslink
 	 * that still sends an older file cannot be told from a batch one:
@@ -897,8 +899,11 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 	if (tries > 0)
 	    busy = QueueBusy(spoolFile, begSeq, endSeq);
 	if (tries > 0 && li->li_RealTime) {
-	    int rt = (flags & SF_REALTIME) && rtRun;
+	    int rt;
 
+	    if (busy >= tries && busy >= 2)
+		rtRun = 0;
+	    rt = (flags & SF_REALTIME) && rtRun;
 	    if (!rt) {
 		int tfd;
 
@@ -910,7 +915,9 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 		    close(tfd);
 		}
 	    }
-	    if (!rt && busy > 0 && QueueBusy(spoolFile, endSeq - 1, endSeq) > 0) {
+	    /* without the flag, pass 1 has found it on the active file */
+	    if (!rt && !(flags & SF_REALTIME) && busy > 0 &&
+			QueueBusy(spoolFile, endSeq - 1, endSeq) > 0) {
 		rt = 1;
 		--busy;
 	    }
