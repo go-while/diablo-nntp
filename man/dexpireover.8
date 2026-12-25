@@ -281,11 +281,14 @@ Part of \-a.
 .PP
 Compress overview data files with gzip, as the Z and F options in
 dexpire.ctl allow.
-This option can be given alone: then no headers are expired, and the fields
-of the groups in the active file (NB, NE, CTS, LMTS) are not updated.
-Like every run, it still removes data files that hold only articles outside
-the range of the group and, without -w, the files of groups that are not in
-the active file.
+This option can be given alone.
+Then no headers are expired.
+The fields of the groups in the active file (NB, NE, CTS, LMTS) are not
+updated.
+Like every run, it removes data files that hold only articles outside the
+article range of the group.
+Without \-w it also removes the files of groups that are not in the active
+file.
 With readergrouphash hierarchy or hierarchy-full, a data file of
 a group X stays plain when its compressed name is also the data file name
 of a group X.gz, whether or not that group exists, by name or through a
@@ -309,11 +312,13 @@ Like every run with \-a, it also expires and resizes.
 A group that dreaderd has open is not rewritten.
 Run the command again later.
 .PP
-While a file is compressed, the index of its group is locked for \-R and \-s.
+While a file is compressed, the index of its group is locked for \-R,
+\-s and \-a.
 Such a run waits for the lock as long as \-l says.
 \-R waits up to twice, for the resize and for the data files.
 What it cannot lock in that time, it leaves for a later run.
-It prints "file in use" then; for the data files only with \-v3.
+It then prints "file in use".
+For the data files it prints this only with \-v3.
 Its exit status stays 0.
 
 .SH INTERRUPTING

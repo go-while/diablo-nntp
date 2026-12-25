@@ -148,6 +148,21 @@ func TestDexpireoverCompressAfterRewrite(t *testing.T) {
 	}
 }
 
+// TestDexpireoverCompressTwoRuns (D-608): two `dexpireover -z` meet at one data file. Setup:
+// compressSite(); a preloaded open() holds the first run before it locks the file, and the second
+// one compresses it. Expected: both exit 0, and the file is compressed as by one run.
+func TestDexpireoverCompressTwoRuns(t *testing.T) {
+	s, data, raw, rows := compressSite(t, "hierarchy")
+	resume := pauseOverviewRename(t, s, preloadShim(t, "hold-data-open", holdMissingOpen), filepath.Base(data), "-z", "-v")
+	if out, err := s.TryRun("dexpireover", "-z", "-v"); err != nil || !strings.Contains(out, "Compressed 1 files") {
+		t.Errorf("the second run: %v\n%s", err, out)
+	}
+	if out, err := resume(); err != nil || strings.Contains(out, "Unable to compress") || !strings.Contains(out, "another run was here first") {
+		t.Errorf("the first run: %v, want exit 0 and no failure\n%s", err, out)
+	}
+	checkCompressed(t, s, data, raw, rows)
+}
+
 // TestLateArticleBesideCompress (D-608): a late article whose number belongs to the data file that
 // `dexpireover -z` compresses waits for that file, and is in the overview then. Setup: Xref slave,
 // articles 100 to 111 without 102; a preloaded rename() holds `dexpireover -z -v` at the file of 100
