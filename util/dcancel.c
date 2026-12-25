@@ -726,8 +726,7 @@ again:
 	    h.iter = (uint16)-1;
 	    h.boffset = 0;
 	    h.bsize = 0;
-	    h.gmt = 0;
-	    h.exp |= EXPF_EXPIRED;
+	    h.exp |= EXPF_EXPIRED;	/* gmt stays, dhisexpire needs it */
 	    removed++;
 
 	    /* Store the cancellation only after installation, also for -s. */
