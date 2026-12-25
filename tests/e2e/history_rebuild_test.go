@@ -632,10 +632,10 @@ func rebuildLongerRest(a [][]byte) []rebuildPiece {
 	return []rebuildPiece{{a[0], 0}, {a[1], 1}, {a[2][len(a[1]):], -1}}
 }
 
-// guardMapSource is an LD_PRELOAD library: a spool file (/B.xxxx) that is mapped gets a page
-// behind it that cannot be read, so a read past the last page of the file ends the program. It
-// marks that it did (SHIM_MARK).
-const guardMapSource = `#define _GNU_SOURCE
+// guardReadSource is an LD_PRELOAD library: a buffer whose size is a multiple of the page size gets
+// a page behind it that cannot be read, so a read past its end ends the program. When a spool file
+// (/B.xxxx) is read into such a buffer, it marks that (SHIM_MARK).
+const guardReadSource = `#define _GNU_SOURCE
 #define __EXTENSIONS__
 #include <dlfcn.h>
 #include <errno.h>
@@ -651,49 +651,113 @@ const guardMapSource = `#define _GNU_SOURCE
 #ifndef MAP_ANON
 #define MAP_ANON MAP_ANONYMOUS
 #endif
-static void *
-guarded(const char *name, void *addr, size_t len, int prot, int flags, int fd, off_t off)
+#define SLOTS 64
+static char *base[SLOTS];
+static size_t size[SLOTS];
+
+void *
+malloc(size_t len)
 {
-    void *(*real)(void *, size_t, int, int, int, off_t) =
-	(void *(*)(void *, size_t, int, int, int, off_t))dlsym(RTLD_NEXT, name);
+    static void *(*real)(size_t);
     size_t page = (size_t)getpagesize();
+    int i;
+
+    for (i = 0; len >= page && len % page == 0 && i < SLOTS; ++i) {
+	char *p;
+
+	if (base[i] != NULL)
+	    continue;
+	p = mmap(NULL, len + page, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
+	if (p == (char *)MAP_FAILED || mprotect(p + len, page, PROT_NONE) != 0)
+	    return NULL;
+	size[i] = len;
+	return base[i] = p;
+    }
+    if (real == NULL)
+	real = (void *(*)(size_t))dlsym(RTLD_NEXT, "malloc");
+    return real(len);
+}
+
+void
+free(void *p)
+{
+    static void (*real)(void *);
+    int i;
+
+    for (i = 0; p != NULL && i < SLOTS; ++i) {
+	if (base[i] == p) {
+	    base[i] = NULL;
+	    munmap(p, size[i] + (size_t)getpagesize());
+	    return;
+	}
+    }
+    if (real == NULL)
+	real = (void (*)(void *))dlsym(RTLD_NEXT, "free");
+    real(p);
+}
+
+static void
+guarded(int fd, char *buf)
+{
     char path[4096];
-    void *p;
+    int i;
 
-    path[0] = 0;
-    if (addr == NULL && fd >= 0)
+    for (i = 0; i < SLOTS; ++i) {
+	if (base[i] == NULL || buf < base[i] || buf >= base[i] + size[i])
+	    continue;
+	path[0] = 0;
 	fdpath(fd, path, sizeof(path));
-    if (strstr(path, "/B.") == NULL)
-	return real(addr, len, prot, flags, fd, off);
-    p = real(NULL, (len + page - 1) / page * page + page, PROT_NONE, MAP_PRIVATE|MAP_ANON, -1, 0);
-    if (p == MAP_FAILED)
-	return p;
-    p = real(p, len, prot, flags|MAP_FIXED, fd, off);
-    if (p != MAP_FAILED)
-	shim_mark("guard page behind %s", path);
-    return p;
+	if (strstr(path, "/B.") != NULL)
+	    shim_mark("guard page behind %s", path);
+	return;
+    }
 }
 
-void *
-mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+ssize_t
+pread(int fd, void *buf, size_t len, off_t off)
 {
-    return guarded("mmap", addr, len, prot, flags, fd, off);
+    ssize_t (*real)(int, void *, size_t, off_t) =
+	(ssize_t (*)(int, void *, size_t, off_t))dlsym(RTLD_NEXT, "pread");
+
+    guarded(fd, buf);
+    return real(fd, buf, len, off);
 }
 
-#ifdef __linux__
-void *
-mmap64(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+#ifdef __GLIBC__
+ssize_t
+pread64(int fd, void *buf, size_t len, off64_t off)
 {
-    return guarded("mmap64", addr, len, prot, flags, fd, off);
+    ssize_t (*real)(int, void *, size_t, off64_t) =
+	(ssize_t (*)(int, void *, size_t, off64_t))dlsym(RTLD_NEXT, "pread64");
+
+    guarded(fd, buf);
+    return real(fd, buf, len, off);
+}
+
+/* called instead of the two above with _FORTIFY_SOURCE=3 (Ubuntu's default) */
+ssize_t
+__pread_chk(int fd, void *buf, size_t len, off_t off, size_t buflen)
+{
+    (void)buflen;
+    return pread(fd, buf, len, off);
+}
+
+ssize_t
+__pread64_chk(int fd, void *buf, size_t len, off64_t off, size_t buflen)
+{
+    (void)buflen;
+    return pread64(fd, buf, len, off);
 }
 #endif
 `
 
 // TestHistoryRebuildReadsInsideFile (D-566): a spool file that ends with the last byte of a page,
-// in the middle of an article. Nothing after the end of the file may be read: here that ends the
-// program (guardMapSource). The article before the cut one is found, the cut one is reported.
+// in the middle of an article. Nothing after the end of the file may be read. A file of the old
+// format is read whole, and a read past that buffer ends the program (guardReadSource). Of the
+// present format only parts are read, and asking for one past the end of the file gives exit
+// status 1. The article before the cut one is found, the cut one is reported.
 func TestHistoryRebuildReadsInsideFile(t *testing.T) {
-	so := preloadShim(t, "guardmap", withMark(guardMapSource))
+	so := preloadShim(t, "guardread", withMark(guardReadSource))
 	page := os.Getpagesize()
 	long := []string{"X-Long: " + strings.Repeat("x", 3000), "X-Longer: " + strings.Repeat("y", 3000)}
 	old := func(id string, head ...string) []byte { return append([]byte(rebuildText(id, head...)), 0) }
@@ -739,7 +803,7 @@ func TestHistoryRebuildReadsInsideFile(t *testing.T) {
 				t.Fatalf("setup: the file has %d bytes, not whole pages", n)
 			}
 			stdout, stderr, exit := rebuildRun(t, s, s.Dir, "-Q", "-a")
-			if len(shimMarked(mark, "guard page behind ")) == 0 {
+			if c.oldFmt && len(shimMarked(mark, "guard page behind ")) == 0 {
 				t.Fatalf("setup: no page that cannot be read was put behind %s", rel)
 			}
 			if exit != 0 {
@@ -759,13 +823,184 @@ func TestHistoryRebuildReadsInsideFile(t *testing.T) {
 	}
 }
 
+// badPlaceSource is an LD_PRELOAD library: when byte SHIM_AT of the spool file B.0001 is read, it
+// first cuts the file to SHIM_CUT bytes, as the feeder cuts off an article that it has taken back.
+// Without SHIM_CUT that byte is in a bad block of the disk: each read() and pread() over it gives EIO
+// and nothing of the bytes before it (as on ZFS and FreeBSD). The first time is marked (SHIM_MARK).
+const badPlaceSource = `#define _GNU_SOURCE
+#define __EXTENSIONS__
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/types.h>
+/*FDPATH*/
+/*MARK*/
+static int
+bad(int fd, long long off, size_t len)
+{
+    static int done;
+    const char *at = getenv("SHIM_AT");
+    const char *cut = getenv("SHIM_CUT");
+    char path[4096];
+
+    if (at == NULL || off > atoll(at) || off + (long long)len <= atoll(at))
+	return 0;
+    fdpath(fd, path, sizeof(path));
+    if (strstr(path, "/B.0001") == NULL)
+	return 0;
+    if (!done++)
+	shim_mark("bad place: %d", cut ? truncate(path, (off_t)atoll(cut)) : 0);
+    errno = EIO;
+    return cut == NULL;
+}
+
+ssize_t
+read(int fd, void *buf, size_t len)
+{
+    ssize_t (*real)(int, void *, size_t) = (ssize_t (*)(int, void *, size_t))dlsym(RTLD_NEXT, "read");
+
+    return bad(fd, (long long)lseek(fd, 0, SEEK_CUR), len) ? -1 : real(fd, buf, len);
+}
+
+ssize_t
+pread(int fd, void *buf, size_t len, off_t off)
+{
+    ssize_t (*real)(int, void *, size_t, off_t) =
+	(ssize_t (*)(int, void *, size_t, off_t))dlsym(RTLD_NEXT, "pread");
+
+    return bad(fd, (long long)off, len) ? -1 : real(fd, buf, len, off);
+}
+
+#ifdef __GLIBC__
+ssize_t
+pread64(int fd, void *buf, size_t len, off64_t off)
+{
+    ssize_t (*real)(int, void *, size_t, off64_t) =
+	(ssize_t (*)(int, void *, size_t, off64_t))dlsym(RTLD_NEXT, "pread64");
+
+    return bad(fd, (long long)off, len) ? -1 : real(fd, buf, len, off);
+}
+
+/* called instead of pread() and pread64() with _FORTIFY_SOURCE=3 (Ubuntu's default) */
+ssize_t
+__pread_chk(int fd, void *buf, size_t len, off_t off, size_t buflen)
+{
+    (void)buflen;
+    return pread(fd, buf, len, off);
+}
+
+ssize_t
+__pread64_chk(int fd, void *buf, size_t len, off64_t off, size_t buflen)
+{
+    (void)buflen;
+    return pread64(fd, buf, len, off);
+}
+#endif
+`
+
+// TestHistoryRebuildFileCut (D-570): while diloadfromspool reads a spool file, the feeder cuts its
+// last article off, or a bad block of the disk is found there (badPlaceSource). The article before it
+// and the one of the next file are found. The last one is not: one line says so, and the exit status
+// is 1.
+func TestHistoryRebuildFileCut(t *testing.T) {
+	so := preloadShim(t, "badplace", withMark(badPlaceSource))
+	fill := make([]byte, 2000)
+	rand.New(rand.NewSource(1)).Read(fill) // text that gzip cannot make small
+	long := []string{fmt.Sprintf("X-Fill: %x", fill)}
+	for _, c := range []struct {
+		name string
+		head []string // more header lines
+		gz   bool
+		data bool // it happens at the text of the last article, not at its spool header
+	}{
+		{"behind a short article", nil, false, false},
+		{"behind a short compressed article", nil, true, false},
+		{"behind a long article", long, false, false},
+		{"behind a long compressed article", long, true, false},
+		{"in the header lines", nil, false, true},
+		{"in the compressed data", nil, true, true},
+	} {
+		for _, how := range []string{"cut", "read error"} {
+			t.Run(c.name+"/"+how, func(t *testing.T) {
+				s := NewSite(t, SiteOptions{NoStart: true})
+				mark := filepath.Join(t.TempDir(), "mark")
+				ids := rebuildIDs(t, 3)
+				dir := fmt.Sprintf("D.%08x/", rebuildSlot())
+				var arts [][]byte
+				var size []int
+				for _, id := range ids {
+					text := rebuildText(id, c.head...)
+					arts, size = append(arts, rebuildArt(text, c.gz)), append(size, 24+len(text))
+				}
+				at := len(arts[0])
+				failed := fmt.Sprintf("\tFailed from offset %d of %sB.0001 (spool 00), the rest of the file is not loaded: ", at, dir)
+				if c.data {
+					failed = fmt.Sprintf("\tFailed at offset %d of %sB.0001 (spool 00): ", at, dir)
+					at += 24
+				}
+				s.Env = append(s.Env, lockFaultEnv(so), "SHIM_MARK="+mark, fmt.Sprintf("SHIM_AT=%d", at))
+				if how == "cut" {
+					s.Env = append(s.Env, fmt.Sprintf("SHIM_CUT=%d", len(arts[0])))
+				}
+				hist := filepath.Join(s.Dir, "new")
+				for i, args := range [][]string{{"-Q", "-a"}, {"-a", "-F", hist}} {
+					rebuildWrite(t, s, dir+"B.0001", arts[0], arts[1])
+					rebuildWrite(t, s, dir+"B.0002", arts[2])
+					stdout, stderr, exit := rebuildRun(t, s, s.Dir, args...)
+					if n := len(shimMarked(mark, "bad place: 0")); n != i+1 {
+						t.Fatalf("setup: the place was read in %d runs, want %d", n, i+1)
+					}
+					if exit != 1 {
+						t.Errorf("%s: exit status %d, want 1", args[0], exit)
+					}
+					if f := rebuildFailed(stderr); len(f) != 1 || !strings.HasPrefix(f[0], failed) {
+						t.Errorf("%s: reported %q, want one line %q...", args[0], f, failed)
+					}
+					if i == 0 {
+						for j, name := range map[int]string{0: "B.0001", 2: "B.0002"} {
+							if l := fmt.Sprintf("SOUT\t%s%s\t0,%d\t%s\t", dir, name, size[j], ids[j]); !strings.Contains(stdout, l) {
+								t.Errorf("article %d is not listed as %q", j+1, l)
+							}
+						}
+						if n := strings.Count(stdout, "SOUT\t"); n != 2 {
+							t.Errorf("%d articles are listed, want 2", n)
+						}
+					}
+				}
+				for i, id := range ids {
+					entry := rebuildLookup(s, hist, id)
+					if i == 1 {
+						if entry != "" {
+							t.Errorf("the last article is in the history: %s", entry)
+						}
+					} else if e := fmt.Sprintf(" off=0 len=%d ", size[i]); !strings.Contains(entry, e) {
+						t.Errorf("article %d: the history has %q, want %q", i+1, entry, e)
+					}
+				}
+			})
+		}
+	}
+}
+
 // TestHistoryRebuildOldFormat (D-565, D-566): a spool file of the old format has no headers, only
 // a NUL after each article. Its whole articles are found as before, also behind zeros or a damaged
 // one, and the zeros are one damaged place and not an article each. A file that begins with zeros
-// is not taken for one of the old format, and nothing of it is loaded.
+// is not taken for one of the old format, and nothing of it is loaded. One that begins with a header
+// name as long as the first read of the program (24 bytes), or longer, is.
 func TestHistoryRebuildOldFormat(t *testing.T) {
 	art := func(id string) []byte { return append([]byte(rebuildText(id, "Lines: 1")), 0) }
 	zeros := make([]byte, 5000)
+	name := func(n int) func([][]byte) []rebuildPiece {
+		return func(a [][]byte) []rebuildPiece {
+			a[0] = append([]byte(strings.Repeat("X", n)+": 1\n"), a[0]...)
+			return rebuildWhole(a, 0, 2)
+		}
+	}
 	for _, c := range []struct {
 		name  string
 		parts func(a [][]byte) []rebuildPiece
@@ -785,6 +1020,9 @@ func TestHistoryRebuildOldFormat(t *testing.T) {
 		{"cut", rebuildDamage(2, rebuildCut(5))},
 		{"only zeros", func(a [][]byte) []rebuildPiece { return []rebuildPiece{{zeros, -1}} }},
 		{"zeros first", func(a [][]byte) []rebuildPiece { return []rebuildPiece{{zeros, -1}, {a[0], -1}, {a[1], -1}} }},
+		{"first header name of 23 characters", name(23)},
+		{"first header name of 24 characters", name(24)},
+		{"first header name of 1024 characters", name(1024)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := NewSite(t, SiteOptions{NoStart: true})

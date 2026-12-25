@@ -478,6 +478,7 @@ TestDicmdLongLine 0.03
 TestDicmdWaitingBehindFlush 0.09
 TestDidumpFollowReadError 0.27
 TestDidumpReadError 0.17
+TestDiloadfromspoolNotMapped 0.50
 TestDjoblogExitStatus 0.04
 TestDjoblogLines 0.04
 TestDjoblogLogsLines 0.03
@@ -865,6 +866,7 @@ TestHistoryRebuildCutByFewBytes 1.80
 TestHistoryRebuildCutLastArticle 13.80
 TestHistoryRebuildDamagedArticle 17.00
 TestHistoryRebuildFeederPlaces 1.80
+TestHistoryRebuildFileCut 0.50
 TestHistoryRebuildHistoryNotWritten 1.20
 TestHistoryRebuildLongerRest8Bit 0.20
 TestHistoryRebuildNamedDirectory 3.00
