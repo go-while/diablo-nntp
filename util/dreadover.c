@@ -405,6 +405,19 @@ DReadOver(char *data)
 		buf = newbuf;
 		buflen = n;
 	    }
+	    /*
+	     * zlib sees the end of the file only when a read comes back
+	     * short.  If the size is a multiple of the read buffer, zlib
+	     * 1.3.2 looks for more behind the trailer of a whole .gz, and
+	     * says Z_BUF_ERROR as for one that is cut off (see below).
+	     */
+	    if (stat(path, &st) == 0 && st.st_size > 0) {
+		int zbuf = 8192;
+
+		while (st.st_size % zbuf == 0)
+		    ++zbuf;
+		gzbuffer(zfd2, zbuf);
+	    }
 	    if (gzseek(zfd2, oa.oa_SeekPos, SEEK_SET) < 0) {
 		fprintf(stderr, "Unable to seek to overview data\n");
 		ExitCode |= own;

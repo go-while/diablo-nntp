@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/binary"
 	"errors"
 	"math/rand"
@@ -50,8 +51,10 @@ func dreadoverCode(t *testing.T, s *Site, args ...string) (stdout, stderr string
 //
 // Input: e2e.test with the articles 1 and 2, compressed by `dexpireover -z`; the line of article 2,
 // the last one, is short or has more than 50 KB (zlib decodes that one straight into dreadover's buffer).
-// `dreadover -v` of each article with the whole .gz, and with 1 to 8 bytes cut off its end.
-// Expected: with the whole file both lines, nothing on standard error and exit 0. With a cut file
+// `dreadover -v` of each article with the whole .gz, with a whole .gz of the same lines whose size
+// is a multiple of 8192 (zlib's read buffer; a comment in the gzip header fills it up), and with 1 to
+// 8 bytes cut off the end of the first.
+// Expected: with a whole file both lines, nothing on standard error and exit 0. With a cut file
 // the same standard output; for article 2 "Cannot read overview data: <path>.gz: unexpected end of
 // file" on standard error and exit 1; for article 1, which is not the last line, nothing and
 // exit 0. **Fails** on main 84000688: nothing is reported for article 2 and the exit status is 0.
@@ -96,6 +99,22 @@ func TestDreadoverGzipCutInTrailer(t *testing.T) {
 					t.Fatalf("whole .gz, article %d: exit %d, standard error %q, want the line and 0:\n%.2000s", i+1, code, errOut, out)
 				}
 				whole[i] = out
+			}
+			var z bytes.Buffer
+			raw := []byte(rec[0] + "\x00" + rec[1] + "\x00")
+			w := gzip.NewWriter(&z)
+			w.Comment = strings.Repeat("c", 8191-len(gzipBytes(raw))%8192) // and its NUL
+			w.Write(raw)
+			w.Close()
+			if z.Len()%8192 != 0 {
+				t.Fatalf("test setup: a .gz of %d bytes, want a multiple of 8192", z.Len())
+			}
+			writeOver(t, data+".gz", z.Bytes())
+			for i := range rec {
+				out, errOut, code := dreadoverCode(t, s, "-v", "e2e.test:"+strconv.Itoa(i+1))
+				if out != whole[i] || errOut != "" || code != 0 {
+					t.Errorf("whole .gz of %d bytes, article %d: exit %d, standard error %q, want the line and 0:\n%.2000s", z.Len(), i+1, code, errOut, out)
+				}
 			}
 			for cut := 1; cut <= 8; cut++ {
 				writeOver(t, data+".gz", gz[:len(gz)-cut])
