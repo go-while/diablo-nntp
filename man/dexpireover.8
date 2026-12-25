@@ -311,8 +311,9 @@ A group that dreaderd has open is not rewritten.
 Run the command again later.
 .PP
 While a file is compressed, the index of its group is locked for \-R and
-\-s: such a run waits for the time of \-l and then leaves the group for a
-later run ("file in use", with \-v).  Its exit status stays 0.
+\-s.  Such a run waits for the lock as \-l says, \-R up to twice: for the
+resize and for the data files.  What it cannot lock in that time it leaves
+for a later run ("file in use", with \-v).  Its exit status stays 0.
 
 .SH INTERRUPTING
 Generally speaking, you should not interrupt a running dexpireover.  Doing
