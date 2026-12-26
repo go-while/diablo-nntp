@@ -15,6 +15,9 @@
 /* articles a reader command by message-id looks at, newest first (D-193) */
 #define READER_MSGID_SCAN	100000
 
+/* Bound each pass even when a range of holes produces no output. */
+#define OVERVIEW_PASS_RECORDS	10000
+
 Prototype void NNTPNewNews(Connection *conn, char **pptr);
 Prototype void NNTPXHdr(Connection *conn, char **pptr);
 Prototype void NNTPXOver(Connection *conn, char **pptr);
@@ -377,12 +380,28 @@ NNStartListOverview(Connection *conn, const char *hdr, const char *ran, const ch
     if (conn->co_ListStrict && (ran == NULL || ran[0] != '<')) {
 	artno_t lbeg = conn->co_ArtBeg;
 	artno_t lend = conn->co_ArtEnd;
+	artno_t high;
+	OverInfo *ov;
 
 	ArtNoWindow(conn->co_GroupName, &lbeg, &lend);
+	high = lend;
 	if (lbeg < conn->co_ListBegNo)
 	    lbeg = conn->co_ListBegNo;
 	if (lend > conn->co_ListEndNo)
 	    lend = conn->co_ListEndNo;
+	/*
+	 * In a full group a later number has the slot of each one below the
+	 * low mark of GROUP.  Look whether an article is left there, but no
+	 * further than one pass of a list goes.
+	 */
+	if ((ov = GetOverInfo(conn->co_GroupName)) != NULL) {
+	    int look = (lend <= high - ov->ov_Head->oh_MaxArts) ? OVERVIEW_PASS_RECORDS : 0;
+
+	    for (; look > 0 && lbeg <= lend &&
+		   GetOverRecord(ov, lbeg, NULL, NULL, NULL, NULL, NULL) == NULL; --look)
+		++lbeg;
+	    PutOverInfo(ov);
+	}
 	if (lbeg > lend || (ran == NULL && NoCurrentArticle(conn))) {
 	    MBLogPrintf(conn, &conn->co_TMBuf, (ran != NULL) ?
 		"423 No articles in that range\r\n" :
@@ -540,11 +559,8 @@ NNListOverviewRange(Connection *conn)
 	NNListNewNews(conn);
 }
 
-/* Bound each pass even when a range of holes produces no output. */
-#define OVERVIEW_PASS_RECORDS	10000
-
 /*
- * And end a pass of XPAT when the header bytes it looked at, times the
+ * End a pass of XPAT when the header bytes it looked at, times the
  * length of the pattern (the most a match can cost), are more than this:
  * 50 articles with headers of 60 KB kept the other clients waiting (D-645).
  */
