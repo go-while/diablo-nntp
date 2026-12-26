@@ -730,17 +730,27 @@ NNTPListModerators(Connection *conn, char **pptr)
 
 /*
  * A LISTGROUP range that is no n, n- or n-m of numbers, or has a number above
- * the RFC 3977 limit in that numbering, or above 9223372036854775807 at all
+ * the RFC 3977 limit in that numbering, or too large for artno_input() in
+ * window numbering, or above 9223372036854775807 at all
  * (no number, RFC 3977 section 3.2.1, D-344; leading zeroes are fine):
  * checked before the group is selected, so a refused command leaves the
  * client's group alone.
  */
 static int
-badListgroupRange(const Connection *conn, const char *range)
+badListgroupRange(const Connection *conn, const char *group, const char *range)
 {
+    struct GroupList *groups = conn->co_Auth.dr_GroupDef->gr_Groups;
+    artno_t max = (conn->co_Numbering == CON_RFC3977) ? 0x7FFFFFFFLL : LL_MAX;
+    artno_t nb;
+    artno_t ne;
     const char *p = range;
     int part;
 
+    /* a group that this reader may not select gets its 411 whatever the number */
+    if (conn->co_Numbering == CON_WINDOW &&
+	(groups == NULL || GroupFindWild(group, groups)) &&
+	ArtNoWindow(group, &nb, &ne) == 0)
+	max -= ne - artno_ne(nb, ne, CON_WINDOW);
     for (part = 0; part < 2; part++) {
 	artno_t v = 0;
 	int digits = 0;
@@ -753,7 +763,7 @@ badListgroupRange(const Connection *conn, const char *range)
 	}
 	if (part == 0 && digits == 0)
 	    return(1);
-	if (conn->co_Numbering == CON_RFC3977 && v > 0x7FFFFFFFLL)
+	if (v > max)
 	    return(1);
 	if (*p == 0)
 	    return(0);
@@ -785,7 +795,7 @@ NNTPListGroup(Connection *conn, char **pptr)
 	    NNCommand(conn);
 	    return;
 	}
-	if (range != NULL && badListgroupRange(conn, range)) {
+	if (range != NULL && badListgroupRange(conn, group, range)) {
 	    MBLogPrintf(conn, &conn->co_TMBuf, "501 Bad range %s\r\n", ReplyEcho(range));
 	    NNCommand(conn);
 	    return;

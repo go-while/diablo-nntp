@@ -197,6 +197,54 @@ func TestReaderWindowWideGroup(t *testing.T) {
 			t.Errorf("LISTGROUP e2e.test %s: %q, want %s", ran, got, want)
 		}
 	}
+	c.ExpectCmd(203, "XNUMBERING rfc977")
+	c.ExpectCmd(211, "GROUP e2e.test")
+	stat("STAT", 4499999999, ids[0])
+	c.ExpectCmd(203, "XNUMBERING window")
+	for _, cmd := range []string{"STAT", "NEXT", "LAST", "OVER"} {
+		if code, line := c.Cmd("%s", cmd); code != 420 {
+			t.Errorf("%s after the switch from the first article: %q, want 420", cmd, line)
+		}
+	}
+	stat("STAT 500000000", low, ids[1])
+	c.ExpectCmd(205, "QUIT")
+}
+
+// TestReaderNumberingSwitch (D-615): XNUMBERING with a current article that has no number of its
+// own in the new mode.
+// Setup: three articles from 2147483649 on. With rfc3977 the client sees each as 2147483647, and
+// that number is the first one.
+// Input: STAT of an article with rfc977, XNUMBERING with each mode, STAT without a number and
+// STAT of the number in its answer.
+// Expected: both answers name that article; with rfc3977 the second and the third are not the
+// current article any more (420).
+// **Fails** without the fix: with rfc3977 the first answer names the second or third article, and
+// the second answer the first one.
+func TestReaderNumberingSwitch(t *testing.T) {
+	const first = 2147483649
+	ls := newLargeSite(t, first, 3, "")
+	c := ls.conn(t)
+	defer c.Close()
+	for _, m := range []struct {
+		mode  string
+		shift int64
+	}{{"rfc977", 0}, {"window", 1000000000}, {"rfc3977", 2}} {
+		for i, id := range ls.ids {
+			c.ExpectCmd(203, "XNUMBERING rfc977")
+			c.ExpectCmd(223, "STAT %d", ls.no(i))
+			c.ExpectCmd(203, "XNUMBERING %s", m.mode)
+			want := fmt.Sprintf("223 %d %s ", ls.no(i)-m.shift, id)
+			cmds := []string{"STAT", fmt.Sprintf("STAT %d", ls.no(i)-m.shift)}
+			if m.mode == "rfc3977" && i > 0 {
+				want, cmds = "420 ", cmds[:1]
+			}
+			for _, cmd := range cmds {
+				if _, line := c.Cmd("%s", cmd); !strings.HasPrefix(line, want) {
+					t.Errorf("%s with XNUMBERING %s on article %d: %q, want %q", cmd, m.mode, ls.no(i), line, want)
+				}
+			}
+		}
+	}
 	c.ExpectCmd(205, "QUIT")
 }
 
@@ -275,19 +323,26 @@ func TestReaderHdrTab(t *testing.T) {
 
 // TestReaderFullGroupLowMark (D-635): a group with two articles more than its index has slots (8):
 // the last two have overwritten the first two.
-// Setup: the articles from 1 on, and from 2147483649 on.
+// Setup: the articles from 1 on, and from 2147483649 on; the same again with one more article, which
+// gets a number and is then refused, as its headers are too large for the overview: the third article
+// stays in the slot of both.
 // Input: GROUP, LISTGROUP, OVER 1- and STAT without a number, of the low mark and of the number
-// below it; in the second group OVER 1- with XNUMBERING rfc3977 too, where the low mark is the only
-// article that the client can read.
-// Expected: GROUP counts the eight articles that are there, and the low mark is the first of them.
-// **Fails** without the fix: GROUP counts nine from the second article on, and STAT and OVER of
-// that number find nothing.
+// below it; STAT of the low mark with XNUMBERING window; in the groups above 2147483647 OVER 1- with
+// XNUMBERING rfc3977 too, where the low mark is the only article that the client can read.
+// Expected: the eight articles that are there, and the low mark is the first of them.
+// **Fails** without the fix: without the refused article GROUP counts from the second article on,
+// and STAT and OVER of that number find nothing.
 func TestReaderFullGroupLowMark(t *testing.T) {
 	const slots, n = 8, 10
-	for _, first := range []int64{1, 2147483649} {
-		t.Run(strconv.FormatInt(first, 10), func(t *testing.T) {
+	for _, tc := range []struct {
+		first   int64
+		refused int
+	}{{1, 0}, {1, 1}, {2147483649, 0}, {2147483649, 1}} {
+		first, refused := tc.first, tc.refused
+		t.Run(fmt.Sprintf("%d_refused_%d", first, refused), func(t *testing.T) {
 			st, spool := spoolStore(t)
-			s := NewReaderSite(t, ReaderOptions{Spool: spool, Files: map[string]string{"dexpire.ctl": fmt.Sprintf("*:x30:a%d\n", slots)}})
+			s := NewReaderSite(t, ReaderOptions{Spool: spool, Files: map[string]string{"dexpire.ctl": fmt.Sprintf("*:x30:a%d\n", slots)},
+				Config: map[string]string{"readermaxartsize": "10m"}})
 			s.Run(t, "dgrpctl", "adjust", "e2e.test", "NE", "="+strconv.FormatInt(first-1, 10))
 			s.Run(t, "dgrpctl", "adjust", "e2e.test", "NB", "="+strconv.FormatInt(first, 10))
 			ls := &largeSite{s: s, first: first}
@@ -301,11 +356,19 @@ func TestReaderFullGroupLowMark(t *testing.T) {
 				}
 			}
 			feedReader(t, s, st, "e2e.test", arts...)
-			largeGroupHigh(t, s, ls.no(n-1))
+			if refused > 0 {
+				p := s.dialFrom(t, PeerIP)
+				id := msgID(t)
+				p.ExpectCmd(335, "IHAVE %s", id)
+				p.MustSend(client.Stuff(append([]string{"X-Long: " + numberedLine(524288)}, newArticle(id, "e2e.test", "refused", "body")...)))
+				p.ExpectStatus(437, "IHAVE with headers too large for the overview")
+				p.ExpectCmd(205, "QUIT")
+			}
+			largeGroupHigh(t, s, ls.no(n-1+refused))
 
 			c := ls.conn(t)
 			defer c.Close()
-			group := fmt.Sprintf("211 %d %d %d e2e.test", slots, ls.no(n-slots), ls.no(n-1))
+			group := fmt.Sprintf("211 %d %d %d e2e.test", slots+refused, ls.no(n-slots), ls.no(n-1+refused))
 			if _, line := c.Cmd("GROUP e2e.test"); line != group {
 				t.Errorf("GROUP e2e.test: %q, want %q", line, group)
 			}
@@ -322,6 +385,16 @@ func TestReaderFullGroupLowMark(t *testing.T) {
 			}
 			c.ExpectCmd(224, "OVER 1-")
 			ls.wantOver(t, "OVER 1-", c.ReadDotLines(), 2, 3, 4, 5, 6, 7, 8, 9)
+			c.ExpectCmd(203, "XNUMBERING window")
+			low := ls.no(n - slots)
+			if first > 1 {
+				low -= 1000000000 // the shift of the window
+			}
+			for _, cmd := range []string{fmt.Sprintf("STAT %d", low), "STAT"} {
+				if _, line := c.Cmd("%s", cmd); !strings.HasPrefix(line, fmt.Sprintf("223 %d %s ", low, ls.ids[n-slots])) {
+					t.Errorf("%s with XNUMBERING window: %q, want 223 %d %s", cmd, line, low, ls.ids[n-slots])
+				}
+			}
 			if first > 1 {
 				c.ExpectCmd(203, "XNUMBERING rfc3977")
 				want := []string{"2147483647 " + ls.ids[n-slots]}

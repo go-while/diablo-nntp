@@ -76,6 +76,16 @@ NNTPXNumbering(Connection *conn, char **pptr)
     }
     if (ok == 0)
 	MBLogPrintf(conn, &conn->co_TMBuf, "500 Syntax error or bad command\r\n");
+    /*
+     * An article without a number of its own in this mode, such as one below
+     * the window, is no longer the current one: the number that the client
+     * sees for it is the number of another article.
+     */
+    else if (conn->co_GroupName != NULL &&
+	     artno_input(conn->co_ArtBeg, conn->co_ArtEnd,
+		artno_art(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_ArtNo, conn->co_Numbering),
+		conn->co_Numbering) != conn->co_ArtNo)
+	conn->co_ArtNo = 0;
     NNCommand(conn);
 }
 
@@ -427,9 +437,14 @@ SelectGroup(Connection *conn, const char *group)
     }
 
     if ((ov = GetOverInfo(group)) != NULL) {
-	/* artEnd has the slot of artEnd - oh_MaxArts */
+	/*
+	 * artEnd has the slot of artEnd - oh_MaxArts.  That article is
+	 * still there if artEnd got its number, but was then refused.
+	 */
 	if (artBeg <= artEnd - ov->ov_Head->oh_MaxArts) {
-	    artBeg = artEnd - ov->ov_Head->oh_MaxArts + 1;
+	    artBeg = artEnd - ov->ov_Head->oh_MaxArts;
+	    if (GetOverRecord(ov, artBeg, NULL, NULL, NULL, NULL, NULL) == NULL)
+		++artBeg;
 	}
 	PutOverInfo(ov);
     } else {
