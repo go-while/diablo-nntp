@@ -1,13 +1,13 @@
-# Operating the DOVS v2 online writer
+# Operating the DOVS v3 online writer
 
 This is an opt-in staging configuration. It requires local storage with SQLite locking, Unix sockets and WAL support, Python 3.9 or later with sqlite3 for offline conversion, and the reader and writer built with `./configure --with-sqlite`. Standard builds continue to use the native overview.
 
 ## Cutover
 
-1. Stop the feeds, reader, group administration and native expiry on this site. Freeze and back up the matching active file, expire policy and group tree. Retain the upstream feed queue for replay. Imported articles have no live receipt. While an imported Message-ID is present, even an identical replay gets 439 (TAKETHIS) or 437 (IHAVE). The imported article remains in place. Follow doverstore.md to convert and verify a closed v1 snapshot. Do not ignore missing indexes.
+1. Stop the feeds, reader, group administration and native expiry on this site. Freeze and back up the matching active file, expire policy and group tree. Retain the upstream feed queue for replay. For two days after the conversion the writer refuses any offer of an imported Message-ID with 439 (TAKETHIS) or 437 (IHAVE), an identical one too. The imported article remains in place. Follow doverstore.md to convert and verify a closed v1 snapshot. Do not ignore missing indexes.
 2. As the account running the reader, create a private 0700 directory on local storage. Budget for the converted database, the live copy, the additional indexes, the WAL and free space for recovery. Use an absolute short path with room for .sock in a Unix socket address. No shared writable path, aliases, hard links or live replacements.
-3. Run `dbin/doverwriter init /snapshot/overview.sqlite /var/lib/news/private/live.db` once. The original snapshot stays unchanged. The live copy uses user_version 2. A snapshot reader rejects this file. A live reader rejects a v1 snapshot.
-4. Configure the service manager to run the writer in the foreground as news, with a restrictive umask, standard output and error captured, and restart on failure with backoff. Wait for READY DOVS 2 WAL FULL before starting dreaderd. The service owns the database, its adjacent lock file and the .sock endpoint. A second writer must fail to acquire the lock. Never unlink the lock.
+3. Run `dbin/doverwriter init /snapshot/overview.sqlite /var/lib/news/private/live.db` once. The original snapshot stays unchanged. The live copy uses user_version 3. A snapshot reader rejects this file. A live reader rejects a v1 snapshot and a v2 store of an earlier test version. Convert again to replace a v2 store.
+4. Configure the service manager to run the writer in the foreground as news, with a restrictive umask, standard output and error captured, and restart on failure with backoff. Wait for READY DOVS 3 WAL FULL before starting dreaderd. The service owns the database, its adjacent lock file and the .sock endpoint. A second writer must fail to acquire the lock. Never unlink the lock.
 5. Give dreaderd a private working copy of the exact corresponding dactive.kp and dexpire.ctl. The active file supplies the frozen group names, moderation and access policy. Startup compares original bounds with the migration catalog. Use the same news account and set
 
 ```
@@ -23,15 +23,17 @@ Keep at least one separate reader fork. Run the normal configuration check befor
 
 ## Authority and failure handling
 
-The writer allocates local numbers and commits headers, crosspost membership, authorized cancellations, receipts and each group's bounds together with synchronous FULL. Each connection waits up to four seconds for a reply. The worker continues to serve other connections while a commit is pending. CHECK sends a fresh probe whenever there is room. It defers with 431 on failure or saturation. After a lost commit reply, IHAVE returns 436. TAKETHIS ends the session with 400 so that the peer can retry. A successful response requires confirmation of the commit. Reoffer the identical article after reconnect. A conflicting retry is refused. Readers continue using committed data if the writer stops. During startup only, a live worker allows SQLite up to one second of busy waiting for WAL recovery. A failed open logs the reason and the worker answers 400 instead of leaving clients waiting for a greeting. A new connection after five seconds can retry the same database. Replace a database only with all processes stopped. Existing readers reload the range on GROUP. Each read page sees a committed state, so a long scan can span commits.
+The writer allocates local numbers and commits headers, crosspost membership, authorized cancellations and each group's bounds together with synchronous FULL. Each connection waits up to four seconds for a reply. The worker continues to serve other connections while a commit is pending. CHECK sends a fresh probe whenever there is room. It defers with 431 on failure or saturation. After a lost commit reply, IHAVE returns 436. TAKETHIS ends the session with 400 so that the peer can retry. A successful response requires confirmation of the commit. Reoffer the identical article after reconnect. A conflicting retry is refused. Readers continue using committed data if the writer stops. During startup only, a live worker allows SQLite up to one second of busy waiting for WAL recovery. A failed open logs the reason and the worker answers 400 instead of leaving clients waiting for a greeting. A new connection after five seconds can retry the same database. Replace a database only with all processes stopped. Existing readers reload the range on GROUP. Each read page sees a committed state, so a long scan can span commits.
 
 Check the queue files after delivery. A zero exit status from `dnewslink` can leave deferred offers queued.
 
 Local numbering deliberately differs from the native group files. Independent
 feeders can each get 239 and a new number for the same article in native
-mode. SQLite keeps a single copy per Message-ID. While a live receipt is valid,
-a byte-identical retry gets 239 or 235 again without a new number.
-A different Path changes the offer and gets 439 or 437. This comparison covers local numbering only.
+mode. SQLite keeps a single copy per Message-ID. A byte-identical retry gets
+239 or 235 again without a new number. A different Path changes the offer and
+gets 439 or 437. The writer compares an offer with the newest 15 million
+articles, a day of a full 1 Gbit/s feed. It stores an older article again,
+under a new number. The feeder's history has to keep these away.
 
 GROUP, LIST ACTIVE, NEWGROUPS, NEWNEWS, navigation and overview access use SQL watermarks. Native dactive.kp NB and NE remain at conversion. With this configuration dexpireover, dgrpctl, doverctl, `dcancel -r`, dsyncgroups and dreadover refuse to run. The feeder can still use `dcancel -a`, `-h` and `-s` for history and spool operations. Do not use another configuration to modify the files. drcmd status and shutdown remain available, runtime configuration changes require a restart. Posting is disabled. The feed refuses all Control messages except `cancel`. A self-cancel is ignored while the article itself can still be stored. Live mode rejects `readernocem on` at startup and refuses `dnocem -r` before it opens the queue. The feeder's history actions do not require `-r`. The reader evaluates feed policy and Cancel-Lock, the writer applies authorized cancels and Supersedes after checking the exact target. Operators needing changing catalogs or native administration should retain legacy mode.
 
@@ -48,8 +50,8 @@ in the meantime. Clients should back off before reconnecting.
 Allow one extra descriptor per pending request. The worker tracks the
 request sequence and slot generation, retires the stream on completion
 or timeout and never replays it automatically. The writer serves up to
-64 streams at once. It can group up to 16 independent single offers
-(DOW2) in one transaction.
+64 streams at once. It puts the ready offers of all workers into one
+transaction, up to 1,024 articles or 16 MiB.
 
 On a pipelined MODE HEADFEED connection, dreaderd can submit up to 64
 consecutive TAKETHIS headers together (DOW3). It only looks at data
@@ -57,18 +59,18 @@ already available, up to 64 KiB, and never waits to fill a batch. It
 stops before an incomplete article, a control or Supersedes, or another
 command such as CHECK. NoCeM and sessions with byte limits use single
 offers. The same 1 MiB request limit and four-second deadline apply to
-the whole batch. Upgrade the worker and writer together. The database
-format is unchanged.
+the whole batch. Upgrade the worker and writer together. `dnewslink -H`
+has at most 16 articles on their way, so its batches are not larger.
 
 The writer requests memory for temporary work such as savepoint journals.
-The database and WAL remain on disk with synchronous FULL. With 4 KiB
-database pages the automatic checkpoint threshold is 8,192 pages (32 MiB
-of page data). Other page sizes keep the 1,000-page threshold. The
-once-per-second WAL check still runs. Larger checkpoints can increase
-individual reply times even when the average rate improves.
+Allow about 250 MB for it. The database and WAL remain on disk with
+synchronous FULL. The automatic checkpoint comes after 8,192 pages
+(32 MiB). On ZFS set recordsize=16K for the directory before `init`. A
+page that changes makes ZFS write its whole record again. A start reads
+the keys of the newest 15 million articles, which can take 20 seconds.
 
 The writer applies each offer in order under its own savepoint and
-commits the batch once. A permanent refusal rolls back that offer. A
+commits them all once. A permanent refusal rolls back that offer. A
 temporary failure leaves the remaining offers on that feed unprocessed.
 The worker waits for the full result before sending replies in order.
 On a lost or incomplete reply, reconnect and reoffer unconfirmed IDs.
@@ -99,8 +101,8 @@ Example service command for a site retaining thirty days globally
 dbin/doverwriter serve /var/lib/news/private/live.db --retention-days 30
 ```
 
-Choose the number deliberately. Expiry applies immediately, including to imported records, and cannot be undone. The service uses receipt time in UTC seconds and a strict older-than test. It retires at most 256 memberships and up to 256 entries from each auxiliary table per transaction. Shared headers survive until the last reference is removed. Low bounds advance past removed records without lowering high bounds. A partial cancel invalidates the original successful receipt. A retry of that article cannot restore the removed group. Once all memberships and the receipt have aged out, offering it again can create a new article number.
+Choose the number deliberately. Expiry applies immediately, including to imported records, and cannot be undone. The service uses receipt time in UTC seconds and a strict older-than test. Old articles go in the transactions of the feed, up to two for each new one, and in steps of 256 while nothing is offered. A crosspost leaves all its groups at the same time. An imported one does so when the newest of its entries is over. Low bounds advance past removed records without lowering high bounds. After a partial cancel a retry of that article is refused and cannot restore the removed group. Once an article has expired, offering it again can create a new article number.
 
-The reader's group read-age policy may hide additional rows. Physical deletion uses a single site-wide retention period, independent of dexpire.ctl. A backlog can take several passes to drain. Space freed inside SQLite can be reused without reducing file size. Use `--keep-all` instead only with an explicit capacity plan, since that keeps receipts and early cancels indefinitely as well as articles. Use a single local writer only. This service does not provide replication or failover.
+The reader's group read-age policy may hide additional rows. Physical deletion uses a single site-wide retention period, independent of dexpire.ctl. A backlog can take several passes to drain. Space freed inside SQLite can be reused without reducing file size. Use `--keep-all` instead only with an explicit capacity plan, since that keeps early cancels indefinitely as well as articles. Use a single local writer only. This service does not provide replication or failover.
 
 Watch for `DOVS WAL paused`. Once a second the writer checks the WAL. At 64 MiB of pages, if a reader prevents checkpoint or reset, it defers feeds and pauses expiry until the WAL can be reset. This is a soft threshold and does not cap total disk use. The log shows `DOVS WAL resumed` on recovery. Investigate long read transactions and disk capacity if the pause persists. A failed maintenance transaction stops the writer for the supervisor to report. A failed feed transaction rolls back and requests retry. Do not retry permanent refusals blindly.

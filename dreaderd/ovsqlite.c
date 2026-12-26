@@ -1,5 +1,6 @@
 /*
- * Read-only DOVS v1 snapshots made by util/doverstore.py.
+ * Read-only DOVS v1 snapshots made by util/doverstore.py, and the live v3
+ * store of util/doverwriter.c.
  * Each reader process owns one connection. No statement is left active
  * while formatting output, or across a return to the event loop.
  */
@@ -7,10 +8,20 @@
 #include "overstore.h"
 
 #ifdef SQLITE_READER_ENABLED
+#include <openssl/sha.h>
 #include <sqlite3.h>
 
 #define PAGE_ROWS 64
 #define PAGE_BYTES (256 * 1024)
+
+/* Live: the article with Message-ID ?2, whose hash is ?5, in group ?1. Its
+ * key is in one of the runs. Most look-ups are for a new one. */
+#define BY_ID "FROM newsgroup g CROSS JOIN run " \
+    "CROSS JOIN lookup l ON l.run=run.id AND l.hash=?5 " \
+    "CROSS JOIN article a ON a.id=l.article AND a.message_id=?2 " \
+    "CROSS JOIN membership m INDEXED BY membership_by_article " \
+    "ON m.article_id=a.id AND m.group_id=g.id WHERE g.name=?1 "
+#define NEWEST_FIRST "ORDER BY run.id DESC,l.article DESC,m.number DESC LIMIT 1"
 
 static sqlite3 *db;
 static sqlite3_stmt *bounds, *lookup, *findId, *scanId, *adjacent[2];
@@ -135,7 +146,9 @@ openStatements(void)
 	prepare(&adjacent[1], "SELECT number,received FROM membership WHERE group_id="
 	    "(SELECT id FROM newsgroup WHERE name=?) AND number BETWEEN ? AND ? "
 	    "ORDER BY number LIMIT 256") &&
-	prepare(&findId,	/* a row for each header with this Message-ID, in the group or not */
+	prepare(&findId, DOpts.ReaderOverLive ? "SELECT m.number,1 " BY_ID
+	    "AND m.number>=g.first AND g.high-m.number<?3 AND m.received>=?4 " NEWEST_FIRST :
+	    /* a row for each header with this Message-ID, in the group or not */
 	    "SELECT m.number,min(?3,g.high-g.first+1) "
 	    "FROM newsgroup g CROSS JOIN article a INDEXED BY article_by_message_id "
 	    "LEFT JOIN membership m INDEXED BY membership_by_article "
@@ -200,12 +213,12 @@ OvSqliteOpen(int checkOnly)
 	goto out;
     }
     if (!scalar("SELECT application_id=0x444f5653 FROM pragma_application_id", "1") ||
-	!scalar("PRAGMA user_version", DOpts.ReaderOverLive ? "2" : "1") ||
+	!scalar("PRAGMA user_version", DOpts.ReaderOverLive ? "3" : "1") ||
 	!scalar("PRAGMA journal_mode", DOpts.ReaderOverLive ? "wal" : "delete") ||
 	!scalar("SELECT id=1 AND as_of>=0 FROM snapshot", "1") ||
 	!openStatements()) {
 	why = sqlite3_errcode(db) == SQLITE_OK ?
-	        (DOpts.ReaderOverLive ? "expected a DOVS v2 live database" :
+	        (DOpts.ReaderOverLive ? "expected a DOVS v3 live database" :
 	     "expected a complete DOVS v1 SQLite snapshot") : sqlite3_errmsg(db);
 	goto out;
     }
@@ -260,6 +273,20 @@ finish(sqlite3_stmt *s)
     sqlite3_clear_bindings(s);
 }
 
+/* As hashOf() in util/doverwriter.c: the first 47 bits. */
+static int
+bindHash(sqlite3_stmt *s, const char *msgid)
+{
+    unsigned char sum[SHA256_DIGEST_LENGTH];
+    uint64_t v = 0;
+    int i;
+
+    SHA256((const unsigned char *)msgid, strlen(msgid), sum);
+    for (i = 0; i < 8; ++i)
+	v = v << 8 | sum[i];
+    return sqlite3_bind_int64(s, 5, (sqlite3_int64)(v >> 17)) == SQLITE_OK;
+}
+
 /* Fetch the exact target and its identity in a single snapshot. The writer
  * checks that identity again before applying the authorization decision. */
 int
@@ -273,11 +300,8 @@ OvSqliteCancelTarget(const char *group, const char *target, artno_t *number,
 
     if (!OvSqliteNumbers(group, &low, &high, NULL))
 	return sqlite3_errcode(db) == SQLITE_OK ? 0 : -1;
-    if (prepare(&s, "SELECT m.number,hex(a.digest),a.header FROM newsgroup g "
-	    "CROSS JOIN article a INDEXED BY article_by_message_id "
-	    "CROSS JOIN membership m INDEXED BY membership_by_article "
-	    "WHERE g.name=? AND a.message_id=? AND m.article_id=a.id AND m.group_id=g.id "
-	    "ORDER BY m.number DESC LIMIT 1") && key(s, 1, group) && key(s, 2, target)) {
+    if (prepare(&s, "SELECT m.number,hex(a.digest),a.header " BY_ID NEWEST_FIRST) &&
+	key(s, 1, group) && key(s, 2, target) && bindHash(s, target)) {
 	switch (sqlite3_step(s)) {
 	case SQLITE_DONE:
 	    result = 1;
@@ -410,7 +434,8 @@ again:
      * maxScan counts numbers (holes included), not matching rows. */
     if (key(s, 1, group) && key(s, 2, msgid) &&
 	sqlite3_bind_int64(s, 3, maxScan) == SQLITE_OK &&
-	sqlite3_bind_int64(s, 4, cutoff(group, NULL)) == SQLITE_OK) {
+	sqlite3_bind_int64(s, 4, cutoff(group, NULL)) == SQLITE_OK &&
+	(!DOpts.ReaderOverLive || bindHash(s, msgid))) {
 	while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
 	    if (sqlite3_column_type(s, 0) != SQLITE_NULL &&
 		sqlite3_column_int64(s, 0) > number)

@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager, ExitStack
 import struct
 import time
 import ast
+import hashlib
 import os
 import signal
 from pathlib import Path
@@ -22,6 +23,7 @@ root = Path(__file__).resolve().parents[2]
 writer = root / "dbin" / "doverwriter"
 driver = root / "obj" / "writer-test"
 frame = struct.Struct("!4sQQI")
+RECEIPTS = "SELECT count(*) FROM article WHERE length(request)=32"
 
 
 def article(mid=b"<one@test.invalid>", groups=(b"G0 a", b"G0 b"), extra=b""):
@@ -43,13 +45,13 @@ class Live(unittest.TestCase):
             db.commit()
         subprocess.run([writer, "init", self.snapshot, self.path], check=True, timeout=8)
 
-    def invoke(self, mode, now, limit=256, offers=()):
+    def invoke(self, mode, now, limit=256, offers=(), env=None):
         payload = b"".join(struct.pack("!I", len(o))+o for o in offers)
         return subprocess.run([driver, self.path, mode, str(now), str(limit)],
-                              input=payload, capture_output=True, timeout=15)
+                              input=payload, capture_output=True, timeout=15, env=env)
 
-    def commit(self, offers, now=None, mode="batch"):
-        result = self.invoke(mode, int(time.time()) if now is None else now, offers=offers)
+    def commit(self, offers, now=None, mode="batch", cutoff=0, env=None):
+        result = self.invoke(mode, int(time.time()) if now is None else now, cutoff, offers, env)
         if mode == "crash":
             self.assertEqual(result.returncode, -signal.SIGKILL)
             return
@@ -93,7 +95,7 @@ class Live(unittest.TestCase):
                              [(2199023255784,), (1,)])
             self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(), (3,))
             self.assertIn(b"Xref: news a:1 b:1\r\n", db.execute(
-                "SELECT header FROM article WHERE id=1").fetchone()[0])
+                "SELECT header FROM article ORDER BY id").fetchone()[0])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_missing_cancel_uses_index(self):
@@ -165,14 +167,13 @@ class Live(unittest.TestCase):
             self.assertEqual(reader.execute("SELECT count(*) FROM membership").fetchone(), (3,))
             self.assertEqual(self.expire(100), (0, False))
             self.assertEqual(self.expire(101, 1), (1, True))
-            self.assertEqual(db.execute("SELECT count(*) FROM article").fetchone(), (2,))
-            self.assertEqual(self.expire(101), (1, False))
             self.assertEqual(db.execute("SELECT count(*) FROM article").fetchone(), (1,))
+            self.assertEqual(self.expire(101), (0, False))
             self.assertEqual(reader.execute("SELECT count(*) FROM membership").fetchone(), (3,))
             reader.rollback()
             self.assertEqual(reader.execute("SELECT low,high,first FROM newsgroup ORDER BY id")
                              .fetchall(), [(2, 2, 2), (2, 1, 2)])
-            self.assertEqual(reader.execute("SELECT count(*) FROM receipt").fetchone(), (1,))
+            self.assertEqual(reader.execute(RECEIPTS).fetchone(), (1,))
             self.assertEqual(self.commit([article()]), [b"O"])
             self.assertEqual(reader.execute("SELECT high FROM newsgroup ORDER BY id").fetchall(),
                              [(3,), (2,)])
@@ -189,8 +190,7 @@ class Live(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT high FROM newsgroup ORDER BY id").fetchall(),
                              [(1,), (1,)])
-            self.assertEqual(db.execute("SELECT message_id FROM receipt").fetchall(),
-                             [(b"<one@test.invalid>",)])
+            self.assertEqual(db.execute(RECEIPTS).fetchone(), (1,))
             self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(), (2,))
             self.assertEqual(db.execute("SELECT count(*) FROM article").fetchone(), (1,))
             for _ in range(2):
@@ -198,7 +198,7 @@ class Live(unittest.TestCase):
             self.assertEqual(db.execute("SELECT high FROM newsgroup ORDER BY id").fetchall(),
                              [(3,), (3,)])
             self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(), (6,))
-            self.assertEqual(db.execute("SELECT count(*) FROM receipt").fetchone(), (3,))
+            self.assertEqual(db.execute(RECEIPTS).fetchone(), (3,))
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
@@ -217,7 +217,7 @@ class Live(unittest.TestCase):
         self.assertEqual(self.commit([article()], mode="deny"), [b"T"])
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT sum(high) FROM newsgroup").fetchone(), (0,))
-            for table in ("membership", "receipt", "article"):
+            for table in ("membership", "lookup", "run", "article"):
                 self.assertEqual(db.execute("SELECT count(*) FROM " + table).fetchone(), (0,))
 
     @contextmanager
@@ -225,7 +225,7 @@ class Live(unittest.TestCase):
         proc = subprocess.Popen([writer, "serve", self.path, "--retention-days", "30"],
                                 stdout=subprocess.PIPE)
         try:
-            self.assertEqual(proc.stdout.readline(), b"READY DOVS 2 WAL FULL\n")
+            self.assertEqual(proc.stdout.readline(), b"READY DOVS 3 WAL FULL\n")
             yield proc
         finally:
             proc.terminate()
@@ -293,13 +293,13 @@ class Live(unittest.TestCase):
             self.assertEqual(vector(items), b"O"*64)
         with self.server(), closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(vector(items), b"O"*64)
-            self.assertEqual(db.execute("SELECT count(*) FROM receipt").fetchone(), (64,))
+            self.assertEqual(db.execute(RECEIPTS).fetchone(), (64,))
             self.assertEqual(db.execute("SELECT number,message_id FROM membership m "
                                         "JOIN article a ON a.id=m.article_id WHERE group_id=1 "
                                         "ORDER BY number").fetchall(),
                              [(i+1, b"<vec%d@test.invalid>" % i) for i in range(64)])
 
-    def test_backlog_batches_without_waiting(self):
+    def test_backlog_shares_a_commit(self):
         # Stage a real burst while the process is parked. No timing guesses
         # about overlap between clients or how long a disk commit takes.
         st = self.path.stat()
@@ -309,25 +309,118 @@ class Live(unittest.TestCase):
             try:
                 _, status = os.waitpid(proc.pid, os.WUNTRACED)
                 self.assertTrue(os.WIFSTOPPED(status))
-                for i in range(2 * 16 + 1):
+                unavailable = article(b"<missing@test.invalid>", (b"G0 unknown",))
+                for i in range(33):     # ordered feeds of 32, and single offers in between
+                    items = [article(b"<burst%d.%d@test.invalid>" % (i, k)) for k in range(1 if i % 4 else 32)]
+                    if i == 8:          # stops this feed only
+                        items[16] = unavailable
+                    body = items[0] if i % 4 else b"".join(struct.pack("!I", len(x)) + x for x in items)
                     client = stack.enter_context(socket.socket(socket.AF_UNIX))
-                    clients.append(client)
+                    clients.append((client, b"O"*16 + b"T"*16 if i == 8 else b"O"*len(items)))
                     client.settimeout(8)
                     client.connect(str(self.path) + ".sock")
-                    body = article(b"<burst%d@test.invalid>" % i)
-                    client.sendall(frame.pack(b"DOW2", st.st_dev, st.st_ino, len(body)) + body)
+                    client.sendall(frame.pack(b"DOW2" if i % 4 else b"DOW3", st.st_dev, st.st_ino, len(body)) + body)
             finally:
                 proc.send_signal(signal.SIGCONT)
-            for client in clients:
-                self.assertEqual(client.recv(1), b"O")
+            for client, answer in clients:
+                self.assertEqual(client.makefile("rb").read(), answer)
             proc.terminate()
             self.assertEqual(proc.wait(timeout=8), 0)
             totals = ast.literal_eval(proc.stdout.read().decode().splitlines()[-1].split(" ", 1)[1])
-            self.assertEqual(totals["accepted"], len(clients))
-            self.assertEqual(totals["batches"], 3)
+            accepted = sum(answer.count(b"O") for _, answer in clients)
+            self.assertEqual((totals["accepted"], totals["batches"]), (accepted, 1))
             with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
-                self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(),
-                                 (2 * len(clients),))
+                rows = db.execute("SELECT message_id FROM membership m JOIN article a ON a.id=m.article_id "
+                                  "WHERE group_id=1 ORDER BY number").fetchall()
+                self.assertEqual(len(rows), accepted)
+                for i in range(0, 33, 4):   # each feed in its own order
+                    mine = [r[0] for r in rows if r[0].startswith(b"<burst%d." % i)]
+                    self.assertEqual(mine, [b"<burst%d.%d@test.invalid>" % (i, k) for k in range(len(mine))])
+
+    def test_expiry_in_the_feed_s_commit(self):
+        ids = [b"<%d@test.invalid>" % i for i in range(8)]
+        self.assertEqual(self.commit([article(i) for i in ids[:5]], 100), [b"O"] * 5)
+        with closing(sqlite3.connect(self.path)) as db:
+            left = []
+            for i in ids[5:]:           # two old ones go with each new one
+                self.assertEqual(self.commit([article(i)], 200, cutoff=101), [b"O"])
+                left.append(db.execute("SELECT count(*),min(received) FROM article").fetchone())
+            self.assertEqual(left, [(4, 100), (3, 100), (3, 200)])
+            self.assertEqual(db.execute("SELECT low,high,first FROM newsgroup").fetchall(), [(6, 8, 6)] * 2)
+            # A refused batch takes its old articles back too.
+            self.assertEqual(self.commit([article(b"<new@test.invalid>")], 300, "deny", cutoff=201), [b"T"])
+            self.assertEqual(db.execute("SELECT count(*) FROM article").fetchone(), (3,))
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_runs(self):
+        # Runs of one article: 16 become one of 16, then of 256 and 4096.
+        env = dict(os.environ, RUN_BITS="0")
+        ids = [b"<%d@test.invalid>" % i for i in range(9000)]
+        with closing(sqlite3.connect(self.path)) as db:
+            def state():
+                self.assertEqual(db.execute("SELECT count(*) FROM (SELECT article FROM lookup GROUP BY article "
+                    "HAVING count(*)>1)").fetchone(), (0,))
+                self.assertEqual(db.execute("SELECT count(*) FROM article WHERE id NOT IN (SELECT article "
+                    "FROM lookup JOIN run ON run.id=run)").fetchone(), (0,))
+                self.assertEqual(db.execute("SELECT count(*) FROM lookup WHERE run NOT IN "
+                    "(SELECT id FROM run)").fetchone(), (0,))
+                return dict(db.execute("SELECT 3-(id&3),count(*) FROM run GROUP BY 1").fetchall())
+            levels = set()
+            for n in range(0, 9000, 100):
+                # The last 3840 are known at least, and one with another text is refused.
+                offers = [article(i, (b"G0 a",)) for i in ids[max(0, n-3800):max(0, n-3700)] + ids[n:n+100]]
+                offers += [article(ids[n], (b"G0 b",))]
+                self.assertEqual(self.commit(offers, 1000 + n, env=env), [b"O"] * (len(offers)-1) + [b"R"])
+                runs = state()
+                levels.update(runs)
+                self.assertLess(sum(runs.values()), 700)
+            self.assertEqual(db.execute("SELECT count(*),max(number) FROM membership").fetchone(), (9000, 9000))
+            self.assertEqual(levels, {0, 1, 2, 3})
+            # An old article's key goes with its run.
+            self.assertEqual(self.commit([article(b"<new@test.invalid>")], 20000, cutoff=7000, env=env), [b"O"])
+            for _ in range(120):
+                result = self.invoke("expire", 7000, 128, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(db.execute("SELECT count(*),min(number) FROM membership WHERE group_id=1").fetchone(),
+                             (3001, 6001))
+            state()
+            self.assertEqual(db.execute("SELECT count(*) FROM lookup WHERE article<4096").fetchone(), (0,))
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+
+    def test_check_after_a_failed_commit(self):
+        # It fails behind the end of a part of 256, and the articles before it stay known.
+        offers = [article(b"<%d@test.invalid>" % i) for i in range(400)]
+        self.assertEqual(self.commit(offers, mode="again", env=dict(os.environ, RUN_BITS="0")), [b"O"] * 400)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*),max(id) FROM article").fetchone(), (400, 399))
+
+    def test_converted_articles(self):
+        old = [(i, b"<old%d@test.invalid>" % i) for i in (1, 2, 3)]
+        with closing(sqlite3.connect(self.snapshot)) as db:
+            db.executemany("INSERT INTO article VALUES (?,?,?,?)", [
+                (i, hashlib.sha256(m).digest(), m, b"Message-ID: " + m + b"\r\n") for i, m in old])
+            db.executemany("INSERT INTO membership VALUES (?,?,?,?,120,4)", [
+                (1, 1, 1, 50), (1, 2, 2, 60), (2, 1, 2, 60), (2, 2, 3, 70)])
+            db.execute("UPDATE newsgroup SET high=2")
+            db.execute("UPDATE snapshot SET as_of=1000")
+            db.commit()
+        self.path = self.path.with_name("converted")
+        subprocess.run([writer, "init", self.snapshot, self.path], check=True, timeout=8)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT id,message_id,received,length(request) FROM article").fetchall(),
+                             [(i-4, m, 40+10*i, 0) for i, m in old])
+            again = [article(m, (b"G0 a",)) for _, m in old]
+            # For two days the feed may offer the last ones again.
+            self.assertEqual(self.commit(again, 1000 + 2*86400 - 1), [b"R"] * 3)
+            self.assertEqual(self.commit([article()], 1000), [b"O"])
+            self.assertEqual(db.execute("SELECT high FROM newsgroup").fetchall(), [(3,), (3,)])
+            digest = db.execute("SELECT hex(digest) FROM article WHERE id=-2").fetchone()[0].encode()
+            self.assertEqual(self.commit([article(b"<c@test.invalid>", (b"C2 a " + digest + b" " + old[1][1],))]), [b"O"])
+            self.assertEqual(db.execute("SELECT group_id FROM membership WHERE article_id=-2").fetchall(), [(2,)])
+            self.assertEqual(self.expire(71), (3, False))
+            self.expire(71)
+            self.assertEqual(db.execute("SELECT id FROM run").fetchall(), [(3,)])
+            self.assertEqual(db.execute("SELECT low,first FROM newsgroup").fetchall(), [(3, 3)] * 2)
 
     def test_lost_reply_and_recovery(self):
         with self.server() as proc:

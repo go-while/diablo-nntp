@@ -23,10 +23,11 @@ func TestSQLiteLiveOverview(t *testing.T) {
 		t.Skip("requires SQLite and offline converter")
 	}
 	st, spool := spoolStore(t)
-	s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", "e2e.other", "e2e.wide", "e2e.limit", "control.cancel"}, Config: map[string]string{"readercanlock": "all", "readerfeedforks": "2", "readergrouphash": "crc", "hash": "crc", "readerautoaddtoactive": "off"}, Files: map[string]string{"dcontrol.ctl": "cancel:*:*:doit,break\n"}})
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", "e2e.other", "e2e.wide", "e2e.limit", "e2e.old", "control.cancel"}, Config: map[string]string{"readercanlock": "all", "readerfeedforks": "2", "readergrouphash": "crc", "hash": "crc", "readerautoaddtoactive": "off"}, Files: map[string]string{"dcontrol.ctl": "cancel:*:*:doit,break\n"}})
 	writer := filepath.Join(s.Bin, "doverwriter")
-	seed := msgID(t)
+	seed, old := msgID(t), msgID(t)
 	feedReader(t, s, st, "e2e.test", newArticle(seed, "e2e.test", "seed", "hello"))
+	feedReader(t, s, st, "e2e.old", newArticle(old, "e2e.old", "old", "hello"))
 	s.Proc.Stop()
 	dir := t.TempDir()
 	// Go's per-test subdirectory can inherit group or other permissions.
@@ -183,6 +184,25 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	p.ExpectStatus(239, "committed")
 	over("e2e.test", seed, id)
 	over("e2e.other", id)
+	// A look-up finds a converted article and a new one, in their groups only.
+	byID := func(code int, group, id string) {
+		t.Helper()
+		c.ExpectCmd(211, "GROUP %s", group)
+		c.ExpectCmd(code, "OVER %s", id)
+		if code != 224 {
+			return
+		}
+		if rows := c.ReadDotLines(); len(rows) != 1 || !strings.Contains(rows[0], "\t"+id+"\t") {
+			t.Fatalf("OVER %s: %q", id, rows)
+		}
+	}
+	byID(224, "e2e.old", old)
+	byID(430, "e2e.old", id)
+	byID(430, "e2e.old", msgID(t))
+	feedReader(t, s, st, "e2e.old", cancelArticle(t, old, "e2e.old"))
+	byID(430, "e2e.old", old)
+	byID(224, "e2e.test", id)
+	byID(224, "e2e.other", id)
 	// LISTGROUP must validate the range against the requested group's
 	// bounds without replacing the current group on a rejected range.
 	c.ExpectCmd(203, "XNUMBERING rfc3977")
@@ -291,11 +311,11 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	c.ExpectCmd(205, "QUIT")
 	s.Proc.Stop()
 	stop()
-	// Age only the isolated fixture's membership while both processes
+	// Age only the isolated fixture's articles while both processes
 	// are stopped. Let the normal writer retire the last row on restart.
 	py("-c", `import sqlite3,sys
 with sqlite3.connect(sys.argv[1]) as db:
-    assert db.execute("UPDATE membership SET received=1 WHERE number IN (2199023255784,9223372036854775807)").rowcount==2`, db)
+    assert db.execute("UPDATE article SET received=1 WHERE id IN (SELECT article_id FROM membership WHERE number IN (2199023255784,9223372036854775807))").rowcount==2`, db)
 	stop = start()
 	startReader(t, s, s.Addr)
 	c = s.Reader(t)
@@ -534,7 +554,7 @@ func startOverviewWriter(t *testing.T, writer, db string) func() {
 		}
 	}
 	t.Cleanup(stop)
-	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "READY DOVS 2 WAL FULL\n" {
+	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "READY DOVS 3 WAL FULL\n" {
 		t.Fatalf("writer: %q %v", line, err)
 	}
 	return stop

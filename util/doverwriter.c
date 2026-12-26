@@ -1,5 +1,5 @@
 /*
- * DOVS v2. One local owner, one transaction per ready set. The only
+ * DOVS v3. One local owner, one transaction per ready set. The only
  * positive feed reply is sent after the enclosing FULL commit.
  */
 #ifndef _GNU_SOURCE
@@ -32,11 +32,15 @@
 #define MAX_HEADER (512 * 1024)
 #define MAX_GROUPS 4096
 #define CLIENTS 64
-#define BATCH 16
 #define VECTOR 64
-#define BATCH_BYTES (2 * MAX_BODY)
+#define COMMIT 1024		/* articles in one transaction */
+#define COMMIT_BYTES (16 * MAX_BODY)
 #define PREFIX 24
-#define RETIRE 256
+#define RETIRE 256		/* articles in one step without a feed */
+#ifndef RUN
+#define RUN 12			/* 2^12 articles have their keys in a new run */
+#endif
+#define HASH 47			/* bits of a Message-ID's hash, six bytes in a row */
 
 typedef sqlite3_int64 Number;
 typedef unsigned char Byte;
@@ -47,6 +51,7 @@ typedef struct {
 typedef struct {
     Byte *body;
     size_t len;
+    int feed;		/* offers with the same number stay in order, 0: alone */
     char result;
 } Offer;
 
@@ -54,6 +59,35 @@ static sqlite3 *db;
 static int lockfd = -1;
 static struct stat identity;
 static volatile sig_atomic_t stopping;
+
+/*
+ * article has one row for each Message-ID. An empty request refuses any
+ * offer of it. An empty header has no article: a cancel, or its target.
+ *
+ * lookup finds an article by the hash of its Message-ID. New keys go into a
+ * run of 4096 articles, some 30 pages. Sixteen full runs become one of the
+ * next level, in the order of their hashes, up to runs of 2^24 articles. The
+ * keys of old articles go a whole run at a time. So the work for an article
+ * does not grow with the store. A look-up asks each run, the newest first: a
+ * run's id is its last article >> RUN, times 4, plus 3 less its level. The
+ * keys below merged have come from the level before.
+ */
+static const char schema[] =
+    "PRAGMA application_id=1146050131; PRAGMA user_version=3;"
+    "CREATE TABLE snapshot(id INTEGER PRIMARY KEY CHECK(id=1),as_of INTEGER NOT NULL);"
+    "CREATE TABLE newsgroup(id INTEGER PRIMARY KEY,name BLOB NOT NULL UNIQUE,"
+    "low INTEGER NOT NULL,high INTEGER NOT NULL,first INTEGER NOT NULL,iteration INTEGER NOT NULL);"
+    "CREATE TABLE origin(name BLOB PRIMARY KEY,low INTEGER NOT NULL,"
+    "high INTEGER NOT NULL) WITHOUT ROWID;"
+    "CREATE TABLE article(id INTEGER PRIMARY KEY,message_id BLOB,received INTEGER NOT NULL,"
+    "request BLOB NOT NULL,digest BLOB NOT NULL,header BLOB NOT NULL);"
+    "CREATE TABLE membership(group_id INTEGER NOT NULL REFERENCES newsgroup(id),"
+    "number INTEGER NOT NULL CHECK(number>=1),article_id INTEGER NOT NULL REFERENCES article(id),"
+    "received INTEGER NOT NULL,article_size INTEGER NOT NULL,lines INTEGER NOT NULL,"
+    "PRIMARY KEY(group_id,number)) WITHOUT ROWID;"
+    "CREATE TABLE run(id INTEGER PRIMARY KEY,merged INTEGER);"
+    "CREATE TABLE lookup(run INTEGER NOT NULL,hash INTEGER NOT NULL,article INTEGER NOT NULL,"
+    "PRIMARY KEY(run,hash,article)) WITHOUT ROWID;";
 
 static int
 execSQL(const char *text)
@@ -104,12 +138,36 @@ clearPath(const char *path, int source)
     return 1;
 }
 
+static uint64_t
+unpack(const Byte *p, int n)
+{
+    uint64_t v = 0;
+    while (n--)
+	v = (v << 8) | *p++;
+    return v;
+}
+
+/* As in dreaderd/ovsqlite.c. A look-up compares the whole Message-ID too. */
+static Number
+hashOf(const void *id, size_t len)
+{
+    Byte sum[SHA256_DIGEST_LENGTH];
+    SHA256(id, len, sum);
+    return (Number)(unpack(sum, 8) >> (64-HASH));
+}
+
+static void
+hashSQL(sqlite3_context *ctx, int n, sqlite3_value **v)
+{
+    (void)n;
+    sqlite3_result_int64(ctx, hashOf(sqlite3_value_blob(v[0]), sqlite3_value_bytes(v[0])));
+}
+
 static int
 initialize(const char *source, const char *path, const char *dir)
 {
     sqlite3 *src = NULL;
-    sqlite3_backup *copy;
-    char tmp[PATH_MAX];
+    char tmp[PATH_MAX], *attach = NULL;
     int fd, ok = 0;
     if (!clearPath(source, 1) || !clearPath(path, 0) ||
 	snprintf(tmp, sizeof(tmp), "%s/.dovs-XXXXXX", dir) >= (int)sizeof(tmp) ||
@@ -119,28 +177,33 @@ initialize(const char *source, const char *path, const char *dir)
     if (sqlite3_open_v2(source, &src, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK ||
 	!formatOK(src, "1") || !scalar(src, "PRAGMA journal_mode", "delete") ||
 	sqlite3_open_v2(tmp, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK ||
-	!(copy = sqlite3_backup_init(db, "main", src, "main")))
-	goto out;
-    int rc = sqlite3_backup_step(copy, -1);
-    if (sqlite3_backup_finish(copy) != SQLITE_OK || rc != SQLITE_DONE ||
+	sqlite3_create_function(db, "hash", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
+	    NULL, hashSQL, NULL, NULL) != SQLITE_OK ||
+	!(attach = sqlite3_mprintf("ATTACH %Q AS old", source)) || !execSQL(attach) ||
+	!execSQL("PRAGMA synchronous=FULL; BEGIN") || !execSQL(schema) ||
+	/* The converted articles get the numbers below zero, so that the
+	 * new ones start with a run of their own. */
+	!execSQL("INSERT INTO snapshot SELECT id,as_of FROM old.snapshot;"
+	    "INSERT INTO newsgroup SELECT id,name,low,high,first,iteration FROM old.newsgroup;"
+	    "INSERT INTO origin SELECT name,low,high FROM newsgroup;"
+	    "INSERT INTO article SELECT id-n-1,message_id,coalesce((SELECT max(received) "
+	    "FROM old.membership WHERE article_id=a.id),0),x'',digest,header "
+	    "FROM (SELECT max(id) AS n FROM old.article) CROSS JOIN old.article a;"
+	    "INSERT INTO membership SELECT group_id,number,article_id-n-1,received,article_size,lines "
+	    "FROM (SELECT max(id) AS n FROM old.article) CROSS JOIN old.membership;"
+	    "CREATE INDEX membership_by_article ON membership(article_id,group_id,number);"
+	    "CREATE INDEX article_time ON article(received);"
+	    "INSERT INTO lookup SELECT -1,hash(message_id),id FROM article "
+	    "WHERE message_id IS NOT NULL ORDER BY 2;"
+	    "INSERT INTO run SELECT -1,0 WHERE EXISTS (SELECT 1 FROM lookup);"
+	    "COMMIT; DETACH old") ||
 	!scalar(db, "PRAGMA integrity_check", "ok") ||
 	!scalar(db, "PRAGMA foreign_key_check", NULL) ||
-	!execSQL("PRAGMA synchronous=FULL; BEGIN IMMEDIATE;"
-	    "CREATE TABLE origin(name BLOB PRIMARY KEY,low INTEGER NOT NULL,"
-	    "high INTEGER NOT NULL) WITHOUT ROWID;"
-	    "INSERT INTO origin SELECT name,low,high FROM newsgroup;"
-	    "CREATE TABLE receipt(message_id BLOB PRIMARY KEY,request BLOB NOT NULL,"
-	    "received INTEGER NOT NULL) WITHOUT ROWID;"
-	    "CREATE INDEX receipt_time ON receipt(received);"
-	    "CREATE TABLE suppressed(message_id BLOB PRIMARY KEY,"
-	    "received INTEGER NOT NULL) WITHOUT ROWID;"
-	    "CREATE INDEX suppressed_time ON suppressed(received);"
-	    "CREATE INDEX membership_time ON membership(received);"
-	    "PRAGMA user_version=2; COMMIT") ||
 	!scalar(db, "PRAGMA journal_mode=WAL", "wal"))
 	goto out;
     ok = 1;
 out:
+    sqlite3_free(attach);
     sqlite3_close(src);
     if (sqlite3_close(db) != SQLITE_OK)
 	ok = 0;
@@ -158,6 +221,8 @@ out:
     return ok;
 }
 
+static int loadState(void);
+
 static int
 owner(const char *path)
 {
@@ -169,17 +234,22 @@ owner(const char *path)
     lockfd = open(lock, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
     return lockfd >= 0 && !flock(lockfd, LOCK_EX | LOCK_NB) &&
 	sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK &&
-	sqlite3_busy_timeout(db, 1000) == SQLITE_OK && formatOK(db, "2") &&
+	sqlite3_busy_timeout(db, 1000) == SQLITE_OK && formatOK(db, "3") &&
 	scalar(db, "PRAGMA journal_mode", "wal") &&
 	/* Savepoint scratch need not hit the filesystem. Keep the durable
 	 * WAL on disk. Amortize checkpoint writes across more vectors on
 	 * 4 KiB databases while staying below the 64 MiB pressure check. */
 	execSQL("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;"
 	    "PRAGMA temp_store=MEMORY; PRAGMA journal_size_limit=67108864;"
+	    /* room for the runs of the first level and the ends of the groups */
+	    "PRAGMA cache_size=-131072;"
+	    "CREATE TEMP TABLE gone(id INTEGER PRIMARY KEY);"
+	    "CREATE TEMP TABLE touched(id INTEGER PRIMARY KEY);"
 	    "BEGIN IMMEDIATE; COMMIT") &&
 	sqlite3_wal_autocheckpoint(db, scalar(db, "PRAGMA page_size", "4096") ?
 	    8192 : 1000) == SQLITE_OK &&
-	scalar(db, "PRAGMA foreign_keys", "1") && scalar(db, "PRAGMA synchronous", "2");
+	scalar(db, "PRAGMA foreign_keys", "1") && scalar(db, "PRAGMA synchronous", "2") &&
+	loadState();
 }
 
 /* Fixed SQL only. The next statement releases the preceding row. Any
@@ -187,7 +257,7 @@ owner(const char *path)
 static struct {
     const char *sql;
     sqlite3_stmt *stmt;
-} cache[40];
+} cache[64];
 static sqlite3_stmt *row;
 static int failed;
 
@@ -274,22 +344,129 @@ equalColumn(const void *p, size_t n)
     return data && sqlite3_column_bytes(row, 0) == (int)n && !memcmp(p, data, n);
 }
 
+/* The marks of the groups in touched. */
 static void
-refresh(Number group)
+refresh(void)
 {
     SQL("UPDATE newsgroup SET low=coalesce((SELECT min(number) FROM membership "
-	"WHERE group_id=?1),high+(high<9223372036854775807)) WHERE id=?1", INT(group));
-    SQL("UPDATE newsgroup SET first=max(first,low) WHERE id=?", INT(group));
+	"WHERE group_id=newsgroup.id),high+(high<9223372036854775807)) "
+	"WHERE id IN (SELECT id FROM touched)");
+    SQL("UPDATE newsgroup SET first=max(first,low) WHERE id IN (SELECT id FROM touched)");
+    SQL("DELETE FROM touched");
+}
+
+static Number newest;		/* the last article */
+static Number openRun;		/* its row is there in this transaction */
+static Number convertedUntil;
+
+/* The Message-IDs of the newest 15 to 16 million articles, four bits for
+ * each in the part of 2^20 it is in. A new article is not there but for a
+ * few in a thousand, so it needs no look into the runs of that part. */
+#define PARTS 16
+#define PART(article) ((article) >> (RUN+8))
+static Byte seen[PARTS][1 << 22];
+static Number seenPart;		/* the newest */
+
+static int
+seenBits(Number part, Number hash, int set)
+{
+    Byte *bits = seen[part & (PARTS-1)];
+    int found = 1;
+    for (int i = 0; i < 4; ++i) {
+	Number bit = (hash + i*(hash >> 25 | 1)) & 0x1ffffff;
+	found &= bits[bit >> 3] >> (bit & 7);
+	if (set)
+	    bits[bit >> 3] |= 1 << (bit & 7);
+    }
+    return found;
+}
+
+/* The row of a Message-ID, if the article is one of the newest: an offer
+ * comes again when its answer was lost, or from another feeder. For two
+ * days that can also be one of the last articles before a conversion. */
+static int
+known(const char *id, Number now)
+{
+    Number hash = hashOf(id, strlen(id));
+    for (Number part = seenPart; part >= 0 && part > seenPart-PARTS; --part)
+	if (seenBits(part, hash, 0) &&
+	    SQL("SELECT request,a.id FROM run CROSS JOIN lookup l ON l.run=run.id AND l.hash=?1 "
+		"CROSS JOIN article a ON a.id=l.article WHERE run.id BETWEEN ?2 AND ?3 "
+		"AND a.message_id=?4 ORDER BY run.id DESC LIMIT 1",
+		INT(hash), INT(part*256*4), INT(((part|15)*256+255)*4+3), TEXT(id)))
+	    return 1;
+    return now < convertedUntil &&
+	SQL("SELECT request,a.id FROM lookup l CROSS JOIN article a ON a.id=l.article "
+	    "WHERE l.run=-1 AND l.hash=? AND a.message_id=?", INT(hash), TEXT(id));
+}
+
+static Number
+addArticle(const char *id, Number now, Value offer, Value digest, Value header)
+{
+    Number hash = hashOf(id, strlen(id)), run;
+    SQL("INSERT INTO article VALUES (?,?,?,?,?,?)",
+	INT(++newest), TEXT(id), INT(now), offer, digest, header);
+    run = (newest >> RUN)*4+3;
+    if (run != openRun)
+	SQL("INSERT OR IGNORE INTO run VALUES (?,0)", INT(run));
+    openRun = run;
+    /* An old key is there when the same article had the same number before. */
+    SQL("INSERT OR IGNORE INTO lookup VALUES (?,?,?)", INT(run), INT(hash), INT(newest));
+    if (PART(newest) > seenPart) {	/* never back after a rollback */
+	seenPart = PART(newest);
+	memset(seen[seenPart & (PARTS-1)], 0, sizeof(seen[0]));
+    }
+    seenBits(PART(newest), hash, 1);
+    return newest;
+}
+
+/* Sixteen full runs of a level become one of the next. At each 512th article
+ * twice as many keys go on as are new, so in time for the next sixteen. */
+static void
+mergeRuns(Number before)
+{
+    for (int level = 0; level < 3; ++level) {
+	int shift = 4*(level+1), tag = 3-level;
+	Number keys = ((newest >> 9)-(before >> 9)) * 1024;
+	while (keys && SQL("SELECT id>>2 FROM run WHERE id>=0 AND id&3=? ORDER BY id LIMIT 1", INT(tag))) {
+	    Number first = col(0) >> shift << shift, last = first + (1 << shift) - 1;
+	    Number to = last*4+tag-1, from = 0, until;
+	    /* Not all full yet, or still something to come from the level before. */
+	    if (last >= (newest+1) >> RUN ||
+		SQL("SELECT 1 FROM run WHERE id BETWEEN ? AND ? AND id&3>?",
+		    INT(first*4), INT(last*4+3), INT(tag)))
+		break;
+	    if (SQL("SELECT merged FROM run WHERE id=?", INT(to)))
+		from = col(0);
+	    else
+		SQL("INSERT INTO run VALUES (?,0)", INT(to));
+	    until = from + (keys << (HASH-RUN-shift));
+	    SQL("INSERT INTO lookup SELECT ?1,hash,article FROM lookup WHERE run IN (SELECT id "
+		"FROM run WHERE id BETWEEN ?2 AND ?3 AND id&3=?4) AND hash>=?5 AND hash<?6 ORDER BY hash",
+		INT(to), INT(first*4), INT(last*4+3), INT(tag), INT(from), INT(until));
+	    SQL("DELETE FROM lookup WHERE run IN (SELECT id FROM run WHERE id BETWEEN ? AND ? "
+		"AND id&3=?) AND hash>=? AND hash<?",
+		INT(first*4), INT(last*4+3), INT(tag), INT(from), INT(until));
+	    keys = 0;
+	    if (until >> HASH) {
+		SQL("DELETE FROM run WHERE id BETWEEN ? AND ? AND id&3=?",
+		    INT(first*4), INT(last*4+3), INT(tag));
+		keys = (until-((Number)1 << HASH)) >> (HASH-RUN-shift);
+		until = 0;
+	    }
+	    SQL("UPDATE run SET merged=? WHERE id=?", INT(until), INT(to));
+	}
+    }
 }
 
 static void
 removeMembership(Number group, Number number, Number article)
 {
     SQL("DELETE FROM membership WHERE group_id=? AND number=?", INT(group), INT(number));
-    SQL("UPDATE receipt SET request=x'' WHERE message_id="
-	"(SELECT message_id FROM article WHERE id=?)", INT(article));
-    SQL("DELETE FROM article WHERE id=?1 AND NOT EXISTS "
-	"(SELECT 1 FROM membership WHERE article_id=?1)", INT(article));
+    SQL("UPDATE article SET request=x'',header=CASE WHEN EXISTS (SELECT 1 FROM membership "
+	"WHERE article_id=?1) THEN header ELSE x'' END WHERE id=?1", INT(article));
+    SQL("INSERT OR IGNORE INTO touched VALUES (?)", INT(group));
+    refresh();
 }
 
 static int
@@ -303,45 +480,65 @@ finishTransaction(void)
     return 0;
 }
 
+/* Up to limit articles whose time is over go, one statement for each table,
+ * and the keys of a run that has no article any more. */
+static int
+retire(Number cutoff, int limit, int *more)
+{
+    int n;
+    SQL("INSERT INTO gone SELECT id FROM article INDEXED BY article_time "
+	"WHERE received<? ORDER BY received LIMIT ?", INT(cutoff), INT(limit));
+    n = failed ? 0 : sqlite3_changes(db);
+    if (n) {
+	SQL("INSERT OR IGNORE INTO touched SELECT group_id FROM membership "
+	    "WHERE article_id IN (SELECT id FROM gone)");
+	SQL("DELETE FROM membership WHERE article_id IN (SELECT id FROM gone)");
+	SQL("DELETE FROM article WHERE id IN (SELECT id FROM gone)");
+	SQL("DELETE FROM gone");
+	refresh();
+    }
+    *more = n == limit;
+    if (SQL("SELECT id FROM run WHERE ((id>>2)+1)<<?<="
+	    "coalesce((SELECT min(id) FROM article),9223372036854775807) LIMIT 1", INT(RUN))) {
+	Number run = col(0);
+	SQL("DELETE FROM lookup WHERE (run,hash,article) IN (SELECT run,hash,article FROM lookup "
+	    "WHERE run=? ORDER BY hash,article LIMIT ?)", INT(run), INT(4*limit));
+	if (!failed && !sqlite3_changes(db))
+	    SQL("DELETE FROM run WHERE id=?", INT(run));
+    }
+    return n;
+}
+
 static int
 expireBatch(Number cutoff, int limit, int *more)
 {
-    struct { Number group, number, article; } rows[RETIRE];
-    sqlite3_stmt *s = NULL;
-    int n = 0, rc = SQLITE_ERROR;
-    failed = 0;
-    if (limit < 1 || limit > RETIRE || !execSQL("BEGIN IMMEDIATE"))
-	return -1;
-    if (sqlite3_prepare_v2(db, "SELECT group_id,number,article_id FROM membership "
-	"INDEXED BY membership_time WHERE received<? ORDER BY received LIMIT ?",
-	-1, &s, NULL) == SQLITE_OK &&
-	sqlite3_bind_int64(s, 1, cutoff) == SQLITE_OK &&
-	sqlite3_bind_int(s, 2, limit) == SQLITE_OK) {
-	while ((rc = sqlite3_step(s)) == SQLITE_ROW && n < limit) {
-	    rows[n].group = sqlite3_column_int64(s, 0);
-	    rows[n].number = sqlite3_column_int64(s, 1);
-	    rows[n++].article = sqlite3_column_int64(s, 2);
-	}
-    }
-    sqlite3_finalize(s);
-    failed = rc != SQLITE_DONE;
-    for (int i = 0; i < n; ++i)
-	removeMembership(rows[i].group, rows[i].number, rows[i].article);
-    for (int i = 0; i < n; ++i) {
-	int j = 0;
-	while (j < i && rows[j].group != rows[i].group)
-	    ++j;
-	if (j == i)
-	    refresh(rows[i].group);
-    }
-    *more = n == limit;
-    SQL("DELETE FROM receipt WHERE message_id IN (SELECT message_id FROM receipt "
-	"WHERE received<? ORDER BY received LIMIT ?)", INT(cutoff), INT(limit));
-    *more |= sqlite3_changes(db) == limit;
-    SQL("DELETE FROM suppressed WHERE message_id IN (SELECT message_id FROM suppressed "
-	"WHERE received<? ORDER BY received LIMIT ?)", INT(cutoff), INT(limit));
-    *more |= sqlite3_changes(db) == limit;
+    failed = !execSQL("BEGIN IMMEDIATE");
+    int n = retire(cutoff, limit, more);
     return finishTransaction() ? n : -1;
+}
+
+static int
+loadState(void)
+{
+    failed = 0;
+    /* No article left: go on behind the last run. */
+    if (SQL("SELECT coalesce((SELECT max(id) FROM article),"
+	    "(SELECT (((max(id)>>2)+1)<<?)-1 FROM run),-1)", INT(RUN)))
+	newest = col(0);
+    if (SQL("SELECT as_of FROM snapshot WHERE EXISTS (SELECT 1 FROM run WHERE id=-1)"))
+	convertedUntil = col(0)+2*86400;
+    seenPart = PART(newest+1);
+    Number first = seenPart < PARTS ? 0 : seenPart-PARTS+1;
+    int more = SQL("SELECT l.hash,l.article FROM run CROSS JOIN lookup l ON l.run=run.id "
+	"WHERE run.id>=? AND l.article>=?", INT(first*256*4), INT(first << (RUN+8)));
+    while (more) {
+	seenBits(PART(col(1)), col(0), 1);
+	int rc = sqlite3_step(row);
+	more = rc == SQLITE_ROW;
+	failed |= !more && rc != SQLITE_DONE;
+    }
+    resetRow();
+    return !failed;
 }
 
 typedef struct {
@@ -519,12 +716,13 @@ static char
 cancel(const Cancel *c, Number now)
 {
     if (!c->name) {
-	SQL("INSERT OR IGNORE INTO suppressed VALUES (?,?)", TEXT(c->target), INT(now));
+	if (!known(c->target, now))
+	    addArticle(c->target, now, BLOB("", 0), BLOB("", 0), BLOB("", 0));
     } else if (!c->number) {
-	if (SQL("SELECT 1 FROM newsgroup g CROSS JOIN article a INDEXED BY article_by_message_id "
-		"CROSS JOIN membership m INDEXED BY membership_by_article "
-		"WHERE g.name=? AND a.message_id=? AND m.article_id=a.id AND m.group_id=g.id",
-		TEXT(c->name), TEXT(c->target)))
+	/* The reader found nothing: has it come in since? */
+	if (known(c->target, now) &&
+	    SQL("SELECT 1 FROM newsgroup g CROSS JOIN membership m INDEXED BY membership_by_article "
+		"WHERE g.name=? AND m.article_id=? AND m.group_id=g.id", TEXT(c->name), INT(col(1))))
 	    return 'T';
     } else if (SQL("SELECT hex(a.digest),m.group_id,a.id FROM membership m "
 	    "JOIN newsgroup g ON m.group_id=g.id JOIN article a ON a.id=m.article_id "
@@ -534,7 +732,6 @@ cancel(const Cancel *c, Number now)
 	if (!equalColumn(c->digest, 64))
 	    return 'T';
 	removeMembership(group, c->number, article);
-	refresh(group);
     }
     return failed ? 'T' : 'O';
 }
@@ -547,11 +744,8 @@ apply(Offer *offer, Number now)
     Byte digest[SHA256_DIGEST_LENGTH];
     if (!parse(r, offer, scratch))
 	return 'R';
-    if (SQL("SELECT request FROM receipt WHERE message_id=?", TEXT(r->id)))
+    if (known(r->id, now))
 	return equalColumn(r->fingerprint, sizeof(r->fingerprint)) ? 'O' : 'R';
-    if (SQL("SELECT 1 FROM suppressed WHERE message_id=?", TEXT(r->id)) ||
-	SQL("SELECT 1 FROM article WHERE message_id=?", TEXT(r->id)))
-	return 'R';
 
     size_t used = r->length;
     memcpy(scratch, r->header, used);
@@ -595,9 +789,11 @@ apply(Offer *offer, Number now)
 	}
 	if (!SHA256(scratch, used, digest))
 	    return 'T';
-	SQL("INSERT INTO article (digest,message_id,header) VALUES (?,?,?)",
-	    BLOB(digest, sizeof(digest)), TEXT(r->id), BLOB(scratch, used));
-	Number article = sqlite3_last_insert_rowid(db);
+    }
+    if (r->groups || r->cancels) {
+	int stored = r->groups > 0;
+	Number article = addArticle(r->id, now, BLOB(r->fingerprint, sizeof(r->fingerprint)),
+	    BLOB(digest, stored ? sizeof(digest) : 0), BLOB(scratch, stored ? used : 0));
 	for (int i = 0; i < r->groups; ++i) {
 	    Position *p = &r->positions[i];
 	    SQL("INSERT INTO membership VALUES (?,?,?,?,?,?)",
@@ -607,35 +803,45 @@ apply(Offer *offer, Number now)
     for (int i = 0; i < r->cancels; ++i)
 	if (cancel(&r->controls[i], now) != 'O')
 	    return 'T';
-    if (r->groups || r->cancels)
-	SQL("INSERT INTO receipt VALUES (?,?,?)", TEXT(r->id),
-	    BLOB(r->fingerprint, sizeof(r->fingerprint)), INT(now));
     return failed ? 'T' : 'O';
 }
 
-static void
-commitBatch(Offer **offers, int count, Number now, int ordered)
+/* One transaction for all offers that are ready. Up to twice as many old
+ * articles go with them, so a backlog gets smaller while a feed runs.
+ * Returns the number of these, or -1. */
+static int
+commitBatch(Offer **offers, int count, Number now, Number cutoff)
 {
+    int stopped = 0, gone = 0, more;
+    Number before = newest;
     failed = !execSQL("BEGIN IMMEDIATE");
+    openRun = -1;
     for (int i = 0; i < count && !failed; ++i) {
-	if (!execSQL("SAVEPOINT offer")) {
-	    failed = 1;
-	    break;
-	}
-	offers[i]->result = apply(offers[i], now);
-	resetRow();
-	if (!failed && offers[i]->result != 'O' && !execSQL("ROLLBACK TO offer"))
-	    failed = 1;
-	if (!failed && !execSQL("RELEASE offer"))
-	    failed = 1;
+	Number last = newest;
 	/* On a single feed a temporary failure ends the session. Leave
 	 * its suffix unprocessed so a retry cannot reverse number order. */
-	if (ordered && offers[i]->result == 'T')
-	    break;
+	if (stopped && offers[i]->feed == stopped)
+	    continue;
+	SQL("SAVEPOINT offer");
+	offers[i]->result = failed ? 'T' : apply(offers[i], now);
+	if (offers[i]->result != 'O') {
+	    SQL("ROLLBACK TO offer");
+	    newest = last;
+	    openRun = -1;
+	}
+	SQL("RELEASE offer");
+	if (offers[i]->result == 'T')
+	    stopped = offers[i]->feed;
     }
-    if (!finishTransaction())
-	for (int i = 0; i < count; ++i)
-	    offers[i]->result = 'T';
+    mergeRuns(before);
+    if (cutoff)
+	gone = retire(cutoff, 2*count, &more);
+    if (finishTransaction())
+	return gone;
+    newest = before;
+    for (int i = 0; i < count; ++i)
+	offers[i]->result = 'T';
+    return -1;
 }
 
 static int
@@ -667,15 +873,6 @@ millis(void)
     if (clock_gettime(CLOCK_MONOTONIC, &ts))
 	exit(1);
     return (Number)ts.tv_sec * 1000 + ts.tv_nsec/1000000;
-}
-
-static uint64_t
-unpack(const Byte *p, int n)
-{
-    uint64_t v = 0;
-    while (n--)
-	v = (v << 8) | *p++;
-    return v;
 }
 
 typedef struct {
@@ -749,6 +946,10 @@ receive(int i, int blocked)
 	if (c->vector && !splitVector(c)) {
 	    reply(i, 'T');
 	    return 0;
+	}
+	if (!c->vector) {
+	    c->items[0] = *o;
+	    c->count = 1;
 	}
 	return 1;
     }
@@ -838,33 +1039,36 @@ report(void)
 }
 
 static void
-flush(int *slots, int n, int blocked)
+flush(const int *slots, int n, int blocked, Number retention)
 {
-    Offer *batch[VECTOR];
-    char results[VECTOR];
-    Client *first = &clients[slots[0]];
-    int total = first->vector ? first->count : n;
-    Number start = millis();
-    /* A transaction is either one ordered vector or independent singles. */
-    for (int i = 0; i < total; ++i) {
-	batch[i] = first->vector ? &first->items[i] : &clients[slots[i]].offer;
-	batch[i]->result = 'T';
+    static Offer *batch[COMMIT];
+    int total = 0, gone = 0;
+    Number start = millis(), now = time(NULL);
+    for (int i = 0; i < n; ++i) {
+	Client *c = &clients[slots[i]];
+	for (int j = 0; j < c->count; ++j) {
+	    c->items[j].feed = c->vector ? i+1 : 0;
+	    c->items[j].result = 'T';
+	    batch[total++] = &c->items[j];
+	}
     }
     if (!blocked)
-	commitBatch(batch, total, time(NULL), first->vector);
+	gone = commitBatch(batch, total, now, retention ? now-retention : 0);
+    if (gone > 0)
+	stats.expired += gone;
     ++stats.batches;
     stats.offers += total;
-    for (int i = 0; i < total; ++i) {
-	char result = results[i] = batch[i]->result;
-	stats.accepted += result == 'O';
-	stats.refused += result == 'R';
-	stats.retries += result == 'T';
+    for (int i = 0; i < n; ++i) {
+	Client *c = &clients[slots[i]];
+	char results[VECTOR];
+	for (int j = 0; j < c->count; ++j) {
+	    char result = results[j] = c->items[j].result;
+	    stats.accepted += result == 'O';
+	    stats.refused += result == 'R';
+	    stats.retries += result == 'T';
+	}
+	respond(slots[i], results, c->count);
     }
-    if (first->vector)
-	respond(slots[0], results, total);
-    else
-	for (int i = 0; i < n; ++i)
-	    reply(slots[i], results[i]);
     if (millis()-start >= 1000)
 	fprintf(stderr, "slow overview commit %d offers, %lld ms\n", total, (long long)(millis()-start));
 }
@@ -872,11 +1076,11 @@ flush(int *slots, int n, int blocked)
 static int
 run(int listener, Number retention)
 {
-    int blocked = 0, slots[BATCH];
+    int blocked = 0, slots[CLIENTS];
     Number nextWal = 0, nextExpiry = 0, nextReport = millis()+60000;
     for (int i = 0; i < CLIENTS; ++i)
 	pollset[i].fd = -1;
-    puts("READY DOVS 2 WAL FULL");
+    puts("READY DOVS 3 WAL FULL");
     fflush(stdout);
     while (!stopping) {
 	Number now = millis();
@@ -888,6 +1092,8 @@ run(int listener, Number retention)
 	    nextWal = now+1000;
 	}
 	int timeout = 250, full = 1;
+	if (retention && !blocked && nextExpiry-now < timeout)
+	    timeout = nextExpiry > now ? (int)(nextExpiry-now) : 0;
 	for (int i = 0; i < CLIENTS; ++i) {
 	    if (pollset[i].fd >= 0 && clients[i].deadline <= now)
 		reply(i, 'T');
@@ -904,31 +1110,32 @@ run(int listener, Number retention)
 	}
 	if (pollset[CLIENTS].revents && !admit(listener))
 	    return 0;
-	int count = 0;
+	int count = 0, total = 0;
 	size_t bytes = 0;
 	for (int i = 0; i < CLIENTS; ++i) {
 	    if (!pollset[i].revents || !receive(i, blocked))
 		continue;
 	    size_t len = clients[i].offer.len;
-	    if (count && (count == BATCH || len+bytes > BATCH_BYTES ||
-		clients[i].vector || clients[slots[0]].vector)) {
-		flush(slots, count, blocked);
-		count = 0;
+	    if (count && (total+clients[i].count > COMMIT || bytes+len > COMMIT_BYTES)) {
+		flush(slots, count, blocked, retention);
+		count = total = 0;
 		bytes = 0;
 	    }
 	    slots[count++] = i;
+	    total += clients[i].count;
 	    bytes += len;
 	}
 	if (count)
-	    flush(slots, count, blocked);
+	    flush(slots, count, blocked, retention);
 	now = millis();
-	if (retention && !blocked && now >= nextExpiry) {
+	if (!count && retention && !blocked && now >= nextExpiry) {
 	    int more;
 	    int n = expireBatch((Number)time(NULL)-retention, RETIRE, &more);
 	    if (n < 0)
 		return 0;
 	    stats.expired += n;
-	    nextExpiry = now + (more ? 0 : 30000);
+	    /* A backlog takes a quarter of the time, the rest is the feed's. */
+	    nextExpiry = more ? millis()+3*(millis()-now) : now+30000;
 	}
 	if (now >= nextReport) {
 	    report();
