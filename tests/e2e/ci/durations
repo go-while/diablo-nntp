@@ -1398,6 +1398,7 @@ TestReaderNoFeedForksNoRefusal 3
 TestReaderNulCommandLine 0.07
 TestReaderNulCommandLineAtEOF 0.06
 TestReaderNulProxyLine 0.06
+TestReaderNumberingSwitch 0.05
 TestReaderOvCacheClientReserve 0.88
 TestReaderOvCacheKeepsGroupsOpen 0.13
 TestReaderOvCacheLeastRecent 0.08
