@@ -147,6 +147,7 @@ main(int ac, char **av)
 		fclose(fi);
 	} else {
 	    fprintf(stderr, "Unable to open %s (%s)\n", file, strerror(errno));
+	    r = 1;
 	}
     } else {
 	hash_t hv;
@@ -188,9 +189,10 @@ main(int ac, char **av)
 	    snprintf(fmt, sizeof(fmt), "%%%d[^:]:%%d,%%d",
 		(int)(sizeof(fname) - (p - fname) - 1));
 	    if (sscanf(arg, fmt, p, &h.boffset, &h.bsize) == 3) {
-		DumpArticle(fname, &h, NULL);
+		r = DumpArticle(fname, &h, NULL);
 	    } else {
 		printf("Unknown argument: %s\n", arg);
+		r = 1;
 	    }
 	}
     }

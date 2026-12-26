@@ -23,9 +23,11 @@ import (
 	"github.com/go-while/nntp-testkit/proc"
 )
 
-// oneSlot is a reader site with one reader slot and a feed-only process.
+// oneSlot is a reader site with one reader slot and a feed-only process. It has no limit for
+// the first command (10 s by default): the tests are not about it, and a test program that is
+// held up between the greeting and its command would get a 400.
 func oneSlot(more map[string]string) map[string]string {
-	m := map[string]string{"readerforks": "1", "readerthreads": "1", "readerfeedforks": "1"}
+	m := map[string]string{"readerforks": "1", "readerthreads": "1", "readerfeedforks": "1", "readerinitialtimeout": "0"}
 	for k, v := range more {
 		m[k] = v
 	}
@@ -57,7 +59,7 @@ func (w *waitingReader) greeted(t *testing.T) {
 	if line, err := w.br.ReadString('\n'); err != nil || !strings.HasPrefix(line, "20") {
 		t.Fatalf("waiting reader from %s after a slot was free: %q (%v), want its greeting", w.ip, line, err)
 	}
-	fmt.Fprint(w.nc, "DATE\r\n") // stops readerinitialtimeout
+	fmt.Fprint(w.nc, "DATE\r\n")
 	if line, err := w.br.ReadString('\n'); err != nil || !strings.HasPrefix(line, "111") {
 		t.Fatalf("DATE from %s: %q (%v)", w.ip, line, err)
 	}
@@ -298,14 +300,30 @@ func TestReaderWaitingSentAndClosed(t *testing.T) {
 			if runtime.GOOS == "linux" || runtime.GOOS == "freebsd" {
 				wait = 3 * time.Second
 			}
-			var w *waitingReader
-			testkit.WaitFor(t, wait, "a place for a reader after three that waited have closed", func() bool {
-				nc, br, line, err := rawDialFrom(t, s.Addr, c.next, 500*time.Millisecond)
-				w = &waitingReader{c.next, nc, br}
-				return err != nil && line == ""
-			})
-			if lines, closed := readToClose(ws[0].nc, ws[0].br, 5*time.Second); !closed && len(lines) == 0 {
-				t.Errorf("the oldest reader that has closed: still connected without an answer")
+			// The new reader has a place when the oldest one is let go. No answer within a short
+			// time does not show it: a 400 can be late.
+			end := time.Now().Add(wait)
+			answered := func(w *waitingReader) bool {
+				limit := time.Now().Add(100 * time.Millisecond)
+				if limit.After(end) {
+					limit = end
+				}
+				w.nc.SetReadDeadline(limit)
+				line, err := w.br.ReadString('\n')
+				if time.Now().After(end) {
+					t.Fatalf("no place for a new reader within %v, after three that waited have closed", wait)
+				}
+				if line != "" && !strings.HasPrefix(line, "400 ") {
+					t.Fatalf("reader from %s with all slots taken: %q, want a 400, the close or no answer yet", w.ip, line)
+				}
+				return line != "" || !isTimeout(err)
+			}
+			w := dialWaiting(t, s.Addr, c.next)
+			for !answered(ws[0]) {
+				if answered(w) { // refused: try again
+					time.Sleep(50 * time.Millisecond)
+					w = dialWaiting(t, s.Addr, c.next)
+				}
 			}
 			ws[2].stillWaiting(t, 100*time.Millisecond)
 			idle.ExpectCmd(205, "QUIT")
