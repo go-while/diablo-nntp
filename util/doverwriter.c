@@ -225,10 +225,22 @@ out:
 
 static int loadState(void);
 
+/* A checkpoint sets the size of the database each time, mostly to what it
+ * is. ZFS locks the whole file for that and waits until nobody reads it. */
+static int
+setSize(int fd, off_t size)
+{
+    struct stat st;
+    return !fstat(fd, &st) && st.st_size == size ? 0 : ftruncate(fd, size);
+}
+
 static int
 owner(const char *path)
 {
     char lock[PATH_MAX];
+    sqlite3_vfs *vfs = sqlite3_vfs_find(NULL);
+    if (vfs && vfs->iVersion >= 3)
+	vfs->xSetSystemCall(vfs, "ftruncate", (sqlite3_syscall_ptr)setSize);
     if (lstat(path, &identity) || !S_ISREG(identity.st_mode) ||
 	identity.st_nlink != 1 || identity.st_uid != geteuid() ||
 	snprintf(lock, sizeof(lock), "%s.lock", path) >= (int)sizeof(lock))
@@ -851,26 +863,21 @@ commitBatch(Offer **offers, int count, Number now, Number cutoff)
     return -1;
 }
 
+/* From half the limit on, try to start the WAL again. That waits for the
+ * readers' statements of the moment. Only at the limit the feeds wait. */
 static int
 walBlocked(Number limit)
 {
-    int pages, copied, rc;
+    int rc;
     char wal[PATH_MAX];
     struct stat st;
     snprintf(wal, sizeof(wal), "%s-wal", sqlite3_db_filename(db, "main"));
-    if (stat(wal, &st) || st.st_size < limit)
+    if (stat(wal, &st) || st.st_size < limit/2)
 	return 0;
-    rc = sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_PASSIVE, &pages, &copied);
-    if (rc != SQLITE_OK || pages < 0)
-	return 1;
-    if (pages*(Number)4096 < limit)
-	return 0;
-    if (copied < pages)
-	return 1;
-    sqlite3_busy_timeout(db, 0);
+    sqlite3_busy_timeout(db, 500);
     rc = sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
     sqlite3_busy_timeout(db, 1000);
-    return rc != SQLITE_OK;
+    return rc != SQLITE_OK && st.st_size >= limit;
 }
 
 static Number

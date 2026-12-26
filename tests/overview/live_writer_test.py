@@ -159,6 +159,16 @@ class Live(unittest.TestCase):
             self.assertFalse(self.blocked(1))
             self.assertEqual(reader.execute("SELECT count(*) FROM membership").fetchone(), (2,))
 
+    def test_wal_with_a_reader_in_a_statement(self):
+        self.assertEqual(self.commit([article()]), [b"O"])
+        with closing(sqlite3.connect(self.path, check_same_thread=False)) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM membership").fetchone()
+            self.assertEqual(self.commit([article(b"<two@test.invalid>")]), [b"O"])
+            with ThreadPoolExecutor() as pool:      # it ends while the writer waits
+                pool.submit(lambda: (time.sleep(.2), reader.rollback()))
+                self.assertFalse(self.blocked(1))
+
     def test_expire_while_reading(self):
         with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(self.path)) as reader:
             self.assertEqual(self.commit([article()], 100), [b"O"])
