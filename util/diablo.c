@@ -1268,6 +1268,7 @@ DiabloServer(int lfd)
 	    while ((pid = wait3(&status, WNOHANG, NULL)) > 0) {
 		int i;
 
+		DiabFilterReaped(pid);
 		if (pid == HostCachePid) {
 		    HostCachePid = 0;
 		    HostCacheFailed = status;
@@ -1278,6 +1279,17 @@ DiabloServer(int lfd)
 		    if (PidAry[i].tr_Pid == pid) {
 			bzero(&PidAry[i], sizeof(PidAry[0]));
 		    }
+		}
+
+		/* the program of a "|prog" log that ended on its own (D-445) */
+		{
+		    char how[32];
+
+		    if (WIFEXITED(status))
+			snprintf(how, sizeof(how), "exit status %d", WEXITSTATUS(status));
+		    else
+			snprintf(how, sizeof(how), "signal %d", WTERMSIG(status));
+		    (void)LogProgEnded(pid, how);
 		}
 	    }
 
@@ -4944,7 +4956,7 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		h.bsize = bsize(buffer) + sizeof(artHdr);
 		artFd = ArticleFile(&h, &bpos);
 		if (artFd >= 0) {
-		    zstore = (CompressLvl >= 0 && CompressLvl <= 9);
+		    zstore = (CompressLvl >= 1 && CompressLvl <= 9);
 		    h.bsize = bsize(buffer) + sizeof(artHdr);
 		    /* all of it goes to disk, the padding too */
 		    memset(&artHdr, 0, sizeof(artHdr));
@@ -7039,7 +7051,8 @@ ArticleOpen(History *h, const char *msgid, char **pfi, int32 *rsize, int *pmart,
 			h->bsize == 0 ||
 			(*pfi)[0] == 0 ||
 			(*pfi)[*rsize-1] == 0 ||
-			(*pfi)[*rsize] != 0
+			(*pfi)[*rsize] != 0 ||
+			!SpoolFormatOk(*pfi, *rsize, 0)
 	    ) {
 		logit(LOG_ERR, "corrupt spool entry for %s@%d,%d %s",
 		    path,
@@ -7143,7 +7156,9 @@ int
 ArticleWhere(History *h, long long *off, long long *len, const char **why)
 {
     char path[PATH_MAX];
-    SpoolArtHdr tah = { 0 };
+    SpoolArtHdr tah;
+    char buf[sizeof(tah) + 2];	/* and how the article begins */
+    char end[2] = { 0 };	/* its last octet, and the NUL behind it */
     ssize_t n;
     int fd;
     int keepfd = 0;
@@ -7166,14 +7181,23 @@ ArticleWhere(History *h, long long *off, long long *len, const char **why)
 	*why = "the spool file cannot be opened";
 	return(-1);
     }
-    n = pread(fd, &tah, sizeof(tah), h->boffset);
+    n = pread(fd, buf, sizeof(buf), h->boffset);
+    if (h->bsize > 0 &&
+		pread(fd, end, sizeof(end), (off_t)h->boffset + h->bsize - 1) != (ssize_t)sizeof(end))
+	end[0] = 0;
     if (!keepfd)
 	close(fd);
-    if (n != (ssize_t)sizeof(tah) || h->bsize <= 0) {
+    if (n != (ssize_t)sizeof(buf) || h->bsize <= 0) {
 	*why = "the record cannot be read";
 	return(-1);
     }
+    bcopy(buf, &tah, sizeof(tah));
 
+    /* headOnly: this looks at no more than buf */
+    if (!SpoolFormatOk(buf, h->bsize, 1)) {
+	*why = "the record header is corrupt";
+	return(-1);
+    }
     if ((uint8)tah.Magic1 == STORE_MAGIC1 && (uint8)tah.Magic2 == STORE_MAGIC2) {
 	if (tah.StoreType & STORETYPE_GZIP) {
 	    *why = "the record is compressed";
@@ -7198,6 +7222,10 @@ ArticleWhere(History *h, long long *off, long long *len, const char **why)
 	}
 	*off = (long long)h->boffset;
 	*len = (long long)h->bsize;
+    }
+    if (end[0] == 0 || end[1] != 0) {
+	*why = "the end of the record is damaged";
+	return(-1);
     }
     return(0);
 }

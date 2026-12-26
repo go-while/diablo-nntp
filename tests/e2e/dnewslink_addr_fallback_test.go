@@ -265,7 +265,7 @@ func addrQueue(t *testing.T, s *Site, id string) {
 	t.Helper()
 	dnlSpool(t, s)
 	if err := os.WriteFile(filepath.Join(s.Dir, "dqueue", "out.S00000"),
-		[]byte("D.00000001/B.0001 "+id+" 0,100\n"), 0o644); err != nil {
+		[]byte("D.00000001/B.0001 "+id+" 0,99\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -450,7 +450,7 @@ func TestDnewslinkLookupFailsAfterConnect(t *testing.T) {
 			dnlSpool(t, s)
 			ids := []string{"<lookup-" + tc + "-1@e2e.test>", "<lookup-" + tc + "-2@e2e.test>"}
 			for i, id := range ids {
-				s.WriteFile(t, fmt.Sprintf("dqueue/out.S%05d", i), "D.00000001/B.0001 "+id+" 0,100\n")
+				s.WriteFile(t, fmt.Sprintf("dqueue/out.S%05d", i), "D.00000001/B.0001 "+id+" 0,99\n")
 			}
 			args := []string{"-d", "-N", "2", "-S", "0", "-b", "out.S%05d", "-P", strconv.Itoa(srv.Port()), "-t", "5"}
 			want, tail := fmt.Sprintf("hostname lookup failure: %s:%d: ", dualName, srv.Port()),
@@ -629,8 +629,8 @@ func TestDnewslinkPassesNoTimeout(t *testing.T) {
 }
 
 // earlyPollShimSource is an LD_PRELOAD poll() that ends every wait of 1 s or more 50 ms early,
-// as a kernel timer that fires a little early would, and then creates the file SHIM_POLL_MARK
-// (so the test knows the shim was in effect).
+// as a kernel timer that fires a little early would. When such a wait is for something to read, it
+// creates the file SHIM_POLL_MARK (so the test knows the shim was in effect).
 const earlyPollShimSource = `#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -652,7 +652,7 @@ poll(struct pollfd *fds, nfds_t n, int timeout)
 	const char *mark = getenv("SHIM_POLL_MARK");
 
 	timeout -= 50;
-	if (mark != NULL) {
+	if (mark != NULL && (fds->events & POLLIN)) {
 	    int fd = open(mark, O_WRONLY|O_CREAT, 0644);
 
 	    if (fd >= 0)
@@ -774,7 +774,7 @@ func TestDnewslinkRealtimeReconnectLookupFails(t *testing.T) {
 	env = append(env, "SHIM_GAI_FAIL_AFTER=1")
 	s := NewSite(t, SiteOptions{NoStart: true})
 	dnlSpool(t, s)
-	s.WriteFile(t, "dqueue/out.S00000", "D.00000001/B.0001 "+first+" 0,100\nD.00000001/B.0001 "+second+" 100,100\n")
+	s.WriteFile(t, "dqueue/out.S00000", "D.00000001/B.0001 "+first+" 0,99\nD.00000001/B.0001 "+second+" 100,99\n")
 
 	cmd, out, done := startDnewslink(t, s, env, "-d", "-r1", "-S", "0", "-b", "out.S%05d",
 		"-h", dualName, "-P", strconv.Itoa(srv.Port()), "-t", "5", "-w", "1")
@@ -1134,7 +1134,7 @@ func TestDnewslinkManyAddresses(t *testing.T) {
 // TestDnewslinkGreetingWaitTerminated: SIGTERM while dnewslink waits for a greeting still
 // ends it; only the -t alarm of a build without poll() fails just that address. Input: the
 // peer's name resolves to ::1, where a server sends no greeting, and then 127.0.0.1, where
-// the peer listens; -t 4; SIGTERM a second after ::1 has accepted the connection. Expected: dnewslink
+// the peer listens; -t 4; SIGTERM when dnewslink waits for the greeting of ::1 (a preloaded poll() tells). Expected: dnewslink
 // exits within 10 s without connecting to 127.0.0.1 (nothing offered), and logs "[::1]:<port>
 // out.S00000 connect: greeting wait ended by a termination signal". Passes on 1266964b apart
 // from that log line (TermFlag was set on every signal); it checks that the greeting-timeout
@@ -1152,19 +1152,22 @@ func TestDnewslinkGreetingWaitTerminated(t *testing.T) {
 		l.Close()
 	}
 	silent := fakeserver.New(t, fakeserver.Options{Addr: v6, NoGreeting: true})
-	env, _ := gaiShimEnv(t, "::1", "127.0.0.1")
+	env, _ := gaiShimEnvSource(t, "gaipoll", gaiShimSource+earlyPollShimSource, "::1", "127.0.0.1")
+	mark := filepath.Join(t.TempDir(), "mark")
+	env = append(env, "SHIM_POLL_MARK="+mark)
 	s := NewSite(t, SiteOptions{NoStart: true})
 	addrQueue(t, s, "<greet-term@e2e.test>")
 
 	cmd, out, done := startDnewslink(t, s, env, "-d", "-N", "1", "-S", "0", "-b", "out.S%05d",
 		"-h", dualName, "-P", strconv.Itoa(srv.Port()), "-t", "4")
-	testkit.WaitFor(t, 10*time.Second, "the connection to [::1]", func() bool {
-		return silent.Accepted() == 1
+	// not when the server has the connection: dnewslink may not have seen it by then
+	testkit.WaitFor(t, 10*time.Second, "dnewslink to wait for the greeting of [::1]", func() bool {
+		_, err := os.Stat(mark)
+		return err == nil && silent.Accepted() == 1
 	})
-	// the system accepts the connection before dnewslink sees that it is there: the signal must
-	// not come while dnewslink still waits for that. The wait for the greeting is 4 s.
-	time.Sleep(time.Second)
-	_ = cmd.Process.Signal(syscall.SIGTERM)
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("SIGTERM: %v\n%s", err, out.String())
+	}
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):

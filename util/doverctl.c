@@ -53,6 +53,7 @@ int IterInProgress(char *Hash, int iter);
 int ScanActive(int convert, int newOnly);
 int RescanActive(void);
 static void ScanInterrupted(int convert, int done, int handled, int early);
+static void CleanInterrupted(void);
 void CleanSpool(char *cleanDir);
 /*
  * DirFrame - one directory of the path from the group home down to the
@@ -134,7 +135,7 @@ sigInt(int sigNo)
 {
     ++MustExit;
     if (MustExit > 3)
-	exit(1);
+	_exit(1);	/* exit() would flush stdout: it can block (D-357) */
 }
 
 void
@@ -1858,6 +1859,25 @@ ScanInterrupted(int convert, int done, int handled, int early)
     }
     if (convert && (Action & ACT_CLEAN))
 	printf("Clean skipped: the conversion was interrupted, the files of a group it did not move are still in the old layout; run clean after a conversion without failures\n");
+    if (!convert && (Action & ACT_CONVERT) && ForReal)	/* clean's rescan (D-668) */
+	printf("Don't forget to set the new hash method in diablo.config\n");
+    if (Failures)
+	printf("%d file operations failed\n", Failures);
+    exit(1);
+}
+
+/*
+ * CleanInterrupted() - as ScanInterrupted(), between two files of clean's
+ * directory scan (D-357).
+ */
+static void
+CleanInterrupted(void)
+{
+    if (MustExit == 0)
+	return;
+    fprintf(stderr, "Interrupted while scanning the directories: stopped, no further file removed\n");
+    if ((Action & ACT_CONVERT) && ForReal)	/* as main() at its end (D-668) */
+	printf("Don't forget to set the new hash method in diablo.config\n");
     if (Failures)
 	printf("%d file operations failed\n", Failures);
     exit(1);
@@ -2442,6 +2462,7 @@ CleanSpool(char *cleanDir)
 		 */
 		scanDirectory(homePath, den->d_name, &level,
 					!OldDirName(den->d_name), &top);
+		CleanInterrupted();	/* before an empty one is removed (D-668) */
 		/*
 		 * This is a bit of a hack, but we try to remove the
 		 * directory in case it is empty. If it is not empty, the
@@ -2472,6 +2493,7 @@ CleanSpool(char *cleanDir)
      */
     if (DOpts.ReaderGroupHashMethod.gh_type == HASHGRP_HIER)
 	CleanTop();
+    CleanInterrupted();		/* also when there was no file (D-668) */
 }
 
 /* A temporary file of RestoreOverviewData(). */
@@ -2609,8 +2631,7 @@ CleanTop(void)
 		DeleteTemp(home, den->d_name, 1);
 	    else
 		ProcessFile(home, den->d_name, 1);
-	    if (MustExit)
-		exit(1);
+	    CleanInterrupted();
 	}
     }
     closedir(dir);
@@ -2829,8 +2850,7 @@ scanDirectory(const char *dirpath, char *dirname, int *level, int noLinks,
 		continue;
 	    if (S_ISREG(st.st_mode))
 		ProcessFile(path, den2->d_name, 0);
-	    if (MustExit)
-		exit(1);
+	    CleanInterrupted();
 	}
 	rewinddir(dir2);
 	while ((den2 = readdir(dir2)) != NULL) {
@@ -2861,6 +2881,7 @@ scanDirectory(const char *dirpath, char *dirname, int *level, int noLinks,
 		sub.df_Up = dirs;
 		if (*level <= 2)
 		    scanDirectory(path, den2->d_name, level, noLinks, &sub);
+		CleanInterrupted();	/* before an empty one is removed (D-668) */
 		/*
 		 * This is a bit of a hack, but we try to remove the
 		 * directory in case it is empty. If it is not empty, the
@@ -2883,8 +2904,7 @@ scanDirectory(const char *dirpath, char *dirname, int *level, int noLinks,
 		    printf("Removing unknown file: %s/%s\n", path, den2->d_name);
 		DeleteFile(path, den2->d_name);
 	    }
-	    if (MustExit)
-		exit(1);
+	    CleanInterrupted();
 	}
 	closedir(dir2);
     }

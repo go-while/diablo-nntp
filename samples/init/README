@@ -13,7 +13,9 @@ give diablo-ctl "-C <prefix>/diablo.config" (put it into the ExecStart and
 ExecStop lines, the SMF exec attributes, diablo_flags in rc.conf, or
 DIABLO_CTL_OPTS): the programs read /news/diablo.config unless they are told
 another, and that file needs "path_home <prefix>".  Without -C a second site's
-wrapper would start, stop and check the site in /news.
+wrapper would start, stop and check the site in /news.  If root starts a second
+site with the diablo-ctl script of the first site, also give it
+"-f <prefix>/diablo-ctl.conf".
 
   systemd/diablo.service, dreaderd.service
 		Linux with systemd: copy to /etc/systemd/system, then
@@ -52,6 +54,11 @@ user news.  They have one additional right: to open a port below 1024, such as
 the user news as soon as it had opened its port.  The rc.d and SysV scripts
 still do that, and so does root with "diablo-ctl start".
 
+If the programs and /news are owned by root (see "Who owns the files" in
+INSTALL), root then does only three things: it reads diablo-ctl.conf, sets the
+limit of open files and starts the daemon.  Everything else runs as the user
+news.
+
 To change a site that was started as root until now:
 
   1. Stop the daemons with the old unit, manifest or script.
@@ -64,7 +71,8 @@ To change a site that was started as root until now:
      Check log/general.log in particular: if root started dreaderd 7.0-REL, this
      file can be owned by root.  If path_log or path_generallog in diablo.config
      names a place outside /news, check the files there too.
-     diablo-ctl.conf, dbin, adm, samples and man may be owned by root.
+     /news itself, diablo-ctl.conf, dbin, adm, samples and man may be owned by
+     root.
   3. diablo.config and diablo-ctl.conf must be readable by news, or "start" is
      refused.  Leave /news/diablo-ctl.conf out of both commands if you do not
      use it.

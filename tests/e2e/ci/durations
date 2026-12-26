@@ -110,6 +110,7 @@ TestCancelScanXrefPlainNumber 0.10
 TestCancelScanXrefPre581Number 0.14
 TestCancelScanXrefSkipsUnlisted 0.11
 TestCancelScanXrefSlaveCopies 0.14
+TestCancelNewsgroupsSpace 0.08
 TestCanLockGenerate 1.42
 TestCanLockGenerateFolded 0.12
 TestCanLockGenerateFoldedTarget 0.13
@@ -148,6 +149,7 @@ TestCheckgroupsVerifyDgpBlocks 0.38
 TestCheckgroupsVerifySkipped 0.06
 TestCheckgroupsVerifyTakesGroups 1.86
 TestChecksumListNotRejectedAsBinary 0.05
+TestCompressLevelZero 0.20
 TestCompressedArticleBeforeBadBlock 0.05
 TestCompressedOverviewFullTempKeepsReader 10.06
 TestConfigLongLine 0.00
@@ -177,6 +179,7 @@ TestD371DreadoverIter 0.21
 TestD371DreadoverIterZeroControl 0.14
 TestD371DreadoverOtherGroupHeader 0.54
 TestD604GzipFlagLost 0.01
+TestDamagedArticleFormat 0.32
 TestDcancelAfterHistorySwap 0.05
 TestDcancelCompressedSpool 0.10
 TestDcancelDryRunDoesNotRewriteSpool 0.04
@@ -189,6 +192,7 @@ TestDcancelHistoryRemember 0.10
 TestDcancelInputReadError 1
 TestDcancelKeepsNewerCopy 0.07
 TestDcancelOffsetStatus 0.22
+TestDcancelOtherFile 0.50
 TestDcancelOverviewLockFailure 0.28
 TestDcancelPreservesQueuedOffsets 1.24
 TestDcancelPrivateRewriteCopy 0.24
@@ -679,6 +683,8 @@ TestDoverctlCleanRestoreNameReused 0.06
 TestDoverctlCleanShortResizeName 0.01
 TestDoverctlCleanSignalBeforeRescan 0.40
 TestDoverctlCleanSignalDuringActiveScan 1.30
+TestDoverctlCleanSignalDuringDirectoryScan 0.16
+TestDoverctlFourthSignalStdoutStalled 0.25
 TestDoverctlCleanSkipsNewNameSymlink 0.30
 TestDoverctlConversionActionOrder 1.49
 TestDoverctlConversionEmptyWithoutIndex 0.15
@@ -719,6 +725,7 @@ TestDoverctlConvertTopRange 0.07
 TestDoverctlConvertUnreadableSource 0.20
 TestDoverctlUnknownActionPreservesOverview 0.49
 TestDreadartLongDumpLine 0.04
+TestDreadartOldGzip 0.05
 TestDreadartShortSize 0.30
 TestDreadartShortSpoolCloses 0.2
 TestDreaderdOverDirRemovedBeforeCreate 1.00
@@ -776,6 +783,7 @@ TestDsyncgroupsNextAddressHighDescriptor 1.00
 TestDsyncgroupsOversizedActiveKeepsNumberGuard 0.03
 TestDsyncgroupsPeerClosesAtQuit 0.01
 TestDsyncgroupsShortActiveLine 0.01
+TestEarlyCancelNewsgroupsSpace 1.50
 TestFeederAgeRefusalReleasesArticle 4.51
 TestFeederArticleKeepsSpoolLock 0.04
 TestFeederBareLFDotIsData 0.06
@@ -805,6 +813,8 @@ TestFeederIdleClosesRemovedSpoolFiles 10.07
 TestFeederLogFrequency 3.11
 TestFeederLogFrequencyDicmd 1.09
 TestFeederLogProgramNoHistory 0.07
+TestFeederLogProgramPidAgain 12.80
+TestFeederLogProgramsStartedAgain 11.39
 TestFeederLogsPrivate 0.03
 TestFeederLoneCRFirstHeaderLine 0.12
 TestFeederLoneCRHeaderArtType 0.07
@@ -862,8 +872,11 @@ TestFeederStdinBrokenQueue 0.08
 TestFeederStoredDotLines 0.99
 TestFilterBadRecordPassesLogged 10.03
 TestFilterFirstLineDotStuffed 5.92
+TestFilterFailedNotWaitedFor 1.02
 TestFilterLabelsGrouprefLimits 0.05
 TestFilterUnreadArticlesJudged 5.52
+TestFilterHangs 63.24
+TestFilterNotNonblocking 1
 TestGeneralLogNotWritable 0.03
 TestGroupCreateCheckgroupsMeanwhileControl 0.28
 TestGroupCreateCheckgroupsMeanwhileDgrpctl 0.21
@@ -885,6 +898,7 @@ TestGroupNameTooLongRefused 0.02
 TestHdrMessageIdSpool 0.08
 TestHdrMessageIdSpoolAsync 0.11
 TestHdrMessageIdSpoolBound 0.08
+TestHeaderFeedLostEnd 0.05
 TestHeaderFeedReadsHeaders 1
 TestHeaderFeedToReader 0.10
 TestHierarchyFullCleanOneCharDirs 0.09
@@ -949,6 +963,7 @@ TestHostCacheEndEndsLabel 0.01
 TestHostCacheLongLabel 0.01
 TestHostCacheNoLockFile 0.02
 TestHostCacheRebuildReleasesListeners 0.14
+TestHtpasswdAuthCache 0.05
 TestIncomingFilterTextBinary 1.44
 TestInitRcdFreeBSD 0.00
 TestInitSysV 2.52
@@ -958,6 +973,8 @@ TestInstallConfigFiles 4.52
 TestInstallConvertsConfigSymlinks 7.48
 TestInstallKeepsDirectoryModes 1.89
 TestInstallNeedsBuiltPrograms 0.00
+TestInstallConfigLinkKept 6.00
+TestInstallOwnersListed 7.00
 TestInstallReportsAdminUpdates 11.50
 TestInstallStopsWhenFindFails 2.67
 TestISCControlCheckgroups 4.55
@@ -1042,11 +1059,13 @@ TestNewgroupsCacheListgroups 0.55
 TestNewgroupsDates 0.22
 TestNewgroupsGMTAnyCase 0.06
 TestNewgroupsLegacyDistributions 0.08
+TestNewgroupDescriptionWholeName 0.06
 TestNewnewsDates 0.14
 TestNewnewsLegacyDistributions 0.06
 TestNewsfeedsGoneNewConnection 0.30
 TestNewsfeedsReload 115.00
 TestNewsfeedsReloadOnIdleOffers 48.91
+TestNewsfeedsSize2g 0.01
 TestNewsgroupsEmptyEntry 0.06
 TestNewsgroupsEmptyEntryActive 0.05
 TestNewsgroupsEmptyEntryNotCounted 0.04
@@ -1070,6 +1089,7 @@ TestNocemTriggerReaderNoSignatureInBlock 6.89
 TestNocemTriggerReaderRepeatedNewsgroup 2.55
 TestNulTakethisFraming 0.12
 TestOfflineOverviewSQLite 8.00
+TestOfflineOverviewSQLiteStaleRecord 2.40
 TestOverGzipTruncatedHeader 0.02
 TestOverToolsActiveGroupTopDirs 0.65
 TestOverToolsDirLoopSymlink 0.13
@@ -1204,6 +1224,7 @@ TestReaderCacheKeepsAgePolicy 4.11
 TestReaderCacheMsgIdCollision 8.25
 TestReaderCacheRequeueMidHeader 2.73
 TestReaderCacheSameArticleTwice 2.42
+TestReaderCacheBodyNumber 0.02
 TestReaderCapabilities 6.99
 TestReaderCapabilitiesArgument 0.06
 TestReaderCdbAuth 0.07
@@ -1233,6 +1254,8 @@ TestReaderFullSlotsRefusedLog 11
 TestReaderFullSlotsTwoListeners 1
 TestReaderFullSlotsVserverLimit 1.2
 TestReaderFullSlotsWaitLimit 2
+TestReaderFullGroupLowMark 0.15
+TestReaderFullGroupLowMarkRecord 0.05
 TestReaderGeneralLogOwner 0.00
 TestReaderPipedLogKept 1.20
 TestStartWithoutUserChange 7.00
@@ -1323,6 +1346,8 @@ TestReaderHAProxyFromRejectedEntry 2.61
 TestReaderHashHierLongGroupName 0.05
 TestReaderHtpasswdAuth 0.46
 TestReaderHtpasswdNoFile 0.12
+TestReaderHdrBytes 0.03
+TestReaderHdrTab 0.04
 TestReaderIdleSessionTimeoutOneReply 3.56
 TestReaderIdleTimeoutMidArticle 5.57
 TestReaderIdleTimeoutNocemFetch 42.01
@@ -1379,6 +1404,7 @@ TestReaderNoFeedForksNoRefusal 3
 TestReaderNulCommandLine 0.07
 TestReaderNulCommandLineAtEOF 0.06
 TestReaderNulProxyLine 0.06
+TestReaderNumberingSwitch 0.05
 TestReaderOvCacheClientReserve 0.88
 TestReaderOvCacheKeepsGroupsOpen 0.13
 TestReaderOvCacheLeastRecent 0.08
@@ -1392,6 +1418,7 @@ TestReaderOverviewLockFailure 0.49
 TestReaderOverviewPointAndMessageIDBound 0.11
 TestReaderOverviewRangeContinuation 0.10
 TestReaderOverviewRecordGone 14.00
+TestReaderOverviewRfc3977Range 0.09
 TestReaderPathXrefBareLF 1.00
 TestReaderPathXrefSeveralMegabytes 3.00
 TestReaderPathXrefWhole 4.00
@@ -1483,6 +1510,8 @@ TestReaderWaitingPipedLog 2
 TestReaderWaitingSentAndClosed 6
 TestReaderWaitingSlotChanges 4
 TestReaderWelcomeLong 0.22
+TestReaderWindowRange 0.12
+TestReaderWindowWideGroup 0.06
 TestReaderXPatDeepStars 0.14
 TestReaderXPatUnterminatedClass 0.06
 TestRejectArtsWithBareCR 0.10
@@ -1590,8 +1619,11 @@ TestReaderXPatMaxLen 0.03
 TestReaderXPatMaxLenOption 0.06
 TestReaderXPatFoldedHeader 0.03
 TestReaderXPatLongHeadersYield 2
+TestReaderXoverBadRange 0.03
+TestReaderXoverRanges 0.03
 TestReaderListDeletedRowsYield 10
 TestReaderListDeletedRowsMixed 4
+TestReaderListHeadersForms 0.04
 TestSpoolReadNotMapped 1
 TestDexpireoverCleanupNextCompression 0.15
 TestDexpireoverCompressAlone 1.49

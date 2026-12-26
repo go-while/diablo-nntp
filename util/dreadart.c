@@ -147,6 +147,7 @@ main(int ac, char **av)
 		fclose(fi);
 	} else {
 	    fprintf(stderr, "Unable to open %s (%s)\n", file, strerror(errno));
+	    r = 1;
 	}
     } else {
 	hash_t hv;
@@ -188,9 +189,10 @@ main(int ac, char **av)
 	    snprintf(fmt, sizeof(fmt), "%%%d[^:]:%%d,%%d",
 		(int)(sizeof(fname) - (p - fname) - 1));
 	    if (sscanf(arg, fmt, p, &h.boffset, &h.bsize) == 3) {
-		DumpArticle(fname, &h, NULL);
+		r = DumpArticle(fname, &h, NULL);
 	    } else {
 		printf("Unknown argument: %s\n", arg);
+		r = 1;
 	    }
 	}
     }
@@ -230,8 +232,15 @@ DumpFileHeader(int fd, off_t offset)
 int
 MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSize, int *compressedFormat)
 {
-    if (SpoolCompressed(H_SPOOL(h->exp))) {
-	SpoolArtHdr tah = { 0 };
+    SpoolArtHdr tah = { 0 };
+
+    /* the article itself knows: compresslvl can have changed since */
+    if (SpoolCompressed(H_SPOOL(h->exp)) ||
+		(pread(fd, &tah, sizeof(tah), h->boffset) == sizeof(tah) &&
+		(((uint8)tah.Magic1 == STORE_MAGIC1 &&
+		(uint8)tah.Magic2 == STORE_MAGIC2 &&
+		(tah.StoreType & STORETYPE_GZIP)) ||
+		((uint8)tah.Magic1 == 0x1f && (uint8)tah.Magic2 == 0x8b)))) {
 	off_t off = h->boffset;
 	const char *zmsg;
 	char *p;
@@ -248,7 +257,7 @@ MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSiz
 	    /* stored before there was a spool header: gzip data or text */
 	    tah.StoreType = ((uint8)tah.Magic1 == 0x1f &&
 				(uint8)tah.Magic2 == 0x8b) ?
-				STORETYPE_GZIP : STORETYPE_TEXT;
+				STORETYPE_TEXT | STORETYPE_GZIP : STORETYPE_TEXT;
 	    tah.Magic1 = STORE_MAGIC1;
 	    tah.Magic2 = STORE_MAGIC2;
 	    tah.HeadLen = sizeof(tah);
@@ -258,7 +267,7 @@ MapArticle(int fd, char *fname, char **base, History *h, int *extra, int *artSiz
 	} else {
 	    off += sizeof(SpoolArtHdr);
 	}
-	if (tah.HeadLen > sizeof(tah) || tah.ArtLen > (1U << 30)) {
+	if (tah.HeadLen != sizeof(tah) || tah.ArtLen > (1U << 30)) {
 	    fprintf(LogFo, "Bad article header length (%d/%d)\n",
 				(int)tah.HeadLen, (int)tah.ArtLen);
 	    close(fd);
@@ -385,6 +394,10 @@ DumpArticle(char *fname, History *h, const char *msgid)
 	if (DebugOpt) {
 	    printf("magic1=%x  magic2=%x\n", (uint8)ah.Magic1,
 							(uint8)ah.Magic2);
+	}
+	if (rv == 0 && !SpoolFormatOk(ptr, artSize, 0)) {
+	    fprintf(LogFo, " badArtHeader");
+	    rv = 1;
 	}
 	if ((uint8)ah.Magic1 == (uint8)STORE_MAGIC1 &&
 				(uint8)ah.Magic2 == (uint8)STORE_MAGIC2) {

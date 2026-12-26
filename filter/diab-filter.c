@@ -30,12 +30,30 @@
  */
 
 #include "defs.h"
+#include <poll.h>	/* lib/defs.h includes it only when USE_POLL is set */
+
+/*
+ * Seconds the filter has for one article, to take it and to answer.  The
+ * master queues no article for the feeds in that time.
+ */
+#define FILTER_TIMEOUT	60
+
+/*
+ * Seconds without a filter after one that hung (each start can cost the
+ * master FILTER_TIMEOUT), and at least after one that failed but still runs
+ * (it may be saving its state).
+ */
+#define FILTER_HUNG_PAUSE	300
+#define FILTER_ALIVE_PAUSE	10
 
 Prototype int DiabFilter(char *fpath, char *loc, int wireformat);
 Prototype void DiabFilter_freeMem(void);
 Prototype void DiabFilterClose(int dowait);
+Prototype void DiabFilterReaped(pid_t pid);
 
-static ssize_t writeAll(int fd, char *buf, ssize_t len);
+static time_t filterNow(void);
+static int filterWait(int fd, int events, time_t end);
+static ssize_t writeAll(int fd, char *buf, ssize_t len, time_t end);
 void filter_failed(char *reason, char *fpath);
 void open_filter_program(char *fpath);
 int sizeit(int len);
@@ -44,8 +62,10 @@ int filter_fd_stdin = -1;
 int filter_fd_stdout = -1;
 int filter_fail_count = 0;
 time_t filter_try_again = 0;
-time_t filter_last_fail = 0;
+time_t filter_last_fail = -300;	/* none yet: filterNow() can begin at 0 */
 pid_t filter_pid = 0;
+static int filter_timed_out = 0;	/* for filter_failed() */
+static char *filter_loc = NULL;		/* the article, for the log */
 
 int filter_abufsiz = 0;
 int filter_nbufsiz = 0;
@@ -54,13 +74,61 @@ char *filter_nbuf = NULL;
 MemPool *filter_abufPool = NULL;
 MemPool *filter_nbufPool = NULL;
 
+/* seconds of a clock that a step of the wall clock does not move */
+static time_t
+filterNow(void)
+{
+#ifdef CLOCK_MONOTONIC
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+	return(ts.tv_sec);
+#endif
+    return(time(NULL));
+}
+
+/*
+ * Wait until fd is ready for events, at most until end (filterNow()).
+ * Returns 0, or -1 with errno set, at the limit to ETIMEDOUT.  A filter
+ * program is killed then with its process group: one that hangs does not see
+ * that its pipes are closed.  Only while it is our child, running or not yet
+ * reaped, is the number of the group surely its own (DiabFilterReaped()).
+ * What it left behind lives on once its exit status has been collected, and
+ * so does a program that left the group (setsid).
+ */
+static int
+filterWait(int fd, int events, time_t end)
+{
+    struct pollfd pfd;
+    time_t left;
+    int r;
+
+    pfd.fd = fd;
+    pfd.events = events;
+    while ((left = end - filterNow()) > 0) {
+	if ((r = poll(&pfd, 1, (int)left * 1000)) > 0)
+	    return(0);
+	if (r < 0 && errno != EINTR)
+	    return(-1);
+    }
+    logit(LOG_ERR, "External filter did not answer within %d seconds for article %s, closing it",
+	FILTER_TIMEOUT, filter_loc);
+    filter_timed_out = 1;
+    if (filter_pid > 0)
+	kill(-filter_pid, SIGKILL);
+    errno = ETIMEDOUT;
+    return(-1);
+}
+
 static ssize_t
-writeAll(int fd, char *buf, ssize_t len)
+writeAll(int fd, char *buf, ssize_t len, time_t end)
 {
     size_t off = 0;
     ssize_t res;
 
     while (len) {
+	if (filterWait(fd, POLLOUT, end) < 0)
+	    return -1;
 	if ((res = write(fd, buf+off, len)) > 0) {
 	    off += res;
 	    len -= res;
@@ -68,7 +136,7 @@ writeAll(int fd, char *buf, ssize_t len)
 	    /* no progress: a retry would loop forever */
 	    errno = EIO;
 	    return off;
-	} else
+	} else if (errno != EAGAIN)
 	    return res;
     }
     return off;
@@ -94,21 +162,40 @@ void
 filter_failed(char *reason, char *fpath)
 {
 	int delay;
-	time_t now = time(NULL);
+	time_t now = filterNow();
 
-	/* Yeah, yeah, it's hokey. */
-	if (now - filter_last_fail < 300) {
-		filter_fail_count++;
+	if (filter_timed_out) {
+		filter_timed_out = 0;
+		delay = FILTER_HUNG_PAUSE;
 	} else {
-		filter_fail_count--;
+		/* Yeah, yeah, it's hokey. */
+		if (now - filter_last_fail < 300) {
+			filter_fail_count++;
+		} else {
+			filter_fail_count--;
+		}
+		filter_last_fail = now;
+		delay = filter_fail_count * filter_fail_count;
+		delay = (delay > 900) ? 900 : delay;
 	}
-	filter_last_fail = now;
-	delay = filter_fail_count * filter_fail_count;
-	delay = (delay > 900) ? 900 : delay;
-	filter_try_again = time(NULL) + delay;
+	filter_try_again = now + delay;
 	logit(LOG_ERR, "diab-filter(%s): filter failed, %s, sleeping for %d seconds\n", fpath, reason, delay);
 }
 
+/* the main loop has reaped pid: another process can get that number now */
+void
+DiabFilterReaped(pid_t pid)
+{
+	if (pid == filter_pid)
+		filter_pid = 0;
+}
+
+/*
+ * dowait 0: only close.  1: at the end of diablo, wait up to 10 s for the
+ * filter to end by itself.  2: the filter failed and the master has feeds to
+ * serve: wait up to 1 s, for the log.  One that takes longer is left to the
+ * wait3() of the master, and the next one is not started at once beside it.
+ */
 void 
 DiabFilterClose(int dowait)
 {
@@ -123,7 +210,7 @@ DiabFilterClose(int dowait)
 		filter_fd_stdout = -1;
 	}
 	if (dowait && filter_pid) {
-		for (loop = 0; loop < 10; loop++) {
+		for (loop = 0; loop <= 10; loop++) {
 			if ((rval = waitpid(filter_pid, &status, WNOHANG)) < 0) {
 				logit(LOG_ERR, "External filter waitpid for %d failed: %m", filter_pid);
 				filter_pid = 0;
@@ -131,7 +218,12 @@ DiabFilterClose(int dowait)
 			}
 			if (rval == 0) {
 				/* still running: status is not set */
-				sleep(1);
+				if (loop == 10)
+					break;
+				if (dowait == 2)
+					usleep(100000);
+				else
+					sleep(1);
 				continue;
 			}
 			if (WIFEXITED(status)) {
@@ -150,7 +242,16 @@ DiabFilterClose(int dowait)
 			}
 			sleep(1);
 		}
-		logit(LOG_ERR, "filter failed to exit");
+		if (dowait == 2) {
+			time_t now = filterNow();
+
+			if (filter_try_again < now + FILTER_ALIVE_PAUSE)
+				filter_try_again = now + FILTER_ALIVE_PAUSE;
+			logit(LOG_ERR, "External filter (pid %d) is still running 1 second after it failed, no new one for %d seconds",
+				(int)filter_pid, (int)(filter_try_again - now));
+		} else {
+			logit(LOG_ERR, "filter failed to exit");
+		}
 		filter_pid = 0;
 		return;
 	}
@@ -165,7 +266,7 @@ open_filter_program(char *fpath)
 	pid_t newpid;
 
 	if (filter_try_again) {
-		if (time(NULL) < filter_try_again) {
+		if (filterNow() < filter_try_again) {
 			return;
 		}
 		filter_try_again = 0;
@@ -187,8 +288,15 @@ open_filter_program(char *fpath)
 		if (fcntl(filter_fd_stdout, F_SETFD, 1) < 0) {
 			logit(LOG_ERR, "fcntl filter stdout: %m");
 		}
-
 		filter_pid = 0;
+
+		/* a write that blocks would have no time limit */
+		if (fcntl(filter_fd_stdin, F_SETFL, O_NONBLOCK) < 0) {
+			logit(LOG_ERR, "fcntl filter nonblock: %m");
+			filter_failed("cant set nonblocking", fpath);
+			DiabFilterClose(0);
+			return;
+		}
 
 		/* "Woohoo!" */
 		logit(LOG_NOTICE, "filter connected to remote filter");
@@ -207,6 +315,17 @@ open_filter_program(char *fpath)
 		return;
 	}
 
+	/* before the fork: a write that blocks would have no time limit */
+	if (fcntl(stdinfds[1], F_SETFL, O_NONBLOCK) < 0) {
+		logit(LOG_ERR, "fcntl filter nonblock: %m");
+		filter_failed("cant set nonblocking", fpath);
+		close(stdinfds[0]);
+		close(stdinfds[1]);
+		close(stdoutfds[0]);
+		close(stdoutfds[1]);
+		return;
+	}
+
 	/* We foolishly assume SIGPIPE has been handled elsewhere as SIG_IGN */
 	/* Assumption is the mother ... XXX */
 
@@ -221,6 +340,9 @@ open_filter_program(char *fpath)
 
 	if (! newpid) {
 		/* Child processing. */
+
+		/* filterWait() kills the filter with all that it started */
+		setpgid(0, 0);
 
 		if (dup2(stdinfds[0], fileno(stdin)) < 0) {
 			filter_failed("cant dup2 stdin", fpath);
@@ -263,7 +385,6 @@ open_filter_program(char *fpath)
 	if (fcntl(filter_fd_stdout, F_SETFD, 1) < 0) {
 		logit(LOG_ERR, "fcntl filter stdout: %m");
 	}
-
 	filter_pid = newpid;
 
 	/* "Woohoo!" */
@@ -291,6 +412,7 @@ DiabFilter(char *fpath, char *loc, int wireformat)
 {
 	int rval, count, eoln, nbytes, llen;
 	char *aptr, *nptr, *pptr;
+	time_t end;
 
 	if (! loc || ! (aptr = strrchr(loc, ','))) {
 		return(-1);
@@ -412,10 +534,12 @@ DiabFilter(char *fpath, char *loc, int wireformat)
 	nbytes = nptr - filter_nbuf;
 
 	/* Send the article to the filter ... */
-	if ((rval = writeAll(filter_fd_stdin, filter_nbuf, nbytes)) != nbytes) {
+	filter_loc = loc;
+	end = filterNow() + FILTER_TIMEOUT;
+	if ((rval = writeAll(filter_fd_stdin, filter_nbuf, nbytes, end)) != nbytes) {
 		logit(LOG_ERR, "filter write failure: wanted to write %d, wrote %d: %m", nbytes, rval);
 		filter_failed("write", fpath);
-		DiabFilterClose(1);
+		DiabFilterClose(2);
 		return(-1);
 	}
 
@@ -424,10 +548,14 @@ DiabFilter(char *fpath, char *loc, int wireformat)
 	 * have to be atomic */
 	filter_abuf[0] = '\0';
 	/* one byte short of the buffer: the reply is NUL-terminated below */
-	if ((rval = read(filter_fd_stdout, filter_abuf, filter_abufsiz - 1)) <= 0) {
+	do {
+		if ((rval = filterWait(filter_fd_stdout, POLLIN, end)) == 0)
+			rval = read(filter_fd_stdout, filter_abuf, filter_abufsiz - 1);
+	} while (rval < 0 && errno == EAGAIN);
+	if (rval <= 0) {
 		logit(LOG_ERR, "filter read failure: got %d: %m", rval);
 		filter_failed("read", fpath);
-		DiabFilterClose(1);
+		DiabFilterClose(2);
 		return(-1);
 	}
 	filter_abuf[rval] = '\0';
