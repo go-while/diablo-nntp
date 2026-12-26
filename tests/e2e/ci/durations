@@ -1220,6 +1220,7 @@ TestReaderCacheKeepsAgePolicy 4.11
 TestReaderCacheMsgIdCollision 8.25
 TestReaderCacheRequeueMidHeader 2.73
 TestReaderCacheSameArticleTwice 2.42
+TestReaderCacheBodyNumber 0.02
 TestReaderCapabilities 6.99
 TestReaderCapabilitiesArgument 0.06
 TestReaderCdbAuth 0.07
@@ -1249,7 +1250,8 @@ TestReaderFullSlotsRefusedLog 11
 TestReaderFullSlotsTwoListeners 1
 TestReaderFullSlotsVserverLimit 1.2
 TestReaderFullSlotsWaitLimit 2
-TestReaderFullGroupLowMark 0.10
+TestReaderFullGroupLowMark 0.15
+TestReaderFullGroupLowMarkRecord 0.05
 TestReaderGeneralLogOwner 0.00
 TestReaderPipedLogKept 1.20
 TestStartWithoutUserChange 7.00
