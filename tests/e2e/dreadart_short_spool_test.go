@@ -104,7 +104,7 @@ func TestDreadartShortSize(t *testing.T) {
 	if stdout, stderr := place(old+":1,5", 0); stdout != "abcde" || !strings.Contains(stderr, "(old spool) OK") {
 		t.Errorf("a 5-octet article without a spool header: stdout %q, stderr %q", stdout, stderr)
 	}
-	// 24 zeros behind it, as long as a spool header: SpoolFormatOk() does not look at an entry that short
+	// 24 zeros behind it, as long as a spool header
 	if stdout, stderr := place(old+":7,24", 1); stdout != "" || !strings.Contains(stderr, "nullArtBody") {
 		t.Errorf("an entry of 24 zeros: stdout %q, stderr %q, want nullArtBody and no article", stdout, stderr)
 	}
