@@ -128,14 +128,15 @@ func wantFeed(t *testing.T, s *Site, opt string, bad int, ids ...string) {
 // a wire format article without that line, went out without an end: the peer took the next article as a
 // part of it, and the reply to ARTICLE did not end. A wire format article without its bit got a CR too
 // many in each line. With a damaged octet in the name of the spool header or in its length, the header or
-// a part of it went out as the first line of the article, or the article began too late. With the middle
-// one of three control messages damaged (dnewslink -H sends those whole), dnewslink must send the other
-// two and count one bad. diablo must answer 430, and WHEREIS must not name a place. dreadart must end
-// with exit status 1 and say why.
+// a part of it went out as the first line of the article, or the article began too late. An article of
+// zeros went out from dnewslink (D-659). One with zeros for its body went out from dnewslink and dreadart,
+// and WHEREIS named its place. With the middle one of three control messages damaged (dnewslink -H sends
+// those whole), dnewslink must send the other two and count one bad. diablo must answer 430, and WHEREIS
+// must not name a place. dreadart must end with exit status 1 and say why.
 func TestDamagedArticleFormat(t *testing.T) {
 	for _, c := range []struct {
 		name, ctl, wire, opt, msg string
-		at, octet                 int // the new octet at a place in the spool header; -1: the "." line is overwritten
+		at, octet                 int // the new octet at a place in the spool header; -1: "xxx" for the "." line; -2: zeros from there on; -3: zeros for the body
 	}{
 		{"text with the wire bit", "", "off", "", "badArtHeader", 4, 5},
 		{"text named wire", "", "off", "", "badArtHeader", 4, 4},
@@ -149,6 +150,9 @@ func TestDamagedArticleFormat(t *testing.T) {
 		{"a shorter header", "", "off", "", "badArtHeader", 3, 16},
 		{"a shorter header, compressed", compressedSpoolCtl, "off", "", "Bad article header length", 3, 16},
 		{"a longer header", "", "off", "", "badArtHeader", 3, 200},
+		{"zeros", "", "off", "", "nullArtBody", 0, -2},
+		{"zeros behind the spool header", "", "off", "", "badArtHeader", 24, -2},
+		{"zeros at the end", "", "off", "", "badArtHeader", 0, -3},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := NewSite(t, SiteOptions{SpoolCtl: c.ctl, Config: map[string]string{"wireformat": c.wire},
@@ -166,10 +170,15 @@ func TestDamagedArticleFormat(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if c.octet >= 0 {
-				b[off+c.at] = byte(c.octet)
-			} else {
+			switch c.octet {
+			case -1:
 				copy(b[off+bytes.Index(b[off:], []byte("\n.\r\n"))+1:], "xxx")
+			case -2:
+				clear(b[off+c.at : off+bytes.Index(b[off:], []byte("\n\x00"))+1])
+			case -3:
+				copy(b[off+bytes.Index(b[off:], []byte("\nbody\n\x00"))+1:], "\x00\x00\x00\x00\x00")
+			default:
+				b[off+c.at] = byte(c.octet)
 			}
 			if err := os.WriteFile(file, b, 0o644); err != nil {
 				t.Fatal(err)
