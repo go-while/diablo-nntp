@@ -1222,7 +1222,7 @@ func newSlaveOrderSite(t *testing.T) (*Site, string, string) {
 	restartReader(t, s)
 	conn := s.Reader(t)
 	slots := int64(o.Uint32(indexC[12:]))
-	want := fmt.Sprintf("211 %d %d %d e2e.test", slots+1, staleS-slots, staleS)
+	want := fmt.Sprintf("211 %d %d %d e2e.test", slots, staleS-slots+1, staleS)
 	if _, line := conn.Cmd("GROUP e2e.test"); line != want {
 		t.Fatalf("legacy fixture GROUP: %q, want %q", line, want)
 	}
