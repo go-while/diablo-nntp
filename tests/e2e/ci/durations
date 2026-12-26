@@ -682,6 +682,8 @@ TestDoverctlCleanRestoreNameReused 0.06
 TestDoverctlCleanShortResizeName 0.01
 TestDoverctlCleanSignalBeforeRescan 0.40
 TestDoverctlCleanSignalDuringActiveScan 1.30
+TestDoverctlCleanSignalDuringDirectoryScan 0.16
+TestDoverctlFourthSignalStdoutStalled 0.25
 TestDoverctlCleanSkipsNewNameSymlink 0.30
 TestDoverctlConversionActionOrder 1.49
 TestDoverctlConversionEmptyWithoutIndex 0.15
