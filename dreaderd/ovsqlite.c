@@ -13,7 +13,7 @@
 #define PAGE_BYTES (256 * 1024)
 
 static sqlite3 *db;
-static sqlite3_stmt *bounds, *lookup, *findId, *adjacent[2];
+static sqlite3_stmt *bounds, *lookup, *findId, *scanId, *adjacent[2];
 static char *pointHeader;
 static char catalogWhy[PATH_MAX + 64];	/* set when catalogMatches() returns 0 */
 
@@ -117,11 +117,17 @@ openStatements(void)
 	prepare(&adjacent[1], "SELECT number,received FROM membership WHERE group_id="
 	    "(SELECT id FROM newsgroup WHERE name=?) AND number BETWEEN ? AND ? "
 	    "ORDER BY number LIMIT 256") &&
-	prepare(&findId,
-	    "SELECT m.number FROM newsgroup g CROSS JOIN article a INDEXED BY article_by_message_id "
-	    "CROSS JOIN membership m INDEXED BY membership_by_article "
-	    "WHERE g.name=? AND a.message_id=? AND m.article_id=a.id AND m.group_id=g.id "
-	    "AND m.number>=g.first AND (?3<=0 OR g.high-m.number<?3) AND m.received>=?4 "
+	prepare(&findId,	/* a row for each header with this Message-ID, in the group or not */
+	    "SELECT m.number,min(?3,g.high-g.first+1) "
+	    "FROM newsgroup g CROSS JOIN article a INDEXED BY article_by_message_id "
+	    "LEFT JOIN membership m INDEXED BY membership_by_article "
+	    "ON m.article_id=a.id AND m.group_id=g.id "
+	    "AND m.number>=g.first AND g.high-m.number<?3 AND m.received>=?4 "
+	    "WHERE g.name=?1 AND a.message_id=?2") &&
+	prepare(&scanId,
+	    "SELECT m.number FROM newsgroup g CROSS JOIN membership m WHERE g.name=?1 "
+	    "AND m.group_id=g.id AND m.number BETWEEN max(g.first,g.high-?3+1) AND g.high "
+	    "AND m.received>=?4 AND (SELECT message_id FROM article WHERE id=m.article_id)=?2 "
 	    "ORDER BY m.number DESC LIMIT 1");
 }
 
@@ -191,7 +197,8 @@ out:
 	sqlite3_finalize(bounds);
 	sqlite3_finalize(lookup);
 	sqlite3_finalize(findId);
-	bounds = lookup = findId = NULL;
+	sqlite3_finalize(scanId);
+	bounds = lookup = findId = scanId = NULL;
 	sqlite3_close(db);
 	db = NULL;
     }
@@ -278,16 +285,37 @@ OvSqliteSeek(const char *group, artno_t *cursor, artno_t limit, int forward)
 artno_t
 OvSqliteFind(const char *group, const char *msgid, artno_t maxScan)
 {
+    sqlite3_stmt *s = findId;
     artno_t number = -1;
+    artno_t seen = 0;
+    int rc;
 
+    if (!group || !msgid)
+	return -1;
+    if (maxScan <= 0)
+	maxScan = LLONG_MAX;
+again:
     /* The converter indexed the last Message-ID as a complete BLOB.
      * maxScan counts numbers (holes included), not matching rows. */
-    if (group && msgid && key(findId, 1, group) && key(findId, 2, msgid) &&
-	sqlite3_bind_int64(findId, 3, maxScan) == SQLITE_OK &&
-	sqlite3_bind_int64(findId, 4, cutoff(group, NULL)) == SQLITE_OK &&
-	sqlite3_step(findId) == SQLITE_ROW)
-	number = sqlite3_column_int64(findId, 0);
-    finish(findId);
+    if (key(s, 1, group) && key(s, 2, msgid) &&
+	sqlite3_bind_int64(s, 3, maxScan) == SQLITE_OK &&
+	sqlite3_bind_int64(s, 4, cutoff(group, NULL)) == SQLITE_OK) {
+	while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
+	    if (sqlite3_column_type(s, 0) != SQLITE_NULL &&
+		sqlite3_column_int64(s, 0) > number)
+		number = sqlite3_column_int64(s, 0);
+	    /* more headers with this Message-ID than numbers to look at: go by number */
+	    if (s == findId && ++seen > sqlite3_column_int64(s, 1)) {
+		finish(s);
+		s = scanId;
+		number = -1;
+		goto again;
+	    }
+	}
+	if (rc != SQLITE_DONE)
+	    number = -1;
+    }
+    finish(s);
     return number;
 }
 
