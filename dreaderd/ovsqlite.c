@@ -150,14 +150,6 @@ OvSqliteOpen(int checkOnly)
 
     if (!path || *path != '/')
 	goto out;
-    if (stat(path, &st)) {
-	why = strerror(errno);
-	goto out;
-    }
-    if (!S_ISREG(st.st_mode)) {
-	why = "expected a regular file";
-	goto out;
-    }
     for (i = 0; suffix[i]; ++i) {
 	char side[PATH_MAX];
 	int n = snprintf(side, sizeof(side), "%s%s", path, suffix[i]);
@@ -191,12 +183,9 @@ OvSqliteOpen(int checkOnly)
     ok = 1;
 out:
     if (!ok) {
-	char reason[sizeof(catalogWhy)];
-
-	snprintf(reason, sizeof(reason), "%s", why);
-	logit(LOG_CRIT, "readeroverdb %s: %s", path ? path : "(unset)", reason);
+	logit(LOG_CRIT, "readeroverdb %s: %s", path ? path : "(unset)", why);
 	if (checkOnly)
-	    fprintf(stderr, "readeroverdb: %s\n", reason);
+	    fprintf(stderr, "readeroverdb: %s\n", why);
     }
     if (!ok || checkOnly) {
 	sqlite3_finalize(adjacent[0]);
@@ -298,8 +287,6 @@ OvSqliteFind(const char *group, const char *msgid, artno_t maxScan)
     artno_t seen = 0;
     int rc;
 
-    if (!group || !msgid)
-	return -1;
     if (maxScan <= 0)
 	maxScan = LLONG_MAX;
 again:
