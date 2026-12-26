@@ -304,6 +304,40 @@ badRange(Connection *conn, const char *ran)
 }
 
 /*
+ * emptyRange() - whether the list of the numbers beg to end of group is
+ *		  empty: the scan that makes the list looks for its first
+ *		  article, but no further than one pass of a list goes.
+ */
+static int
+emptyRangeCanContinue(void *context)
+{
+    return((*(int *)context)-- > 0);
+}
+
+static void
+emptyRangeEmit(void *context, artno_t number, const char *header,
+	       int headerLen, int articleSize, int lines)
+{
+    *(int *)context = -1;
+}
+
+static int
+emptyRange(const char *group, artno_t beg, artno_t end)
+{
+    int steps = OVERVIEW_PASS_RECORDS;	/* that are left, -1: an article */
+    OverStoreRange range = {
+	.group = group,
+	.next = beg,
+	.last = end,
+	.canContinue = emptyRangeCanContinue,
+	.emit = emptyRangeEmit,
+	.context = &steps
+    };
+
+    return(OverStoreReadRange(&range) && range.done && steps >= 0);
+}
+
+/*
  * NNStartListOverview() - list selected overview for specified article range
  *			   or message-id
  */
@@ -382,6 +416,7 @@ NNStartListOverview(Connection *conn, const char *hdr, const char *ran, const ch
 	artno_t lend = conn->co_ArtEnd;
 	artno_t high;
 	OverInfo *ov;
+	int none;
 
 	ArtNoWindow(conn->co_GroupName, &lbeg, &lend);
 	high = lend;
@@ -389,20 +424,18 @@ NNStartListOverview(Connection *conn, const char *hdr, const char *ran, const ch
 	    lbeg = conn->co_ListBegNo;
 	if (lend > conn->co_ListEndNo)
 	    lend = conn->co_ListEndNo;
+	none = (lbeg > lend || (ran == NULL && NoCurrentArticle(conn)));
 	/*
-	 * In a full group a later number has the slot of each one below the
-	 * low mark of GROUP.  Look whether an article is left there, but no
-	 * further than one pass of a list goes.
+	 * In a full group a later number has the slot of each one up to
+	 * high - oh_MaxArts: look whether the list has an article there.
 	 */
-	if ((ov = GetOverInfo(conn->co_GroupName)) != NULL) {
-	    int look = (lend <= high - ov->ov_Head->oh_MaxArts) ? OVERVIEW_PASS_RECORDS : 0;
+	if (!none && (ov = GetOverInfo(conn->co_GroupName)) != NULL) {
+	    int full = (lend <= high - ov->ov_Head->oh_MaxArts);
 
-	    for (; look > 0 && lbeg <= lend &&
-		   GetOverRecord(ov, lbeg, NULL, NULL, NULL, NULL, NULL) == NULL; --look)
-		++lbeg;
 	    PutOverInfo(ov);
+	    none = full && emptyRange(conn->co_GroupName, lbeg, lend);
 	}
-	if (lbeg > lend || (ran == NULL && NoCurrentArticle(conn))) {
+	if (none) {
 	    MBLogPrintf(conn, &conn->co_TMBuf, (ran != NULL) ?
 		"423 No articles in that range\r\n" :
 		"420 No current article selected\r\n");
