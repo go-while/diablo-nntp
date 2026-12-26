@@ -770,6 +770,8 @@ type staleOpts struct {
 	emptyLine  bool // with bareLF: an empty body line, before which the Xref: goes
 	msgidForms bool // the article's Message-ID: folded onto a second line
 	emptyHost  bool // dreaderd -X '': the reader writes "Xref:  e2e.test:<n>" (no host)
+
+	config map[string]string // further lines of diablo.config
 }
 
 // startReaderExtra starts dreaderd -d for a reader site written with NoStart, as startReader
@@ -840,7 +842,7 @@ const (
 func newStaleSite(t *testing.T, o staleOpts) (*Site, string, string, string) {
 	t.Helper()
 	_, spool := spoolStore(t)
-	ro := ReaderOptions{Spool: spool}
+	ro := ReaderOptions{Spool: spool, Config: o.config}
 	g := "e2e.test"
 	if o.bareLF {
 		g = "control.cancel"
