@@ -113,6 +113,24 @@ with sqlite3.connect(sys.argv[2]) as d:
 		writeOver(t, path, []byte(strings.Join(lines, "")))
 		rejectSnapshot(t, s, "group e2e.test has two records")
 	})
+	t.Run("readonly", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can write a file of mode 0444")
+		}
+		if err := os.Chmod(db, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runWith(t, s, "", nil, "dreaderd", "-t", "-p", PathHost, "-h", PathHost); err != nil {
+			t.Errorf("a read-only database was refused: %v %s", err, out)
+		}
+		path := filepath.Join(s.Dir, "dactive.kp")
+		if err := os.Chmod(path, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(path, 0o644)
+		rejectSnapshot(t, s, "cannot open "+path+" read-write: ")
+	})
+	// started with the read-only database
 	mark := filepath.Join(t.TempDir(), "work")
 	s.Env = append(s.Env, lockFaultEnv(preloadShim(t, "sqlitework", withMark(sqliteWork))), "SHIM_MARK="+mark)
 	startReader(t, s, s.Addr)

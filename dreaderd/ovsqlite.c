@@ -43,7 +43,8 @@ prepare(sqlite3_stmt **s, const char *sql)
 static int
 catalogMatches(void)
 {
-    FILE *f = fopen(PatDbExpand(ReaderDActivePat), "r");
+    const char *active = PatDbExpand(ReaderDActivePat);
+    FILE *f = fopen(active, "r+");	/* as each worker opens it, only read here */
     char *line = NULL;
     size_t cap = 0;
     ssize_t len;
@@ -53,8 +54,11 @@ catalogMatches(void)
     int ok = 0;
 
     snprintf(catalogWhy, sizeof(catalogWhy), "active groups or bounds differ from snapshot");
-    if (!f)
+    if (!f) {
+	snprintf(catalogWhy, sizeof(catalogWhy), "cannot open %s read-write: %s",
+	    active, strerror(errno));
 	return 0;
+    }
     if (getline(&line, &cap, f) < 0 || strncmp(line, "$V00.00 ", 8) ||
 	sqlite3_exec(db, "PRAGMA temp_store=MEMORY;"
 	    "CREATE TEMP TABLE seen(name BLOB PRIMARY KEY) WITHOUT ROWID",
@@ -173,7 +177,7 @@ OvSqliteOpen(int checkOnly)
     ok = 1;
 out:
     if (!ok) {
-	char reason[512];
+	char reason[sizeof(catalogWhy)];
 
 	snprintf(reason, sizeof(reason), "%s", why);
 	logit(LOG_CRIT, "readeroverdb %s: %s", path ? path : "(unset)", reason);
