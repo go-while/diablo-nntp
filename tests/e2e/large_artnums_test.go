@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -770,6 +771,8 @@ type staleOpts struct {
 	emptyLine  bool // with bareLF: an empty body line, before which the Xref: goes
 	msgidForms bool // the article's Message-ID: folded onto a second line
 	emptyHost  bool // dreaderd -X '': the reader writes "Xref:  e2e.test:<n>" (no host)
+
+	config map[string]string // further lines of diablo.config
 }
 
 // startReaderExtra starts dreaderd -d for a reader site written with NoStart, as startReader
@@ -840,7 +843,7 @@ const (
 func newStaleSite(t *testing.T, o staleOpts) (*Site, string, string, string) {
 	t.Helper()
 	_, spool := spoolStore(t)
-	ro := ReaderOptions{Spool: spool}
+	ro := ReaderOptions{Spool: spool, Config: o.config}
 	g := "e2e.test"
 	if o.bareLF {
 		g = "control.cancel"
@@ -848,6 +851,7 @@ func newStaleSite(t *testing.T, o staleOpts) (*Site, string, string, string) {
 	}
 	if o.slave {
 		ro.Config = map[string]string{"readerxrefslavehost": PathHost}
+		maps.Copy(ro.Config, o.config)
 	}
 	ro.NoStart = o.emptyHost
 	s := NewReaderSite(t, ro)
@@ -1218,7 +1222,7 @@ func newSlaveOrderSite(t *testing.T) (*Site, string, string) {
 	restartReader(t, s)
 	conn := s.Reader(t)
 	slots := int64(o.Uint32(indexC[12:]))
-	want := fmt.Sprintf("211 %d %d %d e2e.test", slots+1, staleS-slots, staleS)
+	want := fmt.Sprintf("211 %d %d %d e2e.test", slots, staleS-slots+1, staleS)
 	if _, line := conn.Cmd("GROUP e2e.test"); line != want {
 		t.Fatalf("legacy fixture GROUP: %q, want %q", line, want)
 	}

@@ -582,8 +582,8 @@ NNTPListActiveTimes(Connection *conn, char **pptr)
 
 /*
  * list headers [msgid|range] (RFC 3977 8.6): the fields HDR can return.
- * HDR with a range works for any header in the stored article headers
- * (":"); HDR by message-id isn't implemented, so that list is empty.
+ * HDR works for any header (":"), and with a range for :bytes and :lines.  By
+ * message-id these two work only for an article of the selected group.
  */
 void
 NNTPListHeaders(Connection *conn, char **pptr)
@@ -596,8 +596,9 @@ NNTPListHeaders(Connection *conn, char **pptr)
 	return;
     }
     MBLogPrintf(conn, &conn->co_TMBuf, "215 Field list follows\r\n");
-    if (form == NULL || strcasecmp(form, "range") == 0)
-	MBPrintf(&conn->co_TMBuf, ":\r\n");
+    MBPrintf(&conn->co_TMBuf, ":\r\n");
+    if (form != NULL && strcasecmp(form, "range") == 0)
+	MBPrintf(&conn->co_TMBuf, ":bytes\r\n:lines\r\n");
     MBPrintf(&conn->co_TMBuf, ".\r\n");
     NNCommand(conn);
 }
@@ -790,6 +791,8 @@ NNTPListGroup(Connection *conn, char **pptr)
 {
     char *group = parseword(pptr, " \t");
     char *range = (group != NULL) ? parseword(pptr, " \t") : NULL;
+    artno_t artBeg;
+    artno_t artEnd;
     artno_t beg;
     artno_t end;
     int empty;
@@ -805,24 +808,20 @@ NNTPListGroup(Connection *conn, char **pptr)
 	    NNCommand(conn);
 	    return;
 	}
-	if ((empty = SelectGroup(conn, group)) < 0) {
-	    MBLogPrintf(conn, &conn->co_TMBuf, "411 No such group %s\r\n", ReplyEcho(group));
-	    NNCommand(conn);
-	    return;
-	}
-    } else if (conn->co_GroupName == NULL) {
+    } else if ((group = conn->co_GroupName) == NULL) {
 	MBLogPrintf(conn, &conn->co_TMBuf, "412 No newsgroup selected\r\n");
 	NNCommand(conn);
 	return;
-    } else if ((empty = SelectGroup(conn, conn->co_GroupName)) < 0) {
-	MBLogPrintf(conn, &conn->co_TMBuf, "411 No such group %s\r\n", conn->co_GroupName);
+    }
+    if ((empty = GroupBounds(conn, group, &artBeg, &artEnd)) < 0) {
+	MBLogPrintf(conn, &conn->co_TMBuf, "411 No such group %s\r\n", ReplyEcho(group));
 	NNCommand(conn);
 	return;
     }
 
     /* the range, in the client's numbering: n, n- or n-m */
-    beg = conn->co_ArtBeg;
-    end = conn->co_ArtEnd;
+    beg = artno_low(artBeg, artEnd, conn->co_Numbering);
+    end = artEnd;
     if (range != NULL) {
 	char *p;
 	artno_t lo = strtoll(range, &p, 10);
@@ -851,11 +850,11 @@ NNTPListGroup(Connection *conn, char **pptr)
 	    NNCommand(conn);
 	    return;
 	}
-	lo = artno_input(conn->co_ArtBeg, conn->co_ArtEnd, lo, conn->co_Numbering);
+	lo = artno_input(artBeg, artEnd, lo, conn->co_Numbering);
 	if (!openEnd)
-	    hi = artno_input(conn->co_ArtBeg, conn->co_ArtEnd, hi, conn->co_Numbering);
+	    hi = artno_input(artBeg, artEnd, hi, conn->co_Numbering);
 	if (lo < 0 || (!openEnd && hi < 0)) {
-	    /* a number above the RFC 3977 limit is no bound */
+	    /* a number above the RFC 3977 limit, or too large for the window, is no bound */
 	    MBLogPrintf(conn, &conn->co_TMBuf, "501 Bad range %s\r\n", ReplyEcho(range));
 	    NNCommand(conn);
 	    return;
@@ -866,6 +865,8 @@ NNTPListGroup(Connection *conn, char **pptr)
 	    end = hi;
     }
 
+    /* only now: a refused range leaves the client's group alone (D-615) */
+    SetGroup(conn, group, artBeg, artEnd, empty);
     {
 	artno_t nb = artno_nb(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_Numbering);
 	artno_t ne = artno_ne(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_Numbering);

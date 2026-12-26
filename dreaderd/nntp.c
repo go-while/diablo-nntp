@@ -24,6 +24,8 @@ Prototype void NNTPLast(Connection *conn, char **pptr);
 Prototype void NNTPNext(Connection *conn, char **pptr);
 Prototype void NNTPStat(Connection *conn, char **pptr);
 Prototype int SelectGroup(Connection *conn, const char *group);
+Prototype int GroupBounds(Connection *conn, const char *group, artno_t *pbeg, artno_t *pend);
+Prototype void SetGroup(Connection *conn, const char *group, artno_t artBeg, artno_t artEnd, int empty);
 Prototype int ArtNoWindow(const char *group, artno_t *pbeg, artno_t *pend);
 Prototype const char *ArtDeniedReply(const Connection *conn);
 Prototype int ArtAccessCheckNeeded(const Connection *conn);
@@ -77,6 +79,16 @@ NNTPXNumbering(Connection *conn, char **pptr)
     }
     if (ok == 0)
 	MBLogPrintf(conn, &conn->co_TMBuf, "500 Syntax error or bad command\r\n");
+    /*
+     * An article without a number of its own in this mode, such as one below
+     * the window, is no longer the current one: the number that the client
+     * sees for it is the number of another article.
+     */
+    else if (conn->co_GroupName != NULL &&
+	     artno_input(conn->co_ArtBeg, conn->co_ArtEnd,
+		artno_art(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_ArtNo, conn->co_Numbering),
+		conn->co_Numbering) != conn->co_ArtNo)
+	conn->co_ArtNo = 0;
     NNCommand(conn);
 }
 
@@ -407,18 +419,16 @@ clamp:
 }
 
 /*
- * SelectGroup() - make group the current group, as GROUP and LISTGROUP do:
- *		   check the reader's group access, read the active record,
- *		   fix up the range and set the current article to the first.
- *		   Returns -1 for no such group, 1 for a known empty live
- *		   group, 0 otherwise. Keep the empty count even if the
- *		   client's numbering mode clamps both ends to one value.
+ * GroupBounds() - the numbers of group for GROUP and LISTGROUP: check the
+ *		   reader's group access, read the active record, fix up the
+ *		   range. Return -1 for no such group, 1 for a known empty
+ *		   live group and 0 otherwise. At LLONG_MAX the watermarks
+ *		   alone cannot distinguish an empty group from one article.
  */
 int
-SelectGroup(Connection *conn, const char *group)
+GroupBounds(Connection *conn, const char *group, artno_t *pbeg, artno_t *pend)
 {
     int recLen;
-    int empty = 0;
     artno_t artBeg;
     artno_t artEnd;
     const char *rec;
@@ -439,10 +449,14 @@ SelectGroup(Connection *conn, const char *group)
 
 #ifdef SQLITE_READER_ENABLED
     if (DOpts.ReaderOverSqlite) {
-	if (DOpts.ReaderOverLive ? !OvSqliteNumbers(group, &artBeg, &artEnd, &empty) :
-	    !OvSqliteBounds(group, &artBeg, artEnd))
-	    return(-1);
-	goto selected;
+	if (DOpts.ReaderOverLive) {
+	    int empty;
+
+	    return(OvSqliteNumbers(group, pbeg, pend, &empty) ? empty : -1);
+	}
+	*pbeg = artBeg;
+	*pend = artEnd;
+	return(OvSqliteBounds(group, pbeg, artEnd) ? 0 : -1);
     }
 #endif
     if (artBeg > artEnd) {
@@ -450,8 +464,18 @@ SelectGroup(Connection *conn, const char *group)
     }
 
     if ((ov = GetOverInfo(group)) != NULL) {
-	if (artBeg < artEnd - ov->ov_Head->oh_MaxArts) {
+	/*
+	 * artEnd has the slot of artEnd - oh_MaxArts.  That one's record is
+	 * still there if artEnd got its number, but was then refused.
+	 * doverstore-export looks at the slot in the same way.
+	 */
+	if (artBeg <= artEnd - ov->ov_Head->oh_MaxArts) {
+	    const OverArt *oa;
+
 	    artBeg = artEnd - ov->ov_Head->oh_MaxArts;
+	    oa = GetOverArt(ov, artBeg, NULL);
+	    if (!OA_ARTNOEQ(artBeg, oa->oa_ArtNo) || !OA_ARTVALID(oa))
+		++artBeg;
 	}
 	PutOverInfo(ov);
     } else {
@@ -462,10 +486,18 @@ SelectGroup(Connection *conn, const char *group)
     if (artEnd == 0 && artBeg != 1) {
 	artBeg = 1;
     }
+    *pbeg = artBeg;
+    *pend = artEnd;
+    return(0);
+}
 
-#ifdef SQLITE_READER_ENABLED
-selected:
-#endif
+/*
+ * SetGroup() - make group the current group, with the numbers that
+ *		GroupBounds() gave, and the first one the current article.
+ */
+void
+SetGroup(Connection *conn, const char *group, artno_t artBeg, artno_t artEnd, int empty)
+{
     GroupStats(conn);
     conn->co_ClientGroupCount++;
 
@@ -474,11 +506,24 @@ selected:
 	conn->co_GroupName = zallocStr(&conn->co_MemPool, group);
     }
 
-    conn->co_ArtNo = artBeg;
+    conn->co_ArtNo = artno_low(artBeg, artEnd, conn->co_Numbering);
     conn->co_ArtBeg = artBeg;
     conn->co_ArtEnd = artEnd;
     if (empty || artEnd < artBeg)
 	conn->co_ArtNo = 0;	/* empty: no current article */
+}
+
+/* SelectGroup() - both, as GROUP does. Returns the result of GroupBounds(). */
+int
+SelectGroup(Connection *conn, const char *group)
+{
+    artno_t artBeg;
+    artno_t artEnd;
+    int empty;
+
+    if ((empty = GroupBounds(conn, group, &artBeg, &artEnd)) < 0)
+	return(-1);
+    SetGroup(conn, group, artBeg, artEnd, empty);
     return(empty);
 }
 

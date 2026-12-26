@@ -844,9 +844,10 @@ func TestDhisexpireSeekFailureKeepsHistory(t *testing.T) {
 }
 
 // getlkSleepSource is an LD_PRELOAD shim: with GETLKSLEEP=ms, every F_GETLK
-// waits that long first.
+// waits that long first; with GETLKSLEEP=fail it fails, with GETLKSLEEP=once only the first one.
 const getlkSleepSource = `#define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -859,9 +860,14 @@ call(const char *name, int fd, int cmd, void *arg)
 {
     fcntl_fn real = (fcntl_fn)dlsym(RTLD_NEXT, name);
     const char *ms = getenv("GETLKSLEEP");
+    static int calls;
 
     if (real == NULL)
 	real = (fcntl_fn)dlsym(RTLD_NEXT, "fcntl");
+    if (cmd == F_GETLK && ms != NULL && (*ms == 'f' || (*ms == 'o' && calls++ == 0))) {
+	errno = ENOLCK;
+	return -1;
+    }
     if (cmd == F_GETLK && ms != NULL)
 	usleep((useconds_t)atoi(ms) * 1000);
     return real(fd, cmd, arg);

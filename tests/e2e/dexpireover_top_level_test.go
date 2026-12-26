@@ -1175,7 +1175,7 @@ func TestOverToolsTopLevelOverFifo(t *testing.T) {
 	}
 }
 
-// tlRemoveFailSource makes remove() and unlink() of a path whose last component is
+// tlRemoveFailSource makes remove() and unlink() of a path whose last component matches
 // REMOVEFAIL_NAME fail with EPERM, as for a file an admin made immutable (chattr +i, chflags
 // schg), which the e2e user cannot set up itself: on Linux the right to unlink is the
 // directory's, not the file's.
@@ -1184,6 +1184,7 @@ const tlRemoveFailSource = `#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1196,7 +1197,7 @@ fail(const char *path)
     const char *base = strrchr(path, '/');
 
     base = base ? base + 1 : path;
-    if (name == NULL || strcmp(base, name) != 0)
+    if (name == NULL || fnmatch(name, base, 0) != 0)
 	return 0;
     errno = EPERM;
     return 1;

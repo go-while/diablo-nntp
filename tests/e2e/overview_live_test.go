@@ -171,6 +171,14 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	p.ExpectStatus(239, "committed")
 	over("e2e.test", seed, id)
 	over("e2e.other", id)
+	// LISTGROUP must validate the range against the requested group's
+	// bounds without replacing the current group on a rejected range.
+	c.ExpectCmd(203, "XNUMBERING rfc3977")
+	c.ExpectCmd(501, "LISTGROUP e2e.test 2147483648")
+	if got := c.ExpectCmd(223, "STAT"); !strings.Contains(got, id) {
+		t.Fatalf("rejected LISTGROUP changed the current article: %q", got)
+	}
+	c.ExpectCmd(203, "XNUMBERING rfc977")
 	c.ExpectCmd(224, "OVER 1")
 	if rows := c.ReadDotLines(); len(rows) != 1 || !strings.Contains(rows[0], "e2e.test:2") || !strings.Contains(rows[0], "e2e.other:1") {
 		t.Fatalf("Xref %q", rows)

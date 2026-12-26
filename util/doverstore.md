@@ -69,6 +69,11 @@ some files read-write and looks up each number from `NB` through `NE`, so it
 is practical only for short numeric spans. The integration test uses it for
 the parity fixture, then checks the wide sparse case with the normal tool.
 
+When the reader has `msgidhash siphash`, set `OVLEGACY_SIPHASH=1` in the
+environment of that `verify` with `ovlegacy-test`. Any value selects siphash,
+also `0`, so leave the variable unset for the other methods.
+`doverstore-export` needs no such setting.
+
 ## Page visibility
 
 A numbered SQLite read uses an inclusive upper bound fixed at the start,
