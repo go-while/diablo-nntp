@@ -10,6 +10,7 @@
  */
 
 #include "defs.h"
+#include "overstore.h"
 
 Prototype void NNTPList(Connection *conn, char **pptr);
 Prototype void NNTPListActive(Connection *conn, char **pptr);
@@ -437,6 +438,13 @@ NNListActiveScan(Connection *conn)
 		    artno_t ne = strtoll(KPDBGetField(rec, conn->co_ListRecLen, "NE", NULL, "0"), NULL, 10);
 		    artno_t nb = strtoll(KPDBGetField(rec, conn->co_ListRecLen, "NB", NULL, "0"), NULL, 10);
 
+#ifdef SQLITE_READER_ENABLED
+		    if (DOpts.ReaderOverLive && !OvSqliteNumbers(grpbuf, &nb, &ne, NULL)) {
+			if (lockrec)
+			    KPDBUnlock(KDBActive, rec);
+			goto next;
+		    }
+#endif
 		    /*
 		     * NOTE: we cannot use *.*s because it's broken on most
 		     * platforms... it will strlen() the string, and the string
@@ -467,6 +475,13 @@ NNListActiveScan(Connection *conn)
 			    const char *flags = KPDBGetField(rec, conn->co_ListRecLen, "S", &flen, "n");
 			    artno_t ne = strtoll(KPDBGetField(rec, conn->co_ListRecLen, "NE", NULL, "0"), NULL, 10);
 			    artno_t nb = strtoll(KPDBGetField(rec, conn->co_ListRecLen, "NB", NULL, "0"), NULL, 10);
+#ifdef SQLITE_READER_ENABLED
+			    if (DOpts.ReaderOverLive && !OvSqliteNumbers(grpbuf, &nb, &ne, NULL)) {
+				if (lockrec)
+				    KPDBUnlock(KDBActive, rec);
+				goto next;
+			    }
+#endif
 			    MBPrintf(&conn->co_TMBuf, "%s %lld %lld ",
 				grpbuf,
 				artno_ne(nb, ne, conn->co_Numbering),
@@ -780,6 +795,7 @@ NNTPListGroup(Connection *conn, char **pptr)
     artno_t artEnd;
     artno_t beg;
     artno_t end;
+    int empty;
 
     if (group != NULL) {
 	if (strlen(group) >= MAXGNAME || parseword(pptr, " \t") != NULL) {
@@ -797,7 +813,7 @@ NNTPListGroup(Connection *conn, char **pptr)
 	NNCommand(conn);
 	return;
     }
-    if (GroupBounds(conn, group, &artBeg, &artEnd) < 0) {
+    if ((empty = GroupBounds(conn, group, &artBeg, &artEnd)) < 0) {
 	MBLogPrintf(conn, &conn->co_TMBuf, "411 No such group %s\r\n", ReplyEcho(group));
 	NNCommand(conn);
 	return;
@@ -850,13 +866,13 @@ NNTPListGroup(Connection *conn, char **pptr)
     }
 
     /* only now: a refused range leaves the client's group alone (D-615) */
-    SetGroup(conn, group, artBeg, artEnd);
+    SetGroup(conn, group, artBeg, artEnd, empty);
     {
 	artno_t nb = artno_nb(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_Numbering);
 	artno_t ne = artno_ne(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_Numbering);
 
 	MBLogPrintf(conn, &conn->co_TMBuf, "211 %lld %lld %lld %s list follows\r\n",
-	    ne - nb + 1, nb, ne, conn->co_GroupName);
+	    empty ? 0LL : ne - nb + 1, nb, ne, conn->co_GroupName);
     }
     /*
      * The end is inclusive: "end + 1" wrapped negative for an end of
@@ -867,9 +883,58 @@ NNTPListGroup(Connection *conn, char **pptr)
     NNListGroup(conn);
 }
 
+#ifdef SQLITE_READER_ENABLED
+typedef struct {
+    Connection *conn;
+    int steps;
+} NumberPass;
+
+static int
+ListNumberReady(void *arg)
+{
+    NumberPass *pass = arg;
+    Connection *conn = pass->conn;
+
+    if (++pass->steps > 10000) {
+	FD_SET(conn->co_Desc->d_Fd, &WFds);
+	return 0;
+    }
+    return conn->co_TMBuf.mh_Bytes < MBUF_HIWAT;
+}
+
+static void
+ListNumber(void *arg, artno_t number, const char *header, int len, int size, int lines)
+{
+    Connection *conn = ((NumberPass *)arg)->conn;
+
+    MBPrintf(&conn->co_TMBuf, "%lld\r\n",
+	artno_art(conn->co_ArtBeg, conn->co_ArtEnd, number, conn->co_Numbering));
+}
+#endif
+
 void
 NNListGroup(Connection *conn)
 {
+#ifdef SQLITE_READER_ENABLED
+    if (DOpts.ReaderOverSqlite) {
+	NumberPass pass = { conn, 0 };
+	OverStoreRange range = {
+	    .group = conn->co_GroupName, .next = conn->co_ListBegNo,
+	    .last = conn->co_ListEndNo, .context = &pass,
+	    .canContinue = ListNumberReady, .emit = ListNumber
+	};
+
+	conn->co_Func = NNListGroup;
+	conn->co_State = "listgr";
+	if (!OverStoreReadRange(&range) || range.done) {
+	    MBPrintf(&conn->co_TMBuf, ".\r\n");
+	    NNCommand(conn);
+	} else {
+	    conn->co_ListBegNo = range.next;
+	}
+	return;
+    }
+#endif
     OverInfo *ov = (conn->co_GroupName) ? GetOverInfo(conn->co_GroupName) : NULL;
     /* no overview yet: nothing to list */
     int done = (ov == NULL || conn->co_ListBegNo > conn->co_ListEndNo);

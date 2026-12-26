@@ -287,6 +287,9 @@ struct DiabloOpts {
     int ReaderListMaxLen;	/* readerlistmaxlen: longest LIST/XGTITLE wildmat, 0 = no limit */
     int ReaderXPatMaxLen;	/* readerxpatmaxlen: longest XPAT pattern, 0 = no limit */
     int ReaderXOverMode;
+    int ReaderOverSqlite;	/* DOVS instead of native group files */
+    int ReaderOverLive;		/* v2 writer and WAL instead of a v1 snapshot */
+    char *ReaderOverDb;
     int ReaderCanLock;		/* readercanlock: CANLOCK_* */
     int ReaderSupersedeLock;	/* readersupersedelock: CANLOCK_*, or CANLOCK_INHERIT */
     int ReaderAutoAddToActive;

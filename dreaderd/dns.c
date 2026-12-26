@@ -5996,11 +5996,12 @@ SetAuthDetails(DnsRes *dres, char *which)
 	dres->dr_Flags |= DF_READ;
     else
 	dres->dr_Flags &= ~DF_READ;
-    if (dres->dr_ReaderDef->rd_Post)
+    /* SQLite overview accepts feeds only in live mode. No local posting. */
+    if (dres->dr_ReaderDef->rd_Post && !DOpts.ReaderOverSqlite)
 	dres->dr_Flags |= DF_POST;
     else
 	dres->dr_Flags &= ~DF_POST;
-    if (dres->dr_ReaderDef->rd_Feed)
+    if (dres->dr_ReaderDef->rd_Feed && (!DOpts.ReaderOverSqlite || DOpts.ReaderOverLive))
 	dres->dr_Flags |= DF_FEED;
     else
 	dres->dr_Flags &= ~DF_FEED;

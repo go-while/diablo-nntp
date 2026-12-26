@@ -27,7 +27,8 @@ typedef struct OverStoreRange {
  * - Both callbacks must be set. canContinue is called once before each
  *   step and counts steps (and may FD_SET the descriptor), so call it
  *   exactly once per step. A step is one number, or one datafile
- *   window with USE_OVER_MADVISE. It returns zero to stop at once;
+ *   window with USE_OVER_MADVISE. A SQLite step is one membership (even hidden),
+ *   skipping gaps by index. The callback returns zero to stop at once;
  *   next then names the first number not yet visited.
  * - The header is NUL-terminated at headerLen: OutputOverview scans each
  *   line to the NUL, not to headerLen. It is valid only inside emit,
@@ -81,5 +82,26 @@ int OverStoreReadPoint(const char *group, artno_t number, OverStorePoint *point)
  * caller handles group access policy, NNTP replies and any spool fallback.
  */
 artno_t OverStoreFindMessageId(const char *group, const char *msgid, artno_t maxScan);
+
+#ifdef SQLITE_READER_ENABLED
+int OvSqliteOpen(int checkOnly);
+int OvWriterCheck(Connection *, const char *);
+int OvWriterAvailable(void);
+void OvWriterDetach(Connection *);
+int OvWriterSelect(int, fd_set *, fd_set *, struct timeval *);
+void OvWriterDispatch(fd_set *, fd_set *);
+void OvArticleDone(Connection *, char *, int);
+void OvWriterBegin(Connection *, ArtNumAss *, const char *, const char *);
+int OvWriterFinish(Connection *, const char *, int, char *);
+void OvWriterCancel(Connection *, artno_t, const char *, const char *, const char *);
+int OvSqliteCancelTarget(const char *, const char *, artno_t *, char *, OverStorePoint *);
+void OvSqliteIdentity(uint64_t *dev, uint64_t *ino);
+int OvSqliteNumbers(const char *group, artno_t *low, artno_t *high, int *empty);
+int OvSqliteSeek(const char *group, artno_t *cursor, artno_t limit, int forward);
+int OvSqliteBounds(const char *group, artno_t *low, artno_t high);
+int OvSqlitePoint(const char *group, artno_t number, OverStorePoint *point);
+int OvSqliteRange(OverStoreRange *range);
+artno_t OvSqliteFind(const char *group, const char *msgid, artno_t maxScan);
+#endif
 
 #endif

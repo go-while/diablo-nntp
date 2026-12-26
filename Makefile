@@ -70,7 +70,8 @@ CPPFLAGS += -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64
 CPPFLAGS += -D_XOPEN_SOURCE=600 -D__EXTENSIONS__
 
 # illumos networking libraries.
-LDLIBS += -lnsl -lsocket -lposix4 -lmd
+ILLUMOS_NET_LIBS = -lnsl -lsocket -lposix4
+LDLIBS += $(ILLUMOS_NET_LIBS) -lmd
 
 # Compatibility implementation for libradius srandomdev().
 ILLUMOS_COMPAT_OBJS = obj/compat_srandomdev.o
@@ -106,7 +107,7 @@ DR_SRCS = \
     dreaderd/wildorcmp.c dreaderd/cancel.c \
     dreaderd/post-addr-ck.c dreaderd/cleanfrom.c \
     dreaderd/msg.c dreaderd/dfa.c dreaderd/filealloc.c \
-    dreaderd/crypto.c dreaderd/dnscache.c
+    dreaderd/crypto.c dreaderd/dnscache.c dreaderd/ovsqlite.c dreaderd/ovwriter.c
 
 UTIL_PROGS = \
     dicmd drcmd didump dilookup dexpire didate \
@@ -203,7 +204,7 @@ obj/libdreader.a: $(DR_LIB_OBJS)
 # Reader daemon
 
 dbin/dreaderd: $(DR_OBJS) $(ILLUMOS_COMPAT_OBJS) obj/libfilter.a obj/libdiablo.a | dbin
-	$(CC) $(LDFLAGS) $(DR_OBJS) $(ILLUMOS_COMPAT_OBJS) -o $@ $(LDLIBS)
+	$(CC) $(LDFLAGS) $(DR_OBJS) $(ILLUMOS_COMPAT_OBJS) -o $@ $(LDLIBS) $(SQLITE_READER_LIBS)
 
 # Utility executables
 
@@ -213,6 +214,15 @@ dbin/$(1): obj/util_$(1).o obj/libfilter.a obj/libdiablo.a | dbin
 endef
 
 $(foreach prog,$(UTIL_PROGS),$(eval $(call util_rule,$(prog))))
+
+ifneq ($(strip $(SQLITE_READER_LIBS)),)
+all: dbin/doverwriter
+dbin/doverwriter: util/doverwriter.c | dbin
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(SQLITE_READER_LIBS) -lcrypto $(ILLUMOS_NET_LIBS)
+
+obj/writer-test: tests/overview/writer_driver.c util/doverwriter.c | obj
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(SQLITE_READER_LIBS) -lcrypto $(ILLUMOS_NET_LIBS)
+endif
 
 # Native source reader for the opt-in offline SQLite tool.
 $(eval $(call util_rule,doverstore-export))
@@ -225,7 +235,7 @@ obj/ovlegacy_test.o: tests/overview/legacy_oracle.c $(PROTOS) | obj
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 dbin/ovlegacy-test: obj/ovlegacy_test.o obj/ovlegacy_main.o $(DR_LIB_OBJS) $(ILLUMOS_COMPAT_OBJS) obj/libfilter.a obj/libdiablo.a | dbin
-	$(CC) $(LDFLAGS) obj/ovlegacy_test.o obj/ovlegacy_main.o $(DR_LIB_OBJS) $(ILLUMOS_COMPAT_OBJS) -o $@ $(LDLIBS)
+	$(CC) $(LDFLAGS) obj/ovlegacy_test.o obj/ovlegacy_main.o $(DR_LIB_OBJS) $(ILLUMOS_COMPAT_OBJS) -o $@ $(LDLIBS) $(SQLITE_READER_LIBS)
 
 # Support executables
 

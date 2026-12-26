@@ -10,6 +10,7 @@
  */
 
 #include "defs.h"
+#include "overstore.h"
 
 Prototype void NNTPQuit(Connection *conn, char **pptr);
 Prototype void NNTPAuthInfo(Connection *conn, char **pptr);
@@ -24,7 +25,7 @@ Prototype void NNTPNext(Connection *conn, char **pptr);
 Prototype void NNTPStat(Connection *conn, char **pptr);
 Prototype int SelectGroup(Connection *conn, const char *group);
 Prototype int GroupBounds(Connection *conn, const char *group, artno_t *pbeg, artno_t *pend);
-Prototype void SetGroup(Connection *conn, const char *group, artno_t artBeg, artno_t artEnd);
+Prototype void SetGroup(Connection *conn, const char *group, artno_t artBeg, artno_t artEnd, int empty);
 Prototype int ArtNoWindow(const char *group, artno_t *pbeg, artno_t *pend);
 Prototype const char *ArtDeniedReply(const Connection *conn);
 Prototype int ArtAccessCheckNeeded(const Connection *conn);
@@ -199,6 +200,7 @@ NNTPGroup(Connection *conn, char **pptr)
     char *group = parseword(pptr, " \t");
     artno_t dispArtBeg;
     artno_t dispArtEnd;
+    int empty;
 
     ++conn->co_Auth.dr_GrpCount;
 
@@ -209,7 +211,7 @@ NNTPGroup(Connection *conn, char **pptr)
 	NNCommand(conn);
 	return;
     }
-    if (SelectGroup(conn, group) < 0) {
+    if ((empty = SelectGroup(conn, group)) < 0) {
 	MBLogPrintf(conn, &conn->co_TMBuf, "411 No such group %s\r\n", ReplyEcho(group));
 	NNCommand(conn);
 	return;
@@ -218,7 +220,7 @@ NNTPGroup(Connection *conn, char **pptr)
     dispArtEnd = artno_ne(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_Numbering);
 
     MBLogPrintf(conn, &conn->co_TMBuf, "211 %lld %lld %lld %s\r\n",
-	dispArtEnd - dispArtBeg + 1, dispArtBeg, dispArtEnd, group
+	empty ? 0LL : dispArtEnd - dispArtBeg + 1, dispArtBeg, dispArtEnd, group
     );
     NNCommand(conn);
 }
@@ -395,9 +397,20 @@ ArtNoWindow(const char *group, artno_t *pbeg, artno_t *pend)
 
     if ((rec = KPDBReadRecord(KDBActive, group, KP_LOCK_RO, &recLen)) == NULL)
 	return(-1);
+#ifdef SQLITE_READER_ENABLED
+    if (DOpts.ReaderOverLive) {
+	KPDBUnlock(KDBActive, rec);
+	if (!OvSqliteNumbers(group, &artBeg, &artEnd, NULL))
+	    return -1;
+	goto clamp;
+    }
+#endif
     artBeg = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "0"), NULL, 10);
     artEnd = strtoll(KPDBGetField(rec, recLen, "NE", NULL, "0"), NULL, 10);
     KPDBUnlock(KDBActive, rec);
+#ifdef SQLITE_READER_ENABLED
+clamp:
+#endif
     if (artEnd > LLONG_MIN + 0x7FFFFFFFLL && artBeg < artEnd - 0x7FFFFFFFLL)
 	artBeg = artEnd - 0x7FFFFFFFLL;
     *pbeg = artBeg;
@@ -408,8 +421,9 @@ ArtNoWindow(const char *group, artno_t *pbeg, artno_t *pend)
 /*
  * GroupBounds() - the numbers of group for GROUP and LISTGROUP: check the
  *		   reader's group access, read the active record, fix up the
- *		   range.  Returns 0, or -1 if there is no such group (for
- *		   this reader).
+ *		   range. Return -1 for no such group, 1 for a known empty
+ *		   live group and 0 otherwise. At LLONG_MAX the watermarks
+ *		   alone cannot distinguish an empty group from one article.
  */
 int
 GroupBounds(Connection *conn, const char *group, artno_t *pbeg, artno_t *pend)
@@ -433,6 +447,18 @@ GroupBounds(Connection *conn, const char *group, artno_t *pbeg, artno_t *pend)
      * Handle range fixup
      */
 
+#ifdef SQLITE_READER_ENABLED
+    if (DOpts.ReaderOverSqlite) {
+	if (DOpts.ReaderOverLive) {
+	    int empty;
+
+	    return(OvSqliteNumbers(group, pbeg, pend, &empty) ? empty : -1);
+	}
+	*pbeg = artBeg;
+	*pend = artEnd;
+	return(OvSqliteBounds(group, pbeg, artEnd) ? 0 : -1);
+    }
+#endif
     if (artBeg > artEnd) {
 	artBeg = artEnd;
     }
@@ -470,7 +496,7 @@ GroupBounds(Connection *conn, const char *group, artno_t *pbeg, artno_t *pend)
  *		GroupBounds() gave, and the first one the current article.
  */
 void
-SetGroup(Connection *conn, const char *group, artno_t artBeg, artno_t artEnd)
+SetGroup(Connection *conn, const char *group, artno_t artBeg, artno_t artEnd, int empty)
 {
     GroupStats(conn);
     conn->co_ClientGroupCount++;
@@ -483,21 +509,22 @@ SetGroup(Connection *conn, const char *group, artno_t artBeg, artno_t artEnd)
     conn->co_ArtNo = artno_low(artBeg, artEnd, conn->co_Numbering);
     conn->co_ArtBeg = artBeg;
     conn->co_ArtEnd = artEnd;
-    if (artEnd < artBeg)
+    if (empty || artEnd < artBeg)
 	conn->co_ArtNo = 0;	/* empty: no current article */
 }
 
-/* SelectGroup() - both, as GROUP does.  Returns 0, or -1 as GroupBounds() */
+/* SelectGroup() - both, as GROUP does. Returns the result of GroupBounds(). */
 int
 SelectGroup(Connection *conn, const char *group)
 {
     artno_t artBeg;
     artno_t artEnd;
+    int empty;
 
-    if (GroupBounds(conn, group, &artBeg, &artEnd) < 0)
+    if ((empty = GroupBounds(conn, group, &artBeg, &artEnd)) < 0)
 	return(-1);
-    SetGroup(conn, group, artBeg, artEnd);
-    return(0);
+    SetGroup(conn, group, artBeg, artEnd, empty);
+    return(empty);
 }
 
 /*
@@ -533,7 +560,78 @@ IsArticleNumber(const char *s)
     return(1);
 }
 
-void 
+#ifdef SQLITE_READER_ENABLED
+/* A gap can cover billions of numbers. Seek to actual rows, and give
+ * other connections a turn if a page of them has aged out. */
+static void
+SqliteMove(Connection *conn, int forward)
+{
+    artno_t saved = conn->co_ArtNo;
+    artno_t end = conn->co_ListEndNo;
+    artno_t *cursor = &conn->co_ListBegNo;
+    int found = OvSqliteSeek(conn->co_GroupName, cursor, end, forward);
+
+    if (found > 0) {
+	const char *id;
+	int len;
+
+	conn->co_ArtNo = *cursor;
+	if (NNRetrieveHead(conn, &len, &id, NULL, NULL, NULL)) {
+	    MBLogPrintf(conn, &conn->co_TMBuf,
+		"223 %lld %s Article retrieved; request text separately.\r\n",
+		artno_art(conn->co_ArtBeg, conn->co_ArtEnd, *cursor, conn->co_Numbering), id);
+	    NNCommand(conn);
+	    return;
+	}
+	conn->co_ArtNo = saved;
+	if (*cursor == end)
+	    found = 0;
+	else
+	    *cursor += forward ? 1 : -1;
+    }
+    if (found) {
+	FD_SET(conn->co_Desc->d_Fd, &WFds);
+	return;
+    }
+    MBLogPrintf(conn, &conn->co_TMBuf, "%s", forward ?
+	"421 No next to retrieve.\r\n" : "422 No previous to retrieve.\r\n");
+    NNCommand(conn);
+}
+
+static void SqliteNext(Connection *conn) { SqliteMove(conn, 1); }
+static void SqliteLast(Connection *conn) { SqliteMove(conn, 0); }
+
+static void
+SqliteStartMove(Connection *conn, int forward, int window, artno_t low, artno_t high)
+{
+    artno_t beg = conn->co_ArtBeg;
+    artno_t end = conn->co_ArtEnd;
+    artno_t cur = conn->co_ArtNo;
+    int mode = conn->co_Numbering;
+
+    if (mode == CON_WINDOW && !forward && beg < end - 500000000)
+	beg = end - 500000000;
+    if (mode == CON_RFC3977 && forward && end > 0x7FFFFFFFLL)
+	end = 0x7FFFFFFFLL;
+    if (low < beg)
+	low = beg;
+    if (high > end)
+	high = end;
+    if (window || low > high || (forward ? cur >= high : cur <= low)) {
+	MBLogPrintf(conn, &conn->co_TMBuf, "%s", forward ?
+	    "421 No next to retrieve.\r\n" : "422 No previous to retrieve.\r\n");
+	NNCommand(conn);
+	return;
+    }
+    conn->co_ListBegNo = forward ? (cur < low ? low : cur + 1) : (cur > high ? high : cur - 1);
+    conn->co_ListEndNo = forward ? high : low;
+    conn->co_Func = forward ? SqliteNext : SqliteLast;
+    conn->co_State = forward ? "next" : "last";
+    SqliteMove(conn, forward);
+}
+#endif
+
+void
 NNTPLast(Connection *conn, char **pptr)
 {
     artno_t saveArtNo = conn->co_ArtNo;
@@ -565,6 +663,12 @@ NNTPLast(Connection *conn, char **pptr)
      * NE may have moved since (D-344).
      */
     window = ArtNoWindow(conn->co_GroupName, &low, &high);
+#ifdef SQLITE_READER_ENABLED
+    if (DOpts.ReaderOverSqlite) {
+	SqliteStartMove(conn, 0, window, window ? 0 : low, window ? 0 : high);
+	return;
+    }
+#endif
     if (conn->co_ArtNo > conn->co_ArtEnd &&
 	(ov = GetOverInfo(conn->co_GroupName)) != NULL) {
 	maxArts = ov->ov_Head->oh_MaxArts;
@@ -632,6 +736,12 @@ NNTPNext(Connection *conn, char **pptr)
      * NE may have moved since (D-344).
      */
     window = ArtNoWindow(conn->co_GroupName, &low, &high);
+#ifdef SQLITE_READER_ENABLED
+    if (DOpts.ReaderOverSqlite) {
+	SqliteStartMove(conn, 1, window, window ? 0 : low, window ? 0 : high);
+	return;
+    }
+#endif
     /* no index, no article: look for it once, not again for each number */
     if ((ov = GetOverInfo(conn->co_GroupName)) == NULL)
 	window = -1;
@@ -948,4 +1058,3 @@ DumpOVHeaders(Connection *conn, const char *ovdata, int ovlen)
 	ovdata += i;
     }
 }
-

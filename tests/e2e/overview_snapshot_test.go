@@ -1,0 +1,147 @@
+package e2e
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func snapshotConfig(t *testing.T, s *Site, db string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(s.Dir, "diablo.config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.WriteFile(t, "diablo.config", string(data)+"\nreaderoverstore sqlite\nreaderoverdb "+db+"\n")
+}
+
+func rejectSnapshot(t *testing.T, s *Site, want string) {
+	t.Helper()
+	out, err := runWith(t, s, "", nil, "dreaderd", "-t", "-p", PathHost, "-h", PathHost)
+	if err == nil || !strings.Contains(out, want) {
+		t.Fatalf("want startup rejection containing %q, got %v %s", want, err, out)
+	}
+}
+
+func TestSQLiteReaderDisabled(t *testing.T) {
+	if os.Getenv("E2E_SQLITE_READER") != "0" {
+		t.Skip("set E2E_SQLITE_READER=0 to test the default build")
+	}
+	_, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, NoStart: true})
+	snapshotConfig(t, s, filepath.Join(s.Dir, "missing.sqlite"))
+	rejectSnapshot(t, s, "--with-sqlite")
+}
+
+// Use the converted CRC fixture in TestOfflineOverviewSQLite. Compare wire
+// output with the original reader, including its holes and XPAT continuation.
+func testSQLiteSnapshotReader(t *testing.T, s *Site, database, id, high string) {
+	t.Helper()
+	s.WriteFile(t, "dreader.access", strings.Replace(DefaultReaderAccess, "readerdef rp\n", "readerdef rp\n    allownewnews yes\n", 1))
+	capture := func(sql bool) map[string]string {
+		t.Helper()
+		startReader(t, s, s.Addr)
+		defer s.Proc.Stop()
+		c := s.Reader(t)
+		defer c.Close()
+		if sql {
+			if !strings.HasPrefix(c.Greeting, "201 ") {
+				t.Fatalf("snapshot greeting %q", c.Greeting)
+			}
+			c.ExpectCmd(440, "POST")
+			peer := s.dialFrom(t, PeerIP)
+			peer.Close()
+			if !strings.HasPrefix(peer.Greeting, "502 ") {
+				t.Fatalf("feed-only peer admitted by snapshot reader: %q", peer.Greeting)
+			}
+		}
+		replies := map[string]string{}
+		get := func(code int, cmd string, multi bool) {
+			t.Helper()
+			reply := c.ExpectCmd(code, "%s", cmd)
+			if multi {
+				reply += "\n" + string(c.RawUntilDot())
+			}
+			replies[cmd] = reply
+		}
+		get(211, "GROUP e2e.test", false)
+		get(224, "OVER 1-72", true)
+		rows := replies["OVER 1-72"]
+		if !strings.Contains(rows, id) || !strings.Contains(rows, "e2e.other:"+high) || strings.Count(rows, "\tsnapshot article ") != 68 {
+			t.Fatalf("unexpected range or crosspost, got %d overview rows", strings.Count(rows, "\tsnapshot article "))
+		}
+		get(224, "XOVER 1-72", true)
+		get(225, "HDR Subject 1-72", true)
+		get(221, "XPAT Subject 1-72 *", true)
+		get(211, "LISTGROUP e2e.test", true)
+		get(221, "HEAD 1", true)
+		get(224, "OVER "+id, true)
+		get(225, "HDR Subject "+id, true)
+		for _, n := range []string{"2", "3", "4", "5"} {
+			get(423, "STAT "+n, false)
+		}
+		get(223, "STAT 1", false)
+		get(223, "NEXT", false)
+		get(223, "LAST", false)
+		get(230, "NEWNEWS e2e.test 000101 000000 GMT", true)
+		get(223, "STAT", false)
+		get(220, "ARTICLE 1", true)
+		get(211, "GROUP e2e.other", false)
+		get(224, "OVER "+high, true)
+		get(211, "LISTGROUP e2e.other", true)
+		get(211, "GROUP e2e.empty", false)
+		c.ExpectCmd(205, "QUIT")
+		return replies
+	}
+	want := capture(false)
+	native := filepath.Join(s.Dir, "spool", "group")
+	if err := os.Rename(native, native+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(native, 0700); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(s.Dir, "reader.sqlite")
+	snapshotConfig(t, s, db)
+	rejectSnapshot(t, s, "readeroverdb")
+	data, err := os.ReadFile(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeOver(t, db, data)
+	for _, sql := range []string{"DELETE FROM snapshot", "PRAGMA user_version=9", "PRAGMA application_id=0", "DROP INDEX article_by_message_id", "UPDATE newsgroup SET high=high+1"} {
+		cmd := exec.Command("python3", "-c", "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); db.execute(sys.argv[2]); db.commit(); db.close()", db, sql)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+		rejectSnapshot(t, s, "readeroverdb")
+		writeOver(t, db, data)
+	}
+	for _, suffix := range []string{"-journal", "-wal", "-shm"} {
+		writeOver(t, db+suffix, []byte("stale"))
+		rejectSnapshot(t, s, "readeroverdb")
+		if err := os.Remove(db + suffix); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(db, 0444); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runWith(t, s, "", nil, "dreaderd", "-t", "-M", "0", "-p", PathHost, "-h", PathHost); err == nil || !strings.Contains(out, "at least one reader fork") {
+		t.Fatalf("accepted feed-only configuration: %v %s", err, out)
+	}
+	got := capture(true)
+	for cmd, w := range want {
+		if got[cmd] != w {
+			t.Errorf("%s: snapshot and native replies differ (%x vs %x)", cmd, sha256.Sum256([]byte(got[cmd])), sha256.Sum256([]byte(w)))
+		}
+	}
+	if after, err := os.ReadFile(db); err != nil || !bytes.Equal(after, data) {
+		t.Fatalf("reader changed the snapshot: %v", err)
+	}
+	t.Logf("SQLite reader matched %d native replies with the native group tree removed", len(want))
+}
