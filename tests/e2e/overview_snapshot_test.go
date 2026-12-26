@@ -176,6 +176,77 @@ func TestSQLiteReaderStaleRecord(t *testing.T) {
 	}
 }
 
+// clockSource gives gettimeofday() the second in CLOCK_FILE, always.
+const clockSource = `#include <stdio.h>
+#include <stdlib.h>
+#include <sys/time.h>
+#ifdef __FreeBSD__
+#define void_tz struct timezone
+#else
+#define void_tz void
+#endif
+int
+gettimeofday(struct timeval *restrict tv, void_tz *restrict tz)
+{
+    FILE *f = fopen(getenv("CLOCK_FILE"), "r");
+    long now = 0;
+
+    (void)tz;
+    if (f == NULL || fscanf(f, "%ld", &now) != 1)
+	abort();
+    fclose(f);
+    tv->tv_sec = now;
+    tv->tv_usec = 0;
+    return 0;
+}
+`
+
+// TestSQLiteReaderAgeLimit: with a limit of 0.01 days (l0.01) an article goes at the same second
+// as with the native reader. 0.01*86400.0 is 864, 0.01*24.0*60.0*60.0 a little less.
+func TestSQLiteReaderAgeLimit(t *testing.T) {
+	if os.Getenv("E2E_SQLITE_READER") != "1" {
+		t.Skip("requires SQLite reader and converter")
+	}
+	st, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, Files: map[string]string{"dexpire.ctl": "*:x30:l0.01\n"}})
+	received := time.Now().Unix()
+	feedReader(t, s, st, "e2e.test", newArticle(msgID(t), "e2e.test", "age", "body"))
+	waitGroup(t, s, "211 1 1 1")
+	s.Proc.Stop()
+	clock := filepath.Join(s.Dir, "clock")
+	s.Env = append(s.Env, lockFaultEnv(preloadShim(t, "clock", clockSource)), "CLOCK_FILE="+clock)
+	at := func(age int64) {
+		t.Helper()
+		s.WriteFile(t, "clock.new", fmt.Sprint(received+age))
+		if err := os.Rename(clock+".new", clock); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replies := func() (codes []int) {
+		t.Helper()
+		at(0)
+		startReader(t, s, s.Addr)
+		defer s.Proc.Stop()
+		c := s.Reader(t)
+		defer c.Close()
+		c.ExpectCmd(211, "GROUP e2e.test")
+		for age := int64(862); age < 875; age++ { // the feed can take some seconds
+			at(age)
+			code, _ := c.Cmd("STAT 1")
+			codes = append(codes, code)
+		}
+		return codes
+	}
+	want := replies()
+	if want[0] != 223 || want[len(want)-1] != 423 {
+		t.Fatalf("native reader: %v, want 223 first and 423 last", want)
+	}
+	useSnapshot(t, s)
+	if got := replies(); !slices.Equal(got, want) {
+		t.Errorf("SQLite: %v\nnative: %v", got, want)
+	}
+}
+
 // TestSQLiteReaderNocemQueue: a notice that is queued when the snapshot reader starts stays in
 // the queue, and the native overview stays as it is. A start with the native reader then hides
 // the article.

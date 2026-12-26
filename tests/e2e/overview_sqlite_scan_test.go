@@ -4,8 +4,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Count work, not elapsed time. A single sqlite3_step must not scan the
@@ -138,6 +140,24 @@ with sqlite3.connect(sys.argv[2]) as d:
 		}
 		defer os.Chmod(path, 0o644)
 		rejectSnapshot(t, s, "cannot open "+path+" read-write: ")
+	})
+	t.Run("lock", func(t *testing.T) {
+		env, dir := s.Env, t.TempDir()
+		defer func() { s.Env = env }()
+		on, log := filepath.Join(dir, "on"), filepath.Join(dir, "log")
+		writeOver(t, on, nil)
+		s.Env = append(slices.Clip(env), lockFaultEnv(lockFaultShim(t)), "LOCKFAULT=enolck", "LOCKFAULT_FILE=dactive.kp", "LOCKFAULT_ON="+on, "LOCKFAULT_LOG="+log)
+		rejectSnapshot(t, s, "cannot lock ")
+		os.Remove(log)
+		go func() { // the lock works after the first failure
+			for i := 0; i < 1000 && !exists(log); i++ {
+				time.Sleep(10 * time.Millisecond)
+			}
+			os.Remove(on)
+		}()
+		if out, err := runWith(t, s, "", nil, "dreaderd", "-t", "-p", PathHost, "-h", PathHost); err != nil || !exists(log) {
+			t.Errorf("one failed lock: %v %s", err, out)
+		}
 	})
 	// started with the read-only database
 	mark := filepath.Join(t.TempDir(), "work")
