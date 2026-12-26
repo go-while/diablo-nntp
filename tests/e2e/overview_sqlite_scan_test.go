@@ -65,8 +65,9 @@ func TestSQLiteReaderScan(t *testing.T) {
 		t.Skip("requires SQLite reader and converter")
 	}
 	_, spool := spoolStore(t)
-	s := NewReaderSite(t, ReaderOptions{NoStart: true, Spool: spool, Groups: []string{"e2e.test"}, Files: map[string]string{"dexpire.ctl": "*:x30:l1:a60000\n"}})
+	s := NewReaderSite(t, ReaderOptions{NoStart: true, Spool: spool, Groups: []string{"e2e.test", "e2e.other"}, Files: map[string]string{"dexpire.ctl": "*:x30:l1:a60000\n"}})
 	s.Run(t, "dgrpctl", "adjust", "e2e.test", "NE", "=60000")
+	s.Run(t, "dgrpctl", "adjust", "e2e.other", "NE", "=1")
 	db := filepath.Join(s.Dir, "aged.db")
 	snapshotConfig(t, s, db)
 	t.Run("missing", func(t *testing.T) { rejectSnapshot(t, s, "No such file") })
@@ -78,7 +79,7 @@ now=int(time.time())
 with sqlite3.connect(sys.argv[2]) as d:
  d.executescript(SCHEMA)
  d.execute("INSERT INTO snapshot VALUES (1,?)",(now-172800,))
- d.execute("INSERT INTO newsgroup VALUES (1,?,1,60000,1,0)",(b'e2e.test',))
+ d.execute("INSERT INTO newsgroup VALUES (1,?,1,60000,1,0),(2,?,1,1,1,0)",(b'e2e.test',b'e2e.other'))
  for i in [*range(1,14001),60000]:
   a=store_article(d,b"Subject: item\r\nMessage-ID: <%d@test.invalid>\r\nFrom: a@test.invalid\r\nDate: Tue, 1 Jan 2019 00:00:00 GMT\r\n"%i)
   d.execute("INSERT INTO membership VALUES(1,?,?,?,128,1)",(i,a,now if i in (2,60000) else now-172800))
@@ -90,6 +91,27 @@ with sqlite3.connect(sys.argv[2]) as d:
 		s.Run(t, "dgrpctl", "adjust", "e2e.test", "NE", "=59999")
 		defer s.Run(t, "dgrpctl", "adjust", "e2e.test", "NE", "=60000")
 		rejectSnapshot(t, s, "groups or bounds differ")
+	})
+	// e2e.test has two records and e2e.other none: as many records as groups in the snapshot
+	t.Run("duplicate", func(t *testing.T) {
+		path := filepath.Join(s.Dir, "dactive.kp")
+		active, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writeOver(t, path, active)
+		var lines []string
+		for _, line := range strings.SplitAfter(string(active), "\n") {
+			if strings.HasPrefix(line, "+") && strings.Contains(line, ":e2e.other ") {
+				continue
+			}
+			lines = append(lines, line)
+			if strings.HasPrefix(line, "+") {
+				lines = append(lines, line)
+			}
+		}
+		writeOver(t, path, []byte(strings.Join(lines, "")))
+		rejectSnapshot(t, s, "group e2e.test has two records")
 	})
 	mark := filepath.Join(t.TempDir(), "work")
 	s.Env = append(s.Env, lockFaultEnv(preloadShim(t, "sqlitework", withMark(sqliteWork))), "SHIM_MARK="+mark)

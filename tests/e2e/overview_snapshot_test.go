@@ -2,12 +2,14 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func snapshotConfig(t *testing.T, s *Site, db string) {
@@ -19,11 +21,23 @@ func snapshotConfig(t *testing.T, s *Site, db string) {
 	s.WriteFile(t, "diablo.config", string(data)+"\nreaderoverstore sqlite\nreaderoverdb "+db+"\n")
 }
 
+// rejectSnapshot wants the message want from dreaderd -t and from a start, and no reader.
 func rejectSnapshot(t *testing.T, s *Site, want string) {
 	t.Helper()
-	out, err := runWith(t, s, "", nil, "dreaderd", "-t", "-p", PathHost, "-h", PathHost)
-	if err == nil || !strings.Contains(out, want) {
-		t.Fatalf("want startup rejection containing %q, got %v %s", want, err, out)
+	for _, mode := range []string{"-t", "-d"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		cmd := exec.CommandContext(ctx, filepath.Join(s.Bin, "dreaderd"), mode, "-p", PathHost, "-h", PathHost, "-P", s.Addr)
+		cmd.Dir, cmd.Env, cmd.WaitDelay = s.Dir, append(os.Environ(), s.Env...), time.Second
+		out, err := cmd.CombinedOutput()
+		if ctx.Err() != nil {
+			t.Errorf("dreaderd %s runs, want a rejection containing %q", mode, want)
+		} else if err == nil || !strings.Contains(string(out), want) {
+			t.Errorf("dreaderd %s: want a rejection containing %q, got %v %s", mode, want, err, out)
+		}
+		cancel()
+	}
+	if t.Failed() {
+		t.FailNow()
 	}
 }
 

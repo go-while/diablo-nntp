@@ -15,6 +15,7 @@
 static sqlite3 *db;
 static sqlite3_stmt *bounds, *lookup, *findId, *adjacent[2];
 static char *pointHeader;
+static char catalogWhy[PATH_MAX + 64];	/* set when catalogMatches() returns 0 */
 
 static int
 scalar(const char *sql, const char *want)
@@ -37,6 +38,7 @@ prepare(sqlite3_stmt **s, const char *sql)
 
 /* LIST and NEWNEWS still walk dactive.kp. Reject a missing group or
  * different watermarks before offering service, including empty groups.
+ * A group with two records would hide a missing one from the count.
  * The converter's verify command checks the article data offline. */
 static int
 catalogMatches(void)
@@ -47,11 +49,17 @@ catalogMatches(void)
     ssize_t len;
     long long groups = 0;
     char expected[32];
+    sqlite3_stmt *seen = NULL;
     int ok = 0;
 
+    snprintf(catalogWhy, sizeof(catalogWhy), "active groups or bounds differ from snapshot");
     if (!f)
 	return 0;
-    if (getline(&line, &cap, f) < 0 || strncmp(line, "$V00.00 ", 8))
+    if (getline(&line, &cap, f) < 0 || strncmp(line, "$V00.00 ", 8) ||
+	sqlite3_exec(db, "PRAGMA temp_store=MEMORY;"
+	    "CREATE TEMP TABLE seen(name BLOB PRIMARY KEY) WITHOUT ROWID",
+	    NULL, NULL, NULL) != SQLITE_OK ||
+	!prepare(&seen, "INSERT INTO seen VALUES(?)"))
 	goto out;
     while ((len = getline(&line, &cap, f)) >= 0) {
 	char group[MAXGNAME];
@@ -72,11 +80,18 @@ catalogMatches(void)
 	high = strtoll(KPDBGetField(line, len, "NE", NULL, "-1"), NULL, 10);
 	if (low < 0 || high < 0 || !OvSqliteBounds(group, &low, high))
 	    goto out;
+	if (sqlite3_bind_blob(seen, 1, group, size, SQLITE_STATIC) != SQLITE_OK ||
+	    sqlite3_step(seen) != SQLITE_DONE) {
+	    snprintf(catalogWhy, sizeof(catalogWhy), "group %s has two records in the active file", group);
+	    goto out;
+	}
+	sqlite3_reset(seen);
 	++groups;
     }
     snprintf(expected, sizeof(expected), "%lld", groups);
     ok = feof(f) && !ferror(f) && scalar("SELECT count(*) FROM newsgroup", expected);
 out:
+    sqlite3_finalize(seen);
     free(line);
     fclose(f);
     return ok;
@@ -152,7 +167,7 @@ OvSqliteOpen(int checkOnly)
 	goto out;
     }
     if (checkOnly && !catalogMatches()) {
-	why = "active groups or bounds differ from snapshot";
+	why = catalogWhy;
 	goto out;
     }
     ok = 1;
