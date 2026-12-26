@@ -1249,7 +1249,8 @@ TestReaderFullSlotsRefusedLog 11
 TestReaderFullSlotsTwoListeners 1
 TestReaderFullSlotsVserverLimit 1.2
 TestReaderFullSlotsWaitLimit 2
-TestReaderFullGroupLowMark 0.10
+TestReaderFullGroupLowMark 0.15
+TestReaderFullGroupLowMarkRecord 0.05
 TestReaderGeneralLogOwner 0.00
 TestReaderPipedLogKept 1.20
 TestStartWithoutUserChange 7.00

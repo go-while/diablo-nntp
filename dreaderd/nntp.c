@@ -23,6 +23,8 @@ Prototype void NNTPLast(Connection *conn, char **pptr);
 Prototype void NNTPNext(Connection *conn, char **pptr);
 Prototype void NNTPStat(Connection *conn, char **pptr);
 Prototype int SelectGroup(Connection *conn, const char *group);
+Prototype int GroupBounds(Connection *conn, const char *group, artno_t *pbeg, artno_t *pend);
+Prototype void SetGroup(Connection *conn, const char *group, artno_t artBeg, artno_t artEnd);
 Prototype int ArtNoWindow(const char *group, artno_t *pbeg, artno_t *pend);
 Prototype const char *ArtDeniedReply(const Connection *conn);
 Prototype int ArtAccessCheckNeeded(const Connection *conn);
@@ -404,14 +406,13 @@ ArtNoWindow(const char *group, artno_t *pbeg, artno_t *pend)
 }
 
 /*
- * SelectGroup() - make group the current group, as GROUP and LISTGROUP do:
- *		   check the reader's group access, read the active record,
- *		   fix up the range and set the current article to the first.
- *		   Returns 0, or -1 if there is no such group (for this
- *		   reader).
+ * GroupBounds() - the numbers of group for GROUP and LISTGROUP: check the
+ *		   reader's group access, read the active record, fix up the
+ *		   range.  Returns 0, or -1 if there is no such group (for
+ *		   this reader).
  */
 int
-SelectGroup(Connection *conn, const char *group)
+GroupBounds(Connection *conn, const char *group, artno_t *pbeg, artno_t *pend)
 {
     int recLen;
     artno_t artBeg;
@@ -438,12 +439,16 @@ SelectGroup(Connection *conn, const char *group)
 
     if ((ov = GetOverInfo(group)) != NULL) {
 	/*
-	 * artEnd has the slot of artEnd - oh_MaxArts.  That article is
+	 * artEnd has the slot of artEnd - oh_MaxArts.  That one's record is
 	 * still there if artEnd got its number, but was then refused.
+	 * doverstore-export looks at the slot in the same way.
 	 */
 	if (artBeg <= artEnd - ov->ov_Head->oh_MaxArts) {
+	    const OverArt *oa;
+
 	    artBeg = artEnd - ov->ov_Head->oh_MaxArts;
-	    if (GetOverRecord(ov, artBeg, NULL, NULL, NULL, NULL, NULL) == NULL)
+	    oa = GetOverArt(ov, artBeg, NULL);
+	    if (!OA_ARTNOEQ(artBeg, oa->oa_ArtNo) || !OA_ARTVALID(oa))
 		++artBeg;
 	}
 	PutOverInfo(ov);
@@ -455,7 +460,18 @@ SelectGroup(Connection *conn, const char *group)
     if (artEnd == 0 && artBeg != 1) {
 	artBeg = 1;
     }
+    *pbeg = artBeg;
+    *pend = artEnd;
+    return(0);
+}
 
+/*
+ * SetGroup() - make group the current group, with the numbers that
+ *		GroupBounds() gave, and the first one the current article.
+ */
+void
+SetGroup(Connection *conn, const char *group, artno_t artBeg, artno_t artEnd)
+{
     GroupStats(conn);
     conn->co_ClientGroupCount++;
 
@@ -469,6 +485,18 @@ SelectGroup(Connection *conn, const char *group)
     conn->co_ArtEnd = artEnd;
     if (artEnd < artBeg)
 	conn->co_ArtNo = 0;	/* empty: no current article */
+}
+
+/* SelectGroup() - both, as GROUP does.  Returns 0, or -1 as GroupBounds() */
+int
+SelectGroup(Connection *conn, const char *group)
+{
+    artno_t artBeg;
+    artno_t artEnd;
+
+    if (GroupBounds(conn, group, &artBeg, &artEnd) < 0)
+	return(-1);
+    SetGroup(conn, group, artBeg, artEnd);
     return(0);
 }
 
