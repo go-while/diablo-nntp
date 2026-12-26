@@ -660,6 +660,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-668](#d-668-doverctl-clean-misses-a-signal-when-there-is-no-file-to-look-at) | Low | doverctl clean misses a signal when there is no file to look at | fixed (this PR) |
 | [D-662](#d-662-whereis-names-a-place-for-a-compressed-article-that-has-lost-its-gzip-bit) | Low | WHEREIS names a place for a compressed article that has lost its gzip bit | fixed (this PR) |
 | [D-667](#d-667-the-overview-converter-gives-a-missing-article-the-header-of-another-one) | Medium | The overview converter gives a missing article the header of another one | fixed (this PR) |
+| [D-676](#d-676-the-feeder-refuses-an-article-with-a-tab-between-two-groups) | Low | The feeder refuses an article with a TAB between two groups | fixed (this PR) |
 
 Feature requests are at the end: [F-01 Cancel-Lock](#f-01-cancel-lock-rfc-8315), [F-02 configure script](#f-02-configure-script-for-the-build-options), [F-03 refeed a whole spool](#f-03-refeed-a-whole-spool-to-another-server), [F-04 NoCeM notices](#f-04-nocem-notices), [F-05 init scripts](#f-05-init-scripts-and-adm-script-replacements), [F-06 Perl authentication](#f-06-perl-authentication-for-dreaderd), [F-07 POST as an injecting agent](#f-07-dreaderd-post-as-an-rfc-55365537-injecting-agent), [F-08 smaller overview](#f-08-smaller-overview-overview-fields-only-one-copy-per-article).
 
@@ -4109,3 +4110,7 @@ Until then, on ZFS (from the 2026-11-08 and 2026-11-09 measurements):
 Status: open, for v7. Requested by go-while on 2026-11-08; numbers from the archive test box
 on 2026-11-09.
 
+### D-676 The feeder refuses an article with a TAB between two groups
+`LoadArticle()` (`util/diablo.c:4231`; lines at main 2d462d72) looked for a TAB in the first line of `Newsgroups:` and refused the article (437 or 439 `NewsgroupsTab`), except for a TAB at the end of the line. RFC 5536 3.1.4 allows white space around the commas, and a TAB is white space there. The check was there because the line for the feeds has a TAB between its fields. Since D-206 the feeder works with a plain comma list of its own, which never has a TAB, so the check was no longer needed. A TAB on a continuation line was taken all the time, and a space at the same place too.
+Triggering input: `Newsgroups: a,<TAB>b`. Who: the readers of a server whose peers offer such an article. Effect: the article is missing. Crash: none. 7.0-REL has the same lines. Effort: S.
+Fixed (this PR): a TAB in the list counts as a space does. Between two names without a comma it separates them, as a space there does (D-206). The header itself is stored and sent as it came. `ngtab` in the `rejstats` line of the log now counts only a TAB in `Distribution:`, which already used the same counter. Tests: `TestNewsgroupsTab`, `TestNewsgroupsTabChecks` (`tests/e2e/newsgroups_tab_test.go`).
