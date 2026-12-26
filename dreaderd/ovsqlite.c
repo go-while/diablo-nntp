@@ -13,11 +13,12 @@
 #define PAGE_BYTES (256 * 1024)
 
 static sqlite3 *db;
-static sqlite3_stmt *bounds, *lookup, *findId, *adjacent[2];
+static sqlite3_stmt *bounds, *lookup, *findId, *scanId, *adjacent[2];
 static char *pointHeader;
 static sqlite3_stmt *numbers;
 static dev_t device;
 static ino_t inode;
+static char catalogWhy[PATH_MAX + 64];	/* set when catalogMatches() returns 0 */
 
 static int
 scalar(const char *sql, const char *want)
@@ -40,21 +41,40 @@ prepare(sqlite3_stmt **s, const char *sql)
 
 /* LIST and NEWNEWS still walk dactive.kp. Reject a missing group or
  * different watermarks before offering service, including empty groups.
+ * A group with two records would hide a missing one from the count.
  * The converter's verify command checks the article data offline. */
 static int
 catalogMatches(void)
 {
-    FILE *f = fopen(PatDbExpand(ReaderDActivePat), "r");
+    const char *active = PatDbExpand(ReaderDActivePat);
+    FILE *f = fopen(active, "r+");	/* as each worker opens it, only read here */
     char *line = NULL;
     size_t cap = 0;
     ssize_t len;
     long long groups = 0;
     char expected[32];
+    sqlite3_stmt *seen = NULL;
     int ok = 0;
+    int tries = 0;
 
-    if (!f)
+    snprintf(catalogWhy, sizeof(catalogWhy), "active groups or bounds differ from snapshot");
+    if (!f) {
+	snprintf(catalogWhy, sizeof(catalogWhy), "cannot open %s read-write: %s",
+	    active, strerror(errno));
 	return 0;
-    if (getline(&line, &cap, f) < 0 || strncmp(line, "$V00.00 ", 8))
+    }
+    while (hflock(fileno(f), 0, XLOCK_SH) < 0) {	/* as KPDBReOpen() in each worker */
+	if (errno != ENOLCK || ++tries >= 5) {
+	    snprintf(catalogWhy, sizeof(catalogWhy), "cannot lock %s: %s", active, strerror(errno));
+	    goto out;
+	}
+	usleep(100000);
+    }
+    if (getline(&line, &cap, f) < 0 || strncmp(line, "$V00.00 ", 8) ||
+	sqlite3_exec(db, "PRAGMA temp_store=MEMORY;"
+	    "CREATE TEMP TABLE seen(name BLOB PRIMARY KEY) WITHOUT ROWID",
+	    NULL, NULL, NULL) != SQLITE_OK ||
+	!prepare(&seen, "INSERT INTO seen VALUES(?)"))
 	goto out;
     while ((len = getline(&line, &cap, f)) >= 0) {
 	char group[MAXGNAME];
@@ -75,11 +95,18 @@ catalogMatches(void)
 	high = strtoll(KPDBGetField(line, len, "NE", NULL, "-1"), NULL, 10);
 	if (low < 0 || high < 0 || !OvSqliteBounds(group, &low, high))
 	    goto out;
+	if (sqlite3_bind_blob(seen, 1, group, size, SQLITE_TRANSIENT) != SQLITE_OK ||
+	    sqlite3_step(seen) != SQLITE_DONE) {
+	    snprintf(catalogWhy, sizeof(catalogWhy), "group %s has two records in the active file", group);
+	    goto out;
+	}
+	sqlite3_reset(seen);
 	++groups;
     }
     snprintf(expected, sizeof(expected), "%lld", groups);
     ok = feof(f) && !ferror(f) && scalar("SELECT count(*) FROM newsgroup", expected);
 out:
+    sqlite3_finalize(seen);
     free(line);
     fclose(f);
     return ok;
@@ -108,11 +135,17 @@ openStatements(void)
 	prepare(&adjacent[1], "SELECT number,received FROM membership WHERE group_id="
 	    "(SELECT id FROM newsgroup WHERE name=?) AND number BETWEEN ? AND ? "
 	    "ORDER BY number LIMIT 256") &&
-	prepare(&findId,
-	    "SELECT m.number FROM newsgroup g CROSS JOIN article a INDEXED BY article_by_message_id "
-	    "CROSS JOIN membership m INDEXED BY membership_by_article "
-	    "WHERE g.name=? AND a.message_id=? AND m.article_id=a.id AND m.group_id=g.id "
-	    "AND m.number>=g.first AND (?3<=0 OR g.high-m.number<?3) AND m.received>=?4 "
+	prepare(&findId,	/* a row for each header with this Message-ID, in the group or not */
+	    "SELECT m.number,min(?3,g.high-g.first+1) "
+	    "FROM newsgroup g CROSS JOIN article a INDEXED BY article_by_message_id "
+	    "LEFT JOIN membership m INDEXED BY membership_by_article "
+	    "ON m.article_id=a.id AND m.group_id=g.id "
+	    "AND m.number>=g.first AND g.high-m.number<?3 AND m.received>=?4 "
+	    "WHERE g.name=?1 AND a.message_id=?2") &&
+	prepare(&scanId,
+	    "SELECT m.number FROM newsgroup g CROSS JOIN membership m WHERE g.name=?1 "
+	    "AND m.group_id=g.id AND m.number BETWEEN max(g.first,g.high-?3+1) AND g.high "
+	    "AND m.received>=?4 AND (SELECT message_id FROM article WHERE id=m.article_id)=?2 "
 	    "ORDER BY m.number DESC LIMIT 1");
 }
 
@@ -181,7 +214,7 @@ OvSqliteOpen(int checkOnly)
 	goto out;
     }
     if (checkOnly && !catalogMatches()) {
-	why = "active groups or bounds differ from snapshot";
+	why = catalogWhy;
 	goto out;
     }
     if (DOpts.ReaderOverLive && sqlite3_busy_timeout(db, 0) != SQLITE_OK) {
@@ -191,12 +224,9 @@ OvSqliteOpen(int checkOnly)
     ok = 1;
 out:
     if (!ok) {
-	char reason[512];
-
-	snprintf(reason, sizeof(reason), "%s", why);
-	logit(LOG_CRIT, "readeroverdb %s: %s", path ? path : "(unset)", reason);
+	logit(LOG_CRIT, "readeroverdb %s: %s", path ? path : "(unset)", why);
 	if (checkOnly)
-	    fprintf(stderr, "readeroverdb: %s\n", reason);
+	    fprintf(stderr, "readeroverdb: %s\n", why);
     }
     if (!ok || checkOnly) {
 	sqlite3_finalize(adjacent[0]);
@@ -207,7 +237,8 @@ out:
 	sqlite3_finalize(bounds);
 	sqlite3_finalize(lookup);
 	sqlite3_finalize(findId);
-	bounds = lookup = findId = NULL;
+	sqlite3_finalize(scanId);
+	bounds = lookup = findId = scanId = NULL;
 	sqlite3_close(db);
 	db = NULL;
     }
@@ -326,7 +357,7 @@ cutoff(const char *group, const TimeRestrict *tr)
     sqlite3_int64 since = tr ? tr->tr_Time : LLONG_MIN;
 
     GetOverExpire(group, &oe);
-    seconds = oe.oe_LimitDays * 86400.0;
+    seconds = oe.oe_LimitDays * 24.0 * 60.0 * 60.0;	/* rounded as ov_LimitSecs */
     if (seconds > 0 && since < CurTime.tv_sec - seconds)
 	since = CurTime.tv_sec - seconds;
     return since;
@@ -367,16 +398,35 @@ OvSqliteSeek(const char *group, artno_t *cursor, artno_t limit, int forward)
 artno_t
 OvSqliteFind(const char *group, const char *msgid, artno_t maxScan)
 {
+    sqlite3_stmt *s = findId;
     artno_t number = -1;
+    artno_t seen = 0;
+    int rc;
 
+    if (maxScan <= 0)
+	maxScan = LLONG_MAX;
+again:
     /* The converter indexed the last Message-ID as a complete BLOB.
      * maxScan counts numbers (holes included), not matching rows. */
-    if (group && msgid && key(findId, 1, group) && key(findId, 2, msgid) &&
-	sqlite3_bind_int64(findId, 3, maxScan) == SQLITE_OK &&
-	sqlite3_bind_int64(findId, 4, cutoff(group, NULL)) == SQLITE_OK &&
-	sqlite3_step(findId) == SQLITE_ROW)
-	number = sqlite3_column_int64(findId, 0);
-    finish(findId);
+    if (key(s, 1, group) && key(s, 2, msgid) &&
+	sqlite3_bind_int64(s, 3, maxScan) == SQLITE_OK &&
+	sqlite3_bind_int64(s, 4, cutoff(group, NULL)) == SQLITE_OK) {
+	while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
+	    if (sqlite3_column_type(s, 0) != SQLITE_NULL &&
+		sqlite3_column_int64(s, 0) > number)
+		number = sqlite3_column_int64(s, 0);
+	    /* more headers with this Message-ID than numbers to look at: go by number */
+	    if (s == findId && ++seen > sqlite3_column_int64(s, 1)) {
+		finish(s);
+		s = scanId;
+		number = -1;
+		goto again;
+	    }
+	}
+	if (rc != SQLITE_DONE)
+	    number = -1;
+    }
+    finish(s);
     return number;
 }
 

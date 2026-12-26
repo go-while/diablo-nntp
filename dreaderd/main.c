@@ -1233,9 +1233,11 @@ main(int ac, char **av)
 
     /*
      * NoCeM notices left queued (after an error or a stop): to dnocem,
-     * which NocemQueueKick() double-forks, so it is no child of ours
+     * which NocemQueueKick() double-forks, so it is no child of ours.
+     * Not beside a snapshot: dnocem would hide the articles only in the
+     * native overview, and the notices would be gone.
      */
-    if (DOpts.ReaderNocem)
+    if (DOpts.ReaderNocem && !DOpts.ReaderOverSqlite)
 	(void)NocemQueueKick("reader");
 
     logit(LOG_NOTICE, "Waiting for connections");

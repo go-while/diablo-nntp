@@ -3292,13 +3292,6 @@ NNTestOverview(Connection *conn)
     OverInfo *ov;
     int r = -1;
 
-#ifdef SQLITE_READER_ENABLED
-    if (DOpts.ReaderOverSqlite) {
-	OverStorePoint point;
-
-	return OverStoreReadPoint(conn->co_GroupName, conn->co_ArtNo, &point) ? 0 : -1;
-    }
-#endif
     if ((ov = GetOverInfo(conn->co_GroupName)) != NULL) {
 	if (GetOverRecord(ov, conn->co_ArtNo, NULL, NULL, NULL, NULL, NULL) != NULL)
 	    r = 0;

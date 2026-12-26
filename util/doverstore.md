@@ -105,6 +105,11 @@ make
 make dbin/doverstore-export
 ```
 
+If `readernocem` is on, drain the NoCeM queue before the conversion with
+`dnocem -Q /news/nocem/reader -r`. If `path_nocem` is not `/news/nocem`, use its
+directory. Then `ls /news/nocem/reader` must show no file. The snapshot reader
+leaves the queue alone.
+
 Convert and verify the stopped reader's data as above. Keep the original
 tree for rollback. Use a private working copy of the matching `dactive.kp`
 and `dexpire.ctl` for the reader. It still opens the active file read-write
@@ -124,13 +129,14 @@ a missing completion record, a wrong format, a WAL, shared memory or journal
 sidecar, or mismatched active group names or watermarks prevents startup.
 These checks do not replace offline verification of all rows and indexes.
 
-In this mode dreaderd disables posting and incoming feeds. Overview comes
-from the snapshot, including the original numbers and holes. The current
-read-age limit can hide more rows as time passes. Body retrieval still needs
-the normal spool service. To roll back, stop the reader and restore the
-legacy setting and matching native files before restarting.
+In this mode dreaderd disables posting and incoming feeds. An address whose
+readerdef only allows these gets a 502 at connect, also if a login would let
+it read. Give it `read` or a required login. Overview comes from the
+snapshot, including the original numbers and holes. The current read-age
+limit can hide more rows as time passes. Body retrieval still needs the
+normal spool service. To roll back, stop the reader and restore the legacy
+setting and matching native files before restarting.
 
 For the reader parity test, also build `dbin/ovlegacy-test` and set
 `E2E_SQLITE_READER=1` alongside `DIABLO_OVERVIEW_TOOL` for
-`TestOfflineOverviewSQLite`. For a default build, set
-`E2E_SQLITE_READER=0` and run `TestSQLiteReaderDisabled`.
+`TestOfflineOverviewSQLite`.

@@ -78,7 +78,7 @@ jobs:
   hosted:
     name: hosted (${{ matrix.name }})
     env:
-      E2E_SQLITE_READER: ${{ matrix.sqlite || '0' }}
+      E2E_SQLITE_READER: ${{ matrix.sqlite }}
     needs: mode
     strategy:
       fail-fast: false
@@ -307,7 +307,7 @@ jobs:
             chmod -R a+rX .
             cd tests/e2e
             # dbin is at the repo root ($root/dbin), two levels up from here.
-            su -m news -c "env E2E_SQLITE_READER=0 DIABLO_BIN=$root/dbin NNTP_TEST_DEADLINE=30s ./ci/run-shards ./e2e.test -test.v -test.count=1 -test.timeout=1200s"
+            su -m news -c "env DIABLO_BIN=$root/dbin NNTP_TEST_DEADLINE=30s ./ci/run-shards ./e2e.test -test.v -test.count=1 -test.timeout=1200s"
 
   # illumos (OmniOS): best effort, same shape as FreeBSD via build-on-host
   # (pkg install gcc13 + gnu-make, create the news user, build with gmake and
@@ -359,7 +359,7 @@ jobs:
             # This action skips copyback when its VM script fails. Save the
             # test status, copy captures back, then fail on the host below.
             rc=0
-            su news -c "E2E_SQLITE_READER=0 DIABLO_BIN=$root/dbin NNTP_TEST_DEADLINE=30s E2E_STARTUP_DIAGNOSTICS=1 E2E_STARTUP_DIAGNOSTICS_DIR=$root/startup-diagnostics ./ci/run-shards ./e2e.test -test.v -test.count=1 -test.timeout=1200s" || rc=$?
+            su news -c "DIABLO_BIN=$root/dbin NNTP_TEST_DEADLINE=30s E2E_STARTUP_DIAGNOSTICS=1 E2E_STARTUP_DIAGNOSTICS_DIR=$root/startup-diagnostics ./ci/run-shards ./e2e.test -test.v -test.count=1 -test.timeout=1200s" || rc=$?
             printf '%s\n' "$rc" > "$root/startup-diagnostics/test-status"
             chmod -R a+rX "$root/startup-diagnostics"
 
@@ -474,6 +474,6 @@ jobs:
             netstat_diag() { echo "=== netstat -s -p tcp ($1) ==="; netstat -s -p tcp || true; /sbin/sysctl net.inet.ip.anonportalgo.selected || true; }
             netstat_diag before
             rc=0
-            su -m news -c "env TMPDIR=/var/tmp E2E_SQLITE_READER=0 DIABLO_BIN=$root/dbin NNTP_TEST_DEADLINE=30s ./ci/run-shards ./e2e.test -test.v -test.count=1 -test.timeout=1200s" || rc=$?
+            su -m news -c "env TMPDIR=/var/tmp DIABLO_BIN=$root/dbin NNTP_TEST_DEADLINE=30s ./ci/run-shards ./e2e.test -test.v -test.count=1 -test.timeout=1200s" || rc=$?
             netstat_diag after
             exit $rc
