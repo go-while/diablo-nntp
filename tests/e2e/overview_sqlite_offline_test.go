@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -61,6 +62,7 @@ func TestOfflineOverviewSQLite(t *testing.T) {
 	if tool == "" {
 		t.Skip("set DIABLO_OVERVIEW_TOOL to the path of util/doverstore.py for the optional tool test")
 	}
+	os.Unsetenv("OVLEGACY_SIPHASH") // only for the fixtures that need it
 	for _, fixture := range []struct{ name, layout, hash string }{
 		{"crc", "crc", "crc"},
 		{"hierarchy", "hierarchy", "crc"},
@@ -340,6 +342,7 @@ func TestOfflineOverviewSQLiteShortGzip(t *testing.T) {
 	if tool == "" {
 		t.Skip("set DIABLO_OVERVIEW_TOOL to the path of util/doverstore.py for the optional tool test")
 	}
+	os.Unsetenv("OVLEGACY_SIPHASH") // only for the fixtures that need it
 	st, spool := spoolStore(t)
 	s := NewReaderSite(t, ReaderOptions{
 		Spool:  spool,
@@ -378,5 +381,104 @@ func TestOfflineOverviewSQLiteShortGzip(t *testing.T) {
 	}
 	if out := run("verify", "ovlegacy-test", database); !strings.Contains(out, "verified 2 groups and 2 rows") {
 		t.Fatalf("legacy reader did not verify both overview rows: %s", out)
+	}
+}
+
+// TestOfflineOverviewSQLiteStaleRecord (D-667): in the fixtures of newStaleSite the number S was
+// never given, and in that of newSlaveOrderSite the slot of S holds the record of the article 1.
+// The converted database must have the numbers that the legacy reader has: only N, and none. A
+// database that has a row for S, as made before the fix, is refused by verify. The overview does
+// not say which hash its Message-IDs have, so N must be there with each method, without an option.
+// **Fails** on da8a12b2: the database had S with the header of N, or of S with the size and lines
+// of the article 1.
+func TestOfflineOverviewSQLiteStaleRecord(t *testing.T) {
+	tool := os.Getenv("DIABLO_OVERVIEW_TOOL")
+	if tool == "" {
+		t.Skip("set DIABLO_OVERVIEW_TOOL to the path of util/doverstore.py for the optional tool test")
+	}
+	os.Unsetenv("OVLEGACY_SIPHASH") // only for the fixtures that need it
+	stale := func(o staleOpts) func(t *testing.T) (*Site, string) {
+		return func(t *testing.T) (*Site, string) {
+			s, g, _, _ := newStaleSite(t, o)
+			return s, g
+		}
+	}
+	for _, v := range []struct {
+		name string
+		site func(t *testing.T) (*Site, string)
+		want string // the numbers of the group in the database
+	}{
+		{"distinct", stale(staleOpts{}), fmt.Sprint(staleN)},
+		{"sameid", stale(staleOpts{sameID: true}), fmt.Sprint(staleN)},
+		{"distinct-xrefslave", stale(staleOpts{slave: true}), fmt.Sprint(staleN)},
+		{"sameid-xrefslave", stale(staleOpts{sameID: true, slave: true}), fmt.Sprint(staleN)},
+		{"distinct-control-barelf", stale(staleOpts{bareLF: true}), fmt.Sprint(staleN)},
+		{"sameid-control-barelf", stale(staleOpts{sameID: true, bareLF: true}), fmt.Sprint(staleN)},
+		{"siphash", stale(staleOpts{config: map[string]string{"msgidhash": "siphash"}}), fmt.Sprint(staleN)},
+		{"siphash-xrefslave", stale(staleOpts{slave: true, config: map[string]string{"msgidhash": "siphash"}}), fmt.Sprint(staleN)},
+		{"prime", stale(staleOpts{config: map[string]string{"hash": "prime", "msgidhash": "hash", "readergrouphash": "hierarchy"}}), fmt.Sprint(staleN)},
+		{"slaveorder", func(t *testing.T) (*Site, string) {
+			s, _, _ := newSlaveOrderSite(t)
+			return s, "e2e.test"
+		}, ""},
+	} {
+		t.Run(v.name, func(t *testing.T) {
+			s, g := v.site(t)
+			// ovlegacy-test asks for each number from NB on
+			s.Run(t, "dgrpctl", "adjust", g, "NB", "="+strconv.FormatInt(staleS-1, 10))
+			s.Proc.Stop()
+			database := filepath.Join(t.TempDir(), "stale.sqlite")
+			run := func(action, exporter string) (string, error) {
+				layout, hash := "crc", "crc"
+				if v.name == "prime" {
+					layout = "hierarchy" // its paths do not depend on --hash
+					if exporter == "ovlegacy-test" {
+						hash = "prime"
+					}
+				}
+				cmd := exec.Command("python3", tool, action, "--layout", layout, "--hash", hash,
+					"--active", filepath.Join(s.Dir, "dactive.kp"),
+					"--group-root", filepath.Join(s.Dir, "spool", "group"),
+					"--expire-ctl", filepath.Join(s.Dir, "dexpire.ctl"),
+					"--exporter", filepath.Join(s.Bin, exporter), database)
+				if strings.HasPrefix(v.name, "siphash") {
+					cmd.Env = append(os.Environ(), "OVLEGACY_SIPHASH=1")
+				}
+				out, err := cmd.CombinedOutput()
+				return string(out), err
+			}
+			sql := func(query string) string {
+				t.Helper()
+				out, err := exec.Command("python3", "-c", `import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    print(*(row[0] for row in db.execute(sys.argv[2], sys.argv[3:])))
+`, database, query, g).CombinedOutput()
+				if err != nil {
+					t.Fatalf("%s: %v\n%s", query, err, out)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			if out, err := run("convert", "doverstore-export"); err != nil {
+				t.Fatalf("convert: %v\n%s", err, out)
+			}
+			numbers := "SELECT number FROM membership WHERE group_id = (SELECT id FROM newsgroup WHERE name = CAST(? AS BLOB)) ORDER BY number"
+			if got := sql(numbers); got != v.want {
+				t.Errorf("numbers of %s in the database: %q, want %q", g, got, v.want)
+			}
+			for _, exporter := range []string{"doverstore-export", "ovlegacy-test"} {
+				if out, err := run("verify", exporter); err != nil {
+					t.Errorf("verify with %s: %v\n%s", exporter, err, out)
+				}
+			}
+			if v.want == "" || t.Failed() {
+				return
+			}
+			// the row that the old converter wrote for S: the article of N
+			sql(fmt.Sprintf("INSERT INTO membership SELECT group_id, %d, article_id, received, article_size, lines FROM membership "+
+				"WHERE group_id = (SELECT id FROM newsgroup WHERE name = CAST(? AS BLOB))", staleS))
+			if out, err := run("verify", "doverstore-export"); err == nil || !strings.Contains(out, "row mismatch") {
+				t.Errorf("verify of a database with a row for %d: %v, want a row mismatch\n%s", staleS, err, out)
+			}
+		})
 	}
 }
