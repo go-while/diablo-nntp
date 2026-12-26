@@ -1,0 +1,431 @@
+package e2e
+
+// The diablo master waits for the external filter (feederfilter): how long, and what it does
+// with a filter that failed (D-219, D-220). Helpers: filter_firstline_test.go.
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/go-while/nntp-testkit/client"
+)
+
+// firstRunFilter is an external filter that does what first says when it is started for the
+// first time and judges by the subject ("spam") every time after that.
+func firstRunFilter(first string) string {
+	return `#!/bin/sh
+exec 2> /dev/null
+cr=$(printf '\r')
+article() {
+    ans=335
+    while IFS= read -r line; do
+        printf '%s\n' "$line" >> @home@/filter.log
+        case "$line" in
+        "Subject: spam$cr") ans="435 spam" ;;
+        ".$cr") return 0 ;;
+        esac
+    done
+    return 1
+}
+if [ ! -e @home@/filter.first ]; then
+    : > @home@/filter.first
+    ` + first + `
+    exit 0
+fi
+while article; do echo "$ans"; done
+`
+}
+
+// logWithin waits up to d until the general log of the site has text.
+func logWithin(s *Site, d time.Duration, text string) bool {
+	return outqWithin(d, func() bool { return strings.Contains(generalLog(s), text) })
+}
+
+// filterShimSource is an LD_PRELOAD shim for diablo. While the file exists, $FILTERSHIM.wall puts
+// the wall clock (time()) ahead by the seconds in it, $FILTERSHIM.mono does the same with
+// CLOCK_MONOTONIC (-100: it stands at 100), and $FILTERSHIM.nonblock makes fcntl(F_SETFL, O_NONBLOCK) fail.
+const filterShimSource = `#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+
+/* <time.h> of NetBSD renames the function: the libc symbol has the same new name */
+#ifdef __NetBSD__
+#define GETTIME_NAME "__clock_gettime50"
+#else
+#define GETTIME_NAME "clock_gettime"
+#endif
+
+typedef int (*fcntl_fn)(int, int, ...);
+typedef int (*gettime_fn)(clockid_t, struct timespec *);
+#define gettime(id, ts) ((gettime_fn)dlsym(RTLD_NEXT, GETTIME_NAME))(id, ts)
+
+/* the number in $FILTERSHIM<ext>, 0 when there is no such file */
+static long
+shim(const char *ext)
+{
+    char name[4200], buf[32];
+    ssize_t n;
+    int fd;
+
+    snprintf(name, sizeof(name), "%s%s", getenv("FILTERSHIM"), ext);
+    if ((fd = open(name, O_RDONLY)) < 0)
+	return(0);
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    buf[n > 0 ? n : 0] = 0;
+    return(atol(buf));
+}
+
+int
+clock_gettime(clockid_t id, struct timespec *ts)
+{
+    int r = gettime(id, ts), e = errno;
+    long n = id == CLOCK_MONOTONIC ? shim(".mono") : 0;
+
+    ts->tv_sec = n < 0 ? -n : ts->tv_sec + n;
+    errno = e;
+    return(r);
+}
+
+time_t
+time(time_t *p)
+{
+    struct timespec now;
+    int e = errno;
+
+    gettime(CLOCK_REALTIME, &now);
+    now.tv_sec += shim(".wall");
+    if (p != NULL)
+	*p = now.tv_sec;
+    errno = e;
+    return(now.tv_sec);
+}
+
+static int
+call(const char *name, int fd, int cmd, void *arg)
+{
+    fcntl_fn real = (fcntl_fn)dlsym(RTLD_NEXT, name);
+
+    if (real == NULL)
+	real = (fcntl_fn)dlsym(RTLD_NEXT, "fcntl");
+    /* not the way back to blocking: the main process needs that for dicmd on illumos */
+    return(cmd == F_SETFL && ((long)arg & O_NONBLOCK) && shim(".nonblock") > 0 ? (errno = EINVAL, -1) : real(fd, cmd, arg));
+}
+
+#define WRAP(name) \
+int name(int fd, int cmd, ...) \
+{ \
+    va_list va; \
+    void *arg; \
+    va_start(va, cmd); \
+    arg = va_arg(va, void *); \
+    va_end(va); \
+    return(call(#name, fd, cmd, arg)); \
+}
+
+WRAP(fcntl)
+WRAP(fcntl64)
+`
+
+// filterShim returns the environment that loads the shim, and set, which writes $FILTERSHIM.<what>.
+func filterShim(t *testing.T) (env []string, set func(what string, n int)) {
+	t.Helper()
+	so := preloadShim(t, "filtershim", filterShimSource)
+	base := filepath.Join(t.TempDir(), "shim")
+	return []string{lockFaultEnv(so), "FILTERSHIM=" + base}, func(what string, n int) {
+		// in one step: diablo reads it at any time
+		err := os.WriteFile(base+".new", []byte(strconv.Itoa(n)), 0o644)
+		if err = errors.Join(err, os.Rename(base+".new", base+"."+what)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestFilterFailedNotWaitedFor (D-219): the filter reads the article, closes its output without
+// an answer and stays there (it ends when the test removes its directory). The master takes it
+// as failed and must go on with the feeds soon: from the line "filter failed, read" in the
+// general log to "is still running" it may take 5 s (it is 1 s, and 10 s before the fix), and
+// the article is then in the queues of both feeds, not judged. No new filter may run beside the
+// old one for 10 s: an article 5 s later is not judged, and one after the pause is. The test
+// puts the clocks ahead for that; a step of the wall clock must not end the pause.
+func TestFilterFailedNotWaitedFor(t *testing.T) {
+	env, set := filterShim(t)
+	s := filterSite(t, firstRunFilter(`article
+    exec >&-
+    while [ -e @home@/filter.first ]; do sleep 1; done`), "", nil, env...)
+	id := msgID(t)
+	injectLines(t, s, id, newArticle(id, "e2e.test", "ham", "body"))
+	if !logWithin(s, 20*time.Second, "filter failed, read") {
+		t.Fatal("no \"filter failed, read\" in the general log 20 s after the article")
+	}
+	start := time.Now()
+	if !logWithin(s, 20*time.Second, "is still running 1 second after it failed, no new one for 10 seconds") {
+		t.Fatalf("the general log does not say that the filter still runs, 20 s after it failed:\n%s", generalLog(s))
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("the master waited %.1f s for the failed filter to end, want about 1 s", d.Seconds())
+	}
+	for _, label := range []string{OutLabel, "spamonly"} {
+		if !outqWithin(10*time.Second, func() bool { return queued(t, s, label, id)[0] }) {
+			t.Errorf("the article is not in the queue of %s", label)
+		}
+	}
+	set("wall", 1000)
+	set("mono", 5)
+	early, spam := msgID(t), msgID(t)
+	injectLines(t, s, early, newArticle(early, "e2e.test", "spam", "body"))
+	if !outqWithin(10*time.Second, func() bool { return queued(t, s, OutLabel, early)[0] }) {
+		t.Error("a new filter was started beside the one that still runs")
+	}
+	set("mono", 11)
+	injectLines(t, s, spam, newArticle(spam, "e2e.test", "spam", "body"))
+	if !outqWithin(10*time.Second, func() bool { return queued(t, s, "spamonly", spam)[0] }) {
+		t.Error("the spam article after the pause is not in the onlyspam feed")
+	}
+	if queued(t, s, OutLabel, spam)[0] {
+		t.Error("the spam article after the pause is in the nospam feed: no filter judged it")
+	}
+}
+
+// pidGone reports whether the process pid has ended. A zombie counts: the process that takes
+// orphans may not reap them (Linux, in a container).
+func pidGone(pid int) bool {
+	if syscall.Kill(pid, 0) == syscall.ESRCH {
+		return true
+	}
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	return err == nil && strings.Contains(string(b), ") Z ")
+}
+
+// filterHangs is a filter that starts another program, as a wrapper script does, and never
+// answers. The other program does not see that the pipes are closed; it writes its pid.
+const filterHangs = `sh -c 'echo $$ > @home@/filter.pid; while [ -e @home@/filter.first ]; do sleep 1; done'`
+
+// remoteFilter is a filter on a TCP port. It reads the first article and answers on that
+// connection only when late is closed, with 335; on every later connection it answers at once
+// by the subject. At the end of the test it lets go of the first one, also when the test failed
+// before late. It returns the address as feederfilter takes it.
+func remoteFilter(t *testing.T, late <-chan struct{}) string {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done); _ = l.Close() })
+	go func() {
+		for n := 0; ; n++ {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = c.Close() }()
+				answer := "335\r\n"
+				for r := bufio.NewScanner(c); r.Scan(); {
+					if n > 0 && r.Text() == "Subject: spam" {
+						answer = "435 spam\r\n"
+					} else if r.Text() == "." {
+						if n == 0 {
+							select {
+							case <-late:
+							case <-done:
+								return
+							}
+						}
+						_, _ = c.Write([]byte(answer))
+						answer = "335\r\n"
+					}
+				}
+			}()
+		}
+	}()
+	return strings.Replace(l.Addr().String(), ":", ".", 1)
+}
+
+// injectOnConn is injectLines on an open connection: while the master waits for the filter it
+// takes no new one.
+func injectOnConn(p *client.Conn, id string, lines []string) {
+	p.ExpectCmd(335, "IHAVE %s", id)
+	p.MustSend(client.Stuff(lines))
+	p.ExpectStatus(235, "IHAVE "+id)
+}
+
+// TestFilterHangs (D-220): the external filter does not answer for the first article. The peer
+// sends that one and a second one ("ham") on one connection. The master must give the filter up
+// after 60 s (the test waits 100 s), name the article in the log and go on: the second article
+// reaches the nospam feed. The filter then gets a pause of 300 s, and the test puts the clocks
+// ahead: a third article ("spam") 280 s later is not judged, also when the wall clock makes a step
+// of 1000 s, and a fourth one ("spam"), after the pause, must get its own verdict from the new
+// filter and reach only the onlyspam feed. The cases, at the same time:
+//   - no answer: the filter reads the article, then hangs ("ends meanwhile": a program it left does);
+//   - does not read: it hangs at once, and the article (325 KB) does not fit in the pipe;
+//   - remote: a filter on a TCP port that answers the first article ("335", not spam) after it
+//     was given up: that is not the answer for the fourth article.
+//
+// The program that hung must be gone, also the one that the filter script had started. Fails
+// before the fix: after 100 s the master still waits for the filter.
+//
+// In the case "slow" the filter answers after 5 s: that verdict counts, and the filter stays. In the
+// case "ended" the filter starts a program that does the work, and ends. diablo reaps it, and another
+// process group could then get its number: the master must give up the program that hangs at the
+// second article, but send no signal.
+func TestFilterHangs(t *testing.T) {
+	hungLine := regexp.MustCompile(`External filter did not answer within 60 seconds for article \S+/B\.[0-9a-f]+:[0-9]+,[0-9]+, closing it`)
+	late := make(chan struct{})
+	for _, tc := range []struct {
+		name, filter, failed, ended string
+		body                        []string
+	}{
+		{"no answer", firstRunFilter("article\n    " + filterHangs), "read", "on signal 9", []string{"body"}},
+		{"does not read", firstRunFilter(filterHangs), "write", "on signal 9", hexLines(1, 5000)},
+		{"ends meanwhile", firstRunFilter("exec 3<&0\n    (article; " + filterHangs + ") <&3 &"), "read", "normally", []string{"body"}},
+		{"remote", "", "read", "", []string{"body"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env, set := filterShim(t)
+			conf := map[string]string{}
+			if tc.filter == "" {
+				conf["feederfilter"] = remoteFilter(t, late)
+			}
+			s := filterSite(t, tc.filter, "", conf, env...)
+			first, ham, early, spam := msgID(t), msgID(t), msgID(t), msgID(t)
+			p := s.Peer(t)
+			start := time.Now()
+			injectOnConn(p, first, newArticle(first, "e2e.test", "spam", tc.body...))
+			injectOnConn(p, ham, newArticle(ham, "e2e.test", "ham", "body"))
+			if !logWithin(s, 100*time.Second, "filter failed, "+tc.failed) {
+				t.Fatalf("the master still waits for the filter after 100 s (no \"filter failed, %s\" in the general log)", tc.failed)
+			}
+			if tc.filter == "" {
+				close(late)
+			}
+			if d := time.Since(start); d < 59*time.Second {
+				t.Errorf("the master gave the filter up after %.1f s, want 60 s", d.Seconds())
+			}
+			if log := generalLog(s); !hungLine.MatchString(log) || !strings.Contains(log, "sleeping for 300 seconds") {
+				t.Errorf("the general log does not name the article or the pause of 300 s:\n%s", log)
+			}
+			set("wall", 1000)
+			set("mono", 280)
+			injectOnConn(p, early, newArticle(early, "e2e.test", "spam", "body"))
+			if !outqWithin(10*time.Second, func() bool { return queued(t, s, OutLabel, early)[0] }) {
+				t.Error("the spam article 280 s after the filter was given up is not in the nospam feed: the pause was shorter")
+			}
+			set("mono", 301)
+			injectOnConn(p, spam, newArticle(spam, "e2e.test", "spam", "body"))
+			if !outqWithin(20*time.Second, func() bool { return queued(t, s, "spamonly", spam)[0] }) {
+				t.Errorf("the spam article after the filter was given up is not in the onlyspam feed")
+			}
+			if got := queued(t, s, OutLabel, first, ham, spam); !slices.Equal(got, []bool{true, true, false}) {
+				t.Errorf("queued for the nospam feed (first, ham, spam): %v, want [true true false]", got)
+			}
+			if tc.filter == "" {
+				return
+			}
+			b, _ := os.ReadFile(filepath.Join(s.Dir, "filter.pid"))
+			pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+			if err != nil {
+				t.Fatalf("filter.pid: %v", err)
+			}
+			if !outqWithin(10*time.Second, func() bool { return pidGone(pid) }) {
+				t.Errorf("the program that hung is still there (pid %d)", pid)
+			}
+			if log := generalLog(s); !strings.Contains(log, "External filter exited "+tc.ended) {
+				t.Errorf("the general log does not say how the filter ended:\n%s", log)
+			}
+		})
+	}
+	t.Run("slow", func(t *testing.T) {
+		t.Parallel()
+		s := filterSite(t, firstRunFilter(`article; sleep 5; echo "$ans"
+    while article; do echo "$ans"; done`), "", nil)
+		spam, ham := msgID(t), msgID(t)
+		injectLines(t, s, spam, newArticle(spam, "e2e.test", "spam", "body"))
+		if !logWithin(s, 20*time.Second, "External filter launched") {
+			t.Fatal("diablo did not start the external filter")
+		}
+		injectLines(t, s, ham, newArticle(ham, "e2e.test", "ham", "body"))
+		filterJudged(t, s, []string{spam, ham}, []bool{false, true}, []bool{true, false}, 2)
+		if log := generalLog(s); strings.Contains(log, "filter failed") {
+			t.Errorf("the slow filter was taken as failed:\n%s", log)
+		}
+	})
+	t.Run("ended", func(t *testing.T) {
+		t.Parallel()
+		s := filterSite(t, firstRunFilter(`echo $$ > @home@/filter.first; exec 3<&0
+    (article; echo "$ans"; article; `+filterHangs+`) <&3 &`), "", nil)
+		pid := func(name string) int {
+			n, err := strconv.Atoi(strings.TrimSpace(mustRead(t, filepath.Join(s.Dir, name))))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		ham, spam := msgID(t), msgID(t)
+		injectLines(t, s, ham, newArticle(ham, "e2e.test", "ham", "body"))
+		filterJudged(t, s, []string{ham}, []bool{true}, []bool{false}, 1)
+		if !outqWithin(20*time.Second, func() bool { return syscall.Kill(pid("filter.first"), 0) == syscall.ESRCH }) {
+			t.Fatal("setup: diablo did not reap the filter program that ended")
+		}
+		injectLines(t, s, spam, newArticle(spam, "e2e.test", "spam", "body"))
+		if !logWithin(s, 100*time.Second, "filter failed, read") || !outqWithin(10*time.Second, func() bool { return queued(t, s, OutLabel, spam)[0] }) {
+			t.Error("the master still waits for the filter")
+		}
+		if pidGone(pid("filter.pid")) {
+			t.Error("diablo sent a signal to a process group that it no longer knows as that of the filter")
+		}
+	})
+}
+
+// TestFilterNotNonblocking (D-220): diablo cannot make its end of the pipe or the connection to the
+// filter nonblocking (a preloaded library refuses it). A write could then block without a limit, so
+// that filter must not be used: the article, too big for the pipe of a filter that never reads,
+// goes to both feeds, not judged, and so do the next two. Fails without the check: the master
+// waits in write() or for the answer. The pauses after these failures must be 1, 0 and 1 s, also
+// when the monotonic clock is still under 300 s, as on a host that has just started.
+func TestFilterNotNonblocking(t *testing.T) {
+	for name, clock := range map[string]int{"program": 100, "remote": 1000} {
+		t.Run(name, func(t *testing.T) {
+			env, set := filterShim(t)
+			conf := map[string]string{}
+			if name == "remote" {
+				conf["feederfilter"] = remoteFilter(t, nil)
+			}
+			s := filterSite(t, firstRunFilter(filterHangs), "", conf, env...)
+			p := s.Peer(t)
+			set("nonblock", 1) // now: the connection of the peer is there
+			for i, body := range [][]string{hexLines(1, 5000), {"body"}, {"body"}} {
+				id := msgID(t)
+				set("mono", -clock-i*i) // the pause of the failure before is over
+				injectOnConn(p, id, newArticle(id, "e2e.test", "ham", body...))
+				for _, label := range []string{OutLabel, "spamonly"} {
+					if !outqWithin(10*time.Second, func() bool { return queued(t, s, label, id)[0] }) {
+						t.Errorf("article %d is not in the queue of %s", i+1, label)
+					}
+				}
+			}
+			pauses := regexp.MustCompile(`(?s)failed, cant set nonblocking, sleeping for 1 .*for 0 seconds.*for 1 seconds`)
+			if log := generalLog(s); !pauses.MatchString(log) {
+				t.Errorf("the general log does not say why there is no filter, or has other pauses than 1, 0 and 1 s:\n%s", log)
+			}
+		})
+	}
+}
