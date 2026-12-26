@@ -96,7 +96,7 @@ func TestOverviewReadAheadNextDataFile(t *testing.T) {
 			t.Errorf("%s: %d rows, want %d", cmd, len(got), last-first+1)
 		}
 		for i, l := range got {
-			if want := fmt.Sprintf(row, first+i); !strings.HasPrefix(l+"\t", want+"\t") {
+			if want := fmt.Sprintf(row, first+i); l != want && (code != 224 || !strings.HasPrefix(l, want)) {
 				t.Errorf("%s: row %q, want %q", cmd, l, want)
 			}
 		}
@@ -118,8 +118,8 @@ func TestOverviewReadAheadNextDataFile(t *testing.T) {
 		return lens
 	}
 
-	const over, head = "%[1]d\toverview %[1]d", "Subject: overview %d"
-	record := 0 // the longest read of one record
+	const over, head = "%[1]d\toverview %[1]d\t", "Subject: overview %d" // OVER has more fields
+	record := 0                                                          // the longest read of one record
 	for _, w := range []struct {
 		code     int
 		row, cmd string

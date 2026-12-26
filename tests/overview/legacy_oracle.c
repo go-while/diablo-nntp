@@ -27,6 +27,8 @@ main(int argc, char **argv)
     if ((argc != 7 && !allowMissing) || SetGroupHashMethod(argv[4], &DOpts.ReaderGroupHashMethod) != 0 ||
 	SetHashMethod(argv[5], &DOpts.HashMethod) != 0)
 	return(1);
+    if (getenv("OVLEGACY_SIPHASH") != NULL)	/* a reader with msgidhash siphash */
+	DOpts.MsgIdHashMethod = MSGIDHASH_SIPHASH;
     MyGroupHome = argv[2];
     CurTime.tv_sec = strtoll(argv[6], NULL, 10);
     KDBActive = KPDBOpen(argv[1], O_RDWR);

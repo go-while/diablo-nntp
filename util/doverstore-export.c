@@ -184,7 +184,31 @@ readData(DataFile *data, void *buf, size_t length, off_t offset)
     return(total);
 }
 
-/* Use the guard-byte and metadata rules of the default GetOverRecord path. */
+/*
+ * OverHeaderIsArticle() with each method that can have made the record's
+ * Message-ID hash (msgidhash, hash): the overview does not say which.
+ */
+static int
+headerIsArticle(const unsigned char *header, const OverArt *row, const char *group,
+		artno_t number)
+{
+    static const int methods[][2] = {
+	{ MSGIDHASH_SIPHASH, HASH_CRC }, { MSGIDHASH_HASH, HASH_CRC }, { MSGIDHASH_HASH, HASH_PRIME }
+    };
+    int groupMethod = DOpts.HashMethod;		/* GFName() needs it */
+    int found = 0;
+
+    for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]) && !found; ++i) {
+	DOpts.MsgIdHashMethod = methods[i][0];
+	DOpts.HashMethod = methods[i][1];
+	found = OverHeaderIsArticle((const char *)header, row->oa_Bytes, group, number,
+				    row->oa_MsgHash);
+    }
+    DOpts.HashMethod = groupMethod;
+    return(found);
+}
+
+/* Use the guard-byte, metadata and header rules of the default GetOverRecord path. */
 static void
 exportRow(DataFile *data, const char *group, artno_t number, const OverArt *row,
 	  unsigned char *buf)
@@ -198,6 +222,12 @@ exportRow(DataFile *data, const char *group, artno_t number, const OverArt *row,
 	sourceError(group, "unable to read overview data");
     if ((size_t)got != size || *header == 0 || (prefix && buf[0] != 0) ||
 	header[row->oa_Bytes] != 0)
+	return;
+    /*
+     * The record can be one of a number k * 2^31 below, with this header
+     * at its offset in number's data file (GetOverRecord(), D-344).
+     */
+    if (number > OA_ARTNOMASK && !headerIsArticle(header, row, group, number))
 	return;
     printf("R\t%lld\t%d\t%d\t%lld\t%d\n", number, row->oa_TimeRcvd,
 	   row->oa_ArtSize, (long long)row->oa_Lines - 1, row->oa_Bytes);
