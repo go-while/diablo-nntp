@@ -499,9 +499,13 @@ retire(Number cutoff, int limit, int *more)
 	refresh();
     }
     *more = n == limit;
-    if (SQL("SELECT id FROM run WHERE ((id>>2)+1)<<?<="
-	    "coalesce((SELECT min(id) FROM article),9223372036854775807) LIMIT 1", INT(RUN))) {
+    /* Each run by its own numbers: one article from a clock that was ahead
+     * stays long. A run has 16^level times 2^RUN, the converted one all < 0. */
+    if (SQL("SELECT id FROM run WHERE NOT EXISTS (SELECT 1 FROM article a WHERE "
+	    "a.id<((run.id>>2)+1)<<?1 AND a.id>=CASE run.id WHEN -1 THEN -9223372036854775807 "
+	    "ELSE ((run.id>>2)+1-(1<<(4*(3-(run.id&3)))))<<?1 END) LIMIT 1", INT(RUN))) {
 	Number run = col(0);
+	*more = 1;
 	SQL("DELETE FROM lookup WHERE (run,hash,article) IN (SELECT run,hash,article FROM lookup "
 	    "WHERE run=? ORDER BY hash,article LIMIT ?)", INT(run), INT(4*limit));
 	if (!failed && !sqlite3_changes(db))
@@ -522,9 +526,11 @@ static int
 loadState(void)
 {
     failed = 0;
-    /* No article left: go on behind the last run. */
-    if (SQL("SELECT coalesce((SELECT max(id) FROM article),"
-	    "(SELECT (((max(id)>>2)+1)<<?)-1 FROM run),-1)", INT(RUN)))
+    /* The newest articles can be gone before older ones, when the clock was
+     * ahead. Never use the numbers of a merged run or of a later one again. */
+    if (SQL("SELECT max(n,coalesce((SELECT max((((id>>2)+1)<<?1)-1) FROM run "
+	    "WHERE id&3<3 OR id>>2>n>>?1),-1)) FROM "
+	    "(SELECT coalesce(max(id),-1) AS n FROM article)", INT(RUN)))
 	newest = col(0);
     if (SQL("SELECT as_of FROM snapshot WHERE EXISTS (SELECT 1 FROM run WHERE id=-1)"))
 	convertedUntil = col(0)+2*86400;

@@ -140,7 +140,7 @@ class Live(unittest.TestCase):
                 self.assertEqual(self.commit([article(mid, (b"G%d a" % n,))], 100), [b"O"])
                 self.assertEqual(db.execute("SELECT low,high,first FROM newsgroup WHERE id=1")
                                  .fetchone(), (n, n, n))
-                self.assertEqual(self.expire(101), (1, False))
+                self.assertEqual(self.expire(101), (1, True))
                 self.assertEqual(db.execute("SELECT low,high,first FROM newsgroup WHERE id=1")
                                  .fetchone(), (n + 1, n, n + 1))
             self.assertEqual(self.commit([article()], 102), [b"O"])
@@ -394,6 +394,27 @@ class Live(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT count(*),max(id) FROM article").fetchone(), (400, 399))
 
+    def test_restart_after_a_clock_that_was_ahead(self):
+        env = dict(os.environ, RUN_BITS="0")
+        ahead = [article(b"<ahead%d@test.invalid>" % i) for i in range(40)]
+        later = [article(b"<later%d@test.invalid>" % i) for i in range(600)]
+        self.assertEqual(self.commit(ahead, 9000, env=env), [b"O"] * 40)
+        self.assertEqual(self.commit(later, 1000, env=env), [b"O"] * 600)
+        # The later ones go first. Each call of the driver is a restart.
+        self.assertEqual(self.invoke("expire", 2000, 1000, env=env).stdout.split()[0], b"600")
+        for _ in range(2):      # new, then known
+            self.assertEqual(set(self.commit(later, 3000, env=env)), {b"O"})
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM article").fetchone(), (640,))
+            self.assertEqual(db.execute("SELECT count(*) FROM article WHERE id NOT IN "
+                "(SELECT article FROM lookup JOIN run ON run.id=run)").fetchone(), (0,))
+            # Dead runs go although older articles stay, and more is set until then.
+            for _ in range(3000):
+                if self.invoke("expire", 4000, 256, env=env).stdout.split()[1] == b"0":
+                    break
+            self.assertEqual(db.execute("SELECT count(*) FROM article").fetchone(), (40,))
+            self.assertEqual(db.execute("SELECT count(*) FROM lookup WHERE article>255").fetchone(), (0,))
+
     def test_converted_articles(self):
         old = [(i, b"<old%d@test.invalid>" % i) for i in (1, 2, 3)]
         with closing(sqlite3.connect(self.snapshot)) as db:
@@ -417,8 +438,9 @@ class Live(unittest.TestCase):
             digest = db.execute("SELECT hex(digest) FROM article WHERE id=-2").fetchone()[0].encode()
             self.assertEqual(self.commit([article(b"<c@test.invalid>", (b"C2 a " + digest + b" " + old[1][1],))]), [b"O"])
             self.assertEqual(db.execute("SELECT group_id FROM membership WHERE article_id=-2").fetchall(), [(2,)])
-            self.assertEqual(self.expire(71), (3, False))
-            self.expire(71)
+            self.assertEqual(self.expire(71), (3, True))
+            self.assertEqual(self.expire(71), (0, True))
+            self.assertEqual(self.expire(71), (0, False))
             self.assertEqual(db.execute("SELECT id FROM run").fetchall(), [(3,)])
             self.assertEqual(db.execute("SELECT low,first FROM newsgroup").fetchall(), [(3, 3)] * 2)
 

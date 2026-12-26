@@ -68,7 +68,8 @@ Allow about 250 MB for it. The database and WAL remain on disk with
 synchronous FULL. The automatic checkpoint comes after 16,384 pages
 (64 MiB). On ZFS set recordsize=16K for the directory before `init`. A
 page that changes makes ZFS write its whole record again. A start reads
-the keys of the newest 15 million articles, which can take 20 seconds.
+the keys of the newest 15 million articles. That took 17 to 27 seconds
+with 45 GB on an SSD, and over a minute when nothing was in the cache.
 
 The writer applies each offer in order under its own savepoint and
 commits them all once. A permanent refusal rolls back that offer. A
