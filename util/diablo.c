@@ -4851,6 +4851,17 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		DEBUGLOG(msgid, "Header too big");
 		SETREJECT("HeaderTooBig");
 	    }
+	    /*
+	     * TooBig, Unapproved and NotInActive come before the check of
+	     * the Message-ID: header above.  The offered Message-ID goes
+	     * into the history only when that header was read, once, and
+	     * has it.  It was not read when the size limit was passed, or
+	     * another error found, before it came.
+	     */
+	    if (addRejectToHistory && (hdrMessageId != 1 || haveMsgId == 0)) {
+		(void)PreCommit(msgid, PC_DELCOMM);
+		addRejectToHistory = 0;
+	    }
 	    responded = 1;
 	    retcode = tryAgain ? RCTRYAGAIN : RCREJECT;
 	}
