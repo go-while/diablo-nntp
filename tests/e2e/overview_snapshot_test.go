@@ -71,6 +71,36 @@ func useSnapshot(t *testing.T, s *Site) {
 	snapshotConfig(t, s, db)
 }
 
+// sameFromSnapshot, in the opt-in run with the SQLite reader, compares its replies about e2e.test with
+// those of the native reader of s, which runs, also after an XNUMBERING that leaves no current article.
+func sameFromSnapshot(t *testing.T, s *Site) {
+	t.Helper()
+	if os.Getenv("E2E_SQLITE_READER") != "1" {
+		return
+	}
+	replies := func() (got []string) {
+		c := s.Reader(t)
+		defer c.Close()
+		for _, cmd := range []string{"GROUP e2e.test", "STAT", "LAST", "NEXT", "LISTGROUP e2e.test", "OVER 1-", "NEXT",
+			"XNUMBERING window", "STAT", "LAST", "OVER 1-", "NEXT", "XNUMBERING rfc3977", "STAT", "NEXT", "LAST", "OVER 1-"} {
+			code, line := c.Cmd("%s", cmd)
+			got = append(got, cmd+": "+line)
+			if code == 224 || strings.HasPrefix(cmd, "LISTGROUP") {
+				got = append(got, c.ReadDotLines()...)
+			}
+		}
+		c.ExpectCmd(205, "QUIT")
+		return got
+	}
+	want := replies()
+	s.Proc.Stop()
+	useSnapshot(t, s)
+	startReader(t, s, s.Addr)
+	if got := replies(); !slices.Equal(got, want) {
+		t.Errorf("SQLite: %q\nnative: %q", got, want)
+	}
+}
+
 // TestSQLiteReaderNumbering compares NEXT and LAST with the native reader in each XNUMBERING
 // mode. The groups lie above the RFC 3977 limit, on it and around it. After the command STAT
 // without an argument, with rfc977 numbers, shows the current article.
