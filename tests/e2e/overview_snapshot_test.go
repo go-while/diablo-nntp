@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -110,6 +111,66 @@ func TestSQLiteReaderNumbering(t *testing.T) {
 				if got != want[i] {
 					t.Errorf("SQLite: %s\nnative: %s", got, want[i])
 				}
+			}
+		})
+	}
+}
+
+// TestSQLiteReaderStaleRecord compares the replies about the number S of newStaleSite, which was
+// never given, with the native reader: S is a hole for both.
+func TestSQLiteReaderStaleRecord(t *testing.T) {
+	if os.Getenv("E2E_SQLITE_READER") != "1" {
+		t.Skip("requires SQLite reader and converter")
+	}
+	for _, v := range []struct {
+		name string
+		o    staleOpts
+	}{
+		{"distinct", staleOpts{}},
+		{"sameid", staleOpts{sameID: true}},
+		{"distinct-xrefslave", staleOpts{slave: true}},
+		{"sameid-xrefslave", staleOpts{sameID: true, slave: true}},
+	} {
+		t.Run(v.name, func(t *testing.T) {
+			s, g, _, idN := newStaleSite(t, v.o)
+			ls := &largeSite{s: s, first: staleN, ids: []string{idN}, group: g}
+			replies := func(reader string) []string {
+				t.Helper()
+				c := ls.conn(t)
+				defer c.Close()
+				var got []string
+				get := func(want int, cmd string, rows int) {
+					t.Helper()
+					code, line := c.Cmd("%s", cmd)
+					if code != want {
+						t.Fatalf("%s reader: %s: %q, want %d", reader, cmd, line, want)
+					}
+					got = append(got, cmd+": "+line)
+					if rows < 0 {
+						return
+					}
+					lines := c.ReadDotLines()
+					if len(lines) != rows {
+						t.Errorf("%s reader: %s: %q, want %d lines", reader, cmd, lines, rows)
+					}
+					got = append(got, lines...)
+				}
+				get(423, fmt.Sprintf("STAT %d", staleS), -1)
+				get(223, fmt.Sprintf("STAT %d", staleN), -1)
+				get(422, "LAST", -1)
+				get(223, "STAT", -1)
+				get(224, fmt.Sprintf("OVER %d", staleS), 0)
+				get(224, fmt.Sprintf("OVER %d-%d", staleS-1, staleN), 1)
+				get(211, fmt.Sprintf("LISTGROUP %s %d-%d", g, staleS-1, staleN), 1)
+				c.ExpectCmd(205, "QUIT")
+				return got
+			}
+			want := replies("native")
+			s.Proc.Stop()
+			useSnapshot(t, s)
+			startReader(t, s, s.Addr)
+			if got := replies("SQLite"); !slices.Equal(got, want) {
+				t.Errorf("SQLite: %q\nnative: %q", got, want)
 			}
 		})
 	}
