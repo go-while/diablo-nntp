@@ -329,11 +329,16 @@ func TestReaderHdrTab(t *testing.T) {
 // stays in the slot of both; and once more with the third article cancelled before that.
 // Input: GROUP, LISTGROUP, OVER 1- and STAT without a number, of the low mark and of the number
 // below it; STAT of the low mark with XNUMBERING window; in the groups above 2147483647 OVER 1- with
-// XNUMBERING rfc3977 too, where the low mark is the only article that the client can read.
+// XNUMBERING rfc3977 too, where the low mark is the only article that the client can read. Then
+// OVER, HDR and XOVER below the low mark, and up to it and without a range once one more article
+// has come, which takes the slot of the current one, or with only the refused article that of the
+// one after it.
 // Expected: the articles that are there, and the low mark is the first of them. doverstore-export
-// writes the same one (wantExportedLow).
+// writes the same one (wantExportedLow). OVER and HDR answer 423, or 420 without a range, where no
+// article is left, XOVER an empty list (D-669). An article that is still in its slot is listed.
 // **Fails** without the fix: without the refused article GROUP counts from the second article on,
-// and STAT and OVER of that number find nothing.
+// and STAT and OVER of that number find nothing. Without the one of D-669 OVER and HDR give an empty
+// list too.
 func TestReaderFullGroupLowMark(t *testing.T) {
 	const slots, n = 8, 10
 	for _, tc := range []struct {
@@ -410,8 +415,31 @@ func TestReaderFullGroupLowMark(t *testing.T) {
 					t.Errorf("OVER 1- with XNUMBERING rfc3977: %d with %q, want %q", code, got, want)
 				}
 			}
-			c.ExpectCmd(205, "QUIT")
 			wantExportedLow(t, s, ls.no(low))
+			none := func(strict int, ran string) {
+				t.Helper()
+				for cmd, want := range map[string]int{"OVER": strict, "HDR Message-ID": strict, "XOVER": 224} {
+					if code, got := overviewList(t, c, strings.TrimSpace(cmd+" "+ran)); code != want || len(got) != 0 {
+						t.Errorf("%s %s: %d with %q, want %d and no article", cmd, ran, code, got, want)
+					}
+				}
+			}
+			c.ExpectCmd(203, "XNUMBERING rfc977")
+			none(423, fmt.Sprintf("1-%d", ls.no(low-1)))
+			c.ExpectCmd(211, "GROUP e2e.test")
+			feedReader(t, s, st, "e2e.test", newArticle(msgID(t), "e2e.test", subjectOf(n), "body"))
+			largeGroupHigh(t, s, ls.no(n+refused))
+			upto := fmt.Sprintf("1-%d", ls.no(low))
+			if tc.cancelled == refused {
+				none(423, upto)
+				none(420, "")
+			} else {
+				for _, cmd := range []string{"OVER " + upto, "OVER"} {
+					c.ExpectCmd(224, "%s", cmd)
+					ls.wantOver(t, cmd, c.ReadDotLines(), low)
+				}
+			}
+			c.ExpectCmd(205, "QUIT")
 		})
 	}
 }
