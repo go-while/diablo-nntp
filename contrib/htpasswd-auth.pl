@@ -189,14 +189,18 @@ sub load_htpasswd {
 	     && ($LOADED - $ctime) >= 2 && ($now - $ctime) >= 2;
 
     my $fh;
-    open($fh, '<', $HTPASSWD) or return drop_htpasswd("open");
-    # Slurp the whole file and parse from memory.  After a read error $data is
-    # undefined or only a part of the file; close() returns false then.
-    my $data = do { local $/; <$fh> };
-    close($fh) or return drop_htpasswd("read");
+    open($fh, '<:raw', $HTPASSWD) or return drop_htpasswd("open");
+    # Read the whole file and parse from memory.  sysread() tells a read error,
+    # after which $data can be a part of the file.  The perls before 5.36 lose
+    # the error after <$fh>, also for close().
+    my $data = '';
+    my $n;
+    1 while $n = sysread($fh, $data, 65536, length $data);
+    return drop_htpasswd("read") unless defined $n;
+    close($fh);
 
     my %u;
-    for my $line (split(/\n/, defined $data ? $data : '')) {
+    for my $line (split(/\n/, $data)) {
 	$line =~ s/\r\z//;
 	next if $line eq '' || $line =~ /^\s*#/;
 	my ($usr, $hash) = split(/:/, $line, 3);	# user:hash[:comment]
