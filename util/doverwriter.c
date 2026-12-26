@@ -2,29 +2,15 @@
  * DOVS v4. One local owner, one transaction per ready set. The only
  * positive feed reply is sent after the enclosing FULL commit.
  * Headers land in staging and pack per group into <db>.blocks (64 KiB pages).
- * Format fields reserved for per-group expiry (part 2, no format rebuild):
- * membership_time(group_id,received), block.first_rcvd, snapshot/meta exp_gen.
+ * Per-group expiry uses dexpire.ctl 'x' via lib/expire.c (--expire-ctl).
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <sys/socket.h>
-#include <sys/file.h>
-#include <sys/un.h>
-#include <errno.h>
-#include <fcntl.h>
+#include "lib/defs.h"
 #include <limits.h>
 #include <poll.h>
-#include <signal.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <strings.h>
-#include <time.h>
-#include <unistd.h>
 #ifdef __sun
 #include <ucred.h>
 #endif
@@ -76,6 +62,61 @@ static Number packGen, expGen, staged;
 static void (*stepHook)(const char *);
 static Byte *compBuf, *rawBuf;
 static size_t compCap, rawCap;
+static int useExpireCtl;
+static Number defaultRetention;
+
+static Number
+dueAt(Number rcvd, Number ret)
+{
+    return rcvd > INT64_MAX - ret ? INT64_MAX : rcvd + ret;
+}
+
+static Number
+groupRetention(const char *name, Number defSecs)
+{
+    OverExpire oe;
+    GetOverExpire(name, &oe);
+    if (oe.oe_ExpireDays > 0.0) {
+	Number secs = (Number)(oe.oe_ExpireDays * 86400.0);
+	if (secs > 0)
+	    return secs < defSecs ? secs : defSecs;
+    }
+    return defSecs;
+}
+
+static int
+loadExpirePolicy(const char *path, Number days)
+{
+    FILE *fi = fopen(path, "r");
+    OverExpire *longest = NULL;
+    int hasA = 0;
+    if (!fi) {
+	fprintf(stderr, "doverwriter: cannot open %s: %s\n", path, strerror(errno));
+	return 0;
+    }
+    LogSyslogOnly = 1;
+    LogCopyFd = STDERR_FILENO;
+    loadExpireCtl(fi);
+    fclose(fi);
+    defaultRetention = days * 86400;
+    for (OverExpire *ov = OvExBase; ov; ov = ov->oe_Next) {
+	if (ov->oe_InitArts != -2)
+	    hasA = 1;
+	if (!(ov->oe_ExpireDays <= 0.0) && (!longest || ov->oe_ExpireDays > longest->oe_ExpireDays))
+	    longest = ov;
+    }
+    if (longest && (!(longest->oe_ExpireDays <= (double)days) ||
+	(Number)(longest->oe_ExpireDays * 86400.0) > defaultRetention)) {
+	fprintf(stderr, "doverwriter: --retention-days %lld is shorter than dexpire.ctl x=%.6g for %s\n",
+	    (long long)days, longest->oe_ExpireDays, longest->oe_Wild);
+	return 0;
+    }
+    /* :a (oe_InitArts) article-count limit is reserved here; not applied yet. */
+    if (hasA)
+	fprintf(stderr, "doverwriter: dexpire.ctl 'a' article-count limit is not applied yet\n");
+    useExpireCtl = 1;
+    return 1;
+}
 
 /*
  * article has one row per Message-ID; empty digest means 0 memberships (cancel
@@ -384,6 +425,8 @@ owner(const char *path)
 	    "CREATE TEMP TABLE dirty_exp(id INTEGER PRIMARY KEY);"
 	    "CREATE TEMP TABLE blk_min(id INTEGER PRIMARY KEY,last_num INTEGER NOT NULL);"
 	    "CREATE TEMP TABLE packed_art(id INTEGER PRIMARY KEY);"
+	    "CREATE TEMP TABLE gret(id INTEGER PRIMARY KEY,ret INTEGER NOT NULL,next_due INTEGER NOT NULL);"
+	    "CREATE INDEX temp.gret_due ON gret(next_due);"
 	    "CREATE TEMP TABLE unp(id INTEGER PRIMARY KEY,n INTEGER NOT NULL,first_aid INTEGER NOT NULL);"
 	    "CREATE INDEX temp.unp_n ON unp(n); CREATE INDEX temp.unp_old ON unp(first_aid);"
 	    "BEGIN IMMEDIATE; COMMIT") ||
@@ -836,12 +879,87 @@ packPass(int force)
     return -1;
 }
 
+static int
+retireGroups(Number now, int limit, int *more)
+{
+    Number gids[64], rets[64];
+    int ng = 0, mdel = 0, moreOrph = 0;
+    int got = SQL("SELECT id,ret FROM gret WHERE next_due<? ORDER BY next_due LIMIT 64", INT(now));
+    while (got && ng < 64) {
+	gids[ng] = col(0); rets[ng++] = col(1);
+	got = sqlite3_step(row) == SQLITE_ROW;
+    }
+    resetRow();
+    for (int i = 0; i < ng && mdel < limit && !failed; ++i) {
+	Number gcut = now - rets[i], nextDue = INT64_MAX;
+	int doneGrp = 0;
+	while (mdel < limit && !doneGrp && !failed) {
+	    Number aids[256], firstNum = -1, lastNum = -1;
+	    int cnt = 0, want = limit - mdel;
+	    if (want > 256) want = 256;
+	    int r = SQL("SELECT number,received,article_id FROM membership WHERE group_id=? "
+		"ORDER BY number LIMIT ?", INT(gids[i]), INT(want + 1));
+	    int rc = r ? SQLITE_ROW : (failed ? SQLITE_ERROR : SQLITE_DONE);
+	    while (rc == SQLITE_ROW) {
+		Number num = col(0), rcvd = col(1), aid = col(2);
+		if (rcvd < gcut && cnt < want) {
+		    if (firstNum < 0) firstNum = num;
+		    lastNum = num;
+		    aids[cnt++] = aid;
+		} else {
+		    if (rcvd >= gcut) {
+			nextDue = dueAt(rcvd, rets[i]);
+			doneGrp = 1;
+		    }
+		    break;
+		}
+		rc = sqlite3_step(row);
+	    }
+	    if (rc == SQLITE_DONE)
+		doneGrp = 1;
+	    else if (rc != SQLITE_ROW)
+		failed = 1;
+	    resetRow();
+	    if (cnt && !failed) {
+		SQL("DELETE FROM membership WHERE group_id=? AND number BETWEEN ? AND ?",
+		    INT(gids[i]), INT(firstNum), INT(lastNum));
+		for (int k = 0; k < cnt && !failed; ++k)
+		    SQL("INSERT OR IGNORE INTO gone VALUES (?)", INT(aids[k]));
+		SQL("INSERT OR IGNORE INTO touched VALUES (?)", INT(gids[i]));
+		mdel += cnt;
+	    }
+	}
+	if (doneGrp)
+	    SQL("UPDATE gret SET next_due=? WHERE id=?", INT(nextDue), INT(gids[i]));
+    }
+    if (ng < 64 && mdel < limit && !failed) {
+	SQL("INSERT OR IGNORE INTO gone SELECT id FROM article INDEXED BY article_time "
+	    "WHERE received<? AND digest=x'' ORDER BY received LIMIT ?",
+	    INT(now - defaultRetention), INT(limit - mdel));
+	moreOrph = !failed && sqlite3_changes(db) == limit - mdel;
+    }
+    SQL("DELETE FROM gone WHERE EXISTS (SELECT 1 FROM membership m INDEXED BY membership_by_article "
+	"WHERE m.article_id=gone.id)");
+    SQL("DELETE FROM staging WHERE article_id IN (SELECT id FROM gone)");
+    SQL("DELETE FROM article WHERE id IN (SELECT id FROM gone)");
+    int n = failed ? 0 : sqlite3_changes(db);
+    SQL("DELETE FROM gone");
+    if (mdel)
+	refresh();
+    *more = mdel == limit || ng == 64 || moreOrph;
+    return n;
+}
+
 /* Up to limit articles whose time is over go, one statement for each table,
  * and the keys of a run that has no article any more. */
 static int
 retire(Number cutoff, int limit, int *more)
 {
     int n;
+    if (useExpireCtl) {
+	n = retireGroups(cutoff, limit, more);
+	goto runs;
+    }
     SQL("INSERT INTO gone SELECT id FROM article INDEXED BY article_time "
 	"WHERE received<? ORDER BY received LIMIT ?", INT(cutoff), INT(limit));
     n = failed ? 0 : sqlite3_changes(db);
@@ -855,6 +973,7 @@ retire(Number cutoff, int limit, int *more)
 	refresh();
     }
     *more = n == limit;
+runs:
     /* Each run by its own numbers: one article from a clock that was ahead
      * stays long. A run has 16^level times 2^RUN, the converted one all < 0. */
     if (SQL("SELECT id FROM run WHERE NOT EXISTS (SELECT 1 FROM article a WHERE "
@@ -916,6 +1035,27 @@ loadState(void)
     SQL(unpFill);
     staged = SQL("SELECT count(*) FROM staging WHERE keep=0") ? col(0) : 0;
     resetRow();
+    if (useExpireCtl && !failed) {
+	sqlite3_stmt *s = NULL;
+	failed = !execSQL("BEGIN");
+	if (!failed && sqlite3_prepare_v2(db,
+		"SELECT g.id,g.name,(SELECT received FROM membership m WHERE m.group_id=g.id "
+		"ORDER BY m.number LIMIT 1) FROM newsgroup g", -1, &s, NULL) == SQLITE_OK) {
+	    int rc;
+	    while (!failed && (rc = sqlite3_step(s)) == SQLITE_ROW) {
+		const char *gname = (const char *)sqlite3_column_text(s, 1);
+		Number gid = sqlite3_column_int64(s, 0);
+		Number ret = groupRetention(gname ? gname : "", defaultRetention);
+		Number due = sqlite3_column_type(s, 2) == SQLITE_NULL
+		    ? INT64_MAX : dueAt(sqlite3_column_int64(s, 2), ret);
+		SQL("INSERT INTO gret VALUES (?,?,?)", INT(gid), INT(ret), INT(due));
+	    }
+	    failed |= rc != SQLITE_DONE;
+	} else
+	    failed = 1;
+	sqlite3_finalize(s);
+	failed |= !finishTransaction();
+    }
     return !failed;
 }
 
@@ -1179,6 +1319,10 @@ apply(Offer *offer, Number now)
 	    Position *p = &r->positions[i];
 	    SQL("INSERT INTO membership VALUES (?,?,?,?,?,?)",
 		INT(p->group), INT(p->number), INT(article), INT(now), INT(r->size), INT(r->lines));
+	    if (useExpireCtl)
+		SQL("UPDATE gret SET next_due=CASE WHEN ?1>9223372036854775807-ret THEN 9223372036854775807 ELSE ?1+ret END "
+		    "WHERE id=?2 AND next_due>CASE WHEN ?1>9223372036854775807-ret THEN 9223372036854775807 ELSE ?1+ret END",
+		    INT(now), INT(p->group));
 	    if (!keep)
 		SQL("INSERT INTO unp VALUES (?1,1,?2) ON CONFLICT(id) DO UPDATE SET n=n+1", INT(p->group), INT(article));
 	}
@@ -1449,7 +1593,7 @@ flush(const int *slots, int n, int blocked, Number retention)
 	}
     }
     if (!blocked)
-	gone = commitBatch(batch, total, now, retention ? now-retention : 0);
+	gone = commitBatch(batch, total, now, retention ? (useExpireCtl ? now : now-retention) : 0);
     if (gone > 0)
 	stats.expired += gone;
     ++stats.batches;
@@ -1546,7 +1690,8 @@ run(int listener, Number retention)
 	now = millis();
 	if (!count && retention && !blocked && now >= nextExpiry) {
 	    int more;
-	    int n = expireBatch((Number)time(NULL)-retention, RETIRE, &more);
+	    Number nowSec = (Number)time(NULL);
+	    int n = expireBatch(useExpireCtl ? nowSec : nowSec-retention, RETIRE, &more);
 	    if (n < 0)
 		return 0;
 	    stats.expired += n;
@@ -1608,15 +1753,23 @@ main(int argc, char **argv)
 {
     char dir[PATH_MAX];
     struct stat st;
-    const char *path;
+    const char *path, *expireCtl = NULL;
     Number days = 0;
     int init = argc == 4 && !strcmp(argv[1], "init");
+    int okArgs = init;
     umask(077);
-    if (!init && !((argc == 4 || argc == 5) && !strcmp(argv[1], "serve") &&
-	((argc == 4 && !strcmp(argv[3], "--keep-all")) ||
-	 (argc == 5 && !strcmp(argv[3], "--retention-days") && decimal(argv[4], 1, 36500, &days))))) {
+    if (!init && argc >= 4 && !strcmp(argv[1], "serve")) {
+	if (argc == 4 && !strcmp(argv[3], "--keep-all"))
+	    okArgs = 1;
+	else if ((argc == 5 || (argc == 7 && !strcmp(argv[5], "--expire-ctl") && argv[6][0])) &&
+	    !strcmp(argv[3], "--retention-days") && decimal(argv[4], 1, 36500, &days)) {
+	    expireCtl = argc == 7 ? argv[6] : NULL;
+	    okArgs = 1;
+	}
+    }
+    if (!okArgs) {
 	fprintf(stderr, "usage: doverwriter init SNAPSHOT ABS_DB\n"
-	    "       doverwriter serve ABS_DB (--retention-days DAYS | --keep-all)\n");
+	    "       doverwriter serve ABS_DB (--retention-days DAYS [--expire-ctl FILE] | --keep-all)\n");
 	return 1;
     }
     path = argv[init ? 3 : 2];
@@ -1628,6 +1781,8 @@ main(int argc, char **argv)
 	fprintf(stderr, "doverwriter: use a private directory owned by the writer\n");
 	return 1;
     }
+    if (expireCtl && !loadExpirePolicy(expireCtl, days))
+	return 1;
     int ok = init ? initialize(argv[2], path, dir) : serve(path, days);
     if (!ok)
 	fprintf(stderr, "doverwriter: %s failed for %s (%s)\n", argv[1], path,

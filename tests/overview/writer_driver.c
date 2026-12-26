@@ -138,10 +138,19 @@ main(int argc, char **argv)
     (void)initialize;
     if (getenv("RUN_BITS"))
 	runBits = atoi(getenv("RUN_BITS"));
+    if (getenv("EXPIRE_CTL")) {
+	Number defDays = getenv("DEFAULT_DAYS") ? strtoll(getenv("DEFAULT_DAYS"), NULL, 10) : 3650;
+	if (!loadExpirePolicy(getenv("EXPIRE_CTL"), defDays))
+	    return 1;
+    }
     if (argc != 5)
 	return 1;
     const char *mode = argv[2];
     Number now = strtoll(argv[3], NULL, 10);
+    if (!strcmp(mode, "group-secs")) {
+	printf("%lld\n", (long long)groupRetention(argv[4], defaultRetention));
+	return 0;
+    }
     if (!strcmp(mode, "read-count")) {
 	int r = countRangeReads(argv[1], atoi(argv[4]));
 	if (r < 0) return 1;

@@ -85,8 +85,8 @@ class Live(unittest.TestCase):
         self.assertEqual(len(result.stdout), len(offers))
         return [bytes([v]) for v in result.stdout]
 
-    def expire(self, cutoff, limit=256):
-        result = self.invoke("expire", cutoff, limit)
+    def expire(self, cutoff, limit=256, env=None):
+        result = self.invoke("expire", cutoff, limit, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         n, more = map(int, result.stdout.split())
         return n, bool(more)
@@ -601,6 +601,82 @@ class Live(unittest.TestCase):
         reads = int(res.stdout)
         self.assertGreater(reads, 0)
         self.assertLessEqual(reads, 15)
+
+    def test_per_group_expiry_crosspost_and_crash(self):
+        # 3-day and 10-year groups with a crosspost between them, default fallback,
+        # startup refusal naming the longest pattern, 'a' log notice, and exp-mid crash.
+        root = self.path.parent
+        snap = root / "pg-snap"
+        self.path = root / "pg-live"
+        with closing(sqlite3.connect(snap)) as db:
+            db.executescript(store.SCHEMA)
+            db.execute("INSERT INTO snapshot VALUES (1,0)")
+            db.executemany("INSERT INTO newsgroup VALUES (?,?,1,0,1,0)",
+                           [(1, b"short.a"), (2, b"long.b"), (3, b"def.c")])
+            db.commit()
+        subprocess.run([writer, "init", snap, self.path], check=True, timeout=8)
+        ctl = root / "dexpire.ctl"
+        ctl.write_text("# test policy\nshort.*:x3:a100\nlong.b:x3650\n")
+        # Retention shorter than longest x is refused and names the group pattern.
+        bad = subprocess.run([writer, "serve", self.path, "--retention-days", "30", "--expire-ctl", ctl],
+                             capture_output=True, text=True, timeout=6)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("long.b", bad.stderr)
+        # Valid retention starts and plainly logs that 'a' is not applied yet.
+        proc = subprocess.Popen([writer, "serve", self.path, "--retention-days", "3650", "--expire-ctl", ctl],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(proc.stdout.readline().strip(), "READY DOVS 4 WAL FULL")
+            proc.terminate()
+            _, err = proc.communicate(timeout=8)
+            self.assertIn("'a'", err)
+            self.assertIn("not applied", err)
+        finally:
+            if proc.poll() is None:
+                proc.kill(); proc.wait(timeout=8)
+        env = {**os.environ, "EXPIRE_CTL": str(ctl), "DEFAULT_DAYS": "3650"}
+        t0 = 1_000_000_000
+        offers = [
+            article(b"<short@test.invalid>", (b"G0 short.a",)),
+            article(b"<cross@test.invalid>", (b"G0 short.a", b"G0 long.b")),
+            article(b"<long@test.invalid>", (b"G0 long.b",)),
+            article(b"<def@test.invalid>", (b"G0 def.c",)),
+            article(b"<cancel@test.invalid>", (b"P<gone@test.invalid>",)),
+        ]
+        self.assertEqual(self.commit(offers, t0, env=env), [b"O"] * 5)
+        self.assertEqual(self.invoke("pack", t0, env=env).returncode, 0)
+        # Exact 3-day boundary: strict older-than keeps all rows.
+        self.assertEqual(self.expire(t0 + 3 * 86400, env=env), (0, False))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(), (5,))
+        # Kill between live.db commit and blocks.db purge while expiring short.a at day 3+1s.
+        res = self.invoke("exp-crash", t0 + 3 * 86400 + 1, 256, env=env)
+        self.assertEqual(res.returncode, -signal.SIGKILL)
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(db.execute("SELECT count(*) FROM membership WHERE group_id=1").fetchone(), (0,))
+            self.assertGreater(bdb.execute("SELECT count(*) FROM block WHERE group_id=1").fetchone()[0], 0)
+        # Restart reconciles exp_gen, purges short.a block, keeps long.b, def.c and crosspost article.
+        while self.expire(t0 + 3 * 86400 + 1, env=env)[1]:
+            pass
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(db.execute("SELECT group_id,count(*) FROM membership GROUP BY group_id ORDER BY group_id").fetchall(),
+                             [(2, 2), (3, 1)])
+            self.assertEqual(bdb.execute("SELECT group_id FROM block ORDER BY group_id").fetchall(), [(2,), (3,)])
+            self.assertIn(b"<cross@test.invalid>", read_header(self.path, 2, 1))
+            self.assertIsNone(read_header(self.path, 1, 2))
+            self.assertEqual(db.execute("SELECT count(*) FROM article WHERE message_id=X'3c73686f727440746573742e696e76616c69643e'").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT count(*) FROM article WHERE message_id=X'3c63726f737340746573742e696e76616c69643e'").fetchone(), (1,))
+            self.assertEqual(db.execute("SELECT exp_gen FROM snapshot").fetchone(), bdb.execute("SELECT exp_gen FROM meta").fetchone())
+        # Exact 10-year boundary keeps long.b and def.c; +1s removes everything cleanly.
+        self.assertEqual(self.expire(t0 + 3650 * 86400, env=env), (0, False))
+        while self.expire(t0 + 3650 * 86400 + 1, env=env)[1]:
+            pass
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            for tbl in ("membership", "staging", "article", "lookup", "run"):
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {tbl}").fetchone(), (0,), tbl)
+            self.assertEqual(bdb.execute("SELECT count(*) FROM block").fetchone(), (0,))
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertEqual(bdb.execute("PRAGMA integrity_check").fetchone(), ("ok",))
 
 
 if __name__ == "__main__":

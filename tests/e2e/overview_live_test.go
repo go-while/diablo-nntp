@@ -664,3 +664,148 @@ d.close()`, db)
 		return false
 	})
 }
+
+func TestSQLitePerGroupExpireMatchesReader(t *testing.T) {
+	tool := os.Getenv("DIABLO_OVERVIEW_TOOL")
+	if os.Getenv("E2E_SQLITE_READER") != "1" || tool == "" {
+		t.Skip("requires SQLite and offline converter")
+	}
+	_, spool := spoolStore(t)
+	groups := []string{"e2e.short.one", "e2e.short.keep", "e2e.long.one", "e2e.frac", "e2e.default"}
+	ctl := "*:x30:lx\ne2e.short.*:x3:lx\ne2e.short.keep:x10:lx\ne2e.long.*:x3650:lx\ne2e.frac:x0.5:lx\n"
+	s := NewReaderSite(t, ReaderOptions{
+		Spool:  spool,
+		Groups: groups,
+		Config: map[string]string{
+			"readerfeedforks": "1", "readergrouphash": "crc", "hash": "crc", "readerautoaddtoactive": "off",
+		},
+		Files: map[string]string{"dexpire.ctl": ctl},
+	})
+	s.Proc.Stop()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	snap, db := filepath.Join(dir, "snapshot"), filepath.Join(dir, "live")
+	py := func(code string, args ...string) string {
+		t.Helper()
+		out, err := exec.Command("python3", append([]string{"-c", code}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if out, err := exec.Command("python3", tool, "convert", "--layout", "crc", "--hash", "crc",
+		"--active", filepath.Join(s.Dir, "dactive.kp"),
+		"--group-root", filepath.Join(s.Dir, "spool", "group"),
+		"--expire-ctl", filepath.Join(s.Dir, "dexpire.ctl"),
+		"--exporter", filepath.Join(s.Bin, "doverstore-export"), snap).CombinedOutput(); err != nil {
+		t.Fatalf("convert: %v %s", err, out)
+	}
+	writer := filepath.Join(s.Bin, "doverwriter")
+	if out, err := exec.Command(writer, "init", snap, db).CombinedOutput(); err != nil {
+		t.Fatalf("init: %v %s", err, out)
+	}
+	// Seed live db (leaving origin matching dactive.kp) with one row 60s past each
+	// group's dexpire.ctl 'x' boundary and one 60s inside, plus a 4-day-old crosspost
+	// across e2e.short.one (3d) and e2e.long.one (10y) in chronological order.
+	py(`import hashlib, sqlite3, sys, time
+db = sqlite3.connect(sys.argv[1])
+now = int(time.time())
+spec = [("e2e.short.one", 3*86400), ("e2e.short.keep", 10*86400),
+        ("e2e.long.one", 3650*86400), ("e2e.frac", 43200), ("e2e.default", 30*86400)]
+gids = dict(db.execute("SELECT CAST(name AS TEXT), id FROM newsgroup").fetchall())
+aid = 1
+def put(mid, rcvd, grps):
+    global aid
+    m = mid.encode()
+    hdr = b"Message-ID: " + m + b"\r\nSubject: s\r\nFrom: a@b\r\nDate: Mon, 01 Jan 2026 00:00:00 +0000\r\n\r\n"
+    db.execute("INSERT INTO article VALUES (?,?,?,X'',?)", (aid, m, rcvd, hashlib.sha256(hdr).digest()))
+    db.execute("INSERT INTO staging VALUES (?,0,?)", (aid, hdr))
+    for g in grps:
+        gid = gids[g]
+        hi = db.execute("SELECT high FROM newsgroup WHERE id=?", (gid,)).fetchone()[0] + 1
+        db.execute("INSERT INTO membership VALUES (?,?,?,?,120,4)", (gid, hi, aid, rcvd))
+        db.execute("UPDATE newsgroup SET high=? WHERE id=?", (hi, gid))
+    aid += 1
+rows = []
+for g, sec in spec:
+    rows.append((now - sec - 60, f"<old-{g}@t.invalid>", [g]))
+    rows.append((now - sec + 60, f"<keep-{g}@t.invalid>", [g]))
+rows.append((now - 4*86400, "<cross-3d-10y@t.invalid>", ["e2e.short.one", "e2e.long.one"]))
+for rcvd, mid, grps in sorted(rows, key=lambda r: r[0]):
+    put(mid, rcvd, grps)
+db.commit()`, db)
+	cfg, err := os.ReadFile(filepath.Join(s.Dir, "diablo.config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.WriteFile(t, "diablo.config", string(cfg)+"\nreaderoverstore sqlite-live\nreaderoverdb "+db+"\n")
+	startReader(t, s, s.Addr)
+	overIDs := func() map[string][]string {
+		c := s.Reader(t)
+		defer c.ExpectCmd(205, "QUIT")
+		res := make(map[string][]string, len(groups))
+		for _, g := range groups {
+			c.ExpectCmd(211, "GROUP %s", g)
+			c.ExpectCmd(224, "OVER 1-100")
+			for _, line := range c.ReadDotLines() {
+				fields := strings.Split(line, "\t")
+				if len(fields) > 4 {
+					res[g] = append(res[g], fields[4])
+				}
+			}
+		}
+		return res
+	}
+	// First check what dreaderd shows before doverwriter runs.
+	readerBefore := overIDs()
+	// Now start doverwriter with the exact same dexpire.ctl and wait for physical expiry.
+	cmd := exec.Command(writer, "serve", db, "--retention-days", "3650", "--expire-ctl", filepath.Join(s.Dir, "dexpire.ctl"))
+	cmd.Stderr = os.Stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	})
+	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "READY DOVS 4 WAL FULL\n" {
+		t.Fatalf("writer: %q %v", line, err)
+	}
+	testkit.WaitFor(t, 10*time.Second, "per-group physical expiry", func() bool {
+		return py(`import sqlite3, sys
+d = sqlite3.connect(sys.argv[1])
+print(d.execute("SELECT count(*) FROM membership").fetchone()[0])`, db) == "6"
+	})
+	// Every surviving membership in SQLite must match dreaderd's own dexpire.ctl view.
+	got := py(`import json, sqlite3, sys
+d = sqlite3.connect(sys.argv[1])
+out = {}
+for g, mid in d.execute("SELECT CAST(g.name AS TEXT), CAST(a.message_id AS TEXT) FROM membership m JOIN newsgroup g ON g.id=m.group_id JOIN article a ON a.id=m.article_id ORDER BY g.name, m.number"):
+    out.setdefault(g, []).append(mid)
+print(json.dumps(out, sort_keys=True))`, db)
+	readerAfter := overIDs()
+	for _, g := range groups {
+		want := []string{"<keep-" + g + "@t.invalid>"}
+		if g == "e2e.long.one" {
+			want = append(want, "<cross-3d-10y@t.invalid>")
+		}
+		if strings.Join(readerBefore[g], ",") != strings.Join(want, ",") {
+			t.Fatalf("reader before %s: got %v want %v", g, readerBefore[g], want)
+		}
+		if strings.Join(readerAfter[g], ",") != strings.Join(want, ",") {
+			t.Fatalf("reader after %s: got %v want %v", g, readerAfter[g], want)
+		}
+	}
+	if !strings.Contains(got, `"e2e.long.one": ["<keep-e2e.long.one@t.invalid>", "<cross-3d-10y@t.invalid>"]`) ||
+		strings.Contains(got, "<old-") {
+		t.Fatalf("writer physical rows mismatch: %s", got)
+	}
+}
