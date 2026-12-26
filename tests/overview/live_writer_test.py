@@ -726,6 +726,67 @@ class Live(unittest.TestCase):
             left = db.execute("SELECT count(*) FROM staging").fetchone()[0]
             self.assertLessEqual(left, 4096, f"staging grew unbounded: {left}")
 
+    def test_quiet_group_packs_across_time_and_trims_on_expiry(self):
+        # Quiet group receiving 1 article/day stays in staging until PACK_AGE (4h),
+        # fills one block across 10 days (no 1-hour split), trims its oldest block
+        # when low passes half of it, and initialize() packs 5 years into one block.
+        t0 = 1_000_000_000
+        self.assertEqual(self.commit([article(b"<q0@test.invalid>", (b"G0 a",))], t0), [b"O"])
+        # 1 minute old: stays in staging, 0 blocks written.
+        res = self.invoke("pack-live", t0 + 60)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(int(res.stdout), 0)
+        with closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(bdb.execute("SELECT count(*) FROM block").fetchone(), (0,))
+        # 4 hours old: packs into 1 partial block.
+        self.assertGreater(int(self.invoke("pack-live", t0 + 4 * 3600).stdout), 0)
+        # 9 more days, 1 article/day: all 10 land in the SAME block (1..10).
+        for d in range(1, 10):
+            ts = t0 + d * 86400
+            self.assertEqual(self.commit([article(b"<q%d@test.invalid>" % d, (b"G0 a",))], ts), [b"O"])
+            self.assertGreater(int(self.invoke("pack-live", ts + 4 * 3600).stdout), 0)
+        with closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(bdb.execute("SELECT first_num,last_num FROM block WHERE group_id=1").fetchall(), [(1, 10)])
+        for n in range(1, 11):
+            self.assertIn(b"<q%d@test.invalid>" % (n - 1), read_header(self.path, 1, n))
+
+        # initialize() packs 100 articles spanning 5 years into ONE full block,
+        # and expiry trims it once low passes half (51..100).
+        snap = self.path.parent / "years-snap"
+        self.path = self.path.parent / "years-live"
+        with closing(sqlite3.connect(snap)) as db:
+            db.executescript(store.SCHEMA)
+            db.execute("INSERT INTO snapshot VALUES (1,0)")
+            db.execute("INSERT INTO newsgroup VALUES (1,X'61',1,100,1,0)")
+            for i in range(1, 101):
+                mid = b"<yr%d@test.invalid>" % i
+                hdr = b"Message-ID: " + mid + b"\r\nSubject: y\r\n"
+                db.execute("INSERT INTO article VALUES (?,?,?,?)", (i, hashlib.sha256(hdr).digest(), mid, hdr))
+                db.execute("INSERT INTO membership VALUES (1,?,?,?,100,2)", (i, i, t0 + i * 18 * 86400))
+            db.commit()
+        subprocess.run([writer, "init", snap, self.path], check=True, timeout=8)
+        with closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(bdb.execute("SELECT first_num,last_num FROM block WHERE group_id=1").fetchall(), [(1, 100)])
+        # Expire 1..49 (low becomes 50 < trimAt 51): hidden via membership, block still (1..100).
+        self.expire(t0 + 49 * 18 * 86400 + 1)
+        self.assertIsNone(read_header(self.path, 1, 49))
+        self.assertIn(b"<yr50@test.invalid>", read_header(self.path, 1, 50))
+        with closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(bdb.execute("SELECT first_num,last_num FROM block WHERE group_id=1").fetchall(), [(1, 100)])
+        # Expire 50 (low becomes 51 == trimAt): block trimmed to (51..100), dead prefix gone from disk.
+        self.expire(t0 + 50 * 18 * 86400 + 1)
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(bdb.execute("SELECT first_num,last_num,first_rcvd FROM block WHERE group_id=1").fetchall(),
+                             [(51, 100, t0 + 51 * 18 * 86400)])
+            self.assertEqual(db.execute("SELECT exp_gen FROM snapshot").fetchone(),
+                             bdb.execute("SELECT exp_gen FROM meta").fetchone())
+        for n in range(51, 101):
+            self.assertIn(b"<yr%d@test.invalid>" % n, read_header(self.path, 1, n))
+        # Expire the rest: 0 blocks left.
+        self.expire(t0 + 101 * 18 * 86400)
+        with closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(bdb.execute("SELECT count(*) FROM block").fetchone(), (0,))
+
 
 if __name__ == "__main__":
     unittest.main()

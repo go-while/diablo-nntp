@@ -168,7 +168,7 @@ main(int argc, char **argv)
 	    !scalar(bdb, "PRAGMA page_size", "65536") ||
 	    !scalar(bdb, "PRAGMA journal_mode", "wal"))
 	    return 1;
-    } else if (!strcmp(mode, "pack") || !strcmp(mode, "pack-crash") || !strcmp(mode, "full-blocks")) {
+    } else if (!strcmp(mode, "pack") || !strcmp(mode, "pack-live") || !strcmp(mode, "pack-crash") || !strcmp(mode, "full-blocks")) {
 	if (!strcmp(mode, "pack-crash"))
 	    crashAt = "pack-mid";
 	if (!strcmp(mode, "full-blocks")) {
@@ -180,7 +180,7 @@ main(int argc, char **argv)
 	    snprintf(exp, sizeof(exp), "%lld", (long long)cap);
 	    if (!scalar(bdb, q, exp)) return 1;
 	}
-	int n = packPass(1);
+	int n = packPass(!strcmp(mode, "pack-live") ? 2 : 1, now);
 	printf("%d\n", n);
     } else if (!strcmp(mode, "expire") || !strcmp(mode, "exp-crash")) {
 	if (!strcmp(mode, "exp-crash"))
@@ -213,7 +213,7 @@ main(int argc, char **argv)
 		if (phase++ == 0) {
 		    if (sqlite3_set_authorizer(db, gate, "deny") != SQLITE_OK) return 1;
 		    deny = 1;
-		    if (packPass(1) != -1) return 1;
+		    if (packPass(1, now) != -1) return 1;
 		    deny = 0;
 		}
 		continue;
@@ -227,7 +227,7 @@ main(int argc, char **argv)
 	    try(offers, count, now, 0);
 	    for (int i = 0; i < count; ++i) free(offers[i].body);
 	}
-	if (packPass(1) < 0) return 1;
+	if (packPass(1, now) < 0) return 1;
     } else if (!strcmp(mode, "wide-pack")) {
 	/* Commit batches of argv[4] articles without idle packPass(). */
 	int bsz = atoi(argv[4]);
