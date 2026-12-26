@@ -55,9 +55,9 @@ func TestDreadartShortSpoolCloses(t *testing.T) {
 
 // TestDreadartShortSize: dreadart -h with a place and a size that cut the spool's article header
 // reports it and prints no article, a short article without such a header prints just its own
-// octets, and an article header whose ArtHdrLen does not fit the article is reported. Before,
-// dreadart read behind its buffer. D-665: without an article it ends with status 1, also when the
-// argument or the file of -f is wrong.
+// octets, 24 zeros next to it are reported (D-659), and an article header whose ArtHdrLen does not
+// fit the article is reported. Before, dreadart read behind its buffer. D-665: without an article
+// it ends with status 1, also when the argument or the file of -f is wrong.
 func TestDreadartShortSize(t *testing.T) {
 	s := NewSite(t, SiteOptions{})
 	id := s.Inject(t, "e2e.test", 1)[0]
@@ -98,11 +98,15 @@ func TestDreadartShortSize(t *testing.T) {
 		t.Errorf("no zero octet in the spool header % x", data[:24])
 	}
 	old := filepath.Join(s.Dir, "old-article")
-	if err := os.WriteFile(old, []byte("\x00abcde\x00"+strings.Repeat("x", 64)), 0o644); err != nil {
+	if err := os.WriteFile(old, []byte("\x00abcde"+strings.Repeat("\x00", 26)+strings.Repeat("x", 64)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if stdout, stderr := place(old+":1,5", 0); stdout != "abcde" || !strings.Contains(stderr, "(old spool) OK") {
 		t.Errorf("a 5-octet article without a spool header: stdout %q, stderr %q", stdout, stderr)
+	}
+	// 24 zeros behind it, as long as a spool header: SpoolFormatOk() does not look at an entry that short
+	if stdout, stderr := place(old+":7,24", 1); stdout != "" || !strings.Contains(stderr, "nullArtBody") {
+		t.Errorf("an entry of 24 zeros: stdout %q, stderr %q, want nullArtBody and no article", stdout, stderr)
 	}
 	if _, stderr := place(file+":5,-1", 1); !strings.Contains(stderr, "Unable to read file ") {
 		t.Errorf("size -1: no \"Unable to read file\":\n%.600s", stderr)

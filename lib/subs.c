@@ -1859,7 +1859,9 @@ WireTerminator(const char *art, int b, int e)
  *		     does not end with one: a crash can leave zeros there.
  *		     Nor does a text begin like gzip data: without the bit
  *		     for gzip this shows a compressed article that has
- *		     lost it.
+ *		     lost it.  An entry no longer than a spool header is
+ *		     not looked at: with one it is longer, and so is a
+ *		     real article without one (of an old spool).
  */
 int
 SpoolFormatOk(const char *data, int size, int headOnly)
