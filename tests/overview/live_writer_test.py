@@ -146,6 +146,7 @@ class Live(unittest.TestCase):
                              .fetchone(), (n + 1, n + 1, n + 1))
 
     def test_pinned_wal(self):
+        self.assertEqual(self.invoke("policy", 1).returncode, 0)
         with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(self.path)) as reader:
             reader.execute("BEGIN")
             reader.execute("SELECT count(*) FROM membership").fetchone()

@@ -34,7 +34,13 @@ main(int argc, char **argv)
 	return 1;
     const char *mode = argv[2];
     Number now = strtoll(argv[3], NULL, 10);
-    if (!strcmp(mode, "expire")) {
+    if (!strcmp(mode, "policy")) {
+	if (!scalar(db, "PRAGMA synchronous", "2") ||
+	    !scalar(db, "PRAGMA journal_mode", "wal") ||
+	    !scalar(db, "PRAGMA wal_autocheckpoint",
+	        scalar(db, "PRAGMA page_size", "4096") ? "8192" : "1000"))
+	    return 1;
+    } else if (!strcmp(mode, "expire")) {
 	int n = expireBatch(now, atoi(argv[4]), &more);
 	if (n < 0)
 	    return 1;

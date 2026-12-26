@@ -171,9 +171,14 @@ owner(const char *path)
 	sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK &&
 	sqlite3_busy_timeout(db, 1000) == SQLITE_OK && formatOK(db, "2") &&
 	scalar(db, "PRAGMA journal_mode", "wal") &&
+	/* Savepoint scratch need not hit the filesystem. Keep the durable
+	 * WAL on disk. Amortize checkpoint writes across more vectors on
+	 * 4 KiB databases while staying below the 64 MiB pressure check. */
 	execSQL("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;"
-	    "PRAGMA wal_autocheckpoint=1000; PRAGMA journal_size_limit=67108864;"
+	    "PRAGMA temp_store=MEMORY; PRAGMA journal_size_limit=67108864;"
 	    "BEGIN IMMEDIATE; COMMIT") &&
+	sqlite3_wal_autocheckpoint(db, scalar(db, "PRAGMA page_size", "4096") ?
+	    8192 : 1000) == SQLITE_OK &&
 	scalar(db, "PRAGMA foreign_keys", "1") && scalar(db, "PRAGMA synchronous", "2");
 }
 

@@ -60,6 +60,13 @@ offers. The same 1 MiB request limit and four-second deadline apply to
 the whole batch. Upgrade the worker and writer together. The database
 format is unchanged.
 
+The writer requests memory for temporary work such as savepoint journals.
+The database and WAL remain on disk with synchronous FULL. With 4 KiB
+database pages the automatic checkpoint threshold is 8,192 pages (32 MiB
+of page data). Other page sizes keep the 1,000-page threshold. The
+once-per-second WAL check still runs. Larger checkpoints can increase
+individual reply times even when the average rate improves.
+
 The writer applies each offer in order under its own savepoint and
 commits the batch once. A permanent refusal rolls back that offer. A
 temporary failure leaves the remaining offers on that feed unprocessed.
