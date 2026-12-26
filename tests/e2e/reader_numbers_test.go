@@ -329,10 +329,9 @@ func TestReaderHdrTab(t *testing.T) {
 // stays in the slot of both; and once more with the third article cancelled before that.
 // Input: GROUP, LISTGROUP, OVER 1- and STAT without a number, of the low mark and of the number
 // below it; STAT of the low mark with XNUMBERING window; in the groups above 2147483647 OVER 1- with
-// XNUMBERING rfc3977 too, where the low mark is the only article that the client can read;
-// doverstore-export.
-// Expected: the articles that are there, the low mark is the first of them, and the exporter has
-// the same one.
+// XNUMBERING rfc3977 too, where the low mark is the only article that the client can read.
+// Expected: the articles that are there, and the low mark is the first of them. doverstore-export
+// writes the same one (wantExportedLow).
 // **Fails** without the fix: without the refused article GROUP counts from the second article on,
 // and STAT and OVER of that number find nothing.
 func TestReaderFullGroupLowMark(t *testing.T) {
@@ -417,9 +416,13 @@ func TestReaderFullGroupLowMark(t *testing.T) {
 	}
 }
 
-// wantExportedLow checks the low mark of e2e.test in the output of doverstore-export.
+// wantExportedLow checks the low mark of e2e.test in the output of doverstore-export. An ordinary
+// build does not have that program, so this is for the opt-in run with DIABLO_OVERVIEW_TOOL only.
 func wantExportedLow(t *testing.T, s *Site, want int64) {
 	t.Helper()
+	if os.Getenv("DIABLO_OVERVIEW_TOOL") == "" {
+		return
+	}
 	out := s.Run(t, "doverstore-export", filepath.Join(s.Dir, "dactive.kp"), filepath.Join(s.Dir, "spool", "group"),
 		filepath.Join(s.Dir, "dexpire.ctl"), "crc", "crc", strconv.FormatInt(time.Now().Unix(), 10))
 	for line := range strings.Lines(out) { // G, group, NB, NE, low mark, iteration
@@ -437,7 +440,7 @@ func wantExportedLow(t *testing.T, s *Site, want int64) {
 // the record in its slot, which carries the number of the low mark, is one without a header
 // (readerxover trackonly), or that of the article 1 where the low mark is 2147483649, a number
 // never given (newStaleSite).
-// Input: GROUP, and doverstore-export on the same files.
+// Input: GROUP, and doverstore-export on the same files (wantExportedLow).
 // Expected: both keep that number as the low mark: both look at the number in the record alone.
 // Passes on da8a12b2 too.
 func TestReaderFullGroupLowMarkRecord(t *testing.T) {
