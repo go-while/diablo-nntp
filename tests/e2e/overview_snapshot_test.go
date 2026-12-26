@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,6 +50,68 @@ func TestSQLiteReaderDisabled(t *testing.T) {
 	s := NewReaderSite(t, ReaderOptions{Spool: spool, NoStart: true})
 	snapshotConfig(t, s, filepath.Join(s.Dir, "missing.sqlite"))
 	rejectSnapshot(t, s, "--with-sqlite")
+}
+
+// useSnapshot converts the stopped reader's overview and sets the reader to the database.
+func useSnapshot(t *testing.T, s *Site) {
+	t.Helper()
+	tool := os.Getenv("DIABLO_OVERVIEW_TOOL")
+	if os.Getenv("E2E_SQLITE_READER") != "1" || tool == "" {
+		t.Skip("requires SQLite reader and converter")
+	}
+	db := filepath.Join(s.Dir, "reader.sqlite")
+	out, err := exec.Command("python3", tool, "convert", "--layout", "crc", "--active", filepath.Join(s.Dir, "dactive.kp"),
+		"--group-root", filepath.Join(s.Dir, "spool", "group"), "--expire-ctl", filepath.Join(s.Dir, "dexpire.ctl"),
+		"--exporter", filepath.Join(s.Bin, "doverstore-export"), db).CombinedOutput()
+	if err != nil {
+		t.Fatalf("convert: %v %s", err, out)
+	}
+	snapshotConfig(t, s, db)
+}
+
+// TestSQLiteReaderNumbering compares NEXT and LAST with the native reader in each XNUMBERING
+// mode. The groups lie above the RFC 3977 limit, on it and around it. After the command STAT
+// without an argument, with rfc977 numbers, shows the current article.
+func TestSQLiteReaderNumbering(t *testing.T) {
+	if os.Getenv("E2E_SQLITE_READER") != "1" {
+		t.Skip("requires SQLite reader and converter")
+	}
+	const limit = 2147483647
+	for _, first := range []int64{limit + 1, limit, limit - 1, limit - 2} {
+		t.Run(fmt.Sprint(first), func(t *testing.T) {
+			ls := newLargeSite(t, first, 4, "")
+			walk := func() []string {
+				t.Helper()
+				c := ls.conn(t)
+				defer c.Close()
+				var got []string
+				for _, mode := range []string{"rfc977", "rfc3977", "window"} {
+					for i := range ls.ids {
+						for _, cmd := range []string{"NEXT", "LAST"} {
+							c.ExpectCmd(203, "XNUMBERING rfc977")
+							c.ExpectCmd(223, "STAT %d", ls.no(i))
+							c.ExpectCmd(203, "XNUMBERING %s", mode)
+							_, moved := c.Cmd("%s", cmd)
+							c.ExpectCmd(203, "XNUMBERING rfc977")
+							_, current := c.Cmd("STAT")
+							got = append(got, fmt.Sprintf("%s %s from %d: %s, then STAT: %s", mode, cmd, ls.no(i), moved, current))
+						}
+					}
+				}
+				c.ExpectCmd(205, "QUIT")
+				return got
+			}
+			want := walk()
+			ls.s.Proc.Stop()
+			useSnapshot(t, ls.s)
+			startReader(t, ls.s, ls.s.Addr)
+			for i, got := range walk() {
+				if got != want[i] {
+					t.Errorf("SQLite: %s\nnative: %s", got, want[i])
+				}
+			}
+		})
+	}
 }
 
 // Use the converted CRC fixture in TestOfflineOverviewSQLite. Compare wire

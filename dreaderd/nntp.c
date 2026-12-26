@@ -557,7 +557,10 @@ SqliteStartMove(Connection *conn, int forward, int window, artno_t low, artno_t 
 	low = beg;
     if (high > end)
 	high = end;
-    if (window || low > high || (forward ? cur >= high : cur <= low)) {
+    /* LAST compares the client's numbers, as the loop in NNTPLast() does */
+    if (window || low > high || (forward ? cur >= high : cur <= low ||
+	artno_art(conn->co_ArtBeg, conn->co_ArtEnd, cur, mode) <=
+	artno_nb(conn->co_ArtBeg, conn->co_ArtEnd, mode))) {
 	MBLogPrintf(conn, &conn->co_TMBuf, "%s", forward ?
 	    "421 No next to retrieve.\r\n" : "422 No previous to retrieve.\r\n");
 	NNCommand(conn);
