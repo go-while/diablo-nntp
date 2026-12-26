@@ -737,6 +737,8 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
      */
 
     if (pass == 1) {
+	int pid;
+
 	{
 	    int tries = 100;
 	    int32 dt;
@@ -835,11 +837,20 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 	}
 
 	/*
-	 * Once it has left that file, a batch one can have its pid.
+	 * Once it has left that file, a batch one can have its pid: forget
+	 * it then, but not when that cannot be told (-1).  While it has the
+	 * file, it is the realtime dnewslink of this run, in pass 2 too.
+	 * When the question above got no answer, this one tells the pid.
 	 */
 	snprintf(newFile, sizeof(newFile), "%s.S%05d", spoolFile, rtSeq);
-	if (rtSeq < endSeq && LockedBy(newFile) != rtPid)
-	    rtPid = 0;
+	if (rtSeq < endSeq && (pid = LockedBy(newFile)) != -1) {
+	    if (rtPid == -1)
+		rtPid = pid;
+	    if (pid != rtPid)
+		rtPid = 0;
+	    else if (pid > 0 && !li->li_NoBatch)
+		flags &= ~SF_REALTIME;
+	}
 
 	/*
 	 * Update sequence number file
@@ -904,8 +915,8 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 	 * pass 1 has rotated, now or in an earlier run, goes on with the
 	 * active file after it.  A second one beside it would take the
 	 * connection of the backlog for good: the two take turns then.
-	 * One that pass 1 has found on the active file (no SF_REALTIME now)
-	 * counts when it has ended since, too: its -J starts the next one.
+	 * One that pass 1 has found (no SF_REALTIME now) counts when it has
+	 * ended since, too: its -J or a later run starts the next one.
 	 */
 	for (look = begSeq; max > 0 && look < endSeq; ++look) {
 	    int pid;

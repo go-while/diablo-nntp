@@ -93,8 +93,8 @@ filterNow(void)
  * program is killed then with its process group: one that hangs does not see
  * that its pipes are closed.  Only while it is our child, running or not yet
  * reaped, is the number of the group surely its own (DiabFilterReaped()).
- * What it left behind when it ended, or a program that left the group
- * (setsid), lives on.
+ * What it left behind lives on once its exit status has been collected, and
+ * so does a program that left the group (setsid).
  */
 static int
 filterWait(int fd, int events, time_t end)

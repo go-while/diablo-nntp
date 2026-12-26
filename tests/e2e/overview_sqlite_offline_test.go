@@ -295,6 +295,33 @@ finally:
 	if out, err := command("convert", active, snapshot, expire, "doverstore-export").CombinedOutput(); err == nil {
 		t.Fatalf("conversion replaced its destination: %s", out)
 	}
+	// e2e.other has 128 slots and one article. The low mark of GROUP, which ovlegacy-test compares,
+	// is the number 128 below NE only while the article of that number is there, as NE has its slot.
+	number, err := strconv.ParseInt(crosspostNumber, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	converted := database
+	for _, tc := range []struct {
+		name          string
+		nb, ne, first int64
+	}{
+		{"written", number - 128, number, number - 127},
+		{"refused", number, number + 128, number},
+	} {
+		s.Run(t, "dgrpctl", "adjust", "e2e.other", "NB", fmt.Sprintf("=%d", tc.nb))
+		s.Run(t, "dgrpctl", "adjust", "e2e.other", "NE", fmt.Sprintf("=%d", tc.ne))
+		database = filepath.Join(work, tc.name+".sqlite")
+		for _, step := range [][2]string{{"convert", "doverstore-export"}, {"verify", "ovlegacy-test"}} {
+			run(step[0], filepath.Join(s.Dir, "dactive.kp"), filepath.Join(s.Dir, "spool", "group"), filepath.Join(s.Dir, "dexpire.ctl"), step[1])
+		}
+		const first = `import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT first FROM newsgroup WHERE name = ?", (b"e2e.other",)).fetchone()[0])`
+		if out, err := exec.Command("python3", "-c", first, database).CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != strconv.FormatInt(tc.first, 10) {
+			t.Errorf("%s: the low mark of e2e.other is %q (%v), want %d", tc.name, out, err, tc.first)
+		}
+	}
+	database = converted
+	s.Run(t, "dgrpctl", "adjust", "e2e.other", "NE", "="+crosspostNumber)
 	const corrupt = `import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
     assert db.execute("SELECT number FROM membership WHERE number > 2147483647").fetchall() == [(int(sys.argv[2]),)]
@@ -327,8 +354,8 @@ with sqlite3.connect(sys.argv[1]) as db:
 	const sparseBounds = `import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
     high = int(sys.argv[2])
-    (group, low, end) = db.execute("SELECT id, low, high FROM newsgroup WHERE name = ?", (b"e2e.other",)).fetchone()
-    assert (low, end) == (1, high), (low, end)
+    (group, low, end, first) = db.execute("SELECT id, low, high, first FROM newsgroup WHERE name = ?", (b"e2e.other",)).fetchone()
+    assert (low, end, first) == (1, high, high - 127), (low, end, first) # 128 slots
     assert db.execute("SELECT number FROM membership WHERE group_id = ?", (group,)).fetchall() == [(high,)]
 `
 	if out, err := exec.Command("python3", "-c", sparseBounds, database, crosspostNumber).CombinedOutput(); err != nil {

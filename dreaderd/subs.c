@@ -22,6 +22,7 @@ Prototype artno_t artno_nb(artno_t nb, artno_t ne, int numberingmode);
 Prototype artno_t artno_ne(artno_t nb, artno_t ne, int numberingmode);
 Prototype artno_t artno_art(artno_t nb, artno_t ne, artno_t art, int numberingmode);
 Prototype artno_t artno_input(artno_t nb, artno_t ne, artno_t in, int numberingmode);
+Prototype artno_t artno_low(artno_t nb, artno_t ne, int numberingmode);
 Prototype int artno_parse(const char *s, char **pend, artno_t *pv);
 
 
@@ -114,9 +115,16 @@ artno_input(artno_t nb, artno_t ne, artno_t in, int numberingmode) {
 			return(-1);
 		}
 	}
+	if (numberingmode == CON_WINDOW &&
+	    in < artno_nb(nb, ne, numberingmode)) {
+		return(0);	/* below the low mark of GROUP: no article */
+	}
 
 	{
-		artno_t delta = nb - artno_nb(nb, ne, numberingmode);
+		/* not from nb with CON_WINDOW: artno_nb() raises it to the window too */
+		artno_t delta = (numberingmode == CON_WINDOW) ?
+			ne - artno_ne(nb, ne, numberingmode) :
+			nb - artno_nb(nb, ne, numberingmode);
 
 		/* a huge client number must not overflow: no such article */
 		if ((delta > 0 && in > LLONG_MAX - delta) ||
@@ -126,6 +134,16 @@ artno_input(artno_t nb, artno_t ne, artno_t in, int numberingmode) {
 	}
 
 	return(in);
+}
+
+/*
+ * artno_low() - the article that the low mark of GROUP stands for: nb, but
+ *		 with CON_WINDOW not below the window.
+ */
+artno_t
+artno_low(artno_t nb, artno_t ne, int numberingmode)
+{
+	return(artno_input(nb, ne, artno_nb(nb, ne, numberingmode), numberingmode));
 }
 
 /*

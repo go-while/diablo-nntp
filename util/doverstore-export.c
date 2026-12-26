@@ -439,8 +439,17 @@ exportGroup(int directory, GroupHashType *layout, const char *group,
 	    entries = head.oh_DataEntries;
 	break;
     }
-    if (first < high - maxArts)
+    if (first <= high - maxArts) {
 	first = high - maxArts;
+	if (map != NULL) {
+	    OverArt row;
+
+	    /* high has the same slot: as in GroupBounds() */
+	    memcpy(&row, map + head.oh_HeadSize + ((uint64_t)first & INT64_MAX) % slots * sizeof(row), sizeof(row));
+	    if (!OA_ARTNOEQ(first, row.oa_ArtNo) || !OA_ARTVALID(&row))
+		++first;
+	}
+    }
     if (high == 0)
 	first = 1;
     printf("G\t%s\t%lld\t%lld\t%lld\t%d\n", group, low, high, first,

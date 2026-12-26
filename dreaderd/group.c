@@ -96,7 +96,7 @@ Prototype int CancelOverArt(OverInfo *ov, artno_t artNo);
 Prototype int NNTestOverview(Connection *conn);
 Prototype const char *NNRetrieveHead(Connection *conn, int *povlen, const char **pmsgid, int *TimeRcvd, int *grpIter, artno_t *endNo);
 
-const OverArt *GetOverArt(OverInfo *ov, artno_t artNo, off_t *ppos);
+Prototype const OverArt *GetOverArt(OverInfo *ov, artno_t artNo, off_t *ppos);
 int AssignArticleNo(Connection *conn, ArtNumAss **pan, const char *group, const char *xref, int approved, const char *art, int artLen, const char *msgid);
 static int ArtNumAssigned(const ArtNumAss *an, const char *group);
 static int OverNameTooLong(const char *group, int gftype, artno_t artBase, int iter);

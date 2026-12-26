@@ -1991,7 +1991,7 @@ NNArticleRetrieveByMessageId(Connection *conn, const char *msgid, const char *ms
 		if (conn->co_ArtMode != COM_BODYNOSTAT) {
 		    MBLogPrintf(conn, &conn->co_TMBuf, "%03d %lld %s %s\r\n", 
 			GoodRC(conn),
-			((conn->co_ArtMode==COM_ARTICLEWVF)?artno_art(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_ArtNo, conn->co_Numbering):0),
+			((conn->co_ArtMode==COM_ARTICLEWVF || conn->co_ArtMode==COM_BODYWVF)?artno_art(conn->co_ArtBeg, conn->co_ArtEnd, conn->co_ArtNo, conn->co_Numbering):0),
 			msgid,
 			GoodResId(conn)
 		    );
