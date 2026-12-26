@@ -131,6 +131,10 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	const ctl = "control.cancel"
 	var stored []string
 	for _, method := range []string{"TAKETHIS", "IHAVE"} {
+		if len(stored) == 2 {
+			// Leave this reader's GROUP high mark at 2 as articles 3 and 4 arrive.
+			over(ctl, stored...)
+		}
 		t.Run(method, func(t *testing.T) {
 			peer := s.dialFrom(t, PeerIP)
 			defer peer.Close()
@@ -154,6 +158,14 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	}
 	if t.Failed() {
 		return
+	}
+	if len(stored) == 4 {
+		c.ExpectCmd(223, "STAT 4")
+		for _, want := range []string{"3 " + stored[2], "2 " + stored[1]} {
+			if got := c.ExpectCmd(223, "LAST"); !strings.HasPrefix(got, "223 "+want) {
+				t.Fatalf("LAST after new arrivals: got %q, want %q", got, want)
+			}
+		}
 	}
 	if len(stored) > 0 {
 		over(ctl, stored...)

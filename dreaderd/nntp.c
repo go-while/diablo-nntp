@@ -615,7 +615,8 @@ SqliteStartMove(Connection *conn, int forward, int window, artno_t low, artno_t 
 	end = 0x7FFFFFFFLL;
     if (low < beg)
 	low = beg;
-    if (high > end)
+    /* LAST from an article that came after GROUP looks at all that came since */
+    if (high > end && (forward || cur <= end))
 	high = end;
     if (window || low > high || (forward ? cur >= high : cur <= low)) {
 	MBLogPrintf(conn, &conn->co_TMBuf, "%s", forward ?
