@@ -2462,6 +2462,7 @@ CleanSpool(char *cleanDir)
 		 */
 		scanDirectory(homePath, den->d_name, &level,
 					!OldDirName(den->d_name), &top);
+		CleanInterrupted();	/* before an empty one is removed (D-668) */
 		/*
 		 * This is a bit of a hack, but we try to remove the
 		 * directory in case it is empty. If it is not empty, the
@@ -2880,6 +2881,7 @@ scanDirectory(const char *dirpath, char *dirname, int *level, int noLinks,
 		sub.df_Up = dirs;
 		if (*level <= 2)
 		    scanDirectory(path, den2->d_name, level, noLinks, &sub);
+		CleanInterrupted();	/* before an empty one is removed (D-668) */
 		/*
 		 * This is a bit of a hack, but we try to remove the
 		 * directory in case it is empty. If it is not empty, the
@@ -2904,7 +2906,6 @@ scanDirectory(const char *dirpath, char *dirname, int *level, int noLinks,
 	    }
 	    CleanInterrupted();
 	}
-	CleanInterrupted();	/* no file in it: before it is removed (D-668) */
 	closedir(dir2);
     }
     if (chdir(origpath) < 0) {

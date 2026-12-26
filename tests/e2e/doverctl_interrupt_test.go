@@ -26,7 +26,7 @@ import (
 //   - other_file: one of e2e/stray and stray2 (second pass), whose removal fails with EPERM;
 //   - top: the over file of e2etop at the top of the group home, without e2e/, and an old
 //     temporary file that the second pass there removes;
-//   - no_file, no_directory (D-668): e2e/ is empty, or not there either;
+//   - no_file, no_file_below, no_directory (D-668): e2e/ or e2e/sub/ is empty, or e2e/ is not there;
 //   - convert (D-668): the over file of e2e.test, moved by `convert hierarchy crc`;
 //   - rescan (D-668): after `convert crc hierarchy` the over file of e2e.x, a group made after the
 //     signal, for which clean reads the active file again.
@@ -39,26 +39,27 @@ func TestDoverctlCleanSignalDuringDirectoryScan(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		files map[string][]byte
-		noDir bool
+		mode  os.FileMode // of e2e/ or e2e/sub/; 0: it is not there
 		fails bool
-		conv  []string // the words before clean
-		msg   string
+
+		conv, msg, sub string // the words before clean; another message; a directory in e2e/
 	}{
-		{name: "over_file", files: map[string][]byte{"e2e/o.0.e2e.test": overHead("e2e.test"), "e2e/stray": nil}},
-		{name: "other_file", files: map[string][]byte{"e2e/stray": nil, "e2e/stray2": nil}, fails: true},
-		{name: "top", files: map[string][]byte{"o.0.e2etop": overHead("e2etop"), ".o.0.e2etop": nil}, noDir: true},
-		{name: "no_file"},
-		{name: "no_directory", noDir: true},
-		{name: "convert", files: map[string][]byte{"e2e/o.0.e2e.test": overHead("e2e.test")}, conv: []string{"convert", "hierarchy", "crc"}},
-		{name: "rescan", files: map[string][]byte{"e2e/o.0.e2e.x": overHead("e2e.x")}, conv: []string{"convert", "crc", "hierarchy"}, msg: "before the active file was read again"},
+		{name: "over_file", files: map[string][]byte{"e2e/o.0.e2e.test": overHead("e2e.test"), "e2e/stray": nil}, mode: 0o755},
+		{name: "other_file", files: map[string][]byte{"e2e/stray": nil, "e2e/stray2": nil}, mode: 0o755, fails: true},
+		{name: "top", files: map[string][]byte{"o.0.e2etop": overHead("e2etop"), ".o.0.e2etop": nil}},
+		{name: "no_file", mode: 0o400}, // clean cannot enter it, so only a look behind its scan is in time
+		{name: "no_file_below", mode: 0o400, sub: "sub"},
+		{name: "no_directory"},
+		{name: "convert", files: map[string][]byte{"e2e/o.0.e2e.test": overHead("e2e.test")}, mode: 0o755, conv: "convert hierarchy crc"},
+		{name: "rescan", files: map[string][]byte{"e2e/o.0.e2e.x": overHead("e2e.x")}, mode: 0o755, conv: "convert crc hierarchy", msg: "before the active file was read again"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, home := overSite(t, map[string]string{"readergrouphash": "hierarchy"})
 			s.Run(t, "dgrpctl", "newgroup", "e2etop", "y")
 			s.Run(t, "dgrpctl", "adjust", "e2e.test", "NE", "=0") // no articles, so convert can do without its files
-			dir := filepath.Join(home, "e2e")
-			if tc.noDir && os.Remove(dir) != nil {
-				t.Fatalf("setup: %s is not empty", dir)
+			dir := filepath.Join(home, "e2e", tc.sub)
+			if os.MkdirAll(dir, 0o755) != nil || os.Chmod(dir, tc.mode) != nil || tc.mode == 0 && os.Remove(dir) != nil {
+				t.Fatalf("setup: %s", dir)
 			}
 			for f, data := range tc.files {
 				writeOver(t, filepath.Join(home, f), data)
@@ -70,7 +71,7 @@ func TestDoverctlCleanSignalDuringDirectoryScan(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 2*testkit.Deadline())
 			defer cancel()
-			cmd := exec.CommandContext(ctx, filepath.Join(s.Bin, "doverctl"), append(tc.conv, "clean")...)
+			cmd := exec.CommandContext(ctx, filepath.Join(s.Bin, "doverctl"), strings.Fields(tc.conv+" clean")...)
 			cmd.Dir = s.Dir
 			cmd.Env = append(append(os.Environ(), s.Env...), lockFaultEnv(so),
 				"HOLD_MARK="+held, "HOLD_GO="+resume, "REMOVEFAIL_NAME=stray*")
@@ -102,14 +103,14 @@ func TestDoverctlCleanSignalDuringDirectoryScan(t *testing.T) {
 			if got := strings.Contains(stdout.String(), "1 file operations failed\n"); got != tc.fails {
 				t.Errorf("count of failed operations on stdout: %v, want %v\n%s", got, tc.fails, stdout.String())
 			}
-			if got := strings.Contains(stdout.String(), "Don't forget to set the new hash method in diablo.config\n"); got != (tc.conv != nil) {
-				t.Errorf("reminder on stdout: %v, want %v\n%s", got, tc.conv != nil, stdout.String())
+			if got := strings.Contains(stdout.String(), "Don't forget to set the new hash method in diablo.config\n"); got != (tc.conv != "") {
+				t.Errorf("reminder on stdout: %v, want %v\n%s", got, tc.conv != "", stdout.String())
 			}
-			if after := filesBelow(t, home); tc.conv == nil && !slices.Equal(before, after) {
+			if after := filesBelow(t, home); tc.conv == "" && !slices.Equal(before, after) {
 				t.Errorf("files below the group home: before %q, after %q", before, after)
 			}
-			if hfxExists(dir) == tc.noDir {
-				t.Errorf("e2e/ was removed or made:\n%s", stdout.String())
+			if hfxExists(dir) != (tc.mode != 0) {
+				t.Errorf("%s was removed or made:\n%s", dir, stdout.String())
 			}
 		})
 	}
