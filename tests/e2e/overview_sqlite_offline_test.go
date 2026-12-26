@@ -62,6 +62,7 @@ func TestOfflineOverviewSQLite(t *testing.T) {
 	if tool == "" {
 		t.Skip("set DIABLO_OVERVIEW_TOOL to the path of util/doverstore.py for the optional tool test")
 	}
+	os.Unsetenv("OVLEGACY_SIPHASH") // only for the fixtures that need it
 	for _, fixture := range []struct{ name, layout, hash string }{
 		{"crc", "crc", "crc"},
 		{"hierarchy", "hierarchy", "crc"},
@@ -341,6 +342,7 @@ func TestOfflineOverviewSQLiteShortGzip(t *testing.T) {
 	if tool == "" {
 		t.Skip("set DIABLO_OVERVIEW_TOOL to the path of util/doverstore.py for the optional tool test")
 	}
+	os.Unsetenv("OVLEGACY_SIPHASH") // only for the fixtures that need it
 	st, spool := spoolStore(t)
 	s := NewReaderSite(t, ReaderOptions{
 		Spool:  spool,
@@ -394,6 +396,7 @@ func TestOfflineOverviewSQLiteStaleRecord(t *testing.T) {
 	if tool == "" {
 		t.Skip("set DIABLO_OVERVIEW_TOOL to the path of util/doverstore.py for the optional tool test")
 	}
+	os.Unsetenv("OVLEGACY_SIPHASH") // only for the fixtures that need it
 	stale := func(o staleOpts) func(t *testing.T) (*Site, string) {
 		return func(t *testing.T) (*Site, string) {
 			s, g, _, _ := newStaleSite(t, o)
@@ -412,6 +415,7 @@ func TestOfflineOverviewSQLiteStaleRecord(t *testing.T) {
 		{"distinct-control-barelf", stale(staleOpts{bareLF: true}), fmt.Sprint(staleN)},
 		{"sameid-control-barelf", stale(staleOpts{sameID: true, bareLF: true}), fmt.Sprint(staleN)},
 		{"siphash", stale(staleOpts{config: map[string]string{"msgidhash": "siphash"}}), fmt.Sprint(staleN)},
+		{"siphash-xrefslave", stale(staleOpts{slave: true, config: map[string]string{"msgidhash": "siphash"}}), fmt.Sprint(staleN)},
 		{"prime", stale(staleOpts{config: map[string]string{"hash": "prime", "msgidhash": "hash", "readergrouphash": "hierarchy"}}), fmt.Sprint(staleN)},
 		{"slaveorder", func(t *testing.T) (*Site, string) {
 			s, _, _ := newSlaveOrderSite(t)
@@ -437,7 +441,7 @@ func TestOfflineOverviewSQLiteStaleRecord(t *testing.T) {
 					"--group-root", filepath.Join(s.Dir, "spool", "group"),
 					"--expire-ctl", filepath.Join(s.Dir, "dexpire.ctl"),
 					"--exporter", filepath.Join(s.Bin, exporter), database)
-				if v.name == "siphash" {
+				if strings.HasPrefix(v.name, "siphash") {
 					cmd.Env = append(os.Environ(), "OVLEGACY_SIPHASH=1")
 				}
 				out, err := cmd.CombinedOutput()

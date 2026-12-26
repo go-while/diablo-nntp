@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -850,6 +851,7 @@ func newStaleSite(t *testing.T, o staleOpts) (*Site, string, string, string) {
 	}
 	if o.slave {
 		ro.Config = map[string]string{"readerxrefslavehost": PathHost}
+		maps.Copy(ro.Config, o.config)
 	}
 	ro.NoStart = o.emptyHost
 	s := NewReaderSite(t, ro)
