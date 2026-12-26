@@ -233,23 +233,25 @@ func TestHeaderFeedLostEnd(t *testing.T) {
 	}
 }
 
-// TestFeedShortOldArticles (D-670): three entries of an old spool file, without spool headers and as long as
-// one: a text of 24 octets, 24 zeros, the text again. dnewslink offers all three. It must send the texts
-// and count the zeros as bad.
+// TestFeedShortOldArticles (D-670): four entries of an old spool file, without spool headers and as long as
+// one: a text of 24 octets, 24 zeros, the text with a zero in place of its last octet, the text again.
+// dnewslink offers all four. It must send the two whole texts, with -H their header only, and count the
+// other two as bad.
 func TestFeedShortOldArticles(t *testing.T) {
 	const text = "Subject: short\n\noctets.\n"
 	for _, opt := range []string{"", "-H"} {
 		t.Run("dnewslink"+opt, func(t *testing.T) {
 			s := NewSite(t, SiteOptions{NoStart: true})
-			rebuildWrite(t, s, "D.00000001/B.0001", []byte(text+"\x00"), make([]byte, len(text)+1), []byte(text+"\x00"))
-			ids, queue := rebuildIDs(t, 3), []byte(nil)
+			rebuildWrite(t, s, "D.00000001/B.0001", []byte(text+"\x00"), make([]byte, len(text)+1),
+				[]byte(text[:len(text)-1]+"\x00\x00"), []byte(text+"\x00"))
+			ids, queue := rebuildIDs(t, 4), []byte(nil)
 			for i, id := range ids {
 				queue = fmt.Appendf(queue, "D.00000001/B.0001 %s %d,%d\n", id, i*(len(text)+1), len(text))
 			}
 			if err := os.WriteFile(filepath.Join(s.Dir, "dqueue", OutLabel), queue, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			got := wantFeed(t, s, opt, 1, ids[0], ids[2])
+			got := wantFeed(t, s, opt, 2, ids[0], ids[3])
 			for i, id := range ids {
 				if !strings.Contains(got, "check "+id+"\r\n") {
 					t.Errorf("no offer of article %d: the peer read %q", i, got)
@@ -257,6 +259,13 @@ func TestFeedShortOldArticles(t *testing.T) {
 			}
 			if art := "\r\nSubject: short\r\n"; strings.Count(got, art) != 2 || strings.Contains(got, "\x00") {
 				t.Errorf("the peer read %q, want the text twice and no zeros", got)
+			}
+			bodies := 2
+			if opt == "-H" {
+				bodies = 0
+			}
+			if n := strings.Count(got, "\r\noctets.\r\n"); n != bodies {
+				t.Errorf("%d bodies, want %d: the peer read %q", n, bodies, got)
 			}
 		})
 	}
