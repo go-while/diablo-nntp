@@ -872,17 +872,21 @@ commitBatch(Offer **offers, int count, Number now, Number cutoff)
 /* From half the limit on, try to start the WAL again. That waits for the
  * readers' statements of the moment. Only at the limit the feeds wait. */
 static int
-walBlocked(Number limit)
+walBlocked(Number limit, int *stalled)
 {
     int rc;
     char wal[PATH_MAX];
     struct stat st;
+    if (stalled)
+	*stalled = 0;
     snprintf(wal, sizeof(wal), "%s-wal", sqlite3_db_filename(db, "main"));
     if (stat(wal, &st) || st.st_size < limit/2)
 	return 0;
-    sqlite3_busy_timeout(db, 500);
+    sqlite3_busy_timeout(db, st.st_size >= limit ? 500 : 100);
     rc = sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
     sqlite3_busy_timeout(db, 1000);
+    if (rc != SQLITE_OK && stalled)
+	*stalled = 1;
     return rc != SQLITE_OK && st.st_size >= limit;
 }
 
@@ -1097,7 +1101,7 @@ static int
 run(int listener, Number retention)
 {
     int blocked = 0, several = 0, slots[CLIENTS];
-    Number nextWal = 0, nextExpiry = 0, nextReport = millis()+60000, go = 0;
+    Number nextWal = 0, walWait = 1000, nextExpiry = 0, nextReport = millis()+60000, go = 0;
     for (int i = 0; i < CLIENTS; ++i)
 	pollset[i].fd = -1;
     puts("READY DOVS 3 WAL FULL");
@@ -1105,11 +1109,13 @@ run(int listener, Number retention)
     while (!stopping) {
 	Number now = millis();
 	if (now >= nextWal) {
-	    int pressure = walBlocked(WAL_LIMIT);
+	    int stalled, pressure = walBlocked(WAL_LIMIT, &stalled);
 	    if (pressure != blocked)
 		fprintf(stderr, "DOVS WAL %s\n", pressure ? "paused" : "resumed");
 	    blocked = pressure;
-	    nextWal = now+1000;
+	    walWait = stalled && !blocked ? (walWait < 8000 ? walWait*2 : 10000) : 1000;
+	    now = millis();
+	    nextWal = now+walWait;
 	}
 	int timeout = 250, full = 1;
 	if (retention && !blocked && nextExpiry-now < timeout)

@@ -67,7 +67,7 @@ main(int argc, char **argv)
 	    return 1;
 	printf("%d %d\n", n, more);
     } else if (!strcmp(mode, "blocked")) {
-	printf("%d\n", walBlocked(now));
+	printf("%d\n", walBlocked(now, NULL));
     } else if (!strcmp(mode, "cancel-steps")) {
 	/* Measure the actual N lookup, without depending on wall clock time:
 	 * the article is here, but not in this group. */
