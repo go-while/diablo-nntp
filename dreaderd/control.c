@@ -537,8 +537,8 @@ CtlLogArticle(FILE *fo, const char *art, int artLen)
  * feedermaxacceptage and strictdate, as the feeder applies them to every
  * article (LoadArticle(), util/diablo.c).  The Date is copied to date as there:
  * without the spaces before it, only the first line of a folded one, and cut
- * when it is too long.  So both decide the same for an article with one Date
- * line that fits in one input buffer of the feeder.
+ * when it is too long.  So both apply the same rule, each at its own time, to
+ * an article with one Date line that fits in one input buffer of the feeder.
  */
 static const char *
 CtlDateBad(const char *art, int artLen, char *date, int dateSize)
