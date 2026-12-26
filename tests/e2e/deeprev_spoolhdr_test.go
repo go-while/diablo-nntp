@@ -224,6 +224,7 @@ func TestHeaderFeedLostEnd(t *testing.T) {
 
 // TestDreadartOldGzip (D-654): in a compressed spool an article from before November 2001 can be gzip
 // data without a spool header. dreadart must give it, but not when it is longer than the history says.
+// The same when the level has been set to 0 since (D-271).
 func TestDreadartOldGzip(t *testing.T) {
 	s := NewSite(t, SiteOptions{NoStart: true, SpoolCtl: compressedSpoolCtl})
 	id, file := msgID(t), fmt.Sprintf("D.%08x/B.0001", rebuildSlot())
@@ -232,12 +233,15 @@ func TestDreadartOldGzip(t *testing.T) {
 	if _, stderr, exit := rebuildRun(t, s, s.Dir, "-a", "-f", "-q", "-F", filepath.Join(s.Dir, "dhistory")); exit != 0 || stderr != "" {
 		t.Fatalf("setup: diloadfromspool: exit status %d, %q", exit, stderr)
 	}
-	rebuildWrite(t, s, file, gzipBytes([]byte(text)), []byte{0})
-	if out, err := s.TryRun("dreadart", id); err != nil || !strings.HasSuffix(out, "OK\n"+text) {
-		t.Errorf("dreadart: %v, want the article:\n%s", err, out)
-	}
-	rebuildWrite(t, s, file, gzipBytes([]byte(text+"x\n")), []byte{0})
-	if out, err := s.TryRun("dreadart", id); fmt.Sprint(err) != "exit status 1" || !strings.Contains(out, "Error uncompressing article") || strings.Contains(out, "Subject:") {
-		t.Errorf("dreadart, 2 octets more than in the history: %v, want exit status 1, the reason and no article:\n%s", err, out)
+	for _, lvl := range []string{"6", "0"} {
+		s.WriteFile(t, "dspool.ctl", strings.Replace(compressedSpoolCtl, "lvl 6", "lvl "+lvl, 1))
+		rebuildWrite(t, s, file, gzipBytes([]byte(text)), []byte{0})
+		if out, err := s.TryRun("dreadart", id); err != nil || !strings.HasSuffix(out, "OK\n"+text) {
+			t.Errorf("dreadart, level %s: %v, want the article:\n%s", lvl, err, out)
+		}
+		rebuildWrite(t, s, file, gzipBytes([]byte(text+"x\n")), []byte{0})
+		if out, err := s.TryRun("dreadart", id); fmt.Sprint(err) != "exit status 1" || !strings.Contains(out, "Error uncompressing article") || strings.Contains(out, "Subject:") {
+			t.Errorf("dreadart, level %s, 2 octets more than in the history: %v, want exit status 1, the reason and no article:\n%s", lvl, err, out)
+		}
 	}
 }
