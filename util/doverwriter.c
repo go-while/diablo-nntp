@@ -36,6 +36,8 @@
 #define COMMIT 1024		/* articles in one transaction */
 #define COMMIT_BYTES (16 * MAX_BODY)
 #define PREFIX 24
+#define CHECKPOINT 16384	/* pages in the WAL, 64 MiB */
+#define WAL_LIMIT (256 * MAX_BODY)
 #define RETIRE 256		/* articles in one step without a feed */
 #ifndef RUN
 #define RUN 12			/* 2^12 articles have their keys in a new run */
@@ -180,7 +182,7 @@ initialize(const char *source, const char *path, const char *dir)
 	sqlite3_create_function(db, "hash", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
 	    NULL, hashSQL, NULL, NULL) != SQLITE_OK ||
 	!(attach = sqlite3_mprintf("ATTACH %Q AS old", source)) || !execSQL(attach) ||
-	!execSQL("PRAGMA synchronous=FULL; BEGIN") || !execSQL(schema) ||
+	!execSQL("PRAGMA page_size=4096; PRAGMA synchronous=FULL; BEGIN") || !execSQL(schema) ||
 	/* The converted articles get the numbers below zero, so that the
 	 * new ones start with a run of their own. */
 	!execSQL("INSERT INTO snapshot SELECT id,as_of FROM old.snapshot;"
@@ -237,17 +239,16 @@ owner(const char *path)
 	sqlite3_busy_timeout(db, 1000) == SQLITE_OK && formatOK(db, "3") &&
 	scalar(db, "PRAGMA journal_mode", "wal") &&
 	/* Savepoint scratch need not hit the filesystem. Keep the durable
-	 * WAL on disk. Amortize checkpoint writes across more vectors on
-	 * 4 KiB databases while staying below the 64 MiB pressure check. */
+	 * WAL on disk. The larger a checkpoint is, the more articles share
+	 * the pages it writes. Stay below WAL_LIMIT. */
 	execSQL("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;"
-	    "PRAGMA temp_store=MEMORY; PRAGMA journal_size_limit=67108864;"
+	    "PRAGMA temp_store=MEMORY; PRAGMA journal_size_limit=268435456;"
 	    /* room for the runs of the first level and the ends of the groups */
 	    "PRAGMA cache_size=-131072;"
 	    "CREATE TEMP TABLE gone(id INTEGER PRIMARY KEY);"
 	    "CREATE TEMP TABLE touched(id INTEGER PRIMARY KEY);"
 	    "BEGIN IMMEDIATE; COMMIT") &&
-	sqlite3_wal_autocheckpoint(db, scalar(db, "PRAGMA page_size", "4096") ?
-	    8192 : 1000) == SQLITE_OK &&
+	sqlite3_wal_autocheckpoint(db, CHECKPOINT) == SQLITE_OK &&
 	scalar(db, "PRAGMA foreign_keys", "1") && scalar(db, "PRAGMA synchronous", "2") &&
 	loadState();
 }
@@ -848,15 +849,15 @@ static int
 walBlocked(Number limit)
 {
     int pages, copied, rc;
-    failed = 0;
-    if (!SQL("PRAGMA page_size"))
-	return 1;
-    Number size = col(0);
-    resetRow();
+    char wal[PATH_MAX];
+    struct stat st;
+    snprintf(wal, sizeof(wal), "%s-wal", sqlite3_db_filename(db, "main"));
+    if (stat(wal, &st) || st.st_size < limit)
+	return 0;
     rc = sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_PASSIVE, &pages, &copied);
     if (rc != SQLITE_OK || pages < 0)
 	return 1;
-    if (pages*size < limit)
+    if (pages*(Number)4096 < limit)
 	return 0;
     if (copied < pages)
 	return 1;
@@ -1076,8 +1077,8 @@ flush(const int *slots, int n, int blocked, Number retention)
 static int
 run(int listener, Number retention)
 {
-    int blocked = 0, slots[CLIENTS];
-    Number nextWal = 0, nextExpiry = 0, nextReport = millis()+60000;
+    int blocked = 0, several = 0, slots[CLIENTS];
+    Number nextWal = 0, nextExpiry = 0, nextReport = millis()+60000, go = 0;
     for (int i = 0; i < CLIENTS; ++i)
 	pollset[i].fd = -1;
     puts("READY DOVS 3 WAL FULL");
@@ -1085,7 +1086,7 @@ run(int listener, Number retention)
     while (!stopping) {
 	Number now = millis();
 	if (now >= nextWal) {
-	    int pressure = walBlocked(64*1024*1024);
+	    int pressure = walBlocked(WAL_LIMIT);
 	    if (pressure != blocked)
 		fprintf(stderr, "DOVS WAL %s\n", pressure ? "paused" : "resumed");
 	    blocked = pressure;
@@ -1097,6 +1098,8 @@ run(int listener, Number retention)
 	for (int i = 0; i < CLIENTS; ++i) {
 	    if (pollset[i].fd >= 0 && clients[i].deadline <= now)
 		reply(i, 'T');
+	    if (clients[i].count && go-now < timeout)
+		timeout = go > now ? (int)(go-now) : 0;
 	    if (pollset[i].fd < 0)
 		full = 0;
 	    else if (clients[i].deadline-now < timeout)
@@ -1110,10 +1113,23 @@ run(int listener, Number retention)
 	}
 	if (pollset[CLIENTS].revents && !admit(listener))
 	    return 0;
-	int count = 0, total = 0;
+	int old = 0, ready = 0, count = 0, total = 0;
 	size_t bytes = 0;
 	for (int i = 0; i < CLIENTS; ++i) {
-	    if (!pollset[i].revents || !receive(i, blocked))
+	    old += clients[i].count > 0;
+	    if (pollset[i].revents && !clients[i].count && receive(i, blocked))
+		pollset[i].events = 0;
+	    ready += clients[i].count > 0;
+	}
+	/* With several feeds a commit waits a moment for the others: one for
+	 * all is cheaper than two that take turns. */
+	now = millis();
+	if (!old)
+	    go = now + (several ? 2 : 0);
+	if (ready && now < go)
+	    continue;
+	for (int i = 0; ready && i < CLIENTS; ++i) {
+	    if (!clients[i].count)
 		continue;
 	    size_t len = clients[i].offer.len;
 	    if (count && (total+clients[i].count > COMMIT || bytes+len > COMMIT_BYTES)) {
@@ -1125,8 +1141,10 @@ run(int listener, Number retention)
 	    total += clients[i].count;
 	    bytes += len;
 	}
-	if (count)
+	if (count) {
 	    flush(slots, count, blocked, retention);
+	    several = ready > 1 || poll(pollset, CLIENTS+1, 0) > 0;
+	}
 	now = millis();
 	if (!count && retention && !blocked && now >= nextExpiry) {
 	    int more;

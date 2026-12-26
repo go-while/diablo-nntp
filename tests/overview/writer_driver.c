@@ -58,8 +58,8 @@ main(int argc, char **argv)
     if (!strcmp(mode, "policy")) {
 	if (!scalar(db, "PRAGMA synchronous", "2") ||
 	    !scalar(db, "PRAGMA journal_mode", "wal") ||
-	    !scalar(db, "PRAGMA wal_autocheckpoint",
-	        scalar(db, "PRAGMA page_size", "4096") ? "8192" : "1000"))
+	    !scalar(db, "PRAGMA page_size", "4096") ||
+	    !scalar(db, "PRAGMA wal_autocheckpoint", "16384"))
 	    return 1;
     } else if (!strcmp(mode, "expire")) {
 	int n = expireBatch(now, atoi(argv[4]), &more);

@@ -51,7 +51,8 @@ Allow one extra descriptor per pending request. The worker tracks the
 request sequence and slot generation, retires the stream on completion
 or timeout and never replays it automatically. The writer serves up to
 64 streams at once. It puts the ready offers of all workers into one
-transaction, up to 1,024 articles or 16 MiB.
+transaction, up to 1,024 articles or 16 MiB. While several connections
+send, a commit waits up to two milliseconds for the others.
 
 On a pipelined MODE HEADFEED connection, dreaderd can submit up to 64
 consecutive TAKETHIS headers together (DOW3). It only looks at data
@@ -64,8 +65,8 @@ has at most 16 articles on their way, so its batches are not larger.
 
 The writer requests memory for temporary work such as savepoint journals.
 Allow about 250 MB for it. The database and WAL remain on disk with
-synchronous FULL. The automatic checkpoint comes after 8,192 pages
-(32 MiB). On ZFS set recordsize=16K for the directory before `init`. A
+synchronous FULL. The automatic checkpoint comes after 16,384 pages
+(64 MiB). On ZFS set recordsize=16K for the directory before `init`. A
 page that changes makes ZFS write its whole record again. A start reads
 the keys of the newest 15 million articles, which can take 20 seconds.
 
@@ -105,4 +106,4 @@ Choose the number deliberately. Expiry applies immediately, including to importe
 
 The reader's group read-age policy may hide additional rows. Physical deletion uses a single site-wide retention period, independent of dexpire.ctl. A backlog can take several passes to drain. Space freed inside SQLite can be reused without reducing file size. Use `--keep-all` instead only with an explicit capacity plan, since that keeps early cancels indefinitely as well as articles. Use a single local writer only. This service does not provide replication or failover.
 
-Watch for `DOVS WAL paused`. Once a second the writer checks the WAL. At 64 MiB of pages, if a reader prevents checkpoint or reset, it defers feeds and pauses expiry until the WAL can be reset. This is a soft threshold and does not cap total disk use. The log shows `DOVS WAL resumed` on recovery. Investigate long read transactions and disk capacity if the pause persists. A failed maintenance transaction stops the writer for the supervisor to report. A failed feed transaction rolls back and requests retry. Do not retry permanent refusals blindly.
+Watch for `DOVS WAL paused`. Once a second the writer checks the WAL. At 256 MiB of pages, if a reader prevents checkpoint or reset, it defers feeds and pauses expiry until the WAL can be reset. This is a soft threshold and does not cap total disk use. The log shows `DOVS WAL resumed` on recovery. Investigate long read transactions and disk capacity if the pause persists. A failed maintenance transaction stops the writer for the supervisor to report. A failed feed transaction rolls back and requests retry. Do not retry permanent refusals blindly.
