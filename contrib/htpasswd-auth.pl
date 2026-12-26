@@ -32,8 +32,9 @@
 # same-size edit).  The ctime is the time of the last change of the file, its
 # owner or its mode; unlike the mtime, cp -p and tar do not set it back.  The
 # clock of a file server must not be more than 1 second behind the one of this
-# host.  A file with a ctime in the future works, but every login reads it
-# again until 2 seconds after that time.
+# host, or a second edit within the same second can be missed.  A file with a
+# ctime in the future, for example after the clock was set back, works, but
+# every login reads it again until 2 seconds after that time.
 # htpasswd rewrites the file in place: a login at that moment can find only a
 # part of it and be refused, and the next one reads it again.  Because
 # the lookup is cached, an unauthenticated client looping AUTHINFO with an
