@@ -54,7 +54,9 @@ with the number of body lines in
 .B dnewslink \-H
 passes to a reader for its overview), and
 .B C\fIsize\fR
-at the end for an article on a compressed spool object.
+at the end if the article is compressed or the spool object currently has
+.B compresslvl
+above 0.
 Every article is read whole to count its lines.
 .BR dnewslink (8)
 then offers the articles to another server
