@@ -1859,6 +1859,8 @@ ScanInterrupted(int convert, int done, int handled, int early)
     }
     if (convert && (Action & ACT_CLEAN))
 	printf("Clean skipped: the conversion was interrupted, the files of a group it did not move are still in the old layout; run clean after a conversion without failures\n");
+    if (!convert && (Action & ACT_CONVERT) && ForReal)	/* clean's rescan (D-668) */
+	printf("Don't forget to set the new hash method in diablo.config\n");
     if (Failures)
 	printf("%d file operations failed\n", Failures);
     exit(1);
@@ -1874,6 +1876,8 @@ CleanInterrupted(void)
     if (MustExit == 0)
 	return;
     fprintf(stderr, "Interrupted while scanning the directories: stopped, no further file removed\n");
+    if ((Action & ACT_CONVERT) && ForReal)	/* as main() at its end (D-668) */
+	printf("Don't forget to set the new hash method in diablo.config\n");
     if (Failures)
 	printf("%d file operations failed\n", Failures);
     exit(1);
@@ -2488,6 +2492,7 @@ CleanSpool(char *cleanDir)
      */
     if (DOpts.ReaderGroupHashMethod.gh_type == HASHGRP_HIER)
 	CleanTop();
+    CleanInterrupted();		/* also when there was no file (D-668) */
 }
 
 /* A temporary file of RestoreOverviewData(). */
@@ -2899,6 +2904,7 @@ scanDirectory(const char *dirpath, char *dirname, int *level, int noLinks,
 	    }
 	    CleanInterrupted();
 	}
+	CleanInterrupted();	/* no file in it: before it is removed (D-668) */
 	closedir(dir2);
     }
     if (chdir(origpath) < 0) {
