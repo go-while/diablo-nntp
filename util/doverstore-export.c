@@ -205,17 +205,24 @@ exportRow(DataFile *data, const char *group, artno_t number, const OverArt *row,
 	sourceError("stdout", "unable to write overview data");
 }
 
+/* Whether number's slot has its record, in row then. */
+static int
+readSlot(const NativeGroup *group, uint64_t number, OverArt *row)
+{
+    memcpy(row, group->records + (number % group->slots) * sizeof(*row), sizeof(*row));
+    return(OA_ARTNOEQ((artno_t)number, row->oa_ArtNo) && row->oa_Bytes > 0 &&
+	   row->oa_Bytes <= OVER_HMAPSIZE / 2 && row->oa_SeekPos >= 0 &&
+	   (group->ageLimit <= 0 ||
+	    (int)((uint64_t)group->asOf - (uint64_t)row->oa_TimeRcvd) <= group->ageLimit));
+}
+
 static void
 exportNumber(NativeGroup *group, uint64_t number)
 {
     OverArt row;
     artno_t base;
 
-    memcpy(&row, group->records + (number % group->slots) * sizeof(row), sizeof(row));
-    if (!OA_ARTNOEQ((artno_t)number, row.oa_ArtNo) || row.oa_Bytes <= 0 ||
-	row.oa_Bytes > OVER_HMAPSIZE / 2 || row.oa_SeekPos < 0 ||
-	(group->ageLimit > 0 &&
-	 (int)((uint64_t)group->asOf - (uint64_t)row.oa_TimeRcvd) > group->ageLimit))
+    if (!readSlot(group, number, &row))
 	return;
     base = number & ~((uint64_t)group->entries - 1);
     if (group->data.base != base)
@@ -403,7 +410,7 @@ exportGroup(int directory, GroupHashType *layout, const char *group,
 	close(fd);
 	if (map == MAP_FAILED)
 	    sourceError(group, "unable to map native overview index");
-	maxArts = head.oh_MaxArts - 1;		/* first as in SelectGroup() */
+	maxArts = head.oh_MaxArts;
 	if (head.oh_Version >= 3 && head.oh_DataEntries > 0 &&
 	    (head.oh_DataEntries & (head.oh_DataEntries - 1)) == 0)
 	    entries = head.oh_DataEntries;
@@ -411,18 +418,25 @@ exportGroup(int directory, GroupHashType *layout, const char *group,
     }
     if (first < high - maxArts)
 	first = high - maxArts;
+    NativeGroup source = {
+	.directory = directory, .layout = layout, .name = group,
+	.iteration = iter, .entries = entries, .ageLimit = limit, .asOf = asOf,
+	.slots = slots, .data = {.fd = -1, .base = -1}, .buffer = buf
+    };
+    if (map != NULL) {
+	OverArt row;
+
+	source.records = map + head.oh_HeadSize;
+	/* high has the same slot: as in SelectGroup() */
+	if (first == high - maxArts && !readSlot(&source, first, &row))
+	    ++first;
+    }
     if (high == 0)
 	first = 1;
     printf("G\t%s\t%lld\t%lld\t%lld\t%d\n", group, low, high, first,
 	   map != NULL ? iter : activeIter);
 
     if (map != NULL) {
-	NativeGroup source = {
-	    .directory = directory, .layout = layout, .name = group,
-	    .iteration = iter, .entries = entries, .ageLimit = limit, .asOf = asOf,
-	    .records = map + head.oh_HeadSize, .slots = slots,
-	    .data = {.fd = -1, .base = -1}, .buffer = buf
-	};
 	uint64_t start = low > 0 ? low : 1;
 	uint64_t end = high;
 
