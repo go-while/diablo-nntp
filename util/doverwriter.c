@@ -518,10 +518,16 @@ retire(Number cutoff, int limit, int *more)
 	    "ELSE ((run.id>>2)+1-(1<<(4*(3-(run.id&3)))))<<?1 END) LIMIT 1", INT(RUN))) {
 	Number run = col(0);
 	*more = 1;
-	SQL("DELETE FROM lookup WHERE (run,hash,article) IN (SELECT run,hash,article FROM lookup "
-	    "WHERE run=? ORDER BY hash,article LIMIT ?)", INT(run), INT(4*limit));
-	if (!failed && !sqlite3_changes(db))
-	    SQL("DELETE FROM run WHERE id=?", INT(run));
+	if (SQL("SELECT hash,article FROM lookup WHERE run=? ORDER BY hash,article LIMIT 1 OFFSET ?",
+		INT(run), INT(4*limit-1))) {
+	    Number hash = col(0), art = col(1);
+	    SQL("DELETE FROM lookup WHERE run=?1 AND (hash,article)<=(?2,?3)",
+		INT(run), INT(hash), INT(art));
+	} else {
+	    SQL("DELETE FROM lookup WHERE run=?", INT(run));
+	    if (!failed && !sqlite3_changes(db))
+		SQL("DELETE FROM run WHERE id=?", INT(run));
+	}
     }
     return n;
 }
