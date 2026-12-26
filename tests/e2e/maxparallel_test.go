@@ -108,7 +108,7 @@ func TestMaxParallelCountsBusy(t *testing.T) {
 		quiet      bool   // nothing new: the active file is empty and stays
 		busy       []int  // the queue files that are locked
 		seen       string // the pid of the realtime dnewslink before, and the number of its file
-		fail       bool   // F_GETLK fails; in the second run only the first one
+		fail       string // for each run which F_GETLK fails: "fail" each one, "once" the first one, "0" none
 		j          string // "-J": the realtime one has retired, dspoolout is to start the next one
 		again      string // a second run: the realtime one "runs", still busy with the file, "ends" between the passes, or has "ended"
 		want       string // what is started: the numbers of the queue files, and the realtime one
@@ -116,14 +116,15 @@ func TestMaxParallelCountsBusy(t *testing.T) {
 		{name: "maxparallel 2, two run", opts: "maxparallel 2", files: 6, busy: []int{1, 3}},
 		{name: "maxparallel 2, one runs", opts: "maxparallel 2", files: 6, busy: []int{5}, want: " 0"},
 		{name: "control: maxparallel 3, one runs", opts: "maxparallel 3", files: 6, busy: []int{1}, want: " 0 2"},
-		{name: "control: maxparallel 1, no answer", opts: "maxparallel 1", files: 6, busy: []int{0}, fail: true},
+		{name: "control: maxparallel 1, no answer", opts: "maxparallel 1", files: 6, busy: []int{0}, fail: "fail"},
 		{name: "realtime, maxparallel 2", opts: rt2, files: 6, busy: []int{5}, want: " 0"},
 		{name: "realtime, maxparallel 2, ends during the run", opts: rt2, files: 3, busy: []int{0, 2}, again: "ends"},
 		{name: "realtime, maxparallel 1, two run", opts: rt1, files: 6, busy: []int{1, 5}},
 		{name: "control: realtime, maxparallel 1", opts: rt1, files: 6, busy: []int{5}, want: " 0"},
 		{name: "realtime, maxparallel 1, still at an older file", opts: rt1, files: 1, busy: []int{0}, again: "runs", want: " 1"},
 		{name: "realtime, maxparallel 2, still at an older file", opts: rt2, files: 1, busy: []int{0}, again: "runs", want: " 1"},
-		{name: "realtime, maxparallel 2, still at an older file, one look fails", opts: rt2, files: 1, busy: []int{0}, again: "runs", fail: true, want: " 1"},
+		{name: "realtime, maxparallel 2, still at an older file, one look fails", opts: rt2, files: 1, busy: []int{0}, again: "runs", fail: "0 once", want: " 1"},
+		{name: "realtime, maxparallel 2, the look at the active file fails", opts: rt2, files: 1, busy: []int{0}, again: "runs", fail: "once 0", want: " 1"},
 		{name: "realtime, maxparallel 2, at an older file, ends during the run", opts: rt2, files: 3, busy: []int{0, 2}, again: "then ends"},
 		{name: "control: realtime, maxparallel 1, ended", opts: rt1, files: 1, busy: []int{0}, again: "ended", want: " 0" + rt},
 		{name: "control: realtime, maxparallel 2, ended", opts: rt2, files: 1, busy: []int{0}, again: "ended", want: " 0" + rt},
@@ -133,7 +134,7 @@ func TestMaxParallelCountsBusy(t *testing.T) {
 		{name: "control: quiet, maxparallel 1, one runs", opts: rt1, files: 1, quiet: true, busy: []int{0}, want: rt},
 		{name: "-J, maxparallel 2, two run", opts: rt2, files: 2, quiet: true, busy: []int{0, 1}, j: "-J"},
 		{name: "control: -J, maxparallel 2, one runs", opts: rt2, files: 6, quiet: true, busy: []int{5}, j: "-J", want: rt},
-		{name: "control: no answer now nor for the realtime one before", opts: rt1, files: 1, quiet: true, busy: []int{0}, seen: "-1 0", fail: true, want: rt},
+		{name: "control: no answer now nor for the realtime one before", opts: rt1, files: 1, quiet: true, busy: []int{0}, seen: "-1 0", fail: "fail", want: rt},
 		{name: "a batch one has the pid of the realtime one before", opts: rt1, files: 2, quiet: true, busy: []int{1}, seen: pid, want: rt},
 		{name: "control: a batch one has its pid and later its file", opts: rt1, files: 1, quiet: true, seen: pid, again: "file", want: rt},
 	} {
@@ -170,24 +171,24 @@ func TestMaxParallelCountsBusy(t *testing.T) {
 					}
 				}
 			}
-			if c.fail && c.again == "" {
-				s.Env = append(s.Env, lockFaultEnv(preloadShim(t, "getlkfail", getlkSleepSource)), "GETLKSLEEP=fail")
+			run := func(n int) string {
+				if how := strings.Fields(c.fail); n < len(how) {
+					s.Env = append(s.Env, lockFaultEnv(preloadShim(t, "getlkfail", getlkSleepSource)), "GETLKSLEEP="+how[n])
+				}
+				return s.Run(t, "dspoolout", args...)
 			}
-			out := s.Run(t, "dspoolout", args...)
+			out := run(0)
 			if c.again == "ended" {
 				stop()
 			} else if c.again == "file" {
 				hold(0)
 			}
 			if c.again != "" && c.again != "ends" {
-				if c.fail {
-					s.Env = append(s.Env, lockFaultEnv(preloadShim(t, "getlkfail", getlkSleepSource)), "GETLKSLEEP=once")
-				}
 				if c.again == "then ends" {
 					args = args[:1]
 				}
 				s.WriteFile(t, "dqueue/"+OutLabel, string(d425Entry(c.files)))
-				out = s.Run(t, "dspoolout", args...)
+				out = run(1)
 			}
 			got := ""
 			for _, l := range strings.Split(out, "\n") {

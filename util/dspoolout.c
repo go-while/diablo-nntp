@@ -840,9 +840,12 @@ spool_file(char *spoolFile, int pass, NewslinkInfo *li, int flags)
 	 * Once it has left that file, a batch one can have its pid: forget
 	 * it then, but not when that cannot be told (-1).  While it has the
 	 * file, it is the realtime dnewslink of this run, in pass 2 too.
+	 * When the question above got no answer, this one tells the pid.
 	 */
 	snprintf(newFile, sizeof(newFile), "%s.S%05d", spoolFile, rtSeq);
 	if (rtSeq < endSeq && (pid = LockedBy(newFile)) != -1) {
+	    if (rtPid == -1)
+		rtPid = pid;
 	    if (pid != rtPid)
 		rtPid = 0;
 	    else if (pid > 0 && !li->li_NoBatch)
