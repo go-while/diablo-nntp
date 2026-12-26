@@ -6,6 +6,93 @@ static int runBits = 12;	/* RUN_BITS=0: a new run for each article */
 #include "../../util/doverwriter.c"
 
 static int releases, deny;
+static const char *crashAt;
+
+static void
+onStep(const char *where)
+{
+    if (crashAt && !strcmp(crashAt, where))
+	kill(getpid(), SIGKILL);
+}
+
+/* Count raw VFS xRead calls on an existing DB for reading 100 old headers of group "a". */
+static int vfsReads;
+static sqlite3_vfs *baseVfs;
+static int (*origRead)(sqlite3_file *, void *, int, sqlite3_int64);
+static int
+spyRead(sqlite3_file *f, void *buf, int amt, sqlite3_int64 off)
+{
+    ++vfsReads;
+    return origRead(f, buf, amt, off);
+}
+static int
+spyOpen(sqlite3_vfs *v, const char *name, sqlite3_file *f, int flags, int *out)
+{
+    (void)v;
+    int rc = baseVfs->xOpen(baseVfs, name, f, flags, out);
+    if (rc == SQLITE_OK && (flags & SQLITE_OPEN_MAIN_DB) && f->pMethods) {
+	static sqlite3_io_methods wrap;
+	static const sqlite3_io_methods *origM;
+	if (!origM) {
+	    origM = f->pMethods;
+	    wrap = *f->pMethods;
+	    origRead = f->pMethods->xRead;
+	    wrap.xRead = spyRead;
+	}
+	if (f->pMethods == origM)
+	    f->pMethods = &wrap;
+    }
+    return rc;
+}
+
+static int
+countRangeReads(const char *path, int want)
+{
+    char bpath[PATH_MAX];
+    sqlite3 *rd = NULL, *rb = NULL;
+    sqlite3_stmt *ms = NULL, *bs = NULL;
+    sqlite3_vfs spy;
+    baseVfs = sqlite3_vfs_find(NULL);
+    spy = *baseVfs;
+    spy.zName = "ovspy";
+    spy.xOpen = spyOpen;
+    sqlite3_vfs_register(&spy, 0);
+    snprintf(bpath, sizeof(bpath), "%s.blocks", path);
+    if (sqlite3_open_v2(path, &rd, SQLITE_OPEN_READONLY, "ovspy") != SQLITE_OK ||
+	sqlite3_open_v2(bpath, &rb, SQLITE_OPEN_READONLY, "ovspy") != SQLITE_OK)
+	return -1;
+    sqlite3_exec(rd, "PRAGMA cache_size=16;", NULL, NULL, NULL);
+    sqlite3_exec(rb, "PRAGMA cache_size=16;", NULL, NULL, NULL);
+    sqlite3_prepare_v2(rd, "SELECT m.number,CASE WHEN m.number>g.packed THEN "
+	"(SELECT header FROM staging WHERE article_id=m.article_id) END,g.id "
+	"FROM newsgroup g CROSS JOIN membership m WHERE g.name=X'61' AND m.group_id=g.id "
+	"AND m.number BETWEEN 1 AND ? ORDER BY m.number", -1, &ms, NULL);
+    sqlite3_prepare_v2(rb, "SELECT first_num,last_num,data FROM block WHERE group_id=? AND first_num<=? "
+	"ORDER BY first_num DESC LIMIT 1", -1, &bs, NULL);
+    vfsReads = 0;
+    sqlite3_bind_int64(ms, 1, want);
+    Number cFirst = -1, cLast = -1;
+    int got = 0;
+    while (sqlite3_step(ms) == SQLITE_ROW) {
+	Number num = sqlite3_column_int64(ms, 0), gid = sqlite3_column_int64(ms, 2);
+	if (sqlite3_column_type(ms, 1) == SQLITE_NULL && (num < cFirst || num > cLast)) {
+	    sqlite3_bind_int64(bs, 1, gid);
+	    sqlite3_bind_int64(bs, 2, num);
+	    if (sqlite3_step(bs) != SQLITE_ROW) { got = -1; break; }
+	    cFirst = sqlite3_column_int64(bs, 0);
+	    cLast = sqlite3_column_int64(bs, 1);
+	    Byte *raw; size_t rlen;
+	    if (!decompressBlock(sqlite3_column_blob(bs, 2), (size_t)sqlite3_column_bytes(bs, 2), &raw, &rlen)) { got = -1; break; }
+	    sqlite3_reset(bs);
+	}
+	++got;
+    }
+    sqlite3_finalize(ms);
+    sqlite3_finalize(bs);
+    sqlite3_close(rb);
+    sqlite3_close(rd);
+    return got == want ? vfsReads : -1;
+}
 
 static int
 gate(void *arg, int op, const char *name, const char *detail,
@@ -51,17 +138,44 @@ main(int argc, char **argv)
     (void)initialize;
     if (getenv("RUN_BITS"))
 	runBits = atoi(getenv("RUN_BITS"));
-    if (argc != 5 || !owner(argv[1]))
+    if (argc != 5)
 	return 1;
     const char *mode = argv[2];
     Number now = strtoll(argv[3], NULL, 10);
+    if (!strcmp(mode, "read-count")) {
+	int r = countRangeReads(argv[1], atoi(argv[4]));
+	if (r < 0) return 1;
+	printf("%d\n", r);
+	return 0;
+    }
+    stepHook = onStep;
+    if (!owner(argv[1]))
+	return 1;
     if (!strcmp(mode, "policy")) {
 	if (!scalar(db, "PRAGMA synchronous", "2") ||
 	    !scalar(db, "PRAGMA journal_mode", "wal") ||
 	    !scalar(db, "PRAGMA page_size", "4096") ||
-	    !scalar(db, "PRAGMA wal_autocheckpoint", "16384"))
+	    !scalar(db, "PRAGMA wal_autocheckpoint", "16384") ||
+	    !scalar(bdb, "PRAGMA page_size", "65536") ||
+	    !scalar(bdb, "PRAGMA journal_mode", "wal"))
 	    return 1;
-    } else if (!strcmp(mode, "expire")) {
+    } else if (!strcmp(mode, "pack") || !strcmp(mode, "pack-crash") || !strcmp(mode, "full-blocks")) {
+	if (!strcmp(mode, "pack-crash"))
+	    crashAt = "pack-mid";
+	if (!strcmp(mode, "full-blocks")) {
+	    if (!BSQL("PRAGMA page_count")) return 1;
+	    Number cap = col(0);
+	    resetRow();
+	    char q[64], exp[32];
+	    snprintf(q, sizeof(q), "PRAGMA max_page_count=%lld", (long long)cap);
+	    snprintf(exp, sizeof(exp), "%lld", (long long)cap);
+	    if (!scalar(bdb, q, exp)) return 1;
+	}
+	int n = packPass(1);
+	printf("%d\n", n);
+    } else if (!strcmp(mode, "expire") || !strcmp(mode, "exp-crash")) {
+	if (!strcmp(mode, "exp-crash"))
+	    crashAt = "exp-mid";
 	int n = expireBatch(now, atoi(argv[4]), &more);
 	if (n < 0)
 	    return 1;

@@ -61,6 +61,13 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	s.WriteFile(t, "diablo.config", live+snap+"\n")
 	rejectSnapshot(t, s, "readeroverdb")
 	s.WriteFile(t, "diablo.config", live+db+"\n")
+	t.Run("missing-blocks", func(t *testing.T) {
+		if err := os.Rename(db+".blocks", db+".blocks.away"); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Rename(db+".blocks.away", db+".blocks")
+		rejectSnapshot(t, s, "readeroverdb")
+	})
 	t.Run("readernocem", func(t *testing.T) {
 		s.WriteFile(t, "diablo.config", live+db+"\nreadernocem on\n")
 		defer s.WriteFile(t, "diablo.config", live+db+"\n")
@@ -315,6 +322,7 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	// are stopped. Let the normal writer retire the last row on restart.
 	py("-c", `import sqlite3,sys
 with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("UPDATE membership SET received=1 WHERE number IN (2199023255784,9223372036854775807)").rowcount==2
     assert db.execute("UPDATE article SET received=1 WHERE id IN (SELECT article_id FROM membership WHERE number IN (2199023255784,9223372036854775807))").rowcount==2`, db)
 	stop = start()
 	startReader(t, s, s.Addr)
@@ -554,7 +562,7 @@ func startOverviewWriter(t *testing.T, writer, db string) func() {
 		}
 	}
 	t.Cleanup(stop)
-	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "READY DOVS 3 WAL FULL\n" {
+	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "READY DOVS 4 WAL FULL\n" {
 		t.Fatalf("writer: %q %v", line, err)
 	}
 	return stop

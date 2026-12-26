@@ -1,6 +1,9 @@
 /*
- * DOVS v3. One local owner, one transaction per ready set. The only
+ * DOVS v4. One local owner, one transaction per ready set. The only
  * positive feed reply is sent after the enclosing FULL commit.
+ * Headers land in staging and pack per group into <db>.blocks (64 KiB pages).
+ * Format fields reserved for per-group expiry (part 2, no format rebuild):
+ * membership_time(group_id,received), block.first_rcvd, snapshot/meta exp_gen.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -25,8 +28,10 @@
 #ifdef __sun
 #include <ucred.h>
 #endif
+#include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <sqlite3.h>
+#include <zlib.h>
 
 #define MAX_BODY (1024 * 1024)
 #define MAX_HEADER (512 * 1024)
@@ -36,9 +41,15 @@
 #define COMMIT 1024		/* articles in one transaction */
 #define COMMIT_BYTES (16 * MAX_BODY)
 #define PREFIX 24
-#define CHECKPOINT 16384	/* pages in the WAL, 64 MiB */
+#define CHECKPOINT 16384	/* pages in main WAL, 64 MiB */
+#define BCHECKPOINT 1024	/* pages in blocks WAL, 64 MiB */
 #define WAL_LIMIT (256 * MAX_BODY)
 #define RETIRE 256		/* articles in one step without a feed */
+#define BLOCK_ARTS 128		/* max headers per packed block */
+#define BLOCK_RAW (128 * 1024)	/* target raw bytes per block */
+#define BLOCK_COMP (60 * 1024)	/* compressed cap for multi-entry blocks (< 1 64 KiB page) */
+#define BLOCK_SPAN 3600		/* max seconds spanned by one block */
+#define STAGING_CAP 24576	/* keep staging (~24 MB) well inside live.db's 128 MB cache */
 #ifndef RUN
 #define RUN 12			/* 2^12 articles have their keys in a new run */
 #endif
@@ -57,32 +68,32 @@ typedef struct {
     char result;
 } Offer;
 
-static sqlite3 *db;
+static sqlite3 *db, *bdb;
 static int lockfd = -1;
 static struct stat identity;
 static volatile sig_atomic_t stopping;
+static Number packGen, expGen, staged;
+static void (*stepHook)(const char *);
+static Byte *compBuf, *rawBuf;
+static size_t compCap, rawCap;
 
 /*
- * article has one row for each Message-ID. An empty request refuses any
- * offer of it. An empty header has no article: a cancel, or its target.
- *
- * lookup finds an article by the hash of its Message-ID. New keys go into a
- * run of 4096 articles, some 30 pages. Sixteen full runs become one of the
- * next level, in the order of their hashes, up to runs of 2^24 articles. The
- * keys of old articles go a whole run at a time. So the work for an article
- * does not grow with the store. A look-up asks each run, the newest first: a
- * run's id is its last article >> RUN, times 4, plus 3 less its level. The
- * keys below merged have come from the level before.
+ * article has one row per Message-ID; empty digest means 0 memberships (cancel
+ * or its target). Headers land in staging and pack per group into <db>.blocks.
  */
 static const char schema[] =
-    "PRAGMA application_id=1146050131; PRAGMA user_version=3;"
-    "CREATE TABLE snapshot(id INTEGER PRIMARY KEY CHECK(id=1),as_of INTEGER NOT NULL);"
+    "PRAGMA application_id=1146050131; PRAGMA user_version=4;"
+    "CREATE TABLE snapshot(id INTEGER PRIMARY KEY CHECK(id=1),as_of INTEGER NOT NULL,"
+    "token BLOB NOT NULL,pack_gen INTEGER NOT NULL,exp_gen INTEGER NOT NULL);"
     "CREATE TABLE newsgroup(id INTEGER PRIMARY KEY,name BLOB NOT NULL UNIQUE,"
-    "low INTEGER NOT NULL,high INTEGER NOT NULL,first INTEGER NOT NULL,iteration INTEGER NOT NULL);"
+    "low INTEGER NOT NULL,high INTEGER NOT NULL,first INTEGER NOT NULL,"
+    "iteration INTEGER NOT NULL,packed INTEGER NOT NULL);"
     "CREATE TABLE origin(name BLOB PRIMARY KEY,low INTEGER NOT NULL,"
     "high INTEGER NOT NULL) WITHOUT ROWID;"
     "CREATE TABLE article(id INTEGER PRIMARY KEY,message_id BLOB,received INTEGER NOT NULL,"
-    "request BLOB NOT NULL,digest BLOB NOT NULL,header BLOB NOT NULL);"
+    "request BLOB NOT NULL,digest BLOB NOT NULL);"
+    "CREATE TABLE staging(article_id INTEGER PRIMARY KEY REFERENCES article(id),"
+    "keep INTEGER NOT NULL,header BLOB NOT NULL);"
     "CREATE TABLE membership(group_id INTEGER NOT NULL REFERENCES newsgroup(id),"
     "number INTEGER NOT NULL CHECK(number>=1),article_id INTEGER NOT NULL REFERENCES article(id),"
     "received INTEGER NOT NULL,article_size INTEGER NOT NULL,lines INTEGER NOT NULL,"
@@ -91,13 +102,27 @@ static const char schema[] =
     "CREATE TABLE lookup(run INTEGER NOT NULL,hash INTEGER NOT NULL,article INTEGER NOT NULL,"
     "PRIMARY KEY(run,hash,article)) WITHOUT ROWID;";
 
+static const char bschema[] =
+    "PRAGMA page_size=65536; PRAGMA application_id=1146050131; PRAGMA user_version=4;"
+    "CREATE TABLE meta(id INTEGER PRIMARY KEY CHECK(id=1),"
+    "token BLOB NOT NULL,pack_gen INTEGER NOT NULL,exp_gen INTEGER NOT NULL);"
+    "CREATE TABLE block(group_id INTEGER NOT NULL,first_num INTEGER NOT NULL,"
+    "last_num INTEGER NOT NULL,first_rcvd INTEGER NOT NULL,data BLOB NOT NULL,"
+    "PRIMARY KEY(group_id,first_num));";
+
+static int
+execOn(sqlite3 *c, const char *text)
+{
+    if (sqlite3_exec(c, text, NULL, NULL, NULL) == SQLITE_OK)
+	return 1;
+    fprintf(stderr, "doverwriter: %s\n", sqlite3_errmsg(c));
+    return 0;
+}
+
 static int
 execSQL(const char *text)
 {
-    if (sqlite3_exec(db, text, NULL, NULL, NULL) == SQLITE_OK)
-	return 1;
-    fprintf(stderr, "doverwriter: %s\n", sqlite3_errmsg(db));
-    return 0;
+    return execOn(db, text);
 }
 
 static int
@@ -149,6 +174,70 @@ unpack(const Byte *p, int n)
     return v;
 }
 
+static void
+packU(Byte *p, uint64_t v, int n)
+{
+    while (n--) { p[n] = (Byte)v; v >>= 8; }
+}
+
+static int
+growBuf(Byte **buf, size_t *cap, size_t need)
+{
+    if (need <= *cap) return 1;
+    size_t nc = *cap * 2 < need ? need : *cap * 2;
+    Byte *nb = realloc(*buf, nc);
+    if (!nb) return 0;
+    *buf = nb; *cap = nc;
+    return 1;
+}
+
+static int
+compressBlock(const Byte *raw, size_t rawLen, Byte **out, size_t *outLen)
+{
+    uLongf dst = compressBound((uLong)rawLen);
+    if (!growBuf(&compBuf, &compCap, (size_t)dst + 4)) return 0;
+    packU(compBuf, (uint64_t)rawLen, 4);
+    if (compress2(compBuf + 4, &dst, raw, (uLong)rawLen, Z_BEST_SPEED) != Z_OK) return 0;
+    *out = compBuf; *outLen = (size_t)dst + 4;
+    return 1;
+}
+
+static int
+decompressBlock(const Byte *blob, size_t blen, Byte **out, size_t *outLen)
+{
+    uLongf rawLen = (blob && blen > 4) ? (uLongf)unpack(blob, 4) : 0;
+    if (rawLen < 12 || rawLen > 4 * 1024 * 1024 || !growBuf(&rawBuf, &rawCap, (size_t)rawLen) ||
+	uncompress(rawBuf, &rawLen, blob + 4, (uLong)(blen - 4)) != Z_OK)
+	return 0;
+    *out = rawBuf; *outLen = (size_t)rawLen;
+    return 1;
+}
+
+static int
+readMeta(sqlite3 *c, const char *sql, Byte tok[16], Number *pg, Number *eg)
+{
+    sqlite3_stmt *s = NULL;
+    const void *b;
+    int ok = sqlite3_prepare_v2(c, sql, -1, &s, NULL) == SQLITE_OK &&
+	sqlite3_step(s) == SQLITE_ROW && (b = sqlite3_column_blob(s, 0)) &&
+	sqlite3_column_bytes(s, 0) == 16;
+    if (ok) {
+	memcpy(tok, b, 16);
+	*pg = sqlite3_column_int64(s, 1);
+	*eg = sqlite3_column_int64(s, 2);
+	ok = sqlite3_step(s) == SQLITE_DONE;
+    }
+    sqlite3_finalize(s);
+    return ok;
+}
+
+static const char unpFill[] =
+    "INSERT INTO unp SELECT m.group_id,count(*),min(m.article_id) FROM staging s "
+    "JOIN membership m INDEXED BY membership_by_article ON m.article_id=s.article_id "
+    "JOIN newsgroup g ON g.id=m.group_id WHERE s.keep=0 AND m.number>g.packed GROUP BY m.group_id";
+static int packPass(int force), reconcilePack(void), purgeBlocks(void);
+static void resetCache(void);
+
 /* As in dreaderd/ovsqlite.c. A look-up compares the whole Message-ID too. */
 static Number
 hashOf(const void *id, size_t len)
@@ -169,28 +258,41 @@ static int
 initialize(const char *source, const char *path, const char *dir)
 {
     sqlite3 *src = NULL;
-    char tmp[PATH_MAX], *attach = NULL;
-    int fd, ok = 0;
-    if (!clearPath(source, 1) || !clearPath(path, 0) ||
+    sqlite3_stmt *insS = NULL, *insM = NULL;
+    char tmp[PATH_MAX], btmp[PATH_MAX], bpath[PATH_MAX], *attach = NULL;
+    Byte tok[16];
+    int fd, bfd, ok = 0;
+    if (snprintf(bpath, sizeof(bpath), "%s.blocks", path) >= (int)sizeof(bpath) ||
+	!clearPath(source, 1) || !clearPath(path, 0) || !clearPath(bpath, 0) ||
+	RAND_bytes(tok, sizeof(tok)) != 1 ||
 	snprintf(tmp, sizeof(tmp), "%s/.dovs-XXXXXX", dir) >= (int)sizeof(tmp) ||
+	snprintf(btmp, sizeof(btmp), "%s/.dovb-XXXXXX", dir) >= (int)sizeof(btmp) ||
 	(fd = mkstemp(tmp)) < 0)
 	return 0;
     close(fd);
+    if ((bfd = mkstemp(btmp)) < 0) { unlink(tmp); return 0; }
+    close(bfd);
     if (sqlite3_open_v2(source, &src, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK ||
 	!formatOK(src, "1") || !scalar(src, "PRAGMA journal_mode", "delete") ||
 	sqlite3_open_v2(tmp, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK ||
+	sqlite3_open_v2(btmp, &bdb, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK ||
 	sqlite3_create_function(db, "hash", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
 	    NULL, hashSQL, NULL, NULL) != SQLITE_OK ||
 	!(attach = sqlite3_mprintf("ATTACH %Q AS old", source)) || !execSQL(attach) ||
-	!execSQL("PRAGMA page_size=4096; PRAGMA synchronous=FULL; BEGIN") || !execSQL(schema) ||
-	/* The converted articles get the numbers below zero, so that the
-	 * new ones start with a run of their own. */
-	!execSQL("INSERT INTO snapshot SELECT id,as_of FROM old.snapshot;"
-	    "INSERT INTO newsgroup SELECT id,name,low,high,first,iteration FROM old.newsgroup;"
+	!execSQL("PRAGMA page_size=4096; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; BEGIN") ||
+	!execSQL(schema) || !execOn(bdb, "PRAGMA synchronous=FULL; BEGIN") || !execOn(bdb, bschema) ||
+	sqlite3_prepare_v2(db, "INSERT INTO snapshot SELECT id,as_of,?,0,0 FROM old.snapshot", -1, &insS, NULL) != SQLITE_OK ||
+	sqlite3_bind_blob(insS, 1, tok, sizeof(tok), SQLITE_STATIC) != SQLITE_OK || sqlite3_step(insS) != SQLITE_DONE ||
+	sqlite3_prepare_v2(bdb, "INSERT INTO meta VALUES (1,?,0,0)", -1, &insM, NULL) != SQLITE_OK ||
+	sqlite3_bind_blob(insM, 1, tok, sizeof(tok), SQLITE_STATIC) != SQLITE_OK || sqlite3_step(insM) != SQLITE_DONE ||
+	!execSQL("INSERT INTO newsgroup SELECT id,name,low,high,first,iteration,0 FROM old.newsgroup;"
 	    "INSERT INTO origin SELECT name,low,high FROM newsgroup;"
 	    "INSERT INTO article SELECT id-n-1,message_id,coalesce((SELECT max(received) "
-	    "FROM old.membership WHERE article_id=a.id),0),x'',digest,header "
+	    "FROM old.membership WHERE article_id=a.id),0),x'',"
+	    "CASE WHEN EXISTS (SELECT 1 FROM old.membership WHERE article_id=a.id) THEN digest ELSE x'' END "
 	    "FROM (SELECT max(id) AS n FROM old.article) CROSS JOIN old.article a;"
+	    "INSERT INTO staging SELECT id-n-1,0,header FROM (SELECT max(id) AS n FROM old.article) "
+	    "CROSS JOIN old.article a WHERE EXISTS (SELECT 1 FROM old.membership WHERE article_id=a.id);"
 	    "INSERT INTO membership SELECT group_id,number,article_id-n-1,received,article_size,lines "
 	    "FROM (SELECT max(id) AS n FROM old.article) CROSS JOIN old.membership;"
 	    "CREATE INDEX membership_by_article ON membership(article_id,group_id,number);"
@@ -198,27 +300,37 @@ initialize(const char *source, const char *path, const char *dir)
 	    "INSERT INTO lookup SELECT -1,hash(message_id),id FROM article "
 	    "WHERE message_id IS NOT NULL ORDER BY 2;"
 	    "INSERT INTO run SELECT -1,0 WHERE EXISTS (SELECT 1 FROM lookup);"
-	    "COMMIT; DETACH old") ||
-	!scalar(db, "PRAGMA integrity_check", "ok") ||
-	!scalar(db, "PRAGMA foreign_key_check", NULL) ||
-	!scalar(db, "PRAGMA journal_mode=WAL", "wal"))
+	    "COMMIT; DETACH old;"
+	    "CREATE TEMP TABLE unp(id INTEGER PRIMARY KEY,n INTEGER NOT NULL,first_aid INTEGER NOT NULL);"
+	    "CREATE INDEX temp.unp_n ON unp(n); CREATE INDEX temp.unp_old ON unp(first_aid);"
+	    "CREATE TEMP TABLE packed_art(id INTEGER PRIMARY KEY);") || !execSQL(unpFill) ||
+	!execOn(bdb, "COMMIT"))
+	goto out;
+    packGen = 0;
+    int pr;
+    while ((pr = packPass(1)) > 0) {}
+    if (pr < 0 || !execSQL("UPDATE snapshot SET pack_gen=0") || !execOn(bdb, "UPDATE meta SET pack_gen=0") ||
+	!scalar(db, "PRAGMA integrity_check", "ok") || !scalar(db, "PRAGMA foreign_key_check", NULL) ||
+	!scalar(bdb, "PRAGMA integrity_check", "ok") ||
+	!scalar(db, "PRAGMA journal_mode=WAL", "wal") || !scalar(bdb, "PRAGMA journal_mode=WAL", "wal"))
 	goto out;
     ok = 1;
 out:
-    sqlite3_free(attach);
-    sqlite3_close(src);
-    if (sqlite3_close(db) != SQLITE_OK)
-	ok = 0;
-    db = NULL;
-    if (ok)
-	ok = clearPath(path, 0) && link(tmp, path) == 0;
-    if (unlink(tmp) < 0)
-	ok = 0;
+    resetCache();
+    sqlite3_finalize(insS); sqlite3_finalize(insM);
+    sqlite3_free(attach); sqlite3_close(src);
+    if (sqlite3_close(bdb) != SQLITE_OK) ok = 0;
+    if (sqlite3_close(db) != SQLITE_OK) ok = 0;
+    bdb = db = NULL;
+    if (ok) {
+	ok = clearPath(path, 0) && clearPath(bpath, 0) && link(btmp, bpath) == 0;
+	if (ok && link(tmp, path) != 0) { unlink(bpath); ok = 0; }
+    }
+    if ((unlink(tmp) | unlink(btmp)) < 0) ok = 0;
     if (ok) {
 	fd = open(dir, O_RDONLY | O_DIRECTORY);
 	ok = fd >= 0 && fsync(fd) == 0;
-	if (fd >= 0)
-	    close(fd);
+	if (fd >= 0) close(fd);
     }
     return ok;
 }
@@ -237,47 +349,74 @@ setSize(int fd, off_t size)
 static int
 owner(const char *path)
 {
-    char lock[PATH_MAX];
+    char lock[PATH_MAX], bpath[PATH_MAX];
+    struct stat bst;
+    Byte tok[16], btok[16];
+    Number bpg = 0, beg = 0;
     sqlite3_vfs *vfs = sqlite3_vfs_find(NULL);
     if (vfs && vfs->iVersion >= 3)
 	vfs->xSetSystemCall(vfs, "ftruncate", (sqlite3_syscall_ptr)setSize);
     if (lstat(path, &identity) || !S_ISREG(identity.st_mode) ||
 	identity.st_nlink != 1 || identity.st_uid != geteuid() ||
+	snprintf(bpath, sizeof(bpath), "%s.blocks", path) >= (int)sizeof(bpath) ||
+	lstat(bpath, &bst) || !S_ISREG(bst.st_mode) || bst.st_nlink != 1 || bst.st_uid != geteuid() ||
 	snprintf(lock, sizeof(lock), "%s.lock", path) >= (int)sizeof(lock))
 	return 0;
     lockfd = open(lock, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
-    return lockfd >= 0 && !flock(lockfd, LOCK_EX | LOCK_NB) &&
-	sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK &&
-	sqlite3_busy_timeout(db, 1000) == SQLITE_OK && formatOK(db, "3") &&
-	scalar(db, "PRAGMA journal_mode", "wal") &&
-	/* Savepoint scratch need not hit the filesystem. Keep the durable
-	 * WAL on disk. The larger a checkpoint is, the more articles share
-	 * the pages it writes. Stay below WAL_LIMIT. */
-	execSQL("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;"
-	    "PRAGMA temp_store=MEMORY; PRAGMA journal_size_limit=268435456;"
-	    /* room for the runs of the first level and the ends of the groups */
-	    "PRAGMA cache_size=-131072;"
+    if (lockfd < 0 || flock(lockfd, LOCK_EX | LOCK_NB) ||
+	sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK ||
+	sqlite3_open_v2(bpath, &bdb, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK ||
+	sqlite3_busy_timeout(db, 1000) != SQLITE_OK || sqlite3_busy_timeout(bdb, 1000) != SQLITE_OK ||
+	!formatOK(db, "4") || !scalar(db, "PRAGMA journal_mode", "wal") ||
+	!scalar(bdb, "PRAGMA application_id", "1146050131") || !scalar(bdb, "PRAGMA user_version", "4") ||
+	!scalar(bdb, "PRAGMA journal_mode", "wal") || !scalar(bdb, "PRAGMA page_size", "65536") ||
+	!readMeta(db, "SELECT token,pack_gen,exp_gen FROM snapshot", tok, &packGen, &expGen) ||
+	!readMeta(bdb, "SELECT token,pack_gen,exp_gen FROM meta", btok, &bpg, &beg))
+	return 0;
+    if (memcmp(tok, btok, 16) != 0 || bpg < packGen || bpg > packGen + 1 || beg > expGen || beg + 1 < expGen) {
+	fprintf(stderr, "doverwriter: database and blocks file do not match or are from different times\n");
+	return 0;
+    }
+    if (!execSQL("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;"
+	    "PRAGMA journal_size_limit=268435456; PRAGMA cache_size=-131072;"
 	    "CREATE TEMP TABLE gone(id INTEGER PRIMARY KEY);"
 	    "CREATE TEMP TABLE touched(id INTEGER PRIMARY KEY);"
-	    "BEGIN IMMEDIATE; COMMIT") &&
-	sqlite3_wal_autocheckpoint(db, CHECKPOINT) == SQLITE_OK &&
-	scalar(db, "PRAGMA foreign_keys", "1") && scalar(db, "PRAGMA synchronous", "2") &&
-	loadState();
+	    "CREATE TEMP TABLE dirty_exp(id INTEGER PRIMARY KEY);"
+	    "CREATE TEMP TABLE blk_min(id INTEGER PRIMARY KEY,last_num INTEGER NOT NULL);"
+	    "CREATE TEMP TABLE packed_art(id INTEGER PRIMARY KEY);"
+	    "CREATE TEMP TABLE unp(id INTEGER PRIMARY KEY,n INTEGER NOT NULL,first_aid INTEGER NOT NULL);"
+	    "CREATE INDEX temp.unp_n ON unp(n); CREATE INDEX temp.unp_old ON unp(first_aid);"
+	    "BEGIN IMMEDIATE; COMMIT") ||
+	!execOn(bdb, "PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;"
+	    "PRAGMA journal_size_limit=268435456; PRAGMA cache_size=-131072; BEGIN IMMEDIATE; COMMIT") ||
+	sqlite3_wal_autocheckpoint(db, CHECKPOINT) != SQLITE_OK ||
+	sqlite3_wal_autocheckpoint(bdb, BCHECKPOINT) != SQLITE_OK ||
+	!scalar(db, "PRAGMA foreign_keys", "1") || !scalar(db, "PRAGMA synchronous", "2") ||
+	!scalar(bdb, "PRAGMA synchronous", "2") || !loadState())
+	return 0;
+    if (bpg == packGen + 1 && !reconcilePack())
+	return 0;
+    if (beg + 1 == expGen && (!execSQL("INSERT OR IGNORE INTO dirty_exp SELECT id FROM newsgroup") || !purgeBlocks()))
+	return 0;
+    return 1;
 }
 
 /* Fixed SQL only. The next statement releases the preceding row. Any
  * SQLite error poisons this transaction, including automatic rollback. */
 static struct {
+    sqlite3 *conn;
     const char *sql;
     sqlite3_stmt *stmt;
-} cache[64];
+} cache[96];
 static sqlite3_stmt *row;
 static int failed;
 
 #define INT(v) ((Value){NULL, (v)})
 #define BLOB(p,n) ((Value){(p), (n)})
 #define TEXT(p) BLOB(p, strlen(p))
-#define SQL(q,...) stepSQL(q, (Value[]){{NULL,0}, __VA_ARGS__}, \
+#define SQL(q,...) stepSQL(db, q, (Value[]){{NULL,0}, __VA_ARGS__}, \
+    sizeof((Value[]){{NULL,0}, __VA_ARGS__}) / sizeof(Value) - 1)
+#define BSQL(q,...) stepSQL(bdb, q, (Value[]){{NULL,0}, __VA_ARGS__}, \
     sizeof((Value[]){{NULL,0}, __VA_ARGS__}) / sizeof(Value) - 1)
 
 static void
@@ -291,7 +430,7 @@ resetRow(void)
 }
 
 static int
-stepSQL(const char *sql, const Value *args, int count)
+stepSQL(sqlite3 *c, const char *sql, const Value *args, int count)
 {
     int rc = SQLITE_ERROR;
     resetRow();
@@ -299,11 +438,12 @@ stepSQL(const char *sql, const Value *args, int count)
 	return 0;
     for (size_t i = 0; i < sizeof(cache)/sizeof(cache[0]); ++i) {
 	if (!cache[i].sql) {
-	    if (sqlite3_prepare_v2(db, sql, -1, &cache[i].stmt, NULL) != SQLITE_OK)
+	    if (sqlite3_prepare_v2(c, sql, -1, &cache[i].stmt, NULL) != SQLITE_OK)
 		break;
+	    cache[i].conn = c;
 	    cache[i].sql = sql;
 	}
-	if (cache[i].sql == sql) {
+	if (cache[i].conn == c && cache[i].sql == sql) {
 	    row = cache[i].stmt;
 	    break;
 	}
@@ -325,21 +465,31 @@ stepSQL(const char *sql, const Value *args, int count)
 	return 0;
     }
 error:
-    fprintf(stderr, "overview transaction failed: %s\n", sqlite3_errmsg(db));
+    fprintf(stderr, "overview transaction failed: %s\n", sqlite3_errmsg(c));
     failed = 1;
     resetRow();
     return 0;
 }
 
 static void
-shutdownDB(void)
+resetCache(void)
 {
     resetRow();
-    for (size_t i = 0; i < sizeof(cache)/sizeof(cache[0]); ++i)
+    for (size_t i = 0; i < sizeof(cache)/sizeof(cache[0]); ++i) {
 	sqlite3_finalize(cache[i].stmt);
-    sqlite3_close(db);
-    if (lockfd >= 0)
-	close(lockfd);
+	cache[i].conn = NULL;
+	cache[i].sql = NULL;
+	cache[i].stmt = NULL;
+    }
+}
+
+static void
+shutdownDB(void)
+{
+    resetCache();
+    sqlite3_close(bdb); sqlite3_close(db); bdb = db = NULL;
+    free(compBuf); free(rawBuf); compBuf = rawBuf = NULL; compCap = rawCap = 0;
+    if (lockfd >= 0) { close(lockfd); lockfd = -1; }
 }
 
 static Number
@@ -365,6 +515,8 @@ refresh(void)
 	"WHERE group_id=newsgroup.id),high+(high<9223372036854775807)) "
 	"WHERE id IN (SELECT id FROM touched)");
     SQL("UPDATE newsgroup SET first=max(first,low) WHERE id IN (SELECT id FROM touched)");
+    SQL("INSERT OR IGNORE INTO dirty_exp SELECT t.id FROM touched t JOIN newsgroup g ON g.id=t.id "
+	"WHERE NOT EXISTS (SELECT 1 FROM blk_min b WHERE b.id=t.id AND b.last_num>=g.low)");
     SQL("DELETE FROM touched");
 }
 
@@ -414,16 +566,16 @@ known(const char *id, Number now)
 }
 
 static Number
-addArticle(const char *id, Number now, Value offer, Value digest, Value header)
+addArticle(const char *id, Number now, Value offer, Value digest, Value header, int keep)
 {
     Number hash = hashOf(id, strlen(id)), run;
-    SQL("INSERT INTO article VALUES (?,?,?,?,?,?)",
-	INT(++newest), TEXT(id), INT(now), offer, digest, header);
+    SQL("INSERT INTO article VALUES (?,?,?,?,?)", INT(++newest), TEXT(id), INT(now), offer, digest);
+    if (header.value > 0)
+	SQL("INSERT INTO staging VALUES (?,?,?)", INT(newest), INT(keep), header);
     run = (newest >> RUN)*4+3;
     if (run != openRun)
 	SQL("INSERT OR IGNORE INTO run VALUES (?,0)", INT(run));
     openRun = run;
-    /* An old key is there when the same article had the same number before. */
     SQL("INSERT OR IGNORE INTO lookup VALUES (?,?,?)", INT(run), INT(hash), INT(newest));
     if (PART(newest) > seenPart) {	/* never back after a rollback */
 	seenPart = PART(newest);
@@ -476,8 +628,9 @@ static void
 removeMembership(Number group, Number number, Number article)
 {
     SQL("DELETE FROM membership WHERE group_id=? AND number=?", INT(group), INT(number));
-    SQL("UPDATE article SET request=x'',header=CASE WHEN EXISTS (SELECT 1 FROM membership "
-	"WHERE article_id=?1) THEN header ELSE x'' END WHERE id=?1", INT(article));
+    SQL("UPDATE article SET request=x'',digest=CASE WHEN EXISTS (SELECT 1 FROM membership "
+	"WHERE article_id=?1) THEN digest ELSE x'' END WHERE id=?1", INT(article));
+    SQL("DELETE FROM staging WHERE article_id=?1 AND NOT EXISTS (SELECT 1 FROM membership WHERE article_id=?1)", INT(article));
     SQL("INSERT OR IGNORE INTO touched VALUES (?)", INT(group));
     refresh();
 }
@@ -493,6 +646,196 @@ finishTransaction(void)
     return 0;
 }
 
+static int
+reconcilePack(void)
+{
+    Number gids[64], pks[64];
+    failed = !execOn(bdb, "BEGIN IMMEDIATE");
+    sqlite3_stmt *s = NULL;
+    if (!failed && sqlite3_prepare_v2(db, "SELECT id,packed FROM newsgroup", -1, &s, NULL) == SQLITE_OK) {
+	int n = 0;
+	int rc;
+	while (!failed && ((rc = sqlite3_step(s)) == SQLITE_ROW || rc == SQLITE_DONE)) {
+	    if (rc == SQLITE_ROW) { gids[n] = sqlite3_column_int64(s, 0); pks[n++] = sqlite3_column_int64(s, 1); }
+	    if (n == 64 || (rc == SQLITE_DONE && n)) {
+		for (int i = 0; i < n && !failed; ++i)
+		    BSQL("DELETE FROM block WHERE group_id=? AND first_num>?", INT(gids[i]), INT(pks[i]));
+		n = 0;
+	    }
+	    if (rc == SQLITE_DONE) break;
+	}
+	failed |= rc != SQLITE_DONE;
+    }
+    sqlite3_finalize(s);
+    BSQL("UPDATE meta SET pack_gen=?", INT(packGen));
+    resetRow();
+    if (!failed && execOn(bdb, "COMMIT")) return 1;
+    if (!sqlite3_get_autocommit(bdb)) execOn(bdb, "ROLLBACK");
+    return 0;
+}
+
+static int
+purgeBlocks(void)
+{
+    Number gids[64], lows[64];
+    int n;
+    failed = 0;
+    if (!execOn(bdb, "BEGIN IMMEDIATE")) return 0;
+    do {
+	n = 0;
+	int more = SQL("SELECT d.id,n.low FROM dirty_exp d JOIN newsgroup n ON n.id=d.id LIMIT 64");
+	while (more && n < 64) { gids[n] = col(0); lows[n++] = col(1); more = sqlite3_step(row) == SQLITE_ROW; }
+	resetRow();
+	for (int i = 0; i < n && !failed; ++i) {
+	    BSQL("DELETE FROM block WHERE group_id=?1 AND first_num<?2 AND last_num<?2", INT(gids[i]), INT(lows[i]));
+	    if (BSQL("SELECT last_num FROM block WHERE group_id=? ORDER BY first_num LIMIT 1", INT(gids[i])))
+		SQL("INSERT OR REPLACE INTO blk_min VALUES (?,?)", INT(gids[i]), INT(col(0)));
+	    else SQL("DELETE FROM blk_min WHERE id=?", INT(gids[i]));
+	    SQL("DELETE FROM dirty_exp WHERE id=?", INT(gids[i]));
+	}
+    } while (n == 64 && !failed);
+    BSQL("UPDATE meta SET exp_gen=?", INT(expGen));
+    resetRow();
+    if (!failed && execOn(bdb, "COMMIT")) return 1;
+    if (!sqlite3_get_autocommit(bdb)) execOn(bdb, "ROLLBACK");
+    return 0;
+}
+
+static int
+packPass(int force)
+{
+    Number todo[256]; int ntodo = 0, est = 0;
+    failed = 0;
+    int more = SQL("SELECT id,n FROM unp WHERE n>=? ORDER BY n DESC LIMIT 16", INT(staged > STAGING_CAP ? 1 : BLOCK_ARTS));
+    while (more && ntodo < 16) {
+	todo[ntodo++] = col(0); est += (int)(col(1) > BLOCK_ARTS ? BLOCK_ARTS : col(1));
+	more = sqlite3_step(row) == SQLITE_ROW;
+    }
+    resetRow();
+    if (force || staged > STAGING_CAP) {
+	int capG = force ? 256 : ntodo + 4, capA = force ? 2048 : est + 512;
+	more = SQL("SELECT id,n FROM unp ORDER BY first_aid ASC LIMIT 256");
+	while (more && ntodo < capG && est < capA) {
+	    Number gid = col(0), cnt = col(1); int dup = 0;
+	    for (int j = 0; j < ntodo; ++j) dup |= todo[j] == gid;
+	    if (!dup) { todo[ntodo++] = gid; est += (int)(cnt > BLOCK_ARTS ? BLOCK_ARTS : cnt); }
+	    more = sqlite3_step(row) == SQLITE_ROW;
+	}
+	resetRow();
+    }
+    if (!ntodo) return 0;
+
+    struct { Number gid, newPk; int cnt; } done[256];
+    Number doneAids[2560]; int ndone = 0, naids = 0;
+    Byte *raw = NULL; size_t rcap = 0;
+    failed = !execOn(bdb, "BEGIN IMMEDIATE");
+    for (int t = 0; !failed && t < ntodo && naids + BLOCK_ARTS <= 2560; ++t) {
+	Number gid = todo[t], low = 1, pk = 0;
+	if (SQL("SELECT low,packed FROM newsgroup WHERE id=?", INT(gid))) { low = col(0); pk = col(1); }
+	Number nums[BLOCK_ARTS], rcvds[BLOCK_ARTS], aids[BLOCK_ARTS];
+	Byte *hdrs[BLOCK_ARTS]; size_t lens[BLOCK_ARTS]; int n = 0;
+	more = SQL("SELECT m.number,m.received,s.header,m.article_id FROM membership m "
+	    "JOIN staging s ON s.article_id=m.article_id WHERE m.group_id=? AND m.number>? AND s.keep=0 "
+	    "ORDER BY m.number LIMIT 128", INT(gid), INT(pk));
+	while (more && n < BLOCK_ARTS) {
+	    int l = sqlite3_column_bytes(row, 2); const void *h = sqlite3_column_blob(row, 2);
+	    if (l <= 0 || !h || !(hdrs[n] = malloc((size_t)l))) { failed = 1; break; }
+	    memcpy(hdrs[n], h, (size_t)l);
+	    nums[n] = col(0); rcvds[n] = col(1); aids[n] = col(3); lens[n++] = (size_t)l;
+	    more = sqlite3_step(row) == SQLITE_ROW;
+	}
+	resetRow();
+	if (failed || !n) {
+	    for (int k = 0; k < n; ++k) free(hdrs[k]);
+	    if (!failed) SQL("DELETE FROM unp WHERE id=?", INT(gid));
+	    continue;
+	}
+
+	size_t pre = 0; int kept = 0; Number bf = nums[0], br = rcvds[0], oldf = -1;
+	if (n < BLOCK_ARTS && BSQL("SELECT first_num,last_num,first_rcvd,data FROM block WHERE group_id=? ORDER BY first_num DESC LIMIT 1", INT(gid))) {
+	    Number ef = col(0), eln = col(1), er = col(2); Byte *eraw; size_t erlen;
+	    int ok = ef <= pk && eln - ef + 1 < BLOCK_ARTS && rcvds[0] >= er && rcvds[0] - er < BLOCK_SPAN &&
+		decompressBlock(sqlite3_column_blob(row, 3), (size_t)sqlite3_column_bytes(row, 3), &eraw, &erlen);
+	    resetRow();
+	    if (ok) {
+		size_t off = 0, ko = 0, ke = 0; Number kf = 0;
+		while (off + 12 <= erlen) {
+		    Number en = (Number)unpack(eraw + off, 8); uint32_t el = (uint32_t)unpack(eraw + off + 8, 4);
+		    if (!el || off + 12 + el > erlen) break;
+		    if (en >= low && en <= pk) { if (!kept) { kf = en; ko = off; } ke = off + 12 + el; ++kept; }
+		    off += 12 + el;
+		}
+		if (kept > 0 && kept < BLOCK_ARTS && (ke - ko) + 12 + lens[0] <= BLOCK_RAW &&
+		    growBuf(&raw, &rcap, (ke - ko) + BLOCK_RAW + MAX_HEADER)) {
+		    pre = ke - ko; memcpy(raw, eraw + ko, pre); bf = kf; br = er; oldf = ef;
+		} else kept = 0;
+	    }
+	}
+	int take = 0; size_t used = pre;
+	while (!failed && take < n && kept + take < BLOCK_ARTS) {
+	    if (kept + take > 0 && (used + 12 + lens[take] > BLOCK_RAW || rcvds[take] < br || rcvds[take] - br >= BLOCK_SPAN)) break;
+	    if (!growBuf(&raw, &rcap, used + 12 + lens[take])) { failed = 1; break; }
+	    packU(raw + used, (uint64_t)nums[take], 8); packU(raw + used + 8, (uint64_t)lens[take], 4);
+	    memcpy(raw + used + 12, hdrs[take], lens[take]);
+	    used += 12 + lens[take]; ++take;
+	}
+	Byte *comp = NULL; size_t clen = 0;
+	while (!failed) {
+	    if (!compressBlock(raw, used, &comp, &clen)) { failed = 1; break; }
+	    if (clen <= BLOCK_COMP || take <= 1) break;
+	    take /= 2; used = pre;
+	    for (int k = 0; k < take; ++k) used += 12 + lens[k];
+	}
+	if (!failed && clen > BLOCK_COMP && kept > 0) {
+	    kept = 0; oldf = -1; bf = nums[0]; br = rcvds[0]; take = 1; used = 12 + lens[0];
+	    packU(raw, (uint64_t)nums[0], 8); packU(raw + 8, (uint64_t)lens[0], 4);
+	    memcpy(raw + 12, hdrs[0], lens[0]);
+	    failed = !compressBlock(raw, used, &comp, &clen);
+	}
+	if (!failed) {
+	    BSQL("INSERT OR REPLACE INTO block VALUES (?,?,?,?,?)", INT(gid), INT(bf), INT(nums[take-1]), INT(br), BLOB(comp, clen));
+	    if (oldf >= 0 && oldf != bf) BSQL("DELETE FROM block WHERE group_id=? AND first_num=?", INT(gid), INT(oldf));
+	    done[ndone].gid = gid; done[ndone].newPk = nums[take-1]; done[ndone].cnt = take; ++ndone;
+	    memcpy(doneAids + naids, aids, (size_t)take * sizeof(Number)); naids += take;
+	}
+	for (int k = 0; k < n; ++k) free(hdrs[k]);
+    }
+    free(raw);
+    if (!failed && ndone) BSQL("UPDATE meta SET pack_gen=?", INT(packGen + 1));
+    resetRow();
+    if (failed || !ndone || !execOn(bdb, "COMMIT")) {
+	if (!sqlite3_get_autocommit(bdb)) execOn(bdb, "ROLLBACK");
+	return failed ? -1 : 0;
+    }
+    if (stepHook) stepHook("pack-mid");
+    failed = !execSQL("BEGIN IMMEDIATE");
+    for (int i = 0; i < ndone && !failed; ++i) {
+	SQL("UPDATE newsgroup SET packed=? WHERE id=?", INT(done[i].newPk), INT(done[i].gid));
+	if (SQL("SELECT article_id FROM membership WHERE group_id=? AND number>? ORDER BY number LIMIT 1",
+		INT(done[i].gid), INT(done[i].newPk))) {
+	    Number nextAid = col(0);
+	    SQL("UPDATE unp SET n=max(1,n-?),first_aid=? WHERE id=?", INT(done[i].cnt), INT(nextAid), INT(done[i].gid));
+	} else
+	    SQL("DELETE FROM unp WHERE id=?", INT(done[i].gid));
+    }
+    for (int k = 0; k < naids && !failed; ++k)
+	SQL("INSERT OR IGNORE INTO packed_art VALUES (?)", INT(doneAids[k]));
+    SQL("DELETE FROM staging WHERE article_id IN (SELECT id FROM packed_art) AND keep=0 "
+	"AND NOT EXISTS (SELECT 1 FROM membership m INDEXED BY membership_by_article "
+	"JOIN newsgroup g ON g.id=m.group_id WHERE m.article_id=staging.article_id AND m.number>g.packed)");
+    int del = failed ? 0 : sqlite3_changes(db);
+    SQL("DELETE FROM packed_art");
+    SQL("UPDATE snapshot SET pack_gen=?", INT(packGen + 1));
+    if (finishTransaction()) {
+	++packGen;
+	staged = staged > del ? staged - del : 0;
+	if (!SQL("SELECT 1 FROM unp LIMIT 1")) staged = 0;
+	resetRow();
+	return ndone;
+    }
+    return -1;
+}
+
 /* Up to limit articles whose time is over go, one statement for each table,
  * and the keys of a run that has no article any more. */
 static int
@@ -506,6 +849,7 @@ retire(Number cutoff, int limit, int *more)
 	SQL("INSERT OR IGNORE INTO touched SELECT group_id FROM membership "
 	    "WHERE article_id IN (SELECT id FROM gone)");
 	SQL("DELETE FROM membership WHERE article_id IN (SELECT id FROM gone)");
+	SQL("DELETE FROM staging WHERE article_id IN (SELECT id FROM gone)");
 	SQL("DELETE FROM article WHERE id IN (SELECT id FROM gone)");
 	SQL("DELETE FROM gone");
 	refresh();
@@ -537,15 +881,21 @@ expireBatch(Number cutoff, int limit, int *more)
 {
     failed = !execSQL("BEGIN IMMEDIATE");
     int n = retire(cutoff, limit, more);
-    return finishTransaction() ? n : -1;
+    int dirty = !failed && SQL("SELECT 1 FROM dirty_exp LIMIT 1");
+    if (dirty) SQL("UPDATE snapshot SET exp_gen=?", INT(expGen + 1));
+    if (!finishTransaction()) return -1;
+    if (dirty) {
+	++expGen;
+	if (stepHook) stepHook("exp-mid");
+	if (!purgeBlocks()) return -1;
+    }
+    return n;
 }
 
 static int
 loadState(void)
 {
     failed = 0;
-    /* The newest articles can be gone before older ones, when the clock was
-     * ahead. Never use the numbers of a merged run or of a later one again. */
     if (SQL("SELECT max(n,coalesce((SELECT max((((id>>2)+1)<<?1)-1) FROM run "
 	    "WHERE id&3<3 OR id>>2>n>>?1),-1)) FROM "
 	    "(SELECT coalesce(max(id),-1) AS n FROM article)", INT(RUN)))
@@ -562,6 +912,9 @@ loadState(void)
 	more = rc == SQLITE_ROW;
 	failed |= !more && rc != SQLITE_DONE;
     }
+    resetRow();
+    SQL(unpFill);
+    staged = SQL("SELECT count(*) FROM staging WHERE keep=0") ? col(0) : 0;
     resetRow();
     return !failed;
 }
@@ -742,7 +1095,7 @@ cancel(const Cancel *c, Number now)
 {
     if (!c->name) {
 	if (!known(c->target, now))
-	    addArticle(c->target, now, BLOB("", 0), BLOB("", 0), BLOB("", 0));
+	    addArticle(c->target, now, BLOB("", 0), BLOB("", 0), BLOB("", 0), 0);
     } else if (!c->number) {
 	/* The reader found nothing: has it come in since? */
 	if (known(c->target, now) &&
@@ -782,12 +1135,13 @@ apply(Offer *offer, Number now)
 	memcpy(scratch+used+6, r->host+1, n);
 	used += 6+n;
     }
+    int keep = 0;
     for (int i = 0; i < r->groups; ++i) {
 	Position *p = &r->positions[i];
-	if (!SQL("SELECT id,low,high,first FROM newsgroup WHERE name=?", TEXT(p->name)))
+	if (!SQL("SELECT id,low,high,first,packed FROM newsgroup WHERE name=?", TEXT(p->name)))
 	    return 'T';
 	p->group = col(0);
-	Number low = col(1), high = col(2), first = col(3);
+	Number low = col(1), high = col(2), first = col(3), pk = col(4);
 	if (!p->number) {
 	    if (high == INT64_MAX)
 		return 'R';
@@ -795,6 +1149,8 @@ apply(Offer *offer, Number now)
 	} else if (SQL("SELECT 1 FROM membership WHERE group_id=? AND number=?",
 		INT(p->group), INT(p->number)))
 	    return 'R';
+	if (p->number <= pk)
+	    keep = 1;
 	if (!high || low > high)
 	    low = first = p->number;
 	if (*r->host != '=') {
@@ -818,11 +1174,13 @@ apply(Offer *offer, Number now)
     if (r->groups || r->cancels) {
 	int stored = r->groups > 0;
 	Number article = addArticle(r->id, now, BLOB(r->fingerprint, sizeof(r->fingerprint)),
-	    BLOB(digest, stored ? sizeof(digest) : 0), BLOB(scratch, stored ? used : 0));
+	    BLOB(digest, stored ? sizeof(digest) : 0), BLOB(scratch, stored ? used : 0), keep);
 	for (int i = 0; i < r->groups; ++i) {
 	    Position *p = &r->positions[i];
 	    SQL("INSERT INTO membership VALUES (?,?,?,?,?,?)",
 		INT(p->group), INT(p->number), INT(article), INT(now), INT(r->size), INT(r->lines));
+	    if (!keep)
+		SQL("INSERT INTO unp VALUES (?1,1,?2) ON CONFLICT(id) DO UPDATE SET n=n+1", INT(p->group), INT(article));
 	}
     }
     for (int i = 0; i < r->cancels; ++i)
@@ -837,14 +1195,13 @@ apply(Offer *offer, Number now)
 static int
 commitBatch(Offer **offers, int count, Number now, Number cutoff)
 {
-    int stopped = 0, gone = 0, more;
+    static int batchSeq;
+    int stopped = 0, gone = 0, more, added = 0;
     Number before = newest;
     failed = !execSQL("BEGIN IMMEDIATE");
     openRun = -1;
     for (int i = 0; i < count && !failed; ++i) {
 	Number last = newest;
-	/* On a single feed a temporary failure ends the session. Leave
-	 * its suffix unprocessed so a retry cannot reverse number order. */
 	if (stopped && offers[i]->feed == stopped)
 	    continue;
 	SQL("SAVEPOINT offer");
@@ -853,7 +1210,8 @@ commitBatch(Offer **offers, int count, Number now, Number cutoff)
 	    SQL("ROLLBACK TO offer");
 	    newest = last;
 	    openRun = -1;
-	}
+	} else if (newest != last && request.groups > 0)
+	    ++added;
 	SQL("RELEASE offer");
 	if (offers[i]->result == 'T')
 	    stopped = offers[i]->feed;
@@ -861,33 +1219,47 @@ commitBatch(Offer **offers, int count, Number now, Number cutoff)
     mergeRuns(before);
     if (cutoff)
 	gone = retire(cutoff, 2*count, &more);
-    if (finishTransaction())
+    int doPurge = (++batchSeq & 31) == 0 && !failed && SQL("SELECT 1 FROM dirty_exp LIMIT 1");
+    if (doPurge) SQL("UPDATE snapshot SET exp_gen=?", INT(expGen + 1));
+    if (finishTransaction()) {
+	staged += added;
+	if (doPurge) {
+	    ++expGen;
+	    if (stepHook) stepHook("exp-mid");
+	    purgeBlocks();
+	}
+	if ((batchSeq & (staged > STAGING_CAP * 2 ? 15 : 31)) == 0)
+	    packPass(0);
 	return gone;
+    }
     newest = before;
     for (int i = 0; i < count; ++i)
 	offers[i]->result = 'T';
     return -1;
 }
 
-/* From half the limit on, try to start the WAL again. That waits for the
- * readers' statements of the moment. Only at the limit the feeds wait. */
 static int
-walBlocked(Number limit, int *stalled)
+walCheckOne(sqlite3 *c, Number limit, int *stalled)
 {
     int rc;
     char wal[PATH_MAX];
     struct stat st;
-    if (stalled)
-	*stalled = 0;
-    snprintf(wal, sizeof(wal), "%s-wal", sqlite3_db_filename(db, "main"));
+    snprintf(wal, sizeof(wal), "%s-wal", sqlite3_db_filename(c, "main"));
     if (stat(wal, &st) || st.st_size < limit/2)
 	return 0;
-    sqlite3_busy_timeout(db, st.st_size >= limit ? 500 : 100);
-    rc = sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
-    sqlite3_busy_timeout(db, 1000);
+    sqlite3_busy_timeout(c, st.st_size >= limit ? 500 : 100);
+    rc = sqlite3_wal_checkpoint_v2(c, "main", SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+    sqlite3_busy_timeout(c, 1000);
     if (rc != SQLITE_OK && stalled)
 	*stalled = 1;
     return rc != SQLITE_OK && st.st_size >= limit;
+}
+
+static int
+walBlocked(Number limit, int *stalled)
+{
+    if (stalled) *stalled = 0;
+    return walCheckOne(db, limit, stalled) || walCheckOne(bdb, limit, stalled);
 }
 
 static Number
@@ -1101,10 +1473,10 @@ static int
 run(int listener, Number retention)
 {
     int blocked = 0, several = 0, slots[CLIENTS];
-    Number nextWal = 0, walWait = 1000, nextExpiry = 0, nextReport = millis()+60000, go = 0;
+    Number nextWal = 0, walWait = 1000, nextExpiry = 0, nextPack = 0, nextReport = millis()+60000, go = 0;
     for (int i = 0; i < CLIENTS; ++i)
 	pollset[i].fd = -1;
-    puts("READY DOVS 3 WAL FULL");
+    puts("READY DOVS 4 WAL FULL");
     fflush(stdout);
     while (!stopping) {
 	Number now = millis();
@@ -1169,6 +1541,7 @@ run(int listener, Number retention)
 	if (count) {
 	    flush(slots, count, blocked, retention);
 	    several = ready > 1 || poll(pollset, CLIENTS+1, 0) > 0;
+	    nextPack = millis()+5000;
 	}
 	now = millis();
 	if (!count && retention && !blocked && now >= nextExpiry) {
@@ -1179,6 +1552,9 @@ run(int listener, Number retention)
 	    stats.expired += n;
 	    /* A backlog takes a quarter of the time, the rest is the feed's. */
 	    nextExpiry = more ? millis()+3*(millis()-now) : now+30000;
+	} else if (!count && !blocked && staged > 0 && now >= nextPack) {
+	    int p = packPass(1);
+	    nextPack = p > 0 ? millis()+200 : now+5000;
 	}
 	if (now >= nextReport) {
 	    report();

@@ -218,10 +218,10 @@ $(foreach prog,$(UTIL_PROGS),$(eval $(call util_rule,$(prog))))
 ifneq ($(strip $(SQLITE_READER_LIBS)),)
 all: dbin/doverwriter
 dbin/doverwriter: util/doverwriter.c | dbin
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(SQLITE_READER_LIBS) -lcrypto $(ILLUMOS_NET_LIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(SQLITE_READER_LIBS) -lcrypto -lz $(ILLUMOS_NET_LIBS)
 
 obj/writer-test: tests/overview/writer_driver.c util/doverwriter.c | obj
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(SQLITE_READER_LIBS) -lcrypto $(ILLUMOS_NET_LIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(SQLITE_READER_LIBS) -lcrypto -lz $(ILLUMOS_NET_LIBS)
 endif
 
 # Native source reader for the opt-in offline SQLite tool.

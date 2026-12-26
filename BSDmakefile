@@ -42,10 +42,10 @@ all: ${BINS} obj/libdreader.a
 all: dbin/doverwriter
 dbin/doverwriter: util/doverwriter.c
 	@mkdir -p dbin
-	${CC} ${CPPFLAGS} ${CFLAGS} ${LDFLAGS} -o ${.TARGET} util/doverwriter.c ${SQLITE_READER_LIBS} -lcrypto
+	${CC} ${CPPFLAGS} ${CFLAGS} ${LDFLAGS} -o ${.TARGET} util/doverwriter.c ${SQLITE_READER_LIBS} -lcrypto -lz
 obj/writer-test: tests/overview/writer_driver.c util/doverwriter.c
 	@mkdir -p obj
-	${CC} ${CPPFLAGS} ${CFLAGS} ${LDFLAGS} -o ${.TARGET} tests/overview/writer_driver.c ${SQLITE_READER_LIBS} -lcrypto
+	${CC} ${CPPFLAGS} ${CFLAGS} ${LDFLAGS} -o ${.TARGET} tests/overview/writer_driver.c ${SQLITE_READER_LIBS} -lcrypto -lz
 .endif
 obj/lib-protos.h: ${LIB_SRCS}
 	@mkdir -p obj
