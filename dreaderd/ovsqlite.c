@@ -52,12 +52,20 @@ catalogMatches(void)
     char expected[32];
     sqlite3_stmt *seen = NULL;
     int ok = 0;
+    int tries = 0;
 
     snprintf(catalogWhy, sizeof(catalogWhy), "active groups or bounds differ from snapshot");
     if (!f) {
 	snprintf(catalogWhy, sizeof(catalogWhy), "cannot open %s read-write: %s",
 	    active, strerror(errno));
 	return 0;
+    }
+    while (hflock(fileno(f), 0, XLOCK_SH) < 0) {	/* as KPDBReOpen() in each worker */
+	if (errno != ENOLCK || ++tries >= 5) {
+	    snprintf(catalogWhy, sizeof(catalogWhy), "cannot lock %s: %s", active, strerror(errno));
+	    goto out;
+	}
+	usleep(100000);
     }
     if (getline(&line, &cap, f) < 0 || strncmp(line, "$V00.00 ", 8) ||
 	sqlite3_exec(db, "PRAGMA temp_store=MEMORY;"
@@ -84,7 +92,7 @@ catalogMatches(void)
 	high = strtoll(KPDBGetField(line, len, "NE", NULL, "-1"), NULL, 10);
 	if (low < 0 || high < 0 || !OvSqliteBounds(group, &low, high))
 	    goto out;
-	if (sqlite3_bind_blob(seen, 1, group, size, SQLITE_STATIC) != SQLITE_OK ||
+	if (sqlite3_bind_blob(seen, 1, group, size, SQLITE_TRANSIENT) != SQLITE_OK ||
 	    sqlite3_step(seen) != SQLITE_DONE) {
 	    snprintf(catalogWhy, sizeof(catalogWhy), "group %s has two records in the active file", group);
 	    goto out;
@@ -244,7 +252,7 @@ cutoff(const char *group, const TimeRestrict *tr)
     sqlite3_int64 since = tr ? tr->tr_Time : LLONG_MIN;
 
     GetOverExpire(group, &oe);
-    seconds = oe.oe_LimitDays * 86400.0;
+    seconds = oe.oe_LimitDays * 24.0 * 60.0 * 60.0;	/* rounded as ov_LimitSecs */
     if (seconds > 0 && since < CurTime.tv_sec - seconds)
 	since = CurTime.tv_sec - seconds;
     return since;

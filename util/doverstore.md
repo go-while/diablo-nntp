@@ -106,7 +106,9 @@ make dbin/doverstore-export
 ```
 
 If `readernocem` is on, drain the NoCeM queue before the conversion with
-`dnocem -Q path_nocem/reader -r`. The snapshot reader leaves the queue alone.
+`dnocem -Q /news/nocem/reader -r`. If `path_nocem` is not `/news/nocem`, use its
+directory. Then `ls /news/nocem/reader` must show no file. The snapshot reader
+leaves the queue alone.
 
 Convert and verify the stopped reader's data as above. Keep the original
 tree for rollback. Use a private working copy of the matching `dactive.kp`
