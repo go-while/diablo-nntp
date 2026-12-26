@@ -290,7 +290,7 @@ while (<STDIN>) {
 // the contents before the last edit (D-370, D-672) and none is let in while the file cannot be
 // opened or read, with a warning for each; the first login after that is right again. A file that
 // was at least 2 seconds old when it was loaded is not read again. Skipped without perl, the part
-// with chmod for root.
+// with chmod for root, and the one with a read error where a directory can be read.
 func TestHtpasswdAuthCache(t *testing.T) {
 	if _, err := exec.LookPath("perl"); err != nil {
 		t.Skip("no perl")
@@ -340,6 +340,11 @@ func TestHtpasswdAuthCache(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.name == "chmod 0" && os.Getuid() == 0 {
 				t.Skip("root can open a file of mode 0")
+			}
+			if tc.name == "read error" {
+				if _, err := os.ReadFile(t.TempDir()); err == nil {
+					t.Skip("a directory can be read here, as on NetBSD with FFS: no read error")
+				}
 			}
 			file := filepath.Join(t.TempDir(), "htpasswd")
 			cmd := exec.Command("perl", "-e", htCacheDriver, script, file)
