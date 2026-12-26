@@ -100,6 +100,9 @@ make
 make dbin/doverstore-export
 ```
 
+If `readernocem` is on, drain the NoCeM queue before the conversion with
+`dnocem -Q path_nocem/reader -r`. The snapshot reader leaves the queue alone.
+
 Convert and verify the stopped reader's data as above. Keep the original
 tree for rollback. Use a private working copy of the matching `dactive.kp`
 and `dexpire.ctl` for the reader. It still opens the active file read-write

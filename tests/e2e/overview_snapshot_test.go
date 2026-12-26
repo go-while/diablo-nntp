@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -111,6 +112,63 @@ func TestSQLiteReaderNumbering(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestSQLiteReaderNocemQueue: a notice that is queued when the snapshot reader starts stays in
+// the queue, and the native overview stays as it is. A start with the native reader then hides
+// the article.
+func TestSQLiteReaderNocemQueue(t *testing.T) {
+	if os.Getenv("E2E_SQLITE_READER") != "1" {
+		t.Skip("requires SQLite reader and converter")
+	}
+	nocemDefaultGpgv(t)
+	k := newNocemKeys(t)
+	st, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, Config: map[string]string{"readernocem": "on"}})
+	if err := os.Symlink(s.Bin, filepath.Join(s.Dir, "dbin")); err != nil {
+		t.Fatal(err)
+	}
+	k.install(t, s, nocemCtl)
+	id := msgID(t)
+	feedReader(t, s, st, "e2e.test", newArticle(id, "e2e.test", "spam", "body"))
+	waitGroup(t, s, "211 1 1 1")
+	s.Proc.Stop()
+	_, notice := queueNotice(t, s, nocemArticle(k.clearsign(t, nocemIssuer, nocemText(nocemFields{}, id+" e2e.test"))))
+	config, err := os.ReadFile(filepath.Join(s.Dir, "diablo.config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	native := filepath.Join(s.Dir, "spool", "group")
+	before := overviewFileHashes(t, native)
+	listed := func() bool {
+		t.Helper()
+		r := s.Reader(t)
+		defer r.Close()
+		ids, _ := readerIds(t, r, "e2e.test")
+		return hasString(ids, id)
+	}
+
+	useSnapshot(t, s)
+	startReader(t, s, s.Addr) // the start of dnocem comes before the first greeting
+	if !listed() {
+		t.Errorf("%s is not in the snapshot", id)
+	}
+	if strings.Contains(generalLog(s), "starting dnocem") {
+		t.Error("the snapshot reader started dnocem")
+	}
+	s.Proc.Stop()
+	if !exists(notice) {
+		t.Error("the queued notice is gone after a start of the snapshot reader")
+	}
+	if !maps.Equal(before, overviewFileHashes(t, native)) {
+		t.Error("the native overview changed under the snapshot reader")
+	}
+
+	s.WriteFile(t, "diablo.config", string(config))
+	startReader(t, s, s.Addr)
+	if !nocemPoll(15, func() bool { return !exists(notice) && !listed() }) {
+		t.Errorf("15 s after a native start: notice queued %v, article listed %v", exists(notice), listed())
 	}
 }
 
