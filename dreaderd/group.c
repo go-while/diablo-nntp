@@ -861,7 +861,8 @@ NNFeedOverview(Connection *conn)
 #ifdef SQLITE_READER_ENABLED
 	if (DOpts.ReaderOverLive && !large) {
 	    int result = OvWriterFinish(conn, art,
-		(conn->co_Flags & COF_WASCONTROL) ? (int)(line - art) : artLen, msgid);
+		(conn->co_Flags & COF_WASCONTROL) ? (int)(line - art) : artLen,
+		msgid, !control && !supers);
 
 	    zfreeStr(&conn->co_MemPool, &newsgroups);
 	    zfreeStr(&conn->co_MemPool, &xref);
@@ -973,6 +974,8 @@ OvArticleDone(Connection *conn, char *msgid, int result)
     zfreeStr(&conn->co_MemPool, &conn->co_IHaveMsgId);
     int fetching = NocemFeedEnd(conn, result == 'O', msgid);
     zfreeStr(&conn->co_MemPool, &msgid);
+    if (conn->co_OvBatch)
+	return;
     if (TerminatePending)
 	MBFlush(conn, &conn->co_TMBuf);
     else if (!fetching && conn->co_Func != NNTerminate)

@@ -359,7 +359,7 @@ func writerPressure(t *testing.T, s *Site, db string) {
 	if err = os.Chmod(path, 0600); err != nil {
 		t.Fatal(err)
 	}
-	frame := func(id string) *net.UnixConn {
+	readFrame := func(magic, id string) *net.UnixConn {
 		t.Helper()
 		l.SetDeadline(time.Now().Add(2 * time.Second))
 		w, err := l.AcceptUnix()
@@ -373,8 +373,8 @@ func writerPressure(t *testing.T, s *Site, db string) {
 			t.Fatal(err)
 		}
 		n := binary.BigEndian.Uint32(hdr[20:])
-		if string(hdr[:4]) != "DOW2" || n > 1<<20 || (n == 0) != (id == "") {
-			t.Fatalf("bad DOW2 header %x", hdr)
+		if string(hdr[:4]) != magic || n > 1<<20 || (n == 0) != (id == "") {
+			t.Fatalf("expected %s header, got %x", magic, hdr)
 		}
 		b := make([]byte, n)
 		if _, err = io.ReadFull(w, b); err != nil || (id != "" && !bytes.Contains(b, []byte("\x00"+id+"\x00"))) {
@@ -389,6 +389,52 @@ func writerPressure(t *testing.T, s *Site, db string) {
 		}
 		w.Close()
 	}
+	frame := func(id string) *net.UnixConn { return readFrame("DOW2", id) }
+	// A partial vector response must release neither an acceptance nor
+	// a following local refusal. The next CHECK is a barrier.
+	burst := s.Peer(t)
+	burst.ExpectCmd(250, "MODE HEADFEED")
+	a, b, bad := msgID(t), msgID(t), msgID(t)
+	take := func(id, headerID string) string {
+		head, _ := splitArticle(newArticle(headerID, "e2e.test", "batch", "body"))
+		return "TAKETHIS " + id + "\r\n" + client.Stuff(append(head, "Bytes: 12345 87"))
+	}
+	// Park the reader on a probe until the burst is in the socket.
+	burst.MustSend("CHECK " + a + "\r\n")
+	gate := frame("")
+	burst.MustSend(take(a, a) + take(b, b) + take(bad, a) + "CHECK " + a + "\r\n")
+	reply(gate, "O")
+	burst.ExpectStatus(238, "before vector")
+	vec := readFrame("DOW3", b)
+	if _, err := vec.Write([]byte("O")); err != nil {
+		t.Fatal(err)
+	}
+	if err := burst.ExpectNoPending(50 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	reply(vec, "R")
+	for i, mid := range []string{a, b, bad} {
+		code := []int{239, 439, 439}[i]
+		if line := burst.ExpectStatus(code, "ordered vector"); !strings.Contains(line, mid) {
+			t.Fatal(line)
+		}
+	}
+	gate = frame("")
+	// A partial next article must not hold up the complete one.
+	next := take(b, b)
+	burst.MustSend(take(a, a) + next[:len(next)-1])
+	reply(gate, "O")
+	burst.ExpectStatus(238, "after vector")
+	reply(frame(a), "O")
+	burst.ExpectStatus(239, "before fragment")
+	burst.MustSend(next[len(next)-1:])
+	gate = frame(b)
+	burst.MustSend(take(a, a) + take(b, b))
+	reply(gate, "O")
+	burst.ExpectStatus(239, "completed fragment")
+	reply(readFrame("DOW3", b), "O")
+	burst.ExpectStatus(400, "incomplete vector reply")
+	burst.Close()
 	first, second := s.Peer(t), s.Peer(t)
 	id := msgID(t)
 	first.MustSend("TAKETHIS " + id + "\r\n" + client.Stuff(newArticle(id, "e2e.test", "paused", "body")) + "CHECK " + id + "\r\n")

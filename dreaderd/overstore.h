@@ -92,7 +92,7 @@ int OvWriterSelect(int, fd_set *, fd_set *, struct timeval *);
 void OvWriterDispatch(fd_set *, fd_set *);
 void OvArticleDone(Connection *, char *, int);
 void OvWriterBegin(Connection *, ArtNumAss *, const char *, const char *);
-int OvWriterFinish(Connection *, const char *, int, char *);
+int OvWriterFinish(Connection *, const char *, int, char *, int);
 void OvWriterCancel(Connection *, artno_t, const char *, const char *, const char *);
 int OvSqliteCancelTarget(const char *, const char *, artno_t *, char *, OverStorePoint *);
 void OvSqliteIdentity(uint64_t *dev, uint64_t *ino);

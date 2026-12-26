@@ -33,6 +33,7 @@
 #define MAX_GROUPS 4096
 #define CLIENTS 64
 #define BATCH 16
+#define VECTOR 64
 #define BATCH_BYTES (2 * MAX_BODY)
 #define PREFIX 24
 #define RETIRE 256
@@ -608,7 +609,7 @@ apply(Offer *offer, Number now)
 }
 
 static void
-commitBatch(Offer **offers, int count, Number now)
+commitBatch(Offer **offers, int count, Number now, int ordered)
 {
     failed = !execSQL("BEGIN IMMEDIATE");
     for (int i = 0; i < count && !failed; ++i) {
@@ -622,6 +623,10 @@ commitBatch(Offer **offers, int count, Number now)
 	    failed = 1;
 	if (!failed && !execSQL("RELEASE offer"))
 	    failed = 1;
+	/* On a single feed a temporary failure ends the session. Leave
+	 * its suffix unprocessed so a retry cannot reverse number order. */
+	if (ordered && offers[i]->result == 'T')
+	    break;
     }
     if (!finishTransaction())
 	for (int i = 0; i < count; ++i)
@@ -673,22 +678,50 @@ typedef struct {
     size_t have;
     Number deadline;
     Offer offer;
+    int vector, count;
+    Offer items[VECTOR];
 } Client;
 
 static Client clients[CLIENTS];
 static struct pollfd pollset[CLIENTS+1];
 
 static void
-reply(int i, char result)
+respond(int i, const char *results, int n)
 {
     int fd = pollset[i].fd;
-    /* A lost reply is safe. Never wait here for a client to read. */
-    if (result)
-	(void)send(fd, &result, 1, 0);
+    /* A short or lost reply is unconfirmed. Never block another peer. */
+    if (n)
+	(void)send(fd, results, n, 0);
     close(fd);
     pollset[i].fd = -1;
     free(clients[i].offer.body);
     clients[i] = (Client){0};
+}
+
+static void
+reply(int i, char result)
+{
+    respond(i, &result, result != 0);
+}
+
+/* DOW3 has the DOW2 identity and byte limit. Inside are consecutive
+ * length-prefixed DOW2 bodies. Validate the entire envelope before SQL. */
+static int
+splitVector(Client *c)
+{
+    Byte *p = c->offer.body;
+    size_t left = c->offer.len;
+    while (left) {
+	if (c->count == VECTOR || left < 4)
+	    return 0;
+	size_t len = unpack(p, 4);
+	if (!len || len > left-4)
+	    return 0;
+	c->items[c->count++] = (Offer){ .body = p+4, .len = len };
+	p += len+4;
+	left -= len+4;
+    }
+    return c->count >= 2;
 }
 
 static int
@@ -707,10 +740,17 @@ receive(int i, int blocked)
     c->have += n;
     if ((size_t)n < need)
 	return 0;
-    if (o->body)
+    if (o->body) {
+	if (c->vector && !splitVector(c)) {
+	    reply(i, 'T');
+	    return 0;
+	}
 	return 1;
+    }
     o->len = unpack(p+20, 4);
-    if (memcmp(p, "DOW2", 4) || unpack(p+4, 8) != (uint64_t)identity.st_dev ||
+    c->vector = memcmp(p, "DOW3", 4) == 0;
+    if ((c->vector ? !o->len : memcmp(p, "DOW2", 4)) ||
+	unpack(p+4, 8) != (uint64_t)identity.st_dev ||
 	unpack(p+12, 8) != (uint64_t)identity.st_ino || o->len > MAX_BODY || blocked) {
 	reply(i, 'T');
 	return 0;
@@ -795,25 +835,33 @@ report(void)
 static void
 flush(int *slots, int n, int blocked)
 {
-    Offer *batch[BATCH];
+    Offer *batch[VECTOR];
+    char results[VECTOR];
+    Client *first = &clients[slots[0]];
+    int total = first->vector ? first->count : n;
     Number start = millis();
-    for (int i = 0; i < n; ++i) {
-	batch[i] = &clients[slots[i]].offer;
+    /* A transaction is either one ordered vector or independent singles. */
+    for (int i = 0; i < total; ++i) {
+	batch[i] = first->vector ? &first->items[i] : &clients[slots[i]].offer;
 	batch[i]->result = 'T';
     }
     if (!blocked)
-	commitBatch(batch, n, time(NULL));
+	commitBatch(batch, total, time(NULL), first->vector);
     ++stats.batches;
-    stats.offers += n;
-    for (int i = 0; i < n; ++i) {
-	char result = batch[i]->result;
+    stats.offers += total;
+    for (int i = 0; i < total; ++i) {
+	char result = results[i] = batch[i]->result;
 	stats.accepted += result == 'O';
 	stats.refused += result == 'R';
 	stats.retries += result == 'T';
-	reply(slots[i], result);
     }
+    if (first->vector)
+	respond(slots[0], results, total);
+    else
+	for (int i = 0; i < n; ++i)
+	    reply(slots[i], results[i]);
     if (millis()-start >= 1000)
-	fprintf(stderr, "slow overview commit %d offers, %lld ms\n", n, (long long)(millis()-start));
+	fprintf(stderr, "slow overview commit %d offers, %lld ms\n", total, (long long)(millis()-start));
 }
 
 static int
@@ -857,7 +905,8 @@ run(int listener, Number retention)
 	    if (!pollset[i].revents || !receive(i, blocked))
 		continue;
 	    size_t len = clients[i].offer.len;
-	    if (count == BATCH || len+bytes > BATCH_BYTES) {
+	    if (count && (count == BATCH || len+bytes > BATCH_BYTES ||
+		clients[i].vector || clients[slots[0]].vector)) {
 		flush(slots, count, blocked);
 		count = 0;
 		bytes = 0;

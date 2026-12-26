@@ -1585,6 +1585,12 @@ Command Cmds[] = {
 void 
 NNCommand(Connection *conn)
 {
+#ifdef SQLITE_READER_ENABLED
+    /* A locally rejected member ends collection. Keep its reply behind
+     * the unconfirmed articles, and leave the next command untouched. */
+    if (conn->co_OvBatch && conn->co_FCounter)
+	return;
+#endif
 
     /*
      * Check for changes to the access cache before every command

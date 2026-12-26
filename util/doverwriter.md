@@ -45,11 +45,28 @@ for a whole maximum frame. With no room the worker returns 431 for CHECK,
 after reading an article because other peers can use the remaining slots
 in the meantime. Clients should back off before reconnecting.
 
-Allow one extra descriptor per pending request. A DOW2 stream carries a
-single request and response. The worker tracks the request sequence and
-slot generation, retires the stream on completion or timeout and never
-replays it automatically. The writer serves up to 64 streams at once.
-Pipelining more headers on one connection cannot fill a writer batch. With multiple active senders, compare several values of `readerfeedforks` while keeping the sender count and reader workload fixed. Divide offers by batches in the writer counters to see how many offers share a transaction during a clean run. The writer groups up to 16 ready offers without waiting for more. Check memory use, reader latency and backlog growth alongside throughput. Allow capacity to drain a queue after downtime.
+Allow one extra descriptor per pending request. The worker tracks the
+request sequence and slot generation, retires the stream on completion
+or timeout and never replays it automatically. The writer serves up to
+64 streams at once. It can group up to 16 independent single offers
+(DOW2) in one transaction.
+
+On a pipelined MODE HEADFEED connection, dreaderd can submit up to 64
+consecutive TAKETHIS headers together (DOW3). It only looks at data
+already available, up to 64 KiB, and never waits to fill a batch. It
+stops before an incomplete article, a control or Supersedes, or another
+command such as CHECK. NoCeM and sessions with byte limits use single
+offers. The same 1 MiB request limit and four-second deadline apply to
+the whole batch. Upgrade the worker and writer together. The database
+format is unchanged.
+
+The writer applies each offer in order under its own savepoint and
+commits the batch once. A permanent refusal rolls back that offer. A
+temporary failure leaves the remaining offers on that feed unprocessed.
+The worker waits for the full result before sending replies in order.
+On a lost or incomplete reply, reconnect and reoffer unconfirmed IDs.
+Divide offers by batches in the writer counters to measure average fill
+in a clean run. Monitor memory, reader latency and queue growth too.
 
 ## Feeder recovery check
 

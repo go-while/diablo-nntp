@@ -73,7 +73,7 @@ main(int argc, char **argv)
 	}
 	if (!count || sqlite3_set_authorizer(db, gate, argv[2]) != SQLITE_OK)
 	    return 1;
-	commitBatch(batch, count, now);
+	commitBatch(batch, count, now, 0);
 	if (!sqlite3_get_autocommit(db) || (!strcmp(mode, "full") && releases != 1))
 	    return 1;
 	for (int i = 0; i < count; ++i) {

@@ -265,6 +265,39 @@ class Live(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT header FROM article").fetchone()[0],
                                  b"Message-ID: <one@test.invalid>\r\n"+line+b"Xref: news a:1 b:1\r\n")
 
+    def test_ordered_vector(self):
+        st = self.path.stat()
+        def vector(items, suffix=b"", lost=False):
+            body = b"".join(struct.pack("!I", len(x)) + x for x in items) + suffix
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(8)
+                s.connect(str(self.path) + ".sock")
+                s.sendall(frame.pack(b"DOW3", st.st_dev, st.st_ino, len(body)))
+                s.sendall(body[:3])
+                s.sendall(body[3:])
+                if not lost:
+                    return s.makefile("rb").read()
+
+        items = [article(b"<vec%d@test.invalid>" % i) for i in range(64)]
+        with self.server(), closing(sqlite3.connect(self.path)) as db:
+            for bad, suffix in [(items[:1], b""), (items, b"x"),
+                                (items[:2], b"\0\0\0\0"), (items + items[:1], b"")]:
+                self.assertEqual(vector(bad, suffix), b"T")
+            self.assertEqual(db.execute("SELECT count(*) FROM article").fetchone(), (0,))
+            self.assertEqual(vector([items[0], b"bad", items[1]]), b"ORO")
+            unavailable = article(b"<missing@test.invalid>", (b"G0 unknown",))
+            self.assertEqual(vector([items[2], unavailable, items[3]]), b"OTT")
+            self.assertEqual(db.execute("SELECT count(*) FROM article").fetchone(), (3,))
+            vector(items, lost=True)
+            self.assertEqual(vector(items), b"O"*64)
+        with self.server(), closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(vector(items), b"O"*64)
+            self.assertEqual(db.execute("SELECT count(*) FROM receipt").fetchone(), (64,))
+            self.assertEqual(db.execute("SELECT number,message_id FROM membership m "
+                                        "JOIN article a ON a.id=m.article_id WHERE group_id=1 "
+                                        "ORDER BY number").fetchall(),
+                             [(i+1, b"<vec%d@test.invalid>" % i) for i in range(64)])
+
     def test_backlog_batches_without_waiting(self):
         # Stage a real burst while the process is parked. No timing guesses
         # about overlap between clients or how long a disk commit takes.
