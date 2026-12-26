@@ -105,13 +105,14 @@ func TestArticleWithoutSpoolHeader(t *testing.T) {
 	}
 }
 
-// wantFeed sends the queue to a streaming peer, which must get the articles ids and no other.
-func wantFeed(t *testing.T, s *Site, opt string, bad int, ids ...string) {
+// wantFeed sends the queue to a streaming peer, which must get the articles ids and no other. It returns
+// all that the peer read.
+func wantFeed(t *testing.T, s *Site, opt string, bad int, ids ...string) string {
 	t.Helper()
 	fp := newFramingPeer(t)
 	out, err := s.TryRun("dnewslink", strings.Fields(fmt.Sprintf("-b %s -h 127.0.0.1 -P %d -d -t 5 %s", OutLabel, fp.Port(), opt))...)
 	var got []string
-	_, arts, _ := fp.result()
+	stream, arts, _ := fp.result()
 	for _, a := range arts {
 		got = append(got, strings.Fields(a.cmd)[1]) // takethis <id>
 	}
@@ -121,6 +122,7 @@ func wantFeed(t *testing.T, s *Site, opt string, bad int, ids ...string) {
 	if bad > 0 {
 		wantGoneLog(t, out, 0, bad, 0)
 	}
+	return string(stream)
 }
 
 // TestDamagedArticleFormat (D-654): one octet of the spool header says whether an article is stored as
@@ -226,6 +228,35 @@ func TestHeaderFeedLostEnd(t *testing.T) {
 				wantFeed(t, s, "-H", 1, ids[0], ids[2])
 			} else {
 				wantFeed(t, s, "-H", 0, ids...)
+			}
+		})
+	}
+}
+
+// TestFeedShortOldArticles (D-670): three entries of an old spool file, without spool headers and as long as
+// one: a text of 24 octets, 24 zeros, the text again. dnewslink offers all three. It must send the texts
+// and count the zeros as bad.
+func TestFeedShortOldArticles(t *testing.T) {
+	const text = "Subject: short\n\noctets.\n"
+	for _, opt := range []string{"", "-H"} {
+		t.Run("dnewslink"+opt, func(t *testing.T) {
+			s := NewSite(t, SiteOptions{NoStart: true})
+			rebuildWrite(t, s, "D.00000001/B.0001", []byte(text+"\x00"), make([]byte, len(text)+1), []byte(text+"\x00"))
+			ids, queue := rebuildIDs(t, 3), []byte(nil)
+			for i, id := range ids {
+				queue = fmt.Appendf(queue, "D.00000001/B.0001 %s %d,%d\n", id, i*(len(text)+1), len(text))
+			}
+			if err := os.WriteFile(filepath.Join(s.Dir, "dqueue", OutLabel), queue, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			got := wantFeed(t, s, opt, 1, ids[0], ids[2])
+			for i, id := range ids {
+				if !strings.Contains(got, "check "+id+"\r\n") {
+					t.Errorf("no offer of article %d: the peer read %q", i, got)
+				}
+			}
+			if art := "\r\nSubject: short\r\n"; strings.Count(got, art) != 2 || strings.Contains(got, "\x00") {
+				t.Errorf("the peer read %q, want the text twice and no zeros", got)
 			}
 		})
 	}
