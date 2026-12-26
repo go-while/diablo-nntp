@@ -110,6 +110,7 @@ TestCancelScanXrefPlainNumber 0.10
 TestCancelScanXrefPre581Number 0.14
 TestCancelScanXrefSkipsUnlisted 0.11
 TestCancelScanXrefSlaveCopies 0.14
+TestCancelNewsgroupsSpace 0.08
 TestCanLockGenerate 1.42
 TestCanLockGenerateFolded 0.12
 TestCanLockGenerateFoldedTarget 0.13
@@ -782,6 +783,7 @@ TestDsyncgroupsNextAddressHighDescriptor 1.00
 TestDsyncgroupsOversizedActiveKeepsNumberGuard 0.03
 TestDsyncgroupsPeerClosesAtQuit 0.01
 TestDsyncgroupsShortActiveLine 0.01
+TestEarlyCancelNewsgroupsSpace 1.50
 TestFeederAgeRefusalReleasesArticle 4.51
 TestFeederArticleKeepsSpoolLock 0.04
 TestFeederBareLFDotIsData 0.06
@@ -1057,6 +1059,7 @@ TestNewgroupsCacheListgroups 0.55
 TestNewgroupsDates 0.22
 TestNewgroupsGMTAnyCase 0.06
 TestNewgroupsLegacyDistributions 0.08
+TestNewgroupDescriptionWholeName 0.06
 TestNewnewsDates 0.14
 TestNewnewsLegacyDistributions 0.06
 TestNewsfeedsGoneNewConnection 0.30
@@ -1086,6 +1089,7 @@ TestNocemTriggerReaderNoSignatureInBlock 6.89
 TestNocemTriggerReaderRepeatedNewsgroup 2.55
 TestNulTakethisFraming 0.12
 TestOfflineOverviewSQLite 8.00
+TestOfflineOverviewSQLiteStaleRecord 2.40
 TestOverGzipTruncatedHeader 0.02
 TestOverToolsActiveGroupTopDirs 0.65
 TestOverToolsDirLoopSymlink 0.13
@@ -1220,6 +1224,7 @@ TestReaderCacheKeepsAgePolicy 4.11
 TestReaderCacheMsgIdCollision 8.25
 TestReaderCacheRequeueMidHeader 2.73
 TestReaderCacheSameArticleTwice 2.42
+TestReaderCacheBodyNumber 0.02
 TestReaderCapabilities 6.99
 TestReaderCapabilitiesArgument 0.06
 TestReaderCdbAuth 0.07
@@ -1249,6 +1254,8 @@ TestReaderFullSlotsRefusedLog 11
 TestReaderFullSlotsTwoListeners 1
 TestReaderFullSlotsVserverLimit 1.2
 TestReaderFullSlotsWaitLimit 2
+TestReaderFullGroupLowMark 0.15
+TestReaderFullGroupLowMarkRecord 0.05
 TestReaderGeneralLogOwner 0.00
 TestReaderPipedLogKept 1.20
 TestStartWithoutUserChange 7.00
@@ -1340,6 +1347,7 @@ TestReaderHashHierLongGroupName 0.05
 TestReaderHtpasswdAuth 0.46
 TestReaderHtpasswdNoFile 0.12
 TestReaderHdrBytes 0.03
+TestReaderHdrTab 0.04
 TestReaderIdleSessionTimeoutOneReply 3.56
 TestReaderIdleTimeoutMidArticle 5.57
 TestReaderIdleTimeoutNocemFetch 42.01
@@ -1396,6 +1404,7 @@ TestReaderNoFeedForksNoRefusal 3
 TestReaderNulCommandLine 0.07
 TestReaderNulCommandLineAtEOF 0.06
 TestReaderNulProxyLine 0.06
+TestReaderNumberingSwitch 0.05
 TestReaderOvCacheClientReserve 0.88
 TestReaderOvCacheKeepsGroupsOpen 0.13
 TestReaderOvCacheLeastRecent 0.08
@@ -1501,6 +1510,8 @@ TestReaderWaitingPipedLog 2
 TestReaderWaitingSentAndClosed 6
 TestReaderWaitingSlotChanges 4
 TestReaderWelcomeLong 0.22
+TestReaderWindowRange 0.12
+TestReaderWindowWideGroup 0.06
 TestReaderXPatDeepStars 0.14
 TestReaderXPatUnterminatedClass 0.06
 TestRejectArtsWithBareCR 0.10
@@ -1612,6 +1623,7 @@ TestReaderXoverBadRange 0.03
 TestReaderXoverRanges 0.03
 TestReaderListDeletedRowsYield 10
 TestReaderListDeletedRowsMixed 4
+TestReaderListHeadersForms 0.04
 TestSpoolReadNotMapped 1
 TestDexpireoverCleanupNextCompression 0.15
 TestDexpireoverCompressAlone 1.49

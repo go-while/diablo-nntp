@@ -14,10 +14,13 @@ import (
 // (2147483647, XNUMBERING rfc3977) in an OVER, HDR or LISTGROUP range is a 501, not a bound. The failed
 // conversion (-1) was used like a number: "OVER 4294967297-" was clamped to the group's low
 // mark and returned the whole group, and an oversized upper bound ended the range below its
-// start.
+// start. With XNUMBERING window (D-615) a LISTGROUP number is a 501 when it is too large for the
+// shift of the group that the command names; the group and the article that were selected stay
+// so, and a group that this reader may not select or that does not exist gets a 411.
 func TestReaderRangeBeyondLimit(t *testing.T) {
 	st, spool := spoolStore(t)
-	s := NewReaderSite(t, ReaderOptions{Spool: spool})
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", "e2e.other", "e2e.hidden"},
+		Access: accessWith("groups shown") + "groupdef shown\n    group e2e.*\n    group !e2e.hidden\nend\n"})
 	id := msgID(t)
 	feedReader(t, s, st, "e2e.test", newArticle(id, "e2e.test", "range limit", "body"))
 
@@ -43,6 +46,28 @@ func TestReaderRangeBeyondLimit(t *testing.T) {
 	c.ExpectCmd(211, "LISTGROUP e2e.test 1-1")
 	if got := c.ReadDotLines(); len(got) != 1 || got[0] != "1" {
 		t.Errorf("LISTGROUP e2e.test 1-1: %q, want [1]", got)
+	}
+
+	// a shift of 4000000000 in both groups
+	for _, group := range []string{"e2e.other", "e2e.hidden"} {
+		s.Run(t, "dgrpctl", "adjust", group, "NE", "=5000000000")
+		s.Run(t, "dgrpctl", "adjust", group, "NB", "=5000000000")
+	}
+	c.ExpectCmd(203, "XNUMBERING window")
+	for _, cmd := range []string{"e2e.other 9223372032854775808", "e2e.other 9223372032854775808-",
+		"e2e.other 1-9223372032854775808", "e2e.hidden 9223372032854775808", "e2e.absent 9223372032854775808"} {
+		want := 501
+		if !strings.HasPrefix(cmd, "e2e.other ") {
+			want = 411
+		}
+		c.ExpectCmd(want, "LISTGROUP %s", cmd)
+		if _, line := c.Cmd("STAT"); !strings.HasPrefix(line, "223 1 "+id+" ") {
+			t.Errorf("STAT after LISTGROUP %s: %q, want 223 1 %s", cmd, line, id)
+		}
+	}
+	c.ExpectCmd(211, "LISTGROUP e2e.other 9223372032854775807")
+	if got := c.ReadDotLines(); len(got) != 0 {
+		t.Errorf("LISTGROUP e2e.other 9223372032854775807: %q, want nothing", got)
 	}
 }
 
