@@ -189,6 +189,70 @@ main(int argc, char **argv)
 	if (n < 0)
 	    return 1;
 	printf("%d %d\n", n, more);
+    } else if (!strcmp(mode, "purge-fail")) {
+	/* Deny bdb COMMIT across 64 commits with expiry so purgeBlocks() fails twice. */
+	if (sqlite3_set_authorizer(bdb, gate, "deny") != SQLITE_OK) return 1;
+	deny = 1;
+	while (fread(prefix, 1, 4, stdin) == 4) {
+	    size_t n = unpack(prefix, 4);
+	    Offer o = { .len = n, .body = n ? malloc(n) : NULL };
+	    if (!n || !o.body || fread(o.body, 1, n, stdin) != n) return 1;
+	    try(&o, 1, now, atoll(argv[4]));
+	    putchar(o.result);
+	    free(o.body);
+	}
+    } else if (!strcmp(mode, "pack-fail2")) {
+	/* Batch 1 -> packPass fails on db COMMIT -> Batch 2 (late numbers) -> packPass succeeds. */
+	int phase = 0;
+	while (fread(prefix, 1, 4, stdin) == 4) {
+	    size_t n = unpack(prefix, 4);
+	    if (!n) {
+		try(offers, count, now, 0);
+		for (int i = 0; i < count; ++i) free(offers[i].body);
+		count = 0;
+		if (phase++ == 0) {
+		    if (sqlite3_set_authorizer(db, gate, "deny") != SQLITE_OK) return 1;
+		    deny = 1;
+		    if (packPass(1) != -1) return 1;
+		    deny = 0;
+		}
+		continue;
+	    }
+	    if (n > MAX_BODY || count >= COMMIT) return 1;
+	    offers[count].len = n;
+	    if (!(offers[count].body = malloc(n)) || fread(offers[count].body, 1, n, stdin) != n) return 1;
+	    ++count;
+	}
+	if (count) {
+	    try(offers, count, now, 0);
+	    for (int i = 0; i < count; ++i) free(offers[i].body);
+	}
+	if (packPass(1) < 0) return 1;
+    } else if (!strcmp(mode, "wide-pack")) {
+	/* Commit batches of argv[4] articles without idle packPass(). */
+	int bsz = atoi(argv[4]);
+	if (bsz < 1 || bsz > COMMIT) return 1;
+	while (fread(prefix, 1, 4, stdin) == 4) {
+	    size_t n = unpack(prefix, 4);
+	    if (!n || n > MAX_BODY) return 1;
+	    offers[count].len = n;
+	    if (!(offers[count].body = malloc(n)) || fread(offers[count].body, 1, n, stdin) != n) return 1;
+	    if (++count == bsz) {
+		try(offers, count, now, 0);
+		for (int i = 0; i < count; ++i) {
+		    if (offers[i].result != 'O') return 1;
+		    free(offers[i].body);
+		}
+		count = 0;
+	    }
+	}
+	if (count) {
+	    try(offers, count, now, 0);
+	    for (int i = 0; i < count; ++i) {
+		if (offers[i].result != 'O') return 1;
+		free(offers[i].body);
+	    }
+	}
     } else if (!strcmp(mode, "blocked")) {
 	printf("%d\n", walBlocked(now, NULL));
     } else if (!strcmp(mode, "cancel-steps")) {

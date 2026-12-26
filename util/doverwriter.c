@@ -58,7 +58,8 @@ static sqlite3 *db, *bdb;
 static int lockfd = -1;
 static struct stat identity;
 static volatile sig_atomic_t stopping;
-static Number packGen, expGen, staged;
+static Number packGen, expGen, bExpGen, staged, stagedSincePack;
+static int packDirty;
 static void (*stepHook)(const char *);
 static Byte *compBuf, *rawBuf;
 static size_t compCap, rawCap;
@@ -418,6 +419,7 @@ owner(const char *path)
 	fprintf(stderr, "doverwriter: database and blocks file do not match or are from different times\n");
 	return 0;
     }
+    bExpGen = beg; packDirty = 0; stagedSincePack = 0;
     if (!execSQL("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;"
 	    "PRAGMA journal_size_limit=268435456; PRAGMA cache_size=-131072;"
 	    "CREATE TEMP TABLE gone(id INTEGER PRIMARY KEY);"
@@ -439,8 +441,11 @@ owner(const char *path)
 	return 0;
     if (bpg == packGen + 1 && !reconcilePack())
 	return 0;
-    if (beg + 1 == expGen && (!execSQL("INSERT OR IGNORE INTO dirty_exp SELECT id FROM newsgroup") || !purgeBlocks()))
-	return 0;
+    if (beg + 1 == expGen) {
+	if (!execSQL("INSERT OR IGNORE INTO dirty_exp SELECT id FROM newsgroup") || !purgeBlocks())
+	    return 0;
+	bExpGen = expGen;
+    }
     return 1;
 }
 
@@ -724,6 +729,7 @@ purgeBlocks(void)
     int n;
     failed = 0;
     if (!execOn(bdb, "BEGIN IMMEDIATE")) return 0;
+    if (!execSQL("BEGIN")) { execOn(bdb, "ROLLBACK"); return 0; }
     do {
 	n = 0;
 	int more = SQL("SELECT d.id,n.low FROM dirty_exp d JOIN newsgroup n ON n.id=d.id LIMIT 64");
@@ -739,8 +745,12 @@ purgeBlocks(void)
     } while (n == 64 && !failed);
     BSQL("UPDATE meta SET exp_gen=?", INT(expGen));
     resetRow();
-    if (!failed && execOn(bdb, "COMMIT")) return 1;
+    if (!failed && execOn(bdb, "COMMIT")) {
+	if (!sqlite3_get_autocommit(db)) execSQL("COMMIT");
+	return 1;
+    }
     if (!sqlite3_get_autocommit(bdb)) execOn(bdb, "ROLLBACK");
+    if (!sqlite3_get_autocommit(db)) execSQL("ROLLBACK");
     return 0;
 }
 
@@ -748,6 +758,10 @@ static int
 packPass(int force)
 {
     Number todo[256]; int ntodo = 0, est = 0;
+    if (packDirty) {
+	if (!reconcilePack()) return -1;
+	packDirty = 0;
+    }
     failed = 0;
     int more = SQL("SELECT id,n FROM unp WHERE n>=? ORDER BY n DESC LIMIT 16", INT(staged > STAGING_CAP ? 1 : BLOCK_ARTS));
     while (more && ntodo < 16) {
@@ -756,7 +770,7 @@ packPass(int force)
     }
     resetRow();
     if (force || staged > STAGING_CAP) {
-	int capG = force ? 256 : ntodo + 4, capA = force ? 2048 : est + 512;
+	int capG = force ? 256 : 64, capA = 2048;
 	more = SQL("SELECT id,n FROM unp ORDER BY first_aid ASC LIMIT 256");
 	while (more && ntodo < capG && est < capA) {
 	    Number gid = col(0), cnt = col(1); int dup = 0;
@@ -874,8 +888,9 @@ packPass(int force)
 	staged = staged > del ? staged - del : 0;
 	if (!SQL("SELECT 1 FROM unp LIMIT 1")) staged = 0;
 	resetRow();
-	return ndone;
+	return naids;
     }
+    packDirty = 1;
     return -1;
 }
 
@@ -1000,13 +1015,15 @@ expireBatch(Number cutoff, int limit, int *more)
 {
     failed = !execSQL("BEGIN IMMEDIATE");
     int n = retire(cutoff, limit, more);
-    int dirty = !failed && SQL("SELECT 1 FROM dirty_exp LIMIT 1");
-    if (dirty) SQL("UPDATE snapshot SET exp_gen=?", INT(expGen + 1));
+    int dirty = !failed && (bExpGen < expGen || SQL("SELECT 1 FROM dirty_exp LIMIT 1"));
+    int bump = dirty && bExpGen == expGen;
+    if (bump) SQL("UPDATE snapshot SET exp_gen=?", INT(expGen + 1));
     if (!finishTransaction()) return -1;
     if (dirty) {
-	++expGen;
+	if (bump) ++expGen;
 	if (stepHook) stepHook("exp-mid");
 	if (!purgeBlocks()) return -1;
+	bExpGen = expGen;
     }
     return n;
 }
@@ -1363,17 +1380,24 @@ commitBatch(Offer **offers, int count, Number now, Number cutoff)
     mergeRuns(before);
     if (cutoff)
 	gone = retire(cutoff, 2*count, &more);
-    int doPurge = (++batchSeq & 31) == 0 && !failed && SQL("SELECT 1 FROM dirty_exp LIMIT 1");
-    if (doPurge) SQL("UPDATE snapshot SET exp_gen=?", INT(expGen + 1));
+    int doPurge = (++batchSeq & 31) == 0 && !failed && (bExpGen < expGen || SQL("SELECT 1 FROM dirty_exp LIMIT 1"));
+    int bump = doPurge && bExpGen == expGen;
+    if (bump) SQL("UPDATE snapshot SET exp_gen=?", INT(expGen + 1));
     if (finishTransaction()) {
 	staged += added;
+	stagedSincePack += added;
 	if (doPurge) {
-	    ++expGen;
+	    if (bump) ++expGen;
 	    if (stepHook) stepHook("exp-mid");
-	    purgeBlocks();
+	    if (purgeBlocks()) bExpGen = expGen;
 	}
-	if ((batchSeq & (staged > STAGING_CAP * 2 ? 15 : 31)) == 0)
-	    packPass(0);
+	if (stagedSincePack >= (staged > STAGING_CAP ? 1024 : 2048)) {
+	    Number want = staged > STAGING_CAP ? stagedSincePack * 2 : stagedSincePack;
+	    int packed = 0, r;
+	    for (int p = 0; p < 8 && packed < want && (r = packPass(0)) > 0; ++p)
+		packed += r;
+	    stagedSincePack = 0;
+	}
 	return gone;
     }
     newest = before;

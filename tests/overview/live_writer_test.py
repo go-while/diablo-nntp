@@ -678,6 +678,54 @@ class Live(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
             self.assertEqual(bdb.execute("PRAGMA integrity_check").fetchone(), ("ok",))
 
+    def test_failed_purge_keeps_exp_gen_within_one(self):
+        # Finding 1: two failed purgeBlocks() calls must not push snapshot.exp_gen > meta.exp_gen + 1.
+        self.assertEqual(self.commit([article(b"<pfa%d@test.invalid>" % i, (b"G0 a",)) for i in range(64)], 1000), [b"O"] * 64)
+        self.assertEqual(self.commit([article(b"<pfb%d@test.invalid>" % i, (b"G0 b",)) for i in range(64)], 1050), [b"O"] * 64)
+        self.assertEqual(self.invoke("pack", 1050).returncode, 0)
+        # 64 commits of 1 offer expire 2 old articles each: 1..32 finish group a, 33..64 finish group b.
+        feed = [article(b"<pf-new%d@test.invalid>" % i, (b"G0 b",)) for i in range(64)]
+        res = self.invoke("purge-fail", 2000, 1100, feed)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, b"O" * 64)
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            leg = db.execute("SELECT exp_gen FROM snapshot").fetchone()[0]
+            beg = bdb.execute("SELECT exp_gen FROM meta").fetchone()[0]
+            self.assertLessEqual(leg - beg, 1, (leg, beg))
+        # Restart with space restored must succeed and reconcile exp_gen.
+        self.assertEqual(self.invoke("policy", 2000).returncode, 0)
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(db.execute("SELECT exp_gen FROM snapshot").fetchone(),
+                             bdb.execute("SELECT exp_gen FROM meta").fetchone())
+
+    def test_failed_second_pack_commit_reconciles_before_next_pack(self):
+        # Finding 2: failed db COMMIT in packPass() leaves orphan block (11..40);
+        # reconcilePack() must remove it before packing late numbers (5, 12, 25).
+        first = [article(b"<f2-%d@test.invalid>" % n, (b"G%d a" % n,))
+                 for n in range(11, 41) if n not in (12, 25)]
+        late = [article(b"<f2-%d@test.invalid>" % n, (b"G%d a" % n,)) for n in (12, 25, 5)]
+        payload = (b"".join(struct.pack("!I", len(o)) + o for o in first) +
+                   struct.pack("!I", 0) +
+                   b"".join(struct.pack("!I", len(o)) + o for o in late))
+        res = subprocess.run([driver, self.path, "pack-fail2", "1000", "0"],
+                             input=payload, capture_output=True, timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for n in (5, 11, 12, 25, 40):
+            hdr = read_header(self.path, 1, n)
+            self.assertIsNotNone(hdr, f"missing header for #{n}")
+            self.assertIn(b"<f2-%d@test.invalid>" % n, hdr)
+
+    def test_wide_commits_pack_by_article_count(self):
+        # Finding 3: 25 commits of 1,024 articles (25,600 total) must trigger packing
+        # during the feed rather than waiting 32 commits and leaving staging unbounded.
+        offers = [article(b"<wp%d@test.invalid>" % i, (b"G0 a" if i % 2 == 0 else b"G0 b",))
+                  for i in range(25 * 1024)]
+        res = self.invoke("wide-pack", 1000, 1024, offers)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with closing(sqlite3.connect(self.path)) as db:
+            left = db.execute("SELECT count(*) FROM staging").fetchone()[0]
+            self.assertLessEqual(left, 4096, f"staging grew unbounded: {left}")
+
 
 if __name__ == "__main__":
     unittest.main()

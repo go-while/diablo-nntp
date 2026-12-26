@@ -63,8 +63,8 @@ offers. The same 1 MiB request limit and four-second deadline apply to
 the whole batch. Upgrade the worker and writer together. `dnewslink -H`
 has at most 16 articles on their way, so its batches are not larger.
 
-The writer requests memory for temporary work such as savepoint journals.
-Allow about 250 MB for it. The database and WAL remain on disk with
+The writer requests memory for temporary work such as savepoint journals, two 128 MB database caches (`live.db` and `live.db.blocks`), and the 64 MB in-memory Message-ID filter.
+Allow about 330 MB or more for it. The databases and WALs remain on disk with
 synchronous FULL. The automatic checkpoint comes after 16,384 pages
 (64 MiB). On ZFS set recordsize=16K for the directory before `init`. A
 page that changes makes ZFS write its whole record again. A start reads
@@ -85,7 +85,7 @@ A batch run of `dnewslink -H` can exit successfully with deferred entries still 
 
 ## Recovery
 
-Stop feeds first. Let active requests finish, stop dreaderd, then stop the writer. Back up via the SQLite backup interface or take a consistent offline copy with any sidecars. Keep the matching active catalog, configuration and expiry policy. Never remove WAL files for recovery.
+Stop feeds first. Let active requests finish, stop dreaderd, then stop the writer. Back up both `live.db` and `live.db.blocks` together via the SQLite backup interface or take a consistent offline copy with any sidecars (`-wal`, `-shm`). Keep the matching active catalog, configuration and expiry policy. Never remove WAL files for recovery.
 
 **Process restart with the current database.** Restart under the same account with the same files. Check integrity and foreign keys before reopening a suspect database. Preserve queued offers until readback.
 
@@ -108,4 +108,4 @@ Choose the number deliberately. Expiry applies immediately, including to importe
 
 The reader's group read-age policy (`l` / `lx` in `dexpire.ctl`) may hide additional rows. A cancel or expiry hides the article from readers immediately via `membership`. Packed blocks in `live.db.blocks` span at most one hour (`BLOCK_SPAN`, 3,600 seconds) of arrival time and are deleted whole once their newest entry expires (`last_num < newsgroup.low`), so an expired header can remain on disk inside a partially expired block for at most one hour after its expiry time (and a canceled header until its block expires). A backlog can take several passes to drain. Space freed inside SQLite can be reused without reducing file size. Use `--keep-all` instead only with an explicit capacity plan, since that keeps early cancels indefinitely as well as articles. Use a single local writer only. This service does not provide replication or failover.
 
-Watch for `DOVS WAL paused`. Once a second the writer checks the WAL. From 128 MiB on it tries to reset it and waits up to half a second at a time for the readers. At 256 MiB, if a reader still prevents that, it defers feeds and pauses expiry until the WAL can be reset. This is a soft threshold and does not cap total disk use. The log shows `DOVS WAL resumed` on recovery. Investigate long read transactions and disk capacity if the pause persists. A failed maintenance transaction stops the writer for the supervisor to report. A failed feed transaction rolls back and requests retry. Do not retry permanent refusals blindly.
+Watch for `DOVS WAL paused`. The writer checks the WAL every second while healthy, backing off up to 10 seconds when readers prevent a reset (so a WAL can temporarily grow past 256 MiB before feeds pause). From 128 MiB on it tries to reset it and waits up to half a second at a time for the readers. At 256 MiB, if a reader still prevents that, it defers feeds and pauses expiry until the WAL can be reset. This is a soft threshold and does not cap total disk use. The log shows `DOVS WAL resumed` on recovery. Investigate long read transactions and disk capacity if the pause persists. A failed maintenance transaction stops the writer for the supervisor to report. A failed feed transaction rolls back and requests retry. Do not retry permanent refusals blindly.
