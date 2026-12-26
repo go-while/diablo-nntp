@@ -41,6 +41,12 @@ main(int argc, char **argv)
 	printf("%d %d\n", n, more);
     } else if (!strcmp(mode, "blocked")) {
 	printf("%d\n", walBlocked(now));
+    } else if (!strcmp(mode, "cancel-steps")) {
+	/* Measure the actual N lookup, without depending on wall clock time. */
+	Cancel missing = { .name = "a", .target = "<absent@test.invalid>" };
+	if (cancel(&missing, now) != 'O' || !cache[0].stmt)
+	    return 1;
+	printf("%d\n", sqlite3_stmt_status(cache[0].stmt, SQLITE_STMTSTATUS_VM_STEP, 0));
     } else {
 	if (!strcmp(mode, "full")) {
 	    if (!SQL("PRAGMA page_count"))

@@ -515,8 +515,9 @@ cancel(const Cancel *c, Number now)
     if (!c->name) {
 	SQL("INSERT OR IGNORE INTO suppressed VALUES (?,?)", TEXT(c->target), INT(now));
     } else if (!c->number) {
-	if (SQL("SELECT 1 FROM article a JOIN membership m ON a.id=m.article_id "
-		"JOIN newsgroup g ON m.group_id=g.id WHERE g.name=? AND a.message_id=?",
+	if (SQL("SELECT 1 FROM newsgroup g CROSS JOIN article a INDEXED BY article_by_message_id "
+		"CROSS JOIN membership m INDEXED BY membership_by_article "
+		"WHERE g.name=? AND a.message_id=? AND m.article_id=a.id AND m.group_id=g.id",
 		TEXT(c->name), TEXT(c->target)))
 	    return 'T';
     } else if (SQL("SELECT hex(a.digest),m.group_id,a.id FROM membership m "

@@ -96,6 +96,18 @@ class Live(unittest.TestCase):
                 "SELECT header FROM article WHERE id=1").fetchone()[0])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_missing_cancel_uses_index(self):
+        for start in range(0, 256, 16):
+            batch = [article(b"<%d@test.invalid>" % i, (b"G0 a",))
+                     for i in range(start, start + 16)]
+            self.assertEqual(self.commit(batch), [b"O"] * len(batch))
+        result = self.invoke("cancel-steps", 100)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Allow variation in SQLite bytecode, but not a visit to every member.
+        steps = int(result.stdout)
+        self.assertGreater(steps, 0)
+        self.assertLess(steps, 256)
+
     def test_cancel_races_and_partial_crosspost(self):
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(self.commit([article()]), [b"O"])
