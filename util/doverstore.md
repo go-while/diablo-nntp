@@ -74,6 +74,10 @@ environment of that `verify` with `ovlegacy-test`. Any value selects siphash,
 also `0`, so leave the variable unset for the other methods.
 `doverstore-export` needs no such setting.
 
+If `msgidhash` was changed and the overview kept, `doverstore-export` still
+finds all articles. `ovlegacy-test` uses one method: above 2147483647 it misses
+the articles that came with the other one, and `verify` reports a row mismatch.
+
 ## Page visibility
 
 A numbered SQLite read uses an inclusive upper bound fixed at the start,
