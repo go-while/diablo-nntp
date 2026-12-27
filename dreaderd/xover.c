@@ -432,13 +432,21 @@ NNStartListOverview(Connection *conn, const char *hdr, const char *ran, const ch
 	/*
 	 * In a full group a later number has the slot of each one up to
 	 * high - oh_MaxArts: look whether the list has an article there.
+	 * The SQLite store has no slots: look up to GROUP's low mark.  An
+	 * old article whose slot was not used again can be below it, and the
+	 * mark itself can be without one.  The slots tell why; here an empty
+	 * list is 423 or 420 each time.
 	 */
-	if (!none && (ov = GetOverInfo(conn->co_GroupName)) != NULL) {
+	if (!none && DOpts.ReaderOverSqlite) {
+	    none = (lend <= conn->co_ArtBeg) && emptyRange(conn->co_GroupName, lbeg, lend);
+	} else if (!none && (ov = GetOverInfo(conn->co_GroupName)) != NULL) {
 	    int full = (lend <= high - ov->ov_Head->oh_MaxArts);
 
 	    PutOverInfo(ov);
 	    none = full && emptyRange(conn->co_GroupName, lbeg, lend);
 	}
+	if (StoreErrorReply(conn))
+	    return;
 	if (none) {
 	    MBLogPrintf(conn, &conn->co_TMBuf, (ran != NULL) ?
 		"423 No articles in that range\r\n" :
@@ -462,6 +470,8 @@ NNStartListOverview(Connection *conn, const char *hdr, const char *ran, const ch
 	/* Try the bounded current-group overview lookup first. */
 	if (mid != NULL && strcmp(mid, "<>") != 0 && conn->co_GroupName != NULL)
 	    artNo = OverStoreFindMessageId(conn->co_GroupName, mid, READER_MSGID_SCAN);
+	if (StoreErrorReply(conn))
+	    return;
 	if (artNo < 0) {
 	    if (mode == COM_XHDR && mid != NULL && strcmp(mid, "<>") != 0) {
 		/* HEAD is queued on the existing nonblocking spool machinery.
@@ -667,6 +677,10 @@ ListOverviewRangeRun(Connection *conn)
 
     result = OverStoreReadRange(&range);
     conn->co_ListBegNo = range.next;
+    if (OverStoreFailed()) {
+	NNTerminate(conn);		/* no "." after a list with articles missing */
+	return(0);
+    }
     if (result == 0 && conn->co_ArtMode == COM_NEWNEWS)
 	return(1);			/* no overview for this group: the next one */
     if (result == 0 || pass.writeError) {
@@ -708,6 +722,10 @@ StartListOverviewMsgId(Connection *conn)
      * first field of the output).  Fetch the record and output it.
      */
     if (!OverStoreReadPoint(conn->co_GroupName, conn->co_ListBegNo, &point)) {
+	if (OverStoreFailed()) {
+	    NNTerminate(conn);
+	    return;
+	}
 	MBLogPrintf(conn, &conn->co_TMBuf, "430 No such article\r\n");
 	zfreeStr(&conn->co_MemPool, &conn->co_ListMsgId);
 	NNCommand(conn);

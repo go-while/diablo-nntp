@@ -1097,6 +1097,13 @@ TestNocemTriggerReaderRepeatedNewsgroup 2.55
 TestNulTakethisFraming 0.12
 TestOfflineOverviewSQLite 8.00
 TestOfflineOverviewSQLiteStaleRecord 2.40
+TestSQLiteReaderAgeLimit 2.00
+TestSQLiteReaderConfig 0.10
+TestSQLiteReaderDisabled 0.02
+TestSQLiteReaderError 6.00
+TestSQLiteReaderNocemQueue 2.00
+TestSQLiteReaderNumbering 2.00
+TestSQLiteReaderScan 1.00
 TestOverGzipTruncatedHeader 0.02
 TestOverToolsActiveGroupTopDirs 0.65
 TestOverToolsDirLoopSymlink 0.13

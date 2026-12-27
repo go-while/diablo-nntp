@@ -27,7 +27,8 @@ typedef struct OverStoreRange {
  * - Both callbacks must be set. canContinue is called once before each
  *   step and counts steps (and may FD_SET the descriptor), so call it
  *   exactly once per step. A step is one number, or one datafile
- *   window with USE_OVER_MADVISE. It returns zero to stop at once;
+ *   window with USE_OVER_MADVISE. A SQLite step is one membership (even hidden),
+ *   skipping gaps by index. The callback returns zero to stop at once;
  *   next then names the first number not yet visited.
  * - The header is NUL-terminated at headerLen: OutputOverview scans each
  *   line to the NUL, not to headerLen. It is valid only inside emit,
@@ -81,5 +82,29 @@ int OverStoreReadPoint(const char *group, artno_t number, OverStorePoint *point)
  * caller handles group access policy, NNTP replies and any spool fallback.
  */
 artno_t OverStoreFindMessageId(const char *group, const char *msgid, artno_t maxScan);
+
+/*
+ * After a zero or -1 from a call above: nonzero, once, if the store could not
+ * be read, which is no "not there" and no end of a list. The error is logged.
+ * Before the status line the answer is OVERSTORE_ERROR (StoreErrorReply()),
+ * after it NNTerminate(), so that no "." ends a list with articles missing.
+ * Every caller asks: the mark is one for all connections of the process.
+ */
+#define OVERSTORE_ERROR "403 Overview database error\r\n"
+#ifdef SQLITE_READER_ENABLED
+int OvSqliteFailed(void);
+#define OverStoreFailed() OvSqliteFailed()
+#else
+#define OverStoreFailed() 0
+#endif
+
+#ifdef SQLITE_READER_ENABLED
+int OvSqliteOpen(int checkOnly);
+int OvSqliteSeek(const char *group, artno_t *cursor, artno_t limit, int forward);
+int OvSqliteBounds(const char *group, artno_t *low, artno_t high);
+int OvSqlitePoint(const char *group, artno_t number, OverStorePoint *point);
+int OvSqliteRange(OverStoreRange *range);
+artno_t OvSqliteFind(const char *group, const char *msgid, artno_t maxScan);
+#endif
 
 #endif
