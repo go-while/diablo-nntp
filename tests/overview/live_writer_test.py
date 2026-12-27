@@ -806,16 +806,17 @@ class Live(unittest.TestCase):
             self.assertIn(b"<tr%d@test.invalid>" % n, hdr)
 
     def test_future_clock_article_does_not_block_per_group_expiry(self):
-        # Round 2 Finding 2: with --expire-ctl, an article stamped >1 day in the future
-        # must be treated as due (like dexpireover) so later expired articles are not held back.
+        # Round 2 Finding 2 / ASK-61 (b): one article a year ahead must not block 27,000+
+        # expired articles behind it under --expire-ctl, and must not expire on its own.
         ctl = self.path.parent / "future-dexpire.ctl"
         ctl.write_text("*:x3\n")
         env = {**os.environ, "EXPIRE_CTL": str(ctl), "DEFAULT_DAYS": "30"}
         t0 = 1_700_000_000
         self.assertEqual(self.commit([article(b"<fc-old%d@test.invalid>" % i, (b"G0 a",)) for i in range(5)], t0, env=env), [b"O"] * 5)
         self.assertEqual(self.commit([article(b"<fc-fut@test.invalid>", (b"G0 a",))], t0 + 365 * 86400, env=env), [b"O"])
-        self.assertEqual(self.commit([article(b"<fc-mid%d@test.invalid>" % i, (b"G0 a",)) for i in range(50)], t0 + 60, env=env), [b"O"] * 50)
-        self.assertEqual(self.commit([article(b"<fc-keep%d@test.invalid>" % i, (b"G0 a",)) for i in range(10)], t0 + 29 * 86400, env=env), [b"O"] * 10)
+        for d in range(30):
+            ts = t0 + 60 + d * 86400
+            self.assertEqual(self.commit([article(b"<fc-d%d-%d@test.invalid>" % (d, k), (b"G0 a",)) for k in range(100)], ts, env=env), [b"O"] * 100)
         now = t0 + 30 * 86400
         while self.expire(now, env=env)[1]:
             pass
@@ -823,13 +824,64 @@ class Live(unittest.TestCase):
             left = db.execute("SELECT count(*) FROM membership WHERE group_id=1").fetchone()[0]
             too_old = db.execute("SELECT count(*) FROM membership WHERE group_id=1 AND received<?", (now - 3 * 86400,)).fetchone()[0]
         self.assertEqual(too_old, 0)
-        self.assertEqual(left, 10)
-        # Also verify a future-stamped article as #1 (after restart) expires immediately.
+        self.assertEqual(left, 300)
+        # A group with ONLY an ahead-of-clock article must NOT expire on its own.
         self.assertEqual(self.commit([article(b"<fc-b0@test.invalid>", (b"G0 b",))], t0 + 365 * 86400, env=env), [b"O"])
         while self.expire(now, env=env)[1]:
             pass
         with closing(sqlite3.connect(self.path)) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM membership WHERE group_id=2").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM membership WHERE group_id=2").fetchone()[0], 1)
+
+    def test_clock_behind_at_start_does_not_wipe_store(self):
+        # ASK-61 (a): clock 1 year behind at start across multiple groups with expiry on and
+        # new articles arriving at the wrong time must delete nothing; when clock recovers, expiry resumes.
+        ctl = self.path.parent / "behind-dexpire.ctl"
+        ctl.write_text("*:x3\n")
+        env = {**os.environ, "EXPIRE_CTL": str(ctl), "DEFAULT_DAYS": "30"}
+        t_real = 2_000_000_000  # > wall clock so loadState() marks groups for initial check
+        t_wrong = t_real - 365 * 86400
+        self.assertEqual(self.commit([article(b"<cb-a%d@test.invalid>" % i, (b"G0 a",)) for i in range(20)], t_real, env=env), [b"O"] * 20)
+        self.assertEqual(self.commit([article(b"<cb-b%d@test.invalid>" % i, (b"G0 b",)) for i in range(20)], t_real, env=env), [b"O"] * 20)
+        # Boot with clock 1 year behind: expiry pass + incoming offers with expiry enabled delete nothing.
+        self.assertEqual(self.expire(t_wrong, env=env), (0, False))
+        self.assertEqual(self.commit([article(b"<cb-wa%d@test.invalid>" % i, (b"G0 a",)) for i in range(5)],
+                                     t_wrong, cutoff=t_wrong, env=env), [b"O"] * 5)
+        self.assertEqual(self.commit([article(b"<cb-wb%d@test.invalid>" % i, (b"G0 b",)) for i in range(5)],
+                                     t_wrong + 3600, cutoff=t_wrong + 3600, env=env), [b"O"] * 5)
+        self.assertEqual(self.expire(t_wrong + 7200, env=env), (0, False))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone()[0], 50)
+        # Clock recovers to t_real + 4 days: fresh articles stay, old and wrong-clock articles expire normally.
+        t_ok = t_real + 4 * 86400
+        self.assertEqual(self.commit([article(b"<cb-ok%d@test.invalid>" % i, (b"G0 a", b"G0 b")) for i in range(3)],
+                                     t_ok, env=env), [b"O"] * 3)
+        while self.expire(t_ok, env=env)[1]:
+            pass
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT group_id,count(*) FROM membership GROUP BY group_id ORDER BY group_id").fetchall(),
+                             [(1, 3), (2, 3)])
+
+    def test_long_future_prefix_expires_with_due_tail(self):
+        # ASK-61 (c): 2,000 consecutive ahead-of-clock articles followed by normal ones must wait
+        # until the first normal article is due, then drain cleanly across multiple batches.
+        ctl = self.path.parent / "prefix-dexpire.ctl"
+        ctl.write_text("*:x3\n")
+        env = {**os.environ, "EXPIRE_CTL": str(ctl), "DEFAULT_DAYS": "30"}
+        t0 = 1_700_000_000
+        for b in range(4):
+            self.assertEqual(self.commit([article(b"<lp-f%d@test.invalid>" % (b * 500 + i), (b"G0 a",)) for i in range(500)],
+                                         t0 + 365 * 86400, env=env), [b"O"] * 500)
+        self.assertEqual(self.commit([article(b"<lp-old%d@test.invalid>" % i, (b"G0 a",)) for i in range(50)], t0, env=env), [b"O"] * 50)
+        self.assertEqual(self.commit([article(b"<lp-new%d@test.invalid>" % i, (b"G0 a",)) for i in range(10)], t0 + 29 * 86400, env=env), [b"O"] * 10)
+        # Before the first normal article is due (day 1): nothing expires, including the 2,000 ahead rows.
+        self.assertEqual(self.expire(t0 + 86400, env=env), (0, False))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM membership WHERE group_id=1").fetchone()[0], 2060)
+        # Once the normal tail is due (day 30): all 2,000 ahead + 50 old rows expire, 10 fresh remain.
+        while self.expire(t0 + 30 * 86400, env=env)[1]:
+            pass
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM membership WHERE group_id=1").fetchone()[0], 10)
 
     def test_busy_single_group_staging_stays_level(self):
         # Round 2 Finding 3: (a) 100% in one group with 1,100-byte headers and commits of 64;
