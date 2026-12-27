@@ -414,11 +414,13 @@ NNStartListOverview(Connection *conn, const char *hdr, const char *ran, const ch
     if (conn->co_ListStrict && (ran == NULL || ran[0] != '<')) {
 	artno_t lbeg = conn->co_ArtBeg;
 	artno_t lend = conn->co_ArtEnd;
+	artno_t low;
 	artno_t high;
 	OverInfo *ov;
 	int none;
 
 	ArtNoWindow(conn->co_GroupName, &lbeg, &lend);
+	low = lbeg;
 	high = lend;
 	if (lbeg < conn->co_ListBegNo)
 	    lbeg = conn->co_ListBegNo;
@@ -428,10 +430,12 @@ NNStartListOverview(Connection *conn, const char *hdr, const char *ran, const ch
 	/*
 	 * In a full group a later number has the slot of each one up to
 	 * high - oh_MaxArts: look whether the list has an article there.
-	 * The SQLite store has no slots.
+	 * That is only the low mark; the SQLite store has no slots, but a
+	 * low mark without an article to list too.
 	 */
-	if (!none && !DOpts.ReaderOverSqlite &&
-		(ov = GetOverInfo(conn->co_GroupName)) != NULL) {
+	if (!none && DOpts.ReaderOverSqlite) {
+	    none = (lend <= low) && emptyRange(conn->co_GroupName, lbeg, lend);
+	} else if (!none && (ov = GetOverInfo(conn->co_GroupName)) != NULL) {
 	    int full = (lend <= high - ov->ov_Head->oh_MaxArts);
 
 	    PutOverInfo(ov);
