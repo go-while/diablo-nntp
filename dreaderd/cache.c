@@ -662,7 +662,9 @@ DumpArticleFromCache(Connection *conn, const char *map, int size, int grpIter, a
 		    MBPrintf(&conn->co_TMBuf, "\r\n");
 		    conn->co_ArtMode = COM_BODYNOSTAT;
 		} else {
-		    (void)OverStoreFailed();	/* logged; the file has the headers too */
+		    /* gone, or a store error (logged): all of it from the file */
+		    (void)OverStoreFailed();
+		    conn->co_ArtMode = COM_ARTICLE;
 		    yes = 1;
 		}
 	    }
