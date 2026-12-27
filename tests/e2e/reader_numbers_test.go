@@ -465,6 +465,69 @@ func wantExportedLow(t *testing.T, s *Site, want int64) {
 	t.Errorf("no e2e.test in the output of doverstore-export: %.200q", out)
 }
 
+// TestReaderFullGroupLongRange asks a full group for 10000 numbers and for 10001 below its low mark,
+// none of which has an article: dreaderd looks for one before the reply only up to 10000 numbers, in
+// every build (D-684). The SQLite reader answers the same, except for a list that ends at the low mark of
+// GROUP and has no article: it cannot tell why, and answers 423 or 420 each time, as the native reader does
+// when that number shares its slot with the newest one. So it does in a group that is not full, too.
+func TestReaderFullGroupLongRange(t *testing.T) {
+	st, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, Files: map[string]string{"dexpire.ctl": "*:x30:a512\n"}})
+	s.Run(t, "dgrpctl", "adjust", "e2e.test", "NE", "=10999")
+	s.Run(t, "dgrpctl", "adjust", "e2e.test", "NB", "=1")
+	feedReader(t, s, st, "e2e.test", newArticle(msgID(t), "e2e.test", "the only one", "body"))
+	largeGroupHigh(t, s, 11000)
+	wantEmptyReplies(t, s, []emptyReply{
+		{"OVER 1-10000", 423, 423}, {"HDR Message-ID 1-10000", 423, 423}, {"XOVER 1-10000", 224, 224},
+		{"OVER 1-10001", 224, 224}, {"HDR Message-ID 1-10001", 225, 225}, {"XOVER 1-10001", 224, 224},
+		{"OVER 2-10001", 423, 423}, {"HDR Message-ID 2-10001", 423, 423}, {"OVER 10488", 423, 423},
+		{"OVER 10489", 224, 423}, {"HDR Message-ID 10489", 225, 423}, {"OVER", 224, 420}, {"OVER 10489-10490", 224, 224},
+		{"OVER 10488-10489", 224, 423}, {"HDR Message-ID 10488-10489", 225, 423},
+	})
+
+	st, spool = spoolStore(t)
+	s = NewReaderSite(t, ReaderOptions{Spool: spool})
+	s.Run(t, "dgrpctl", "adjust", "e2e.test", "NE", "=4")
+	s.Run(t, "dgrpctl", "adjust", "e2e.test", "NB", "=1")
+	feedReader(t, s, st, "e2e.test", newArticle(msgID(t), "e2e.test", "not full", "body"))
+	largeGroupHigh(t, s, 5)
+	wantEmptyReplies(t, s, []emptyReply{
+		{"OVER 1", 224, 423}, {"HDR Message-ID 1", 225, 423}, {"OVER", 224, 420}, {"OVER 1-4", 224, 224}, {"OVER 2", 224, 224},
+	})
+}
+
+type emptyReply struct {
+	cmd            string
+	native, sqlite int
+}
+
+// wantEmptyReplies wants these codes and no article after GROUP, from the native reader and, in the
+// opt-in run, from the SQLite reader.
+func wantEmptyReplies(t *testing.T, s *Site, replies []emptyReply) {
+	t.Helper()
+	check := func(sqlite bool) {
+		c := s.Reader(t)
+		defer c.Close()
+		c.ExpectCmd(211, "GROUP e2e.test")
+		for _, r := range replies {
+			want := r.native
+			if sqlite {
+				want = r.sqlite
+			}
+			if code, got := overviewList(t, c, r.cmd); code != want || len(got) != 0 {
+				t.Errorf("%s: %d with %q, want %d and no article (SQLite: %v)", r.cmd, code, got, want, sqlite)
+			}
+		}
+	}
+	check(false)
+	if os.Getenv("E2E_SQLITE_READER") == "1" {
+		s.Proc.Stop()
+		useSnapshot(t, s)
+		startReader(t, s, s.Addr)
+		check(true)
+	}
+}
+
 // TestReaderFullGroupLowMarkRecord (D-635, D-669): the newest number of a full group has no article,
 // and the record in its slot, which carries the number of the low mark, is no article to list: one
 // without a header (readerxover trackonly), with the low mark 1 and 2147483649; that of the article 1
@@ -497,6 +560,7 @@ func TestReaderFullGroupLowMarkRecord(t *testing.T) {
 	}{
 		{"trackonly", 1, trackonly},
 		{"trackonly above 2147483647", staleS, trackonly},
+		{"trackonly above NB", 2, trackonly},
 		{"stale", staleS, func(t *testing.T, _ int64) *Site {
 			s, _, _, _ := newStaleSite(t, staleOpts{})
 			return s
@@ -512,7 +576,11 @@ func TestReaderFullGroupLowMarkRecord(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := tc.site(t, tc.low)
 			s.Run(t, "dgrpctl", "adjust", "e2e.test", "NE", fmt.Sprintf("=%d", tc.low+512)) // 512 slots
-			s.Run(t, "dgrpctl", "adjust", "e2e.test", "NB", fmt.Sprintf("=%d", tc.low))
+			nb := tc.low
+			if tc.name == "trackonly above NB" {
+				nb = 1
+			}
+			s.Run(t, "dgrpctl", "adjust", "e2e.test", "NB", fmt.Sprintf("=%d", nb))
 			if got, want := groupLine(t, s), fmt.Sprintf("211 513 %d %d e2e.test", tc.low, tc.low+512); got != want {
 				t.Errorf("GROUP e2e.test: %q, want %q", got, want)
 			}
@@ -538,7 +606,7 @@ func TestReaderFullGroupLowMarkRecord(t *testing.T) {
 				}
 			}
 			c.ExpectCmd(205, "QUIT")
-			sameFromSnapshot(t, s)
+			sameFromSnapshot(t, s, fmt.Sprintf("OVER %d", tc.low), fmt.Sprintf("HDR Message-ID %d", tc.low), "OVER", "HDR Message-ID")
 		})
 	}
 }

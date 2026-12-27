@@ -589,6 +589,7 @@ TestDnewslinkIHAVERefusedNotRead 0.04
 TestDnewslinkIhaveTryAgainLater 10.16
 TestDnewslinkIhaveTryAgainLaterRealtime 0.20
 TestDnewslinkIncludeMissing 64.00
+TestDnewslinkKeepsFamilyOrder 0.37
 TestDnewslinkKeptLongLineKeepsNewline 0.01
 TestDnewslinkLiteralPercentLabel 0.04
 TestDnewslinkLogAfterMarks 0.08
@@ -614,6 +615,7 @@ TestDnewslinkRealtimeDeferRotation 33.88
 TestDnewslinkRealtimeQueueReadError 28.00
 TestDnewslinkRealtimeReconnectLookupFails 1.20
 TestDnewslinkReconnectAfterAllAddressesFailed 2.07
+TestDnewslinkReconnectKeepsAddress 0.12
 TestDnewslinkRefileKeepsFlags 0.01
 TestDnewslinkRejectsExcessiveBatchTemplateWidth 0.00
 TestDnewslinkRejectsInvalidBatchTemplate 0.00
@@ -622,6 +624,7 @@ TestDnewslinkSkippedInFailedPass 0.20
 TestDnewslinkSmallMaxstream 5.02
 TestDnewslinkSocketModeFailure 1.71
 TestDnewslinkSpoolErrorKept 0.08
+TestDnewslinkSpreadsOverAddresses 0.54
 TestDnewslinkStopKeepsRetries 3.28
 TestDnewslinkStreaming 0.04
 TestDnewslinkStreamReplyOutOfStep 0.06
@@ -878,6 +881,9 @@ TestFilterLabelsGrouprefLimits 0.05
 TestFilterUnreadArticlesJudged 5.52
 TestFilterHangs 63.24
 TestFilterNotNonblocking 1
+TestFilterRestFraction 6
+TestFilterRestWait 9
+TestFilterAnswerInParts 6.5
 TestGeneralLogNotWritable 0.03
 TestGroupCreateCheckgroupsMeanwhileControl 0.28
 TestGroupCreateCheckgroupsMeanwhileDgrpctl 0.21
@@ -1094,7 +1100,9 @@ TestSQLiteLiveOverview 11.17
 TestSQLiteLiveRetry 0.85
 TestOfflineOverviewSQLiteStaleRecord 2.40
 TestSQLiteReaderAgeLimit 2.00
+TestSQLiteReaderConfig 0.10
 TestSQLiteReaderDisabled 0.02
+TestSQLiteReaderError 6.00
 TestSQLiteReaderNocemQueue 2.00
 TestSQLiteReaderNumbering 2.00
 TestSQLiteReaderScan 1.00
@@ -1265,6 +1273,7 @@ TestReaderFullSlotsRefusedLog 11
 TestReaderFullSlotsTwoListeners 1
 TestReaderFullSlotsVserverLimit 1.2
 TestReaderFullSlotsWaitLimit 2
+TestReaderFullGroupLongRange 0.10
 TestReaderFullGroupLowMark 0.15
 TestReaderFullGroupLowMarkRecord 0.05
 TestReaderGeneralLogOwner 0.00

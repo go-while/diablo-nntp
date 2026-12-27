@@ -33,6 +33,7 @@ static ino_t inode, binode;
 static sqlite3_int64 blkGroup = -1, blkFirst, blkLast;
 static unsigned char *blkRaw;
 static size_t blkCap, blkLen, blkOff;
+static int storeFailed;		/* see OvSqliteFailed() */
 static char catalogWhy[PATH_MAX + 64];	/* set when catalogMatches() returns 0 */
 
 static int
@@ -350,11 +351,15 @@ key(sqlite3_stmt *s, int slot, const char *text)
     return sqlite3_bind_blob(s, slot, text, strlen(text), SQLITE_STATIC) == SQLITE_OK;
 }
 
+/* An error of the last step, or of a bind before it (bound is 0 then),
+ * is no "not there": log it and keep it for the caller's reply. */
 static void
-finish(sqlite3_stmt *s)
+finish(sqlite3_stmt *s, const char *group, int bound)
 {
-    if (sqlite3_reset(s) != SQLITE_OK)
-	logit(LOG_ERR, "readeroverdb: %s", sqlite3_errmsg(db));
+    if (sqlite3_reset(s) != SQLITE_OK || !bound) {
+	logit(LOG_ERR, "readeroverdb: %s: %s", group, sqlite3_errmsg(db));
+	storeFailed = 1;
+    }
     sqlite3_clear_bindings(s);
 }
 
@@ -430,7 +435,7 @@ OvSqliteCancelTarget(const char *group, const char *target, artno_t *number,
     artno_t low, high;
 
     if (!OvSqliteNumbers(group, &low, &high, NULL))
-	return sqlite3_errcode(db) == SQLITE_OK ? 0 : -1;
+	return OvSqliteFailed() ? -1 : 0;
 again:
     result = -1;
     sqlite3_stmt *s = NULL;
@@ -476,17 +481,27 @@ again:
     return result;
 }
 
+/* Whether a call failed since the last time this was asked. */
+int
+OvSqliteFailed(void)
+{
+    int failed = storeFailed;
+
+    storeFailed = 0;
+    return failed;
+}
+
 int
 OvSqliteBounds(const char *group, artno_t *low, artno_t high)
 {
-    int found = key(bounds, 1, group) &&
+    int bound = key(bounds, 1, group) &&
 	sqlite3_bind_int64(bounds, 2, *low) == SQLITE_OK &&
-	sqlite3_bind_int64(bounds, 3, high) == SQLITE_OK &&
-	sqlite3_step(bounds) == SQLITE_ROW;
+	sqlite3_bind_int64(bounds, 3, high) == SQLITE_OK;
+    int found = bound && sqlite3_step(bounds) == SQLITE_ROW;
 
     if (found)
 	*low = sqlite3_column_int64(bounds, 0);
-    finish(bounds);
+    finish(bounds, group, bound);
     return found;
 }
 
@@ -498,7 +513,8 @@ OvSqliteBounds(const char *group, artno_t *low, artno_t high)
 int
 OvSqliteNumbers(const char *group, artno_t *low, artno_t *high, int *empty)
 {
-    int found = key(numbers, 1, group) && sqlite3_step(numbers) == SQLITE_ROW;
+    int bound = key(numbers, 1, group);
+    int found = bound && sqlite3_step(numbers) == SQLITE_ROW;
 
     if (found) {
 	*low = sqlite3_column_int64(numbers, empty ? 2 : 0);
@@ -506,7 +522,7 @@ OvSqliteNumbers(const char *group, artno_t *low, artno_t *high, int *empty)
 	    *empty = sqlite3_column_int(numbers, 3);
 	*high = sqlite3_column_int64(numbers, 1);
     }
-    finish(numbers);
+    finish(numbers, group, bound);
     return found;
 }
 
@@ -542,10 +558,11 @@ OvSqliteSeek(const char *group, artno_t *cursor, artno_t limit, int forward)
     sqlite3_int64 since = cutoff(group, NULL);
     int result = 0;
     int count = 0;
-
-    if (key(s, 1, group) &&
+    int bound = key(s, 1, group) &&
 	sqlite3_bind_int64(s, 2, forward ? *cursor : limit) == SQLITE_OK &&
-	sqlite3_bind_int64(s, 3, forward ? limit : *cursor) == SQLITE_OK) {
+	sqlite3_bind_int64(s, 3, forward ? limit : *cursor) == SQLITE_OK;
+
+    if (bound) {
 	while (sqlite3_step(s) == SQLITE_ROW) {
 	    *cursor = sqlite3_column_int64(s, 0);
 	    if (sqlite3_column_int64(s, 1) >= since) {
@@ -561,7 +578,7 @@ OvSqliteSeek(const char *group, artno_t *cursor, artno_t limit, int forward)
 	    }
 	}
     }
-    finish(s);
+    finish(s, group, bound);
     return result;
 }
 
@@ -571,24 +588,25 @@ OvSqliteFind(const char *group, const char *msgid, artno_t maxScan)
     sqlite3_stmt *s = findId;
     artno_t number = -1;
     artno_t seen = 0;
-    int rc;
+    int rc, bound;
 
     if (maxScan <= 0)
 	maxScan = LLONG_MAX;
 again:
     /* The converter indexed the last Message-ID as a complete BLOB.
      * maxScan counts numbers (holes included), not matching rows. */
-    if (key(s, 1, group) && key(s, 2, msgid) &&
+    bound = key(s, 1, group) && key(s, 2, msgid) &&
 	sqlite3_bind_int64(s, 3, maxScan) == SQLITE_OK &&
 	sqlite3_bind_int64(s, 4, cutoff(group, NULL)) == SQLITE_OK &&
-	(!DOpts.ReaderOverLive || bindHash(s, msgid))) {
+	(!DOpts.ReaderOverLive || bindHash(s, msgid));
+    if (bound) {
 	while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
 	    if (sqlite3_column_type(s, 0) != SQLITE_NULL &&
 		sqlite3_column_int64(s, 0) > number)
 		number = sqlite3_column_int64(s, 0);
 	    /* more headers with this Message-ID than numbers to look at: go by number */
 	    if (s == findId && ++seen > sqlite3_column_int64(s, 1)) {
-		finish(s);
+		finish(s, group, 1);
 		s = scanId;
 		number = -1;
 		goto again;
@@ -597,7 +615,7 @@ again:
 	if (rc != SQLITE_DONE)
 	    number = -1;
     }
-    finish(s);
+    finish(s, group, bound);
     return number;
 }
 
@@ -617,11 +635,13 @@ readPage(const char *group, artno_t first, artno_t last, const TimeRestrict *tr,
 again:;
     int count = 0, bytes = 0, rc = SQLITE_DONE;
 
-    if (!group || !key(lookup, 1, group) ||
+    if (!group)
+	return 0;
+    if (!key(lookup, 1, group) ||
 	sqlite3_bind_int64(lookup, 2, first) != SQLITE_OK ||
 	sqlite3_bind_int64(lookup, 3, last) != SQLITE_OK ||
 	sqlite3_bind_int64(lookup, 4, since) != SQLITE_OK) {
-	finish(lookup);
+	finish(lookup, group, 0);
 	return -1;
     }
     while (count < limit && bytes < PAGE_BYTES &&
@@ -649,25 +669,30 @@ again:;
 		len = sqlite3_column_bytes(stagedHdr, 0);
 		fromStaged = 1;
 	    } else {
-		finish(stagedHdr);
-		if (++tries < 3) {
-		    finish(lookup);
+		finish(stagedHdr, group, 1);
+		if (!storeFailed && ++tries < 3) {	/* packed since the look-up */
+		    finish(lookup, group, 1);
 		    while (count) free((void *)rows[--count].point.header);
 		    blkGroup = -1;
 		    goto again;
 		}
+		if (!storeFailed)
+		    logit(LOG_ERR, "readeroverdb: %s: no header for article %lld",
+			group, rows[count].number);
+		storeFailed = 1;
 		rc = SQLITE_ERROR; break;
 	    }
 	}
 	if (!data || len <= 0 || len > OVER_HMAPSIZE / 2 ||
 	    !(copy = malloc((size_t)len + 1))) {
-	    if (fromStaged) finish(stagedHdr);
+	    if (fromStaged) finish(stagedHdr, group, 1);
 	    logit(LOG_ERR, "readeroverdb: cannot copy header in %s", group);
+	    storeFailed = 1;
 	    rc = SQLITE_ERROR;
 	    break;
 	}
 	memcpy(copy, data, len);
-	if (fromStaged) finish(stagedHdr);
+	if (fromStaged) finish(stagedHdr, group, 1);
 	copy[len] = 0;
 	p->header = copy;
 	p->headerLen = len;
@@ -679,7 +704,7 @@ again:;
 	bytes += len;
 	++count;
     }
-    finish(lookup);
+    finish(lookup, group, 1);
     if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
 	while (count)
 	    free((void *)rows[--count].point.header);

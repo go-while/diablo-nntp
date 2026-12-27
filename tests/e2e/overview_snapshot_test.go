@@ -41,13 +41,29 @@ func rejectSnapshot(t *testing.T, s *Site, want string) {
 }
 
 func TestSQLiteReaderDisabled(t *testing.T) {
-	if os.Getenv("E2E_SQLITE_READER") == "1" {
+	// this text is in ovsqlite.c alone: ask the program, not the environment, how it was built
+	if b, err := os.ReadFile(filepath.Join(bin(t), "dreaderd")); err != nil {
+		t.Fatal(err)
+	} else if bytes.Contains(b, []byte("SELECT application_id=")) {
 		t.Skip("for a build without --with-sqlite")
 	}
 	_, spool := spoolStore(t)
 	s := NewReaderSite(t, ReaderOptions{Spool: spool, NoStart: true})
 	snapshotConfig(t, s, filepath.Join(s.Dir, "missing.sqlite"))
 	rejectSnapshot(t, s, "--with-sqlite")
+}
+
+// TestSQLiteReaderConfig: a wrong value of the two settings is named, in every build.
+func TestSQLiteReaderConfig(t *testing.T) {
+	for _, tc := range []struct{ line, want string }{
+		{"readeroverstore sqllite", "readeroverstore must be legacy, sqlite or sqlite-live: sqllite"},
+		{"readeroverdb db/overview.sqlite", "readeroverdb must be an absolute path: db/overview.sqlite"},
+	} {
+		_, spool := spoolStore(t)
+		s := NewReaderSite(t, ReaderOptions{Spool: spool, NoStart: true})
+		appendConfig(t, s, "\n"+tc.line+"\n")
+		rejectSnapshot(t, s, tc.want)
+	}
 }
 
 // useSnapshot converts the stopped reader's overview and sets the reader to the database.
@@ -68,8 +84,9 @@ func useSnapshot(t *testing.T, s *Site) {
 }
 
 // sameFromSnapshot, in the opt-in run with the SQLite reader, compares its replies about e2e.test with
-// those of the native reader of s, which runs, also after an XNUMBERING that leaves no current article.
-func sameFromSnapshot(t *testing.T, s *Site) {
+// those of the native reader of s, which runs, also after an XNUMBERING that leaves no current article,
+// and those to more after a new GROUP.
+func sameFromSnapshot(t *testing.T, s *Site, more ...string) {
 	t.Helper()
 	if os.Getenv("E2E_SQLITE_READER") != "1" {
 		return
@@ -77,11 +94,12 @@ func sameFromSnapshot(t *testing.T, s *Site) {
 	replies := func() (got []string) {
 		c := s.Reader(t)
 		defer c.Close()
-		for _, cmd := range []string{"GROUP e2e.test", "STAT", "LAST", "NEXT", "LISTGROUP e2e.test", "OVER 1-", "NEXT",
-			"XNUMBERING window", "STAT", "LAST", "OVER 1-", "NEXT", "XNUMBERING rfc3977", "STAT", "NEXT", "LAST", "OVER 1-"} {
+		for _, cmd := range append([]string{"GROUP e2e.test", "STAT", "LAST", "NEXT", "LISTGROUP e2e.test", "OVER 1-", "NEXT",
+			"XNUMBERING window", "STAT", "LAST", "OVER 1-", "NEXT", "XNUMBERING rfc3977", "STAT", "NEXT", "LAST", "OVER 1-",
+			"XNUMBERING rfc977", "GROUP e2e.test"}, more...) {
 			code, line := c.Cmd("%s", cmd)
 			got = append(got, cmd+": "+line)
-			if code == 224 || strings.HasPrefix(cmd, "LISTGROUP") {
+			if code == 224 || code == 225 || strings.HasPrefix(cmd, "LISTGROUP") {
 				got = append(got, c.ReadDotLines()...)
 			}
 		}
