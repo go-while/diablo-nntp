@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "util"))
 import doverstore as store
@@ -24,6 +25,29 @@ writer = root / "dbin" / "doverwriter"
 driver = root / "obj" / "writer-test"
 frame = struct.Struct("!4sQQI")
 RECEIPTS = "SELECT count(*) FROM article WHERE length(request)=32"
+
+
+def read_header(path, group_id, number):
+    with closing(sqlite3.connect(path)) as db:
+        row = db.execute("SELECT s.header FROM membership m LEFT JOIN staging s ON s.article_id=m.article_id "
+                         "WHERE m.group_id=? AND m.number=?", (group_id, number)).fetchone()
+        if not row:
+            return None
+        if row[0] is not None:
+            return row[0]
+    with closing(sqlite3.connect(str(path) + ".blocks")) as bdb:
+        blk = bdb.execute("SELECT last_num,data FROM block WHERE group_id=? AND first_num<=? "
+                          "ORDER BY first_num DESC LIMIT 1", (group_id, number)).fetchone()
+        if not blk or blk[0] < number:
+            return None
+        raw = zlib.decompress(blk[1][4:])
+        off = 0
+        while off + 12 <= len(raw):
+            n, l = struct.unpack("!QI", raw[off:off+12])
+            if n == number:
+                return raw[off+12:off+12+l]
+            off += 12 + l
+    return None
 
 
 def article(mid=b"<one@test.invalid>", groups=(b"G0 a", b"G0 b"), extra=b""):
@@ -45,10 +69,10 @@ class Live(unittest.TestCase):
             db.commit()
         subprocess.run([writer, "init", self.snapshot, self.path], check=True, timeout=8)
 
-    def invoke(self, mode, now, limit=256, offers=(), env=None):
+    def invoke(self, mode, now, limit=256, offers=(), env=None, timeout=15):
         payload = b"".join(struct.pack("!I", len(o))+o for o in offers)
         return subprocess.run([driver, self.path, mode, str(now), str(limit)],
-                              input=payload, capture_output=True, timeout=15, env=env)
+                              input=payload, capture_output=True, timeout=timeout, env=env)
 
     def commit(self, offers, now=None, mode="batch", cutoff=0, env=None):
         result = self.invoke(mode, int(time.time()) if now is None else now, cutoff, offers, env)
@@ -61,8 +85,8 @@ class Live(unittest.TestCase):
         self.assertEqual(len(result.stdout), len(offers))
         return [bytes([v]) for v in result.stdout]
 
-    def expire(self, cutoff, limit=256):
-        result = self.invoke("expire", cutoff, limit)
+    def expire(self, cutoff, limit=256, env=None):
+        result = self.invoke("expire", cutoff, limit, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         n, more = map(int, result.stdout.split())
         return n, bool(more)
@@ -94,8 +118,7 @@ class Live(unittest.TestCase):
             self.assertEqual(db.execute("SELECT high FROM newsgroup ORDER BY id").fetchall(),
                              [(2199023255784,), (1,)])
             self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(), (3,))
-            self.assertIn(b"Xref: news a:1 b:1\r\n", db.execute(
-                "SELECT header FROM article ORDER BY id").fetchone()[0])
+            self.assertIn(b"Xref: news a:1 b:1\r\n", read_header(self.path, 1, 1))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_missing_cancel_uses_index(self):
@@ -235,7 +258,7 @@ class Live(unittest.TestCase):
         proc = subprocess.Popen([writer, "serve", self.path, "--retention-days", "30"],
                                 stdout=subprocess.PIPE)
         try:
-            self.assertEqual(proc.stdout.readline(), b"READY DOVS 3 WAL FULL\n")
+            self.assertEqual(proc.stdout.readline(), b"READY DOVS 4 WAL FULL\n")
             yield proc
         finally:
             proc.terminate()
@@ -273,7 +296,7 @@ class Live(unittest.TestCase):
             self.assertEqual(self.request(article(extra=line)), b"O")
             with closing(sqlite3.connect(self.path)) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(), (2,))
-                self.assertEqual(db.execute("SELECT header FROM article").fetchone()[0],
+                self.assertEqual(read_header(self.path, 1, 1),
                                  b"Message-ID: <one@test.invalid>\r\n"+line+b"Xref: news a:1 b:1\r\n")
 
     def test_ordered_vector(self):
@@ -475,6 +498,439 @@ class Live(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(), (2,))
                 self.assertEqual(db.execute("SELECT sum(high) FROM newsgroup").fetchone(), (2,))
                 self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
+    def test_pack_partial_and_crashes(self):
+        # Pack partial blocks, append to them, verify crosspost staging cleanup,
+        # and survive SIGKILL at both pack-mid and exp-mid between the two files.
+        first = [article(b"<p%d@test.invalid>" % i) for i in range(5)]
+        self.assertEqual(self.commit(first, 1000), [b"O"] * 5)
+        self.assertEqual(self.invoke("pack", 1000).returncode, 0)
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(db.execute("SELECT count(*) FROM staging").fetchone(), (0,))
+            self.assertEqual(bdb.execute("SELECT group_id,first_num,last_num FROM block ORDER BY group_id").fetchall(),
+                             [(1, 1, 5), (2, 1, 5)])
+        # Append 5 more within BLOCK_SPAN: partial block grows in place (same first_num).
+        second = [article(b"<q%d@test.invalid>" % i) for i in range(5)]
+        self.assertEqual(self.commit(second, 1100), [b"O"] * 5)
+        # Kill right between blocks.db commit and live.db commit (pack-mid).
+        res = self.invoke("pack-crash", 1100)
+        self.assertEqual(res.returncode, -signal.SIGKILL)
+        # Restart reconciles pack_gen and packs cleanly without losing or duplicating rows.
+        self.assertEqual(self.invoke("pack", 1100).returncode, 0)
+        for num in range(1, 11):
+            self.assertIn(b"Xref: news a:%d b:%d\r\n" % (num, num), read_header(self.path, 1, num))
+        with closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(bdb.execute("SELECT group_id,first_num,last_num FROM block ORDER BY group_id").fetchall(),
+                             [(1, 1, 10), (2, 1, 10)])
+        # Kill right between live.db expiry commit and blocks.db purge commit (exp-mid).
+        res = self.invoke("exp-crash", 2000, 256)
+        self.assertEqual(res.returncode, -signal.SIGKILL)
+        # Restart purges the expired blocks and restores matching exp_gen.
+        while self.expire(2000)[1]:
+            pass
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(bdb.execute("SELECT count(*) FROM block").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT pack_gen,exp_gen FROM snapshot").fetchone(),
+                             bdb.execute("SELECT pack_gen,exp_gen FROM meta").fetchone())
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertEqual(bdb.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
+    def test_full_in_blocks_only(self):
+        # Disk full in .blocks fails packing cleanly while live.db keeps accepting into staging.
+        for g in (b"G0 a", b"G0 b"):
+            offers = []
+            for i in range(120):
+                # Two 55+ KiB incompressible blocks exceed a single 64 KiB page and force allocation.
+                blob = b"".join(hashlib.sha512(b"%s:%d:%d" % (g, i, k)).hexdigest().encode() for k in range(10))
+                offers.append(article(b"<fb%s-%d@test.invalid>" % (g[-1:], i), (g,), extra=b"X-Pad: " + blob + b"\r\n"))
+            self.assertEqual(self.commit(offers, 1000), [b"O"] * 120)
+        res = self.invoke("full-blocks", 1000)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(int(res.stdout), -1)
+        # live.db still accepts new offers and all headers remain readable from staging.
+        self.assertEqual(self.commit([article(b"<after@test.invalid>", (b"G0 a",))], 1001), [b"O"])
+        self.assertIn(b"<fba-0@test.invalid>", read_header(self.path, 1, 1))
+        self.assertIn(b"<after@test.invalid>", read_header(self.path, 1, 121))
+        # Once disk space returns, packing succeeds cleanly.
+        self.assertEqual(self.invoke("pack", 1001).returncode, 0)
+        self.assertIn(b"<fba-0@test.invalid>", read_header(self.path, 1, 1))
+
+    def test_pairing_mismatch_refused(self):
+        bpath = Path(str(self.path) + ".blocks")
+        saved = bpath.read_bytes()
+        # Missing .blocks refused
+        bpath.unlink()
+        self.assertNotEqual(subprocess.run([writer, "serve", self.path, "--keep-all"],
+                                           capture_output=True, timeout=6).returncode, 0)
+        bpath.write_bytes(saved)
+        # Different-time .blocks (pack_gen behind by 1) refused
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE snapshot SET pack_gen=5")
+            db.commit()
+        self.assertNotEqual(subprocess.run([writer, "serve", self.path, "--keep-all"],
+                                           capture_output=True, timeout=6).returncode, 0)
+        # Different-time .blocks (exp_gen ahead by 1) refused
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(bpath)) as bdb:
+            db.execute("UPDATE snapshot SET pack_gen=0,exp_gen=1")
+            bdb.execute("UPDATE meta SET exp_gen=2")
+            db.commit(); bdb.commit()
+        self.assertNotEqual(subprocess.run([writer, "serve", self.path, "--keep-all"],
+                                           capture_output=True, timeout=6).returncode, 0)
+        # Token mismatch (another init) refused
+        with closing(sqlite3.connect(bpath)) as bdb:
+            bdb.execute("UPDATE meta SET exp_gen=1,token=zeroblob(16)")
+            bdb.commit()
+        self.assertNotEqual(subprocess.run([writer, "serve", self.path, "--keep-all"],
+                                           capture_output=True, timeout=6).returncode, 0)
+
+    def test_old_range_read_count(self):
+        # Interleave 100 articles of group a with 900 articles of group b (10x scatter).
+        # On v3 (arrival order) reading 100 headers of group a needs ~100+ page reads;
+        # on v4 packed blocks it reads 1-2 blocks (<= 15 VFS reads total).
+        pad = b"Subject: " + b"x" * 1000 + b"\r\n"
+        for batch in range(10):
+            offers = []
+            for j in range(100):
+                idx = batch * 100 + j
+                g = (b"G0 a",) if j % 10 == 0 else (b"G0 b",)
+                offers.append(article(b"<rc%d@test.invalid>" % idx, g, extra=pad))
+            self.assertEqual(self.commit(offers, 1000 + batch), [b"O"] * 100)
+        self.assertEqual(self.invoke("pack", 1010).returncode, 0)
+        res = self.invoke("read-count", 0, 100)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        reads = int(res.stdout)
+        self.assertGreater(reads, 0)
+        self.assertLessEqual(reads, 15)
+
+    def test_per_group_expiry_crosspost_and_crash(self):
+        # 3-day and 10-year groups with a crosspost between them, default fallback,
+        # startup refusal naming the longest pattern, 'a' log notice, and exp-mid crash.
+        root = self.path.parent
+        snap = root / "pg-snap"
+        self.path = root / "pg-live"
+        with closing(sqlite3.connect(snap)) as db:
+            db.executescript(store.SCHEMA)
+            db.execute("INSERT INTO snapshot VALUES (1,0)")
+            db.executemany("INSERT INTO newsgroup VALUES (?,?,1,0,1,0)",
+                           [(1, b"short.a"), (2, b"long.b"), (3, b"def.c")])
+            db.commit()
+        subprocess.run([writer, "init", snap, self.path], check=True, timeout=8)
+        ctl = root / "dexpire.ctl"
+        ctl.write_text("# test policy\nshort.*:x3:a100\nlong.b:x3650\n")
+        # Retention shorter than longest x is refused and names the group pattern.
+        bad = subprocess.run([writer, "serve", self.path, "--retention-days", "30", "--expire-ctl", ctl],
+                             capture_output=True, text=True, timeout=6)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("long.b", bad.stderr)
+        # Valid retention starts and plainly logs that 'a' is not applied yet.
+        proc = subprocess.Popen([writer, "serve", self.path, "--retention-days", "3650", "--expire-ctl", ctl],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(proc.stdout.readline().strip(), "READY DOVS 4 WAL FULL")
+            proc.terminate()
+            _, err = proc.communicate(timeout=8)
+            self.assertIn("'a'", err)
+            self.assertIn("not applied", err)
+        finally:
+            if proc.poll() is None:
+                proc.kill(); proc.wait(timeout=8)
+        env = {**os.environ, "EXPIRE_CTL": str(ctl), "DEFAULT_DAYS": "3650"}
+        t0 = 1_000_000_000
+        offers = [
+            article(b"<short@test.invalid>", (b"G0 short.a",)),
+            article(b"<cross@test.invalid>", (b"G0 short.a", b"G0 long.b")),
+            article(b"<long@test.invalid>", (b"G0 long.b",)),
+            article(b"<def@test.invalid>", (b"G0 def.c",)),
+            article(b"<cancel@test.invalid>", (b"P<gone@test.invalid>",)),
+        ]
+        self.assertEqual(self.commit(offers, t0, env=env), [b"O"] * 5)
+        self.assertEqual(self.invoke("pack", t0, env=env).returncode, 0)
+        # Exact 3-day boundary: strict older-than keeps all rows.
+        self.assertEqual(self.expire(t0 + 3 * 86400, env=env), (0, False))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone(), (5,))
+        # Kill between live.db commit and blocks.db purge while expiring short.a at day 3+1s.
+        res = self.invoke("exp-crash", t0 + 3 * 86400 + 1, 256, env=env)
+        self.assertEqual(res.returncode, -signal.SIGKILL)
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(db.execute("SELECT count(*) FROM membership WHERE group_id=1").fetchone(), (0,))
+            self.assertGreater(bdb.execute("SELECT count(*) FROM block WHERE group_id=1").fetchone()[0], 0)
+        # Restart reconciles exp_gen, purges short.a block, keeps long.b, def.c and crosspost article.
+        while self.expire(t0 + 3 * 86400 + 1, env=env)[1]:
+            pass
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(db.execute("SELECT group_id,count(*) FROM membership GROUP BY group_id ORDER BY group_id").fetchall(),
+                             [(2, 2), (3, 1)])
+            self.assertEqual(bdb.execute("SELECT group_id FROM block ORDER BY group_id").fetchall(), [(2,), (3,)])
+            self.assertIn(b"<cross@test.invalid>", read_header(self.path, 2, 1))
+            self.assertIsNone(read_header(self.path, 1, 2))
+            self.assertEqual(db.execute("SELECT count(*) FROM article WHERE message_id=X'3c73686f727440746573742e696e76616c69643e'").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT count(*) FROM article WHERE message_id=X'3c63726f737340746573742e696e76616c69643e'").fetchone(), (1,))
+            self.assertEqual(db.execute("SELECT exp_gen FROM snapshot").fetchone(), bdb.execute("SELECT exp_gen FROM meta").fetchone())
+        # Exact 10-year boundary keeps long.b and def.c; +1s removes everything cleanly.
+        self.assertEqual(self.expire(t0 + 3650 * 86400, env=env), (0, False))
+        while self.expire(t0 + 3650 * 86400 + 1, env=env)[1]:
+            pass
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            for tbl in ("membership", "staging", "article", "lookup", "run"):
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {tbl}").fetchone(), (0,), tbl)
+            self.assertEqual(bdb.execute("SELECT count(*) FROM block").fetchone(), (0,))
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertEqual(bdb.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
+    def test_failed_purge_keeps_exp_gen_within_one(self):
+        # Finding 1: two failed purgeBlocks() calls must not push snapshot.exp_gen > meta.exp_gen + 1.
+        self.assertEqual(self.commit([article(b"<pfa%d@test.invalid>" % i, (b"G0 a",)) for i in range(64)], 1000), [b"O"] * 64)
+        self.assertEqual(self.commit([article(b"<pfb%d@test.invalid>" % i, (b"G0 b",)) for i in range(64)], 1050), [b"O"] * 64)
+        self.assertEqual(self.invoke("pack", 1050).returncode, 0)
+        # 64 commits of 1 offer expire 2 old articles each: 1..32 finish group a, 33..64 finish group b.
+        feed = [article(b"<pf-new%d@test.invalid>" % i, (b"G0 b",)) for i in range(64)]
+        res = self.invoke("purge-fail", 2000, 1100, feed)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, b"O" * 64)
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            leg = db.execute("SELECT exp_gen FROM snapshot").fetchone()[0]
+            beg = bdb.execute("SELECT exp_gen FROM meta").fetchone()[0]
+            self.assertLessEqual(leg - beg, 1, (leg, beg))
+        # Restart with space restored must succeed and reconcile exp_gen.
+        self.assertEqual(self.invoke("policy", 2000).returncode, 0)
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(db.execute("SELECT exp_gen FROM snapshot").fetchone(),
+                             bdb.execute("SELECT exp_gen FROM meta").fetchone())
+
+    def test_failed_second_pack_commit_reconciles_before_next_pack(self):
+        # Finding 2: failed db COMMIT in packPass() leaves orphan block (11..40);
+        # reconcilePack() must remove it before packing late numbers (5, 12, 25).
+        first = [article(b"<f2-%d@test.invalid>" % n, (b"G%d a" % n,))
+                 for n in range(11, 41) if n not in (12, 25)]
+        late = [article(b"<f2-%d@test.invalid>" % n, (b"G%d a" % n,)) for n in (12, 25, 5)]
+        payload = (b"".join(struct.pack("!I", len(o)) + o for o in first) +
+                   struct.pack("!I", 0) +
+                   b"".join(struct.pack("!I", len(o)) + o for o in late))
+        res = subprocess.run([driver, self.path, "pack-fail2", "1000", "0"],
+                             input=payload, capture_output=True, timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for n in (5, 11, 12, 25, 40):
+            hdr = read_header(self.path, 1, n)
+            self.assertIsNotNone(hdr, f"missing header for #{n}")
+            self.assertIn(b"<f2-%d@test.invalid>" % n, hdr)
+
+    def test_wide_commits_pack_by_article_count(self):
+        # Finding 3: 25 commits of 1,024 articles (25,600 total) must trigger packing
+        # during the feed rather than waiting 32 commits and leaving staging unbounded.
+        offers = [article(b"<wp%d@test.invalid>" % i, (b"G0 a" if i % 2 == 0 else b"G0 b",))
+                  for i in range(25 * 1024)]
+        res = self.invoke("wide-pack", 1000, 1024, offers)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with closing(sqlite3.connect(self.path)) as db:
+            left = db.execute("SELECT count(*) FROM staging").fetchone()[0]
+            self.assertLessEqual(left, 4096, f"staging grew unbounded: {left}")
+
+    def test_quiet_group_packs_across_time_and_trims_on_expiry(self):
+        # Quiet group receiving 1 article/day stays in staging until PACK_AGE (4h),
+        # fills one block across 10 days (no 1-hour split), trims its oldest block
+        # when low passes half of it, and initialize() packs 5 years into one block.
+        t0 = 1_000_000_000
+        self.assertEqual(self.commit([article(b"<q0@test.invalid>", (b"G0 a",))], t0), [b"O"])
+        # 1 minute old: stays in staging, 0 blocks written.
+        res = self.invoke("pack-live", t0 + 60)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(int(res.stdout), 0)
+        with closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(bdb.execute("SELECT count(*) FROM block").fetchone(), (0,))
+        # 4 hours old: packs into 1 partial block.
+        self.assertGreater(int(self.invoke("pack-live", t0 + 4 * 3600).stdout), 0)
+        # 9 more days, 1 article/day: all 10 land in the SAME block (1..10).
+        for d in range(1, 10):
+            ts = t0 + d * 86400
+            self.assertEqual(self.commit([article(b"<q%d@test.invalid>" % d, (b"G0 a",))], ts), [b"O"])
+            self.assertGreater(int(self.invoke("pack-live", ts + 4 * 3600).stdout), 0)
+        with closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(bdb.execute("SELECT first_num,last_num FROM block WHERE group_id=1").fetchall(), [(1, 10)])
+        for n in range(1, 11):
+            self.assertIn(b"<q%d@test.invalid>" % (n - 1), read_header(self.path, 1, n))
+
+        # initialize() packs 100 articles spanning 5 years into ONE full block,
+        # and expiry trims it once low passes half (51..100).
+        snap = self.path.parent / "years-snap"
+        self.path = self.path.parent / "years-live"
+        with closing(sqlite3.connect(snap)) as db:
+            db.executescript(store.SCHEMA)
+            db.execute("INSERT INTO snapshot VALUES (1,0)")
+            db.execute("INSERT INTO newsgroup VALUES (1,X'61',1,100,1,0)")
+            for i in range(1, 101):
+                mid = b"<yr%d@test.invalid>" % i
+                hdr = b"Message-ID: " + mid + b"\r\nSubject: y\r\n"
+                db.execute("INSERT INTO article VALUES (?,?,?,?)", (i, hashlib.sha256(hdr).digest(), mid, hdr))
+                db.execute("INSERT INTO membership VALUES (1,?,?,?,100,2)", (i, i, t0 + i * 18 * 86400))
+            db.commit()
+        subprocess.run([writer, "init", snap, self.path], check=True, timeout=8)
+        with closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(bdb.execute("SELECT first_num,last_num FROM block WHERE group_id=1").fetchall(), [(1, 100)])
+        # Expire 1..49 (low becomes 50 < trimAt 51): hidden via membership, block still (1..100).
+        self.expire(t0 + 49 * 18 * 86400 + 1)
+        self.assertIsNone(read_header(self.path, 1, 49))
+        self.assertIn(b"<yr50@test.invalid>", read_header(self.path, 1, 50))
+        with closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(bdb.execute("SELECT first_num,last_num FROM block WHERE group_id=1").fetchall(), [(1, 100)])
+        # Expire 50 (low becomes 51 == trimAt): block trimmed to (51..100), dead prefix gone from disk.
+        self.expire(t0 + 50 * 18 * 86400 + 1)
+        with closing(sqlite3.connect(self.path)) as db, closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(bdb.execute("SELECT first_num,last_num,first_rcvd FROM block WHERE group_id=1").fetchall(),
+                             [(51, 100, t0 + 51 * 18 * 86400)])
+            self.assertEqual(db.execute("SELECT exp_gen FROM snapshot").fetchone(),
+                             bdb.execute("SELECT exp_gen FROM meta").fetchone())
+        for n in range(51, 101):
+            self.assertIn(b"<yr%d@test.invalid>" % n, read_header(self.path, 1, n))
+        # Expire the rest: 0 blocks left.
+        self.expire(t0 + 101 * 18 * 86400)
+        with closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
+            self.assertEqual(bdb.execute("SELECT count(*) FROM block").fetchone(), (0,))
+
+    def test_trim_after_pack_crash_keeps_next_block(self):
+        # Round 2 Finding 1: pack 1-10, lengthen to 1-20 with crash before db COMMIT,
+        # pack 11-220 (creates 11.. block behind 1-20), then expire 1-10 so 1-20 trims.
+        # Trimming 1-20 must not overwrite or hide the next block.
+        self.assertEqual(self.commit([article(b"<tr%d@test.invalid>" % i, (b"G0 a",)) for i in range(1, 11)], 1000), [b"O"] * 10)
+        self.assertEqual(self.invoke("pack", 1000).returncode, 0)
+        self.assertEqual(self.commit([article(b"<tr%d@test.invalid>" % i, (b"G0 a",)) for i in range(11, 21)], 1100), [b"O"] * 10)
+        self.assertEqual(self.invoke("pack-crash", 1100).returncode, -signal.SIGKILL)
+        self.assertEqual(self.commit([article(b"<tr%d@test.invalid>" % i, (b"G0 a",)) for i in range(21, 221)], 1200), [b"O"] * 200)
+        while int(self.invoke("pack", 1200).stdout) > 0:
+            pass
+        while self.expire(1050)[1]:
+            pass
+        for n in range(11, 221):
+            hdr = read_header(self.path, 1, n)
+            self.assertIsNotNone(hdr, f"missing header for #{n}")
+            self.assertIn(b"<tr%d@test.invalid>" % n, hdr)
+
+    def test_future_clock_article_does_not_block_per_group_expiry(self):
+        # Round 2 Finding 2 / ASK-61 (b): one article a year ahead must not block 27,000+
+        # expired articles behind it under --expire-ctl, and must not expire on its own.
+        ctl = self.path.parent / "future-dexpire.ctl"
+        ctl.write_text("*:x3\n")
+        env = {**os.environ, "EXPIRE_CTL": str(ctl), "DEFAULT_DAYS": "30"}
+        t0 = 1_700_000_000
+        self.assertEqual(self.commit([article(b"<fc-old%d@test.invalid>" % i, (b"G0 a",)) for i in range(5)], t0, env=env), [b"O"] * 5)
+        self.assertEqual(self.commit([article(b"<fc-fut@test.invalid>", (b"G0 a",))], t0 + 365 * 86400, env=env), [b"O"])
+        for d in range(30):
+            ts = t0 + 60 + d * 86400
+            self.assertEqual(self.commit([article(b"<fc-d%d-%d@test.invalid>" % (d, k), (b"G0 a",)) for k in range(100)], ts, env=env), [b"O"] * 100)
+        now = t0 + 30 * 86400
+        while self.expire(now, env=env)[1]:
+            pass
+        with closing(sqlite3.connect(self.path)) as db:
+            left = db.execute("SELECT count(*) FROM membership WHERE group_id=1").fetchone()[0]
+            too_old = db.execute("SELECT count(*) FROM membership WHERE group_id=1 AND received<?", (now - 3 * 86400,)).fetchone()[0]
+        self.assertEqual(too_old, 0)
+        self.assertEqual(left, 300)
+        # A group with ONLY an ahead-of-clock article must NOT expire on its own.
+        self.assertEqual(self.commit([article(b"<fc-b0@test.invalid>", (b"G0 b",))], t0 + 365 * 86400, env=env), [b"O"])
+        while self.expire(now, env=env)[1]:
+            pass
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM membership WHERE group_id=2").fetchone()[0], 1)
+
+    def test_clock_behind_at_start_does_not_wipe_store(self):
+        # ASK-61 (a): clock 1 year behind at start across multiple groups with expiry on and
+        # new articles arriving at the wrong time must delete nothing; when clock recovers, expiry resumes.
+        ctl = self.path.parent / "behind-dexpire.ctl"
+        ctl.write_text("*:x3\n")
+        env = {**os.environ, "EXPIRE_CTL": str(ctl), "DEFAULT_DAYS": "30"}
+        t_real = 2_000_000_000  # > wall clock so loadState() marks groups for initial check
+        t_wrong = t_real - 365 * 86400
+        self.assertEqual(self.commit([article(b"<cb-a%d@test.invalid>" % i, (b"G0 a",)) for i in range(20)], t_real, env=env), [b"O"] * 20)
+        self.assertEqual(self.commit([article(b"<cb-b%d@test.invalid>" % i, (b"G0 b",)) for i in range(20)], t_real, env=env), [b"O"] * 20)
+        # Boot with clock 1 year behind: expiry pass + incoming offers with expiry enabled delete nothing.
+        self.assertEqual(self.expire(t_wrong, env=env), (0, False))
+        self.assertEqual(self.commit([article(b"<cb-wa%d@test.invalid>" % i, (b"G0 a",)) for i in range(5)],
+                                     t_wrong, cutoff=t_wrong, env=env), [b"O"] * 5)
+        self.assertEqual(self.commit([article(b"<cb-wb%d@test.invalid>" % i, (b"G0 b",)) for i in range(5)],
+                                     t_wrong + 3600, cutoff=t_wrong + 3600, env=env), [b"O"] * 5)
+        self.assertEqual(self.expire(t_wrong + 7200, env=env), (0, False))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM membership").fetchone()[0], 50)
+        # Clock recovers to t_real + 4 days: fresh articles stay, old and wrong-clock articles expire normally.
+        t_ok = t_real + 4 * 86400
+        self.assertEqual(self.commit([article(b"<cb-ok%d@test.invalid>" % i, (b"G0 a", b"G0 b")) for i in range(3)],
+                                     t_ok, env=env), [b"O"] * 3)
+        while self.expire(t_ok, env=env)[1]:
+            pass
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT group_id,count(*) FROM membership GROUP BY group_id ORDER BY group_id").fetchall(),
+                             [(1, 3), (2, 3)])
+
+    def test_long_future_prefix_expires_with_due_tail(self):
+        # ASK-61 (c): 2,000 consecutive ahead-of-clock articles followed by normal ones must wait
+        # until the first normal article is due, then drain cleanly across multiple batches.
+        ctl = self.path.parent / "prefix-dexpire.ctl"
+        ctl.write_text("*:x3\n")
+        env = {**os.environ, "EXPIRE_CTL": str(ctl), "DEFAULT_DAYS": "30"}
+        t0 = 1_700_000_000
+        for b in range(4):
+            self.assertEqual(self.commit([article(b"<lp-f%d@test.invalid>" % (b * 500 + i), (b"G0 a",)) for i in range(500)],
+                                         t0 + 365 * 86400, env=env), [b"O"] * 500)
+        self.assertEqual(self.commit([article(b"<lp-old%d@test.invalid>" % i, (b"G0 a",)) for i in range(50)], t0, env=env), [b"O"] * 50)
+        self.assertEqual(self.commit([article(b"<lp-new%d@test.invalid>" % i, (b"G0 a",)) for i in range(10)], t0 + 29 * 86400, env=env), [b"O"] * 10)
+        # Before the first normal article is due (day 1): nothing expires, including the 2,000 ahead rows.
+        self.assertEqual(self.expire(t0 + 86400, env=env), (0, False))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM membership WHERE group_id=1").fetchone()[0], 2060)
+        # Once the normal tail is due (day 30): all 2,000 ahead + 50 old rows expire, 10 fresh remain.
+        while self.expire(t0 + 30 * 86400, env=env)[1]:
+            pass
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM membership WHERE group_id=1").fetchone()[0], 10)
+
+    def test_busy_single_group_staging_stays_level(self):
+        # Round 2 Finding 3: (a) 100% in one group with 1,100-byte headers and commits of 64;
+        # (b) 70% in one group with 1,100-byte headers and commits of 1,000. Staging stays level.
+        pad = b"Subject: " + b"x" * 1060 + b"\r\n"
+        # Case A: 100% in group a, 40,000 articles (625 commits of 64).
+        offers_a = [article(b"<ba%d@test.invalid>" % i, (b"G0 a",), extra=pad) for i in range(40_000)]
+        res = self.invoke("wide-pack", 1000, 64, offers_a, timeout=90)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with closing(sqlite3.connect(self.path)) as db:
+            left_a = db.execute("SELECT count(*) FROM staging").fetchone()[0]
+        self.assertLessEqual(left_a, 4096, f"100% busy group staging grew: {left_a}")
+        # Case B: 70% in group a, 30% in group b, 50,000 articles (50 commits of 1,000).
+        offers_b = [article(b"<bb%d@test.invalid>" % i, (b"G0 a" if (i % 10) < 7 else b"G0 b",), extra=pad)
+                    for i in range(50_000)]
+        res = self.invoke("wide-pack", 2000, 1000, offers_b, timeout=90)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with closing(sqlite3.connect(self.path)) as db:
+            left_b = db.execute("SELECT count(*) FROM staging").fetchone()[0]
+        self.assertLessEqual(left_b, 4096, f"70% busy group staging grew: {left_b}")
+
+    def test_late_articles_not_rescanned_on_pack(self):
+        # Round 2 Finding 4: after cleanAid passes late (keep=1) rows in staging,
+        # subsequent pack passes must not re-scan them.
+        b1 = [article(b"<lt-hi%d@test.invalid>" % n, (b"G%d a" % n,)) for n in range(50001, 50011)]
+        b2 = [article(b"<lt-lo%d@test.invalid>" % n, (b"G%d a" % n,)) for n in range(1, 1001)]
+        b3 = [article(b"<lt-n1-%d@test.invalid>" % n, (b"G%d a" % n,)) for n in range(50011, 50021)]
+        b4 = [article(b"<lt-n2-%d@test.invalid>" % n, (b"G%d a" % n,)) for n in range(50021, 50031)]
+        def pack_frames(items):
+            return b"".join(struct.pack("!I", len(o)) + o for o in items) + struct.pack("!I", 0)
+        payload = pack_frames(b1) + pack_frames(b2) + pack_frames(b3) + pack_frames(b4)
+        res = subprocess.run([driver, self.path, "late-steps", "1000", "0"],
+                             input=payload, capture_output=True, timeout=20)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        steps = int(res.stdout.strip())
+        self.assertLess(steps, 4000, f"pack re-scanned late rows: {steps} VM steps")
+
+    def test_expire_ctl_x0_refused(self):
+        # Round 2 Finding 5: x0 means never expire in dexpireover; refuse startup with pattern name.
+        ctl = self.path.parent / "x0-dexpire.ctl"
+        ctl.write_text("archive.*:x0\n*:x30\n")
+        try:
+            bad = subprocess.run([writer, "serve", self.path, "--retention-days", "30", "--expire-ctl", ctl],
+                                 capture_output=True, text=True, timeout=3)
+        except subprocess.TimeoutExpired:
+            self.fail("writer accepted x0 instead of refusing startup")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("archive.*", bad.stderr)
+        self.assertIn("x=0", bad.stderr)
 
 
 if __name__ == "__main__":

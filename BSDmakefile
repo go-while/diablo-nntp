@@ -40,12 +40,12 @@ ${LIB_OBJS} ${FILTER_OBJS} ${DR_OBJS} ${UTIL_OBJS} ${SUP_OBJS}: build-version.mk
 all: ${BINS} obj/libdreader.a
 .if defined(SQLITE_READER_LIBS)
 all: dbin/doverwriter
-dbin/doverwriter: util/doverwriter.c
+dbin/doverwriter: util/doverwriter.c obj/libfilter.a obj/libdiablo.a ${PROTOS}
 	@mkdir -p dbin
-	${CC} ${CPPFLAGS} ${CFLAGS} ${LDFLAGS} -o ${.TARGET} util/doverwriter.c ${SQLITE_READER_LIBS} -lcrypto
-obj/writer-test: tests/overview/writer_driver.c util/doverwriter.c
+	${CC} ${CPPFLAGS} ${CFLAGS} ${LDFLAGS} -o ${.TARGET} util/doverwriter.c ${LDLIBS} ${SQLITE_READER_LIBS} -lz
+obj/writer-test: tests/overview/writer_driver.c util/doverwriter.c obj/libfilter.a obj/libdiablo.a ${PROTOS}
 	@mkdir -p obj
-	${CC} ${CPPFLAGS} ${CFLAGS} ${LDFLAGS} -o ${.TARGET} tests/overview/writer_driver.c ${SQLITE_READER_LIBS} -lcrypto
+	${CC} ${CPPFLAGS} ${CFLAGS} ${LDFLAGS} -o ${.TARGET} tests/overview/writer_driver.c ${LDLIBS} ${SQLITE_READER_LIBS} -lz
 .endif
 obj/lib-protos.h: ${LIB_SRCS}
 	@mkdir -p obj
