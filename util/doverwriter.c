@@ -428,8 +428,8 @@ owner(const char *path)
 	    "CREATE TEMP TABLE touched(id INTEGER PRIMARY KEY);"
 	    "CREATE TEMP TABLE dirty_exp(id INTEGER PRIMARY KEY);"
 	    "CREATE TEMP TABLE blk_min(id INTEGER PRIMARY KEY,last_num INTEGER NOT NULL);"
-	    "CREATE TEMP TABLE gret(id INTEGER PRIMARY KEY,ret INTEGER NOT NULL,next_due INTEGER NOT NULL);"
-	    "CREATE INDEX temp.gret_due ON gret(next_due);"
+	    "CREATE TEMP TABLE gret(id INTEGER PRIMARY KEY,ret INTEGER NOT NULL,next_due INTEGER NOT NULL,first_rcvd INTEGER NOT NULL);"
+	    "CREATE INDEX temp.gret_due ON gret(next_due); CREATE INDEX temp.gret_rcvd ON gret(first_rcvd);"
 	    "CREATE TEMP TABLE unp(id INTEGER PRIMARY KEY,n INTEGER NOT NULL,first_aid INTEGER NOT NULL,first_rcvd INTEGER NOT NULL);"
 	    "CREATE INDEX temp.unp_n ON unp(n); CREATE INDEX temp.unp_old ON unp(first_aid); CREATE INDEX temp.unp_rcvd ON unp(first_rcvd);"
 	    "BEGIN IMMEDIATE; COMMIT") ||
@@ -456,7 +456,7 @@ static struct {
     sqlite3 *conn;
     const char *sql;
     sqlite3_stmt *stmt;
-} cache[96];
+} cache[128];
 static sqlite3_stmt *row;
 static int failed;
 
@@ -750,11 +750,13 @@ purgeBlocks(void)
 			int ok = decompressBlock(sqlite3_column_blob(row, 3), (size_t)sqlite3_column_bytes(row, 3), &eraw, &erlen);
 			resetRow();
 			if (ok) {
+			    Number nf = BSQL("SELECT first_num FROM block WHERE group_id=? AND first_num>? ORDER BY first_num LIMIT 1",
+				INT(gids[i]), INT(ef)) ? col(0) : INT64_MAX;
 			    size_t off = 0, ko = 0, ke = 0; Number kf = 0, kl = 0; int kept = 0;
 			    while (off + 12 <= erlen) {
 				Number en = (Number)unpack(eraw + off, 8); uint32_t el = (uint32_t)unpack(eraw + off + 8, 4);
 				if (!el || off + 12 + el > erlen) break;
-				if (en >= lows[i] && en <= pks[i]) { if (!kept) { kf = en; ko = off; } kl = en; ke = off + 12 + el; ++kept; }
+				if (en >= lows[i] && en <= pks[i] && en < nf) { if (!kept) { kf = en; ko = off; } kl = en; ke = off + 12 + el; ++kept; }
 				off += 12 + el;
 			    }
 			    if (!kept) {
@@ -953,7 +955,7 @@ packPass(int mode, Number now)
 static int
 retireGroups(Number now, int limit, int *more)
 {
-    Number gids[64], rets[64];
+    Number gids[64], rets[64], fcut = now > INT64_MAX - 86400 ? INT64_MAX : now + 86400;
     int ng = 0, mdel = 0, moreOrph = 0;
     int got = SQL("SELECT id,ret FROM gret WHERE next_due<? ORDER BY next_due LIMIT 64", INT(now));
     while (got && ng < 64) {
@@ -961,8 +963,16 @@ retireGroups(Number now, int limit, int *more)
 	got = sqlite3_step(row) == SQLITE_ROW;
     }
     resetRow();
+    if (ng < 64 && !failed) {
+	got = SQL("SELECT id,ret FROM gret WHERE first_rcvd>? AND next_due>=? LIMIT ?", INT(fcut), INT(now), INT(64 - ng));
+	while (got && ng < 64) {
+	    gids[ng] = col(0); rets[ng++] = col(1);
+	    got = sqlite3_step(row) == SQLITE_ROW;
+	}
+	resetRow();
+    }
     for (int i = 0; i < ng && mdel < limit && !failed; ++i) {
-	Number gcut = now - rets[i], nextDue = INT64_MAX;
+	Number gcut = now - rets[i], nextDue = INT64_MAX, nextRcvd = -1;
 	int doneGrp = 0;
 	while (mdel < limit && !doneGrp && !failed) {
 	    Number aids[256], firstNum = -1, lastNum = -1;
@@ -973,13 +983,15 @@ retireGroups(Number now, int limit, int *more)
 	    int rc = r ? SQLITE_ROW : (failed ? SQLITE_ERROR : SQLITE_DONE);
 	    while (rc == SQLITE_ROW) {
 		Number num = col(0), rcvd = col(1), aid = col(2);
-		if (rcvd < gcut && cnt < want) {
+		int due = rcvd < gcut || rcvd > fcut;
+		if (due && cnt < want) {
 		    if (firstNum < 0) firstNum = num;
 		    lastNum = num;
 		    aids[cnt++] = aid;
 		} else {
-		    if (rcvd >= gcut) {
+		    if (!due) {
 			nextDue = dueAt(rcvd, rets[i]);
+			nextRcvd = rcvd;
 			doneGrp = 1;
 		    }
 		    break;
@@ -1001,7 +1013,7 @@ retireGroups(Number now, int limit, int *more)
 	    }
 	}
 	if (doneGrp)
-	    SQL("UPDATE gret SET next_due=? WHERE id=?", INT(nextDue), INT(gids[i]));
+	    SQL("UPDATE gret SET next_due=?,first_rcvd=? WHERE id=?", INT(nextDue), INT(nextRcvd), INT(gids[i]));
     }
     if (ng < 64 && mdel < limit && !failed) {
 	SQL("INSERT OR IGNORE INTO gone SELECT id FROM article INDEXED BY article_time "
@@ -1119,9 +1131,9 @@ loadState(void)
 		const char *gname = (const char *)sqlite3_column_text(s, 1);
 		Number gid = sqlite3_column_int64(s, 0);
 		Number ret = groupRetention(gname ? gname : "", defaultRetention);
-		Number due = sqlite3_column_type(s, 2) == SQLITE_NULL
-		    ? INT64_MAX : dueAt(sqlite3_column_int64(s, 2), ret);
-		SQL("INSERT INTO gret VALUES (?,?,?)", INT(gid), INT(ret), INT(due));
+		Number fr = sqlite3_column_type(s, 2) == SQLITE_NULL ? -1 : sqlite3_column_int64(s, 2);
+		Number due = fr < 0 ? INT64_MAX : dueAt(fr, ret);
+		SQL("INSERT INTO gret VALUES (?,?,?,?)", INT(gid), INT(ret), INT(due), INT(fr));
 	    }
 	    failed |= rc != SQLITE_DONE;
 	} else
@@ -1393,8 +1405,9 @@ apply(Offer *offer, Number now)
 	    SQL("INSERT INTO membership VALUES (?,?,?,?,?,?)",
 		INT(p->group), INT(p->number), INT(article), INT(now), INT(r->size), INT(r->lines));
 	    if (useExpireCtl)
-		SQL("UPDATE gret SET next_due=CASE WHEN ?1>9223372036854775807-ret THEN 9223372036854775807 ELSE ?1+ret END "
-		    "WHERE id=?2 AND next_due>CASE WHEN ?1>9223372036854775807-ret THEN 9223372036854775807 ELSE ?1+ret END",
+		SQL("UPDATE gret SET next_due=min(next_due,CASE WHEN ?1>9223372036854775807-ret THEN 9223372036854775807 ELSE ?1+ret END),"
+		    "first_rcvd=CASE WHEN first_rcvd<0 THEN ?1 ELSE first_rcvd END "
+		    "WHERE id=?2 AND (first_rcvd<0 OR next_due>CASE WHEN ?1>9223372036854775807-ret THEN 9223372036854775807 ELSE ?1+ret END)",
 		    INT(now), INT(p->group));
 	    if (!keep)
 		SQL("INSERT INTO unp VALUES (?1,1,?2,?3) ON CONFLICT(id) DO UPDATE SET n=n+1,"

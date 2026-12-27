@@ -787,6 +787,50 @@ class Live(unittest.TestCase):
         with closing(sqlite3.connect(str(self.path) + ".blocks")) as bdb:
             self.assertEqual(bdb.execute("SELECT count(*) FROM block").fetchone(), (0,))
 
+    def test_trim_after_pack_crash_keeps_next_block(self):
+        # Round 2 Finding 1: pack 1-10, lengthen to 1-20 with crash before db COMMIT,
+        # pack 11-220 (creates 11.. block behind 1-20), then expire 1-10 so 1-20 trims.
+        # Trimming 1-20 must not overwrite or hide the next block.
+        self.assertEqual(self.commit([article(b"<tr%d@test.invalid>" % i, (b"G0 a",)) for i in range(1, 11)], 1000), [b"O"] * 10)
+        self.assertEqual(self.invoke("pack", 1000).returncode, 0)
+        self.assertEqual(self.commit([article(b"<tr%d@test.invalid>" % i, (b"G0 a",)) for i in range(11, 21)], 1100), [b"O"] * 10)
+        self.assertEqual(self.invoke("pack-crash", 1100).returncode, -signal.SIGKILL)
+        self.assertEqual(self.commit([article(b"<tr%d@test.invalid>" % i, (b"G0 a",)) for i in range(21, 221)], 1200), [b"O"] * 200)
+        while int(self.invoke("pack", 1200).stdout) > 0:
+            pass
+        while self.expire(1050)[1]:
+            pass
+        for n in range(11, 221):
+            hdr = read_header(self.path, 1, n)
+            self.assertIsNotNone(hdr, f"missing header for #{n}")
+            self.assertIn(b"<tr%d@test.invalid>" % n, hdr)
+
+    def test_future_clock_article_does_not_block_per_group_expiry(self):
+        # Round 2 Finding 2: with --expire-ctl, an article stamped >1 day in the future
+        # must be treated as due (like dexpireover) so later expired articles are not held back.
+        ctl = self.path.parent / "future-dexpire.ctl"
+        ctl.write_text("*:x3\n")
+        env = {**os.environ, "EXPIRE_CTL": str(ctl), "DEFAULT_DAYS": "30"}
+        t0 = 1_700_000_000
+        self.assertEqual(self.commit([article(b"<fc-old%d@test.invalid>" % i, (b"G0 a",)) for i in range(5)], t0, env=env), [b"O"] * 5)
+        self.assertEqual(self.commit([article(b"<fc-fut@test.invalid>", (b"G0 a",))], t0 + 365 * 86400, env=env), [b"O"])
+        self.assertEqual(self.commit([article(b"<fc-mid%d@test.invalid>" % i, (b"G0 a",)) for i in range(50)], t0 + 60, env=env), [b"O"] * 50)
+        self.assertEqual(self.commit([article(b"<fc-keep%d@test.invalid>" % i, (b"G0 a",)) for i in range(10)], t0 + 29 * 86400, env=env), [b"O"] * 10)
+        now = t0 + 30 * 86400
+        while self.expire(now, env=env)[1]:
+            pass
+        with closing(sqlite3.connect(self.path)) as db:
+            left = db.execute("SELECT count(*) FROM membership WHERE group_id=1").fetchone()[0]
+            too_old = db.execute("SELECT count(*) FROM membership WHERE group_id=1 AND received<?", (now - 3 * 86400,)).fetchone()[0]
+        self.assertEqual(too_old, 0)
+        self.assertEqual(left, 10)
+        # Also verify a future-stamped article as #1 (after restart) expires immediately.
+        self.assertEqual(self.commit([article(b"<fc-b0@test.invalid>", (b"G0 b",))], t0 + 365 * 86400, env=env), [b"O"])
+        while self.expire(now, env=env)[1]:
+            pass
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM membership WHERE group_id=2").fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
