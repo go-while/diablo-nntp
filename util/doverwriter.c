@@ -105,7 +105,12 @@ loadExpirePolicy(const char *path, Number days)
     for (OverExpire *ov = OvExBase; ov; ov = ov->oe_Next) {
 	if (ov->oe_InitArts != -2)
 	    hasA = 1;
-	if (!(ov->oe_ExpireDays <= 0.0) && (!longest || ov->oe_ExpireDays > longest->oe_ExpireDays))
+	if (ov->oe_ExpireDays != -2.0 && !(ov->oe_ExpireDays > 0.0)) {
+	    fprintf(stderr, "doverwriter: dexpire.ctl x=%.6g for %s (never expire) is not supported with --retention-days\n",
+		ov->oe_ExpireDays, ov->oe_Wild);
+	    return 0;
+	}
+	if (ov->oe_ExpireDays > 0.0 && (!longest || ov->oe_ExpireDays > longest->oe_ExpireDays))
 	    longest = ov;
     }
     if (longest && (!(longest->oe_ExpireDays <= (double)days) ||

@@ -862,10 +862,23 @@ class Live(unittest.TestCase):
             return b"".join(struct.pack("!I", len(o)) + o for o in items) + struct.pack("!I", 0)
         payload = pack_frames(b1) + pack_frames(b2) + pack_frames(b3) + pack_frames(b4)
         res = subprocess.run([driver, self.path, "late-steps", "1000", "0"],
-                             input=payload, capture_output=True, text=True, timeout=20)
+                             input=payload, capture_output=True, timeout=20)
         self.assertEqual(res.returncode, 0, res.stderr)
         steps = int(res.stdout.strip())
         self.assertLess(steps, 4000, f"pack re-scanned late rows: {steps} VM steps")
+
+    def test_expire_ctl_x0_refused(self):
+        # Round 2 Finding 5: x0 means never expire in dexpireover; refuse startup with pattern name.
+        ctl = self.path.parent / "x0-dexpire.ctl"
+        ctl.write_text("archive.*:x0\n*:x30\n")
+        try:
+            bad = subprocess.run([writer, "serve", self.path, "--retention-days", "30", "--expire-ctl", ctl],
+                                 capture_output=True, text=True, timeout=3)
+        except subprocess.TimeoutExpired:
+            self.fail("writer accepted x0 instead of refusing startup")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("archive.*", bad.stderr)
+        self.assertIn("x=0", bad.stderr)
 
 
 if __name__ == "__main__":
