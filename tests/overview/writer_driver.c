@@ -253,6 +253,40 @@ main(int argc, char **argv)
 		free(offers[i].body);
 	    }
 	}
+    } else if (!strcmp(mode, "late-steps")) {
+	/* Commit batch 1 (normal) + pack -> batch 2 (late keep=1) -> batch 3 (normal) + pack
+	 * -> batch 4 (normal) + pack, printing SQLite VM steps of the final packPass(). */
+	int phase = 0;
+	while (fread(prefix, 1, 4, stdin) == 4) {
+	    size_t n = unpack(prefix, 4);
+	    if (!n) {
+		if (count) {
+		    try(offers, count, now, 0);
+		    for (int i = 0; i < count; ++i) {
+			if (offers[i].result != 'O') return 1;
+			free(offers[i].body);
+		    }
+		    count = 0;
+		}
+		if (phase == 0 || phase == 2) {
+		    if (packPass(1, now) < 0) return 1;
+		} else if (phase == 3) {
+		    for (size_t i = 0; i < sizeof(cache)/sizeof(cache[0]) && cache[i].stmt; ++i)
+			sqlite3_stmt_status(cache[i].stmt, SQLITE_STMTSTATUS_VM_STEP, 1);
+		    if (packPass(1, now) <= 0) return 1;
+		    int steps = 0;
+		    for (size_t i = 0; i < sizeof(cache)/sizeof(cache[0]) && cache[i].stmt; ++i)
+			steps += sqlite3_stmt_status(cache[i].stmt, SQLITE_STMTSTATUS_VM_STEP, 0);
+		    printf("%d\n", steps);
+		}
+		++phase;
+		continue;
+	    }
+	    if (n > MAX_BODY || count >= COMMIT) return 1;
+	    offers[count].len = n;
+	    if (!(offers[count].body = malloc(n)) || fread(offers[count].body, 1, n, stdin) != n) return 1;
+	    ++count;
+	}
     } else if (!strcmp(mode, "blocked")) {
 	printf("%d\n", walBlocked(now, NULL));
     } else if (!strcmp(mode, "cancel-steps")) {

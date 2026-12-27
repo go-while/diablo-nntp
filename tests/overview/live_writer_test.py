@@ -69,10 +69,10 @@ class Live(unittest.TestCase):
             db.commit()
         subprocess.run([writer, "init", self.snapshot, self.path], check=True, timeout=8)
 
-    def invoke(self, mode, now, limit=256, offers=(), env=None):
+    def invoke(self, mode, now, limit=256, offers=(), env=None, timeout=15):
         payload = b"".join(struct.pack("!I", len(o))+o for o in offers)
         return subprocess.run([driver, self.path, mode, str(now), str(limit)],
-                              input=payload, capture_output=True, timeout=15, env=env)
+                              input=payload, capture_output=True, timeout=timeout, env=env)
 
     def commit(self, offers, now=None, mode="batch", cutoff=0, env=None):
         result = self.invoke(mode, int(time.time()) if now is None else now, cutoff, offers, env)
@@ -830,6 +830,42 @@ class Live(unittest.TestCase):
             pass
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM membership WHERE group_id=2").fetchone()[0], 0)
+
+    def test_busy_single_group_staging_stays_level(self):
+        # Round 2 Finding 3: (a) 100% in one group with 1,100-byte headers and commits of 64;
+        # (b) 70% in one group with 1,100-byte headers and commits of 1,000. Staging stays level.
+        pad = b"Subject: " + b"x" * 1060 + b"\r\n"
+        # Case A: 100% in group a, 40,000 articles (625 commits of 64).
+        offers_a = [article(b"<ba%d@test.invalid>" % i, (b"G0 a",), extra=pad) for i in range(40_000)]
+        res = self.invoke("wide-pack", 1000, 64, offers_a, timeout=90)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with closing(sqlite3.connect(self.path)) as db:
+            left_a = db.execute("SELECT count(*) FROM staging").fetchone()[0]
+        self.assertLessEqual(left_a, 4096, f"100% busy group staging grew: {left_a}")
+        # Case B: 70% in group a, 30% in group b, 50,000 articles (50 commits of 1,000).
+        offers_b = [article(b"<bb%d@test.invalid>" % i, (b"G0 a" if (i % 10) < 7 else b"G0 b",), extra=pad)
+                    for i in range(50_000)]
+        res = self.invoke("wide-pack", 2000, 1000, offers_b, timeout=90)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with closing(sqlite3.connect(self.path)) as db:
+            left_b = db.execute("SELECT count(*) FROM staging").fetchone()[0]
+        self.assertLessEqual(left_b, 4096, f"70% busy group staging grew: {left_b}")
+
+    def test_late_articles_not_rescanned_on_pack(self):
+        # Round 2 Finding 4: after cleanAid passes late (keep=1) rows in staging,
+        # subsequent pack passes must not re-scan them.
+        b1 = [article(b"<lt-hi%d@test.invalid>" % n, (b"G%d a" % n,)) for n in range(50001, 50011)]
+        b2 = [article(b"<lt-lo%d@test.invalid>" % n, (b"G%d a" % n,)) for n in range(1, 1001)]
+        b3 = [article(b"<lt-n1-%d@test.invalid>" % n, (b"G%d a" % n,)) for n in range(50011, 50021)]
+        b4 = [article(b"<lt-n2-%d@test.invalid>" % n, (b"G%d a" % n,)) for n in range(50021, 50031)]
+        def pack_frames(items):
+            return b"".join(struct.pack("!I", len(o)) + o for o in items) + struct.pack("!I", 0)
+        payload = pack_frames(b1) + pack_frames(b2) + pack_frames(b3) + pack_frames(b4)
+        res = subprocess.run([driver, self.path, "late-steps", "1000", "0"],
+                             input=payload, capture_output=True, text=True, timeout=20)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        steps = int(res.stdout.strip())
+        self.assertLess(steps, 4000, f"pack re-scanned late rows: {steps} VM steps")
 
 
 if __name__ == "__main__":

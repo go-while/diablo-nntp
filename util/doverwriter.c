@@ -60,7 +60,7 @@ static sqlite3 *db, *bdb;
 static int lockfd = -1;
 static struct stat identity;
 static volatile sig_atomic_t stopping;
-static Number packGen, expGen, bExpGen, staged, stagedSincePack;
+static Number packGen, expGen, bExpGen, staged, stagedSincePack, cleanAid;
 static int packDirty;
 static void (*stepHook)(const char *);
 static Byte *compBuf, *rawBuf;
@@ -349,7 +349,7 @@ initialize(const char *source, const char *path, const char *dir)
 	    "CREATE INDEX temp.unp_n ON unp(n); CREATE INDEX temp.unp_old ON unp(first_aid); CREATE INDEX temp.unp_rcvd ON unp(first_rcvd);") || !execSQL(unpFill) ||
 	!execOn(bdb, "COMMIT"))
 	goto out;
-    packGen = 0;
+    packGen = 0; cleanAid = INT64_MIN;
     int pr;
     while ((pr = packPass(1, 0)) > 0) {}
     if (pr < 0 || !execSQL("PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE; UPDATE snapshot SET pack_gen=0") ||
@@ -421,7 +421,7 @@ owner(const char *path)
 	fprintf(stderr, "doverwriter: database and blocks file do not match or are from different times\n");
 	return 0;
     }
-    bExpGen = beg; packDirty = 0; stagedSincePack = 0;
+    bExpGen = beg; packDirty = 0; stagedSincePack = 0; cleanAid = INT64_MIN;
     if (!execSQL("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;"
 	    "PRAGMA journal_size_limit=268435456; PRAGMA cache_size=-131072;"
 	    "CREATE TEMP TABLE gone(id INTEGER PRIMARY KEY);"
@@ -797,21 +797,25 @@ purgeBlocks(void)
     return 0;
 }
 
+typedef struct { Number gid, rem; int budget; } Todo;
+
 static int
-addTodo(Number *todo, int *ntodo, int *est, int capG, int capA, Number gid, Number cnt)
+addTodo(Todo *todo, int *ntodo, int *est, int capG, int capA, Number gid, Number cnt)
 {
     if (*ntodo >= capG || *est >= capA) return 0;
     for (int j = 0; j < *ntodo; ++j)
-	if (todo[j] == gid) return 1;
-    todo[(*ntodo)++] = gid;
-    *est += (int)(cnt > BLOCK_ARTS ? BLOCK_ARTS : cnt);
+	if (todo[j].gid == gid) return 1;
+    int take = cnt > capA - *est ? capA - *est : (int)cnt;
+    if (take < BLOCK_ARTS && cnt >= BLOCK_ARTS) take = BLOCK_ARTS;
+    todo[(*ntodo)++] = (Todo){ gid, cnt, take };
+    *est += take;
     return 1;
 }
 
 static int
 packPass(int mode, Number now)
 {
-    Number todo[256]; int ntodo = 0, est = 0;
+    Todo todo[256]; int ntodo = 0, est = 0;
     if (packDirty) {
 	if (!reconcilePack()) return -1;
 	packDirty = 0;
@@ -826,7 +830,7 @@ packPass(int mode, Number now)
     if (mode != 1 && staged > STAGING_CAP) {
 	/* Advance min(first_aid) so prefix deletion frees whole staging pages. */
 	more = SQL("SELECT id,n FROM unp ORDER BY first_aid ASC LIMIT 64");
-	while (more && addTodo(todo, &ntodo, &est, 80, 2304, col(0), col(1)))
+	while (more && addTodo(todo, &ntodo, &est, 80, 2560, col(0), col(1)))
 	    more = sqlite3_step(row) == SQLITE_ROW;
 	resetRow();
     }
@@ -843,76 +847,79 @@ packPass(int mode, Number now)
     int ndone = 0, naids = 0;
     Byte *raw = NULL; size_t rcap = 0;
     failed = !execOn(bdb, "BEGIN IMMEDIATE");
-    for (int t = 0; !failed && t < ntodo && naids + BLOCK_ARTS <= 2560; ++t) {
-	Number gid = todo[t], low = 1, pk = 0;
+    for (int t = 0; !failed && t < ntodo && naids < 2560; ++t) {
+	Number gid = todo[t].gid, rem = todo[t].rem, low = 1, pk = 0;
+	int gcnt = 0;
 	if (SQL("SELECT low,packed FROM newsgroup WHERE id=?", INT(gid))) { low = col(0); pk = col(1); }
-	Number nums[BLOCK_ARTS], rcvds[BLOCK_ARTS];
-	Byte *hdrs[BLOCK_ARTS]; size_t lens[BLOCK_ARTS]; int n = 0;
-	more = SQL("SELECT m.number,m.received,s.header FROM membership m "
-	    "JOIN staging s ON s.article_id=m.article_id WHERE m.group_id=? AND m.number>? AND s.keep=0 "
-	    "ORDER BY m.number LIMIT 128", INT(gid), INT(pk));
-	while (more && n < BLOCK_ARTS) {
-	    int l = sqlite3_column_bytes(row, 2); const void *h = sqlite3_column_blob(row, 2);
-	    if (l <= 0 || !h || !(hdrs[n] = malloc((size_t)l))) { failed = 1; break; }
-	    memcpy(hdrs[n], h, (size_t)l);
-	    nums[n] = col(0); rcvds[n] = col(1); lens[n++] = (size_t)l;
-	    more = sqlite3_step(row) == SQLITE_ROW;
-	}
-	resetRow();
-	if (failed || !n) {
-	    for (int k = 0; k < n; ++k) free(hdrs[k]);
-	    if (!failed) SQL("DELETE FROM unp WHERE id=?", INT(gid));
-	    continue;
-	}
-
-	size_t pre = 0; int kept = 0; Number bf = nums[0], br = rcvds[0], oldf = -1;
-	if (n < BLOCK_ARTS && BSQL("SELECT first_num,last_num,first_rcvd,data FROM block WHERE group_id=? ORDER BY first_num DESC LIMIT 1", INT(gid))) {
-	    Number ef = col(0), eln = col(1), er = col(2); Byte *eraw; size_t erlen;
-	    int ok = ef <= pk && (eln - ef + 1 < BLOCK_ARTS || sqlite3_column_bytes(row, 3) < 16384) &&
-		decompressBlock(sqlite3_column_blob(row, 3), (size_t)sqlite3_column_bytes(row, 3), &eraw, &erlen);
-	    resetRow();
-	    if (ok) {
-		size_t off = 0, ko = 0, ke = 0; Number kf = 0;
-		while (off + 12 <= erlen) {
-		    Number en = (Number)unpack(eraw + off, 8); uint32_t el = (uint32_t)unpack(eraw + off + 8, 4);
-		    if (!el || off + 12 + el > erlen) break;
-		    if (en >= low && en <= pk) { if (!kept) { kf = en; ko = off; } ke = off + 12 + el; ++kept; }
-		    off += 12 + el;
-		}
-		if (kept > 0 && kept < BLOCK_ARTS && (ke - ko) + 12 + lens[0] <= BLOCK_RAW &&
-		    growBuf(&raw, &rcap, (ke - ko) + BLOCK_RAW + MAX_HEADER)) {
-		    pre = ke - ko; memcpy(raw, eraw + ko, pre); bf = kf; br = er; oldf = ef;
-		} else kept = 0;
+	do {
+	    Number nums[BLOCK_ARTS], rcvds[BLOCK_ARTS];
+	    Byte *hdrs[BLOCK_ARTS]; size_t lens[BLOCK_ARTS]; int n = 0;
+	    more = SQL("SELECT m.number,m.received,s.header FROM membership m "
+		"JOIN staging s ON s.article_id=m.article_id WHERE m.group_id=? AND m.number>? AND s.keep=0 "
+		"ORDER BY m.number LIMIT 128", INT(gid), INT(pk));
+	    while (more && n < BLOCK_ARTS) {
+		int l = sqlite3_column_bytes(row, 2); const void *h = sqlite3_column_blob(row, 2);
+		if (l <= 0 || !h || !(hdrs[n] = malloc((size_t)l))) { failed = 1; break; }
+		memcpy(hdrs[n], h, (size_t)l);
+		nums[n] = col(0); rcvds[n] = col(1); lens[n++] = (size_t)l;
+		more = sqlite3_step(row) == SQLITE_ROW;
 	    }
-	}
-	int take = 0; size_t used = pre;
-	while (!failed && take < n && kept + take < BLOCK_ARTS) {
-	    if (kept + take > 0 && used + 12 + lens[take] > BLOCK_RAW) break;
-	    if (!growBuf(&raw, &rcap, used + 12 + lens[take])) { failed = 1; break; }
-	    packU(raw + used, (uint64_t)nums[take], 8); packU(raw + used + 8, (uint64_t)lens[take], 4);
-	    memcpy(raw + used + 12, hdrs[take], lens[take]);
-	    used += 12 + lens[take]; ++take;
-	}
-	Byte *comp = NULL; size_t clen = 0;
-	while (!failed) {
-	    if (!compressBlock(raw, used, &comp, &clen)) { failed = 1; break; }
-	    if (clen <= BLOCK_COMP || take <= 1) break;
-	    take /= 2; used = pre;
-	    for (int k = 0; k < take; ++k) used += 12 + lens[k];
-	}
-	if (!failed && clen > BLOCK_COMP && kept > 0) {
-	    kept = 0; oldf = -1; bf = nums[0]; br = rcvds[0]; take = 1; used = 12 + lens[0];
-	    packU(raw, (uint64_t)nums[0], 8); packU(raw + 8, (uint64_t)lens[0], 4);
-	    memcpy(raw + 12, hdrs[0], lens[0]);
-	    failed = !compressBlock(raw, used, &comp, &clen);
-	}
-	if (!failed) {
-	    BSQL("INSERT OR REPLACE INTO block VALUES (?,?,?,?,?)", INT(gid), INT(bf), INT(nums[take-1]), INT(br), BLOB(comp, clen));
-	    if (oldf >= 0 && oldf != bf) BSQL("DELETE FROM block WHERE group_id=? AND first_num=?", INT(gid), INT(oldf));
-	    done[ndone].gid = gid; done[ndone].newPk = nums[take-1]; done[ndone].cnt = take; ++ndone;
-	    naids += take;
-	}
-	for (int k = 0; k < n; ++k) free(hdrs[k]);
+	    resetRow();
+	    if (failed || !n || (gcnt > 0 && n < minN)) {
+		for (int k = 0; k < n; ++k) free(hdrs[k]);
+		if (!failed && !gcnt && !n) SQL("DELETE FROM unp WHERE id=?", INT(gid));
+		break;
+	    }
+
+	    size_t pre = 0; int kept = 0; Number bf = nums[0], br = rcvds[0], oldf = -1;
+	    if (!gcnt && n < BLOCK_ARTS && BSQL("SELECT first_num,last_num,first_rcvd,data FROM block WHERE group_id=? ORDER BY first_num DESC LIMIT 1", INT(gid))) {
+		Number ef = col(0), eln = col(1), er = col(2); Byte *eraw; size_t erlen;
+		int ok = ef <= pk && (eln - ef + 1 < BLOCK_ARTS || sqlite3_column_bytes(row, 3) < 16384) &&
+		    decompressBlock(sqlite3_column_blob(row, 3), (size_t)sqlite3_column_bytes(row, 3), &eraw, &erlen);
+		resetRow();
+		if (ok) {
+		    size_t off = 0, ko = 0, ke = 0; Number kf = 0;
+		    while (off + 12 <= erlen) {
+			Number en = (Number)unpack(eraw + off, 8); uint32_t el = (uint32_t)unpack(eraw + off + 8, 4);
+			if (!el || off + 12 + el > erlen) break;
+			if (en >= low && en <= pk) { if (!kept) { kf = en; ko = off; } ke = off + 12 + el; ++kept; }
+			off += 12 + el;
+		    }
+		    if (kept > 0 && kept < BLOCK_ARTS && (ke - ko) + 12 + lens[0] <= BLOCK_RAW &&
+			growBuf(&raw, &rcap, (ke - ko) + BLOCK_RAW + MAX_HEADER)) {
+			pre = ke - ko; memcpy(raw, eraw + ko, pre); bf = kf; br = er; oldf = ef;
+		    } else kept = 0;
+		}
+	    }
+	    int take = 0; size_t used = pre;
+	    while (!failed && take < n && kept + take < BLOCK_ARTS) {
+		if (kept + take > 0 && used + 12 + lens[take] > BLOCK_RAW) break;
+		if (!growBuf(&raw, &rcap, used + 12 + lens[take])) { failed = 1; break; }
+		packU(raw + used, (uint64_t)nums[take], 8); packU(raw + used + 8, (uint64_t)lens[take], 4);
+		memcpy(raw + used + 12, hdrs[take], lens[take]);
+		used += 12 + lens[take]; ++take;
+	    }
+	    Byte *comp = NULL; size_t clen = 0;
+	    while (!failed) {
+		if (!compressBlock(raw, used, &comp, &clen)) { failed = 1; break; }
+		if (clen <= BLOCK_COMP || take <= 1) break;
+		take /= 2; used = pre;
+		for (int k = 0; k < take; ++k) used += 12 + lens[k];
+	    }
+	    if (!failed && clen > BLOCK_COMP && kept > 0) {
+		kept = 0; oldf = -1; bf = nums[0]; br = rcvds[0]; take = 1; used = 12 + lens[0];
+		packU(raw, (uint64_t)nums[0], 8); packU(raw + 8, (uint64_t)lens[0], 4);
+		memcpy(raw + 12, hdrs[0], lens[0]);
+		failed = !compressBlock(raw, used, &comp, &clen);
+	    }
+	    if (!failed) {
+		BSQL("INSERT OR REPLACE INTO block VALUES (?,?,?,?,?)", INT(gid), INT(bf), INT(nums[take-1]), INT(br), BLOB(comp, clen));
+		if (oldf >= 0 && oldf != bf) BSQL("DELETE FROM block WHERE group_id=? AND first_num=?", INT(gid), INT(oldf));
+		pk = nums[take-1]; gcnt += take; naids += take; rem -= take;
+	    }
+	    for (int k = 0; k < n; ++k) free(hdrs[k]);
+	} while (!failed && gcnt < todo[t].budget && naids < 2560 && rem >= minN);
+	if (!failed && gcnt) { done[ndone].gid = gid; done[ndone].newPk = pk; done[ndone].cnt = gcnt; ++ndone; }
     }
     free(raw);
     if (!failed && ndone) BSQL("UPDATE meta SET pack_gen=?", INT(packGen + 1));
@@ -937,14 +944,24 @@ packPass(int mode, Number now)
     if (SQL("SELECT min(first_aid) FROM unp") && sqlite3_column_type(row, 0) != SQLITE_NULL)
 	floor = col(0);
     resetRow();
-    SQL("DELETE FROM staging WHERE keep=0 AND article_id<? "
-	"AND NOT EXISTS (SELECT 1 FROM membership m INDEXED BY membership_by_article "
-	"JOIN newsgroup g ON g.id=m.group_id WHERE m.article_id=staging.article_id AND m.number>g.packed)",
-	INT(floor));
-    int del = failed ? 0 : sqlite3_changes(db);
+    int del = 0;
+    Number nextClean = cleanAid;
+    if (floor > cleanAid && (cleanAid == INT64_MIN || floor - 1 > cleanAid)) {
+	SQL("DELETE FROM staging WHERE keep=0 AND article_id>?1 AND article_id<?2 "
+	    "AND NOT EXISTS (SELECT 1 FROM membership m INDEXED BY membership_by_article "
+	    "JOIN newsgroup g ON g.id=m.group_id WHERE m.article_id=staging.article_id AND m.number>g.packed)",
+	    INT(cleanAid), INT(floor));
+	del = failed ? 0 : sqlite3_changes(db);
+	nextClean = floor == INT64_MAX ? newest : floor - 1;
+	if (SQL("SELECT min(article_id) FROM staging WHERE article_id>?1 AND article_id<?2 AND keep=0",
+		INT(cleanAid), INT(floor)) && sqlite3_column_type(row, 0) != SQLITE_NULL)
+	    nextClean = col(0) - 1;
+	resetRow();
+    }
     SQL("UPDATE snapshot SET pack_gen=?", INT(packGen + 1));
     if (finishTransaction()) {
 	++packGen;
+	if (nextClean > cleanAid) cleanAid = nextClean;
 	staged = floor == INT64_MAX ? 0 : (staged > del ? staged - del : 0);
 	return naids;
     }
