@@ -24,6 +24,7 @@ Prototype void NNTPLast(Connection *conn, char **pptr);
 Prototype void NNTPNext(Connection *conn, char **pptr);
 Prototype void NNTPStat(Connection *conn, char **pptr);
 Prototype int SelectGroup(Connection *conn, const char *group);
+Prototype int StoreErrorReply(Connection *conn);
 Prototype int GroupBounds(Connection *conn, const char *group, artno_t *pbeg, artno_t *pend);
 Prototype void SetGroup(Connection *conn, const char *group, artno_t artBeg, artno_t artEnd);
 Prototype int ArtNoWindow(const char *group, artno_t *pbeg, artno_t *pend);
@@ -211,6 +212,8 @@ NNTPGroup(Connection *conn, char **pptr)
 	return;
     }
     if (SelectGroup(conn, group) < 0) {
+	if (StoreErrorReply(conn))
+	    return;
 	MBLogPrintf(conn, &conn->co_TMBuf, "411 No such group %s\r\n", ReplyEcho(group));
 	NNCommand(conn);
 	return;
@@ -495,6 +498,20 @@ SetGroup(Connection *conn, const char *group, artno_t artBeg, artno_t artEnd)
 	conn->co_ArtNo = 0;	/* empty: no current article */
 }
 
+/*
+ * StoreErrorReply() - no status line was sent yet: if the overview store
+ *		       failed (OverStoreFailed()), answer 403 and return 1.
+ */
+int
+StoreErrorReply(Connection *conn)
+{
+    if (!OverStoreFailed())
+	return(0);
+    MBLogPrintf(conn, &conn->co_TMBuf, OVERSTORE_ERROR);
+    NNCommand(conn);
+    return(1);
+}
+
 /* SelectGroup() - both, as GROUP does.  Returns 0, or -1 as GroupBounds() */
 int
 SelectGroup(Connection *conn, const char *group)
@@ -570,6 +587,8 @@ SqliteMove(Connection *conn, int forward)
 	else
 	    *cursor += forward ? 1 : -1;
     }
+    if (StoreErrorReply(conn))
+	return;
     if (found) {
 	FD_SET(conn->co_Desc->d_Fd, &WFds);
 	return;
@@ -918,6 +937,10 @@ NNArticleRetrieveByArtNo(Connection *conn, artno_t artNo, int current)
 		MBPrintf(&conn->co_TMBuf, ".\r\n");
 	    NNCommand(conn);
 	}
+    } else if (OverStoreFailed()) {
+	conn->co_ArtNo = saveArtNo;
+	MBLogPrintf(conn, &conn->co_TMBuf, OVERSTORE_ERROR);
+	NNCommand(conn);
     } else if (current) {
 	MBLogPrintf(conn, &conn->co_TMBuf, "420 Current article number is invalid\r\n");
 	NNCommand(conn);

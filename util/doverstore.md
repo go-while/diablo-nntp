@@ -105,10 +105,12 @@ make
 make dbin/doverstore-export
 ```
 
-If `readernocem` is on, drain the NoCeM queue before the conversion with
-`dnocem -Q /news/nocem/reader -r`. If `path_nocem` is not `/news/nocem`, use its
-directory. Then `ls /news/nocem/reader` must show no file. The snapshot reader
-leaves the queue alone.
+If `readernocem` is on, drain the NoCeM queue before the conversion. As the
+user that dreaderd runs as, run `dnocem -Q /news/nocem/reader -r`. If
+`path_nocem` in the reader's `diablo.config` is not `/news/nocem`, use `reader`
+in that directory. If dreaderd runs with `-C FILE`, add the same `-C FILE`:
+it can name another active file. Then `ls` of the same queue directory must
+show no file. The snapshot reader leaves the queue alone.
 
 Convert and verify the stopped reader's data as above. Keep the original
 tree for rollback. Use a private working copy of the matching `dactive.kp`

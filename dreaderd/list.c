@@ -799,6 +799,8 @@ NNTPListGroup(Connection *conn, char **pptr)
 	return;
     }
     if (GroupBounds(conn, group, &artBeg, &artEnd) < 0) {
+	if (StoreErrorReply(conn))
+	    return;
 	MBLogPrintf(conn, &conn->co_TMBuf, "411 No such group %s\r\n", ReplyEcho(group));
 	NNCommand(conn);
 	return;
@@ -911,7 +913,10 @@ NNListGroup(Connection *conn)
 
 	conn->co_Func = NNListGroup;
 	conn->co_State = "listgr";
-	if (!OverStoreReadRange(&range) || range.done) {
+	OverStoreReadRange(&range);
+	if (OverStoreFailed()) {
+	    NNTerminate(conn);
+	} else if (range.done) {
 	    MBPrintf(&conn->co_TMBuf, ".\r\n");
 	    NNCommand(conn);
 	} else {

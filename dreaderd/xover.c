@@ -418,13 +418,11 @@ NNStartListOverview(Connection *conn, const char *hdr, const char *ran, const ch
     if (conn->co_ListStrict && (ran == NULL || ran[0] != '<')) {
 	artno_t lbeg = conn->co_ArtBeg;
 	artno_t lend = conn->co_ArtEnd;
-	artno_t low;
 	artno_t high;
 	OverInfo *ov;
 	int none;
 
 	ArtNoWindow(conn->co_GroupName, &lbeg, &lend);
-	low = lbeg;
 	high = lend;
 	if (lbeg < conn->co_ListBegNo)
 	    lbeg = conn->co_ListBegNo;
@@ -434,17 +432,20 @@ NNStartListOverview(Connection *conn, const char *hdr, const char *ran, const ch
 	/*
 	 * In a full group a later number has the slot of each one up to
 	 * high - oh_MaxArts: look whether the list has an article there.
-	 * That is only the low mark; the SQLite store has no slots, but a
-	 * low mark without an article to list too.
+	 * The SQLite store has no slots, but GROUP's low mark is from the
+	 * converted index: no number below it is there.  The mark itself can
+	 * be without an article; the slots tell why, here it is none each time.
 	 */
 	if (!none && DOpts.ReaderOverSqlite) {
-	    none = (lend <= low) && emptyRange(conn->co_GroupName, lbeg, lend);
+	    none = (lend <= conn->co_ArtBeg) && emptyRange(conn->co_GroupName, lbeg, lend);
 	} else if (!none && (ov = GetOverInfo(conn->co_GroupName)) != NULL) {
 	    int full = (lend <= high - ov->ov_Head->oh_MaxArts);
 
 	    PutOverInfo(ov);
 	    none = full && emptyRange(conn->co_GroupName, lbeg, lend);
 	}
+	if (StoreErrorReply(conn))
+	    return;
 	if (none) {
 	    MBLogPrintf(conn, &conn->co_TMBuf, (ran != NULL) ?
 		"423 No articles in that range\r\n" :
@@ -468,6 +469,8 @@ NNStartListOverview(Connection *conn, const char *hdr, const char *ran, const ch
 	/* Try the bounded current-group overview lookup first. */
 	if (mid != NULL && strcmp(mid, "<>") != 0 && conn->co_GroupName != NULL)
 	    artNo = OverStoreFindMessageId(conn->co_GroupName, mid, READER_MSGID_SCAN);
+	if (StoreErrorReply(conn))
+	    return;
 	if (artNo < 0) {
 	    if (mode == COM_XHDR && mid != NULL && strcmp(mid, "<>") != 0) {
 		/* HEAD is queued on the existing nonblocking spool machinery.
@@ -673,6 +676,10 @@ ListOverviewRangeRun(Connection *conn)
 
     result = OverStoreReadRange(&range);
     conn->co_ListBegNo = range.next;
+    if (OverStoreFailed()) {
+	NNTerminate(conn);		/* no "." after a list with articles missing */
+	return(0);
+    }
     if (result == 0 && conn->co_ArtMode == COM_NEWNEWS)
 	return(1);			/* no overview for this group: the next one */
     if (result == 0 || pass.writeError) {
@@ -714,6 +721,10 @@ StartListOverviewMsgId(Connection *conn)
      * first field of the output).  Fetch the record and output it.
      */
     if (!OverStoreReadPoint(conn->co_GroupName, conn->co_ListBegNo, &point)) {
+	if (OverStoreFailed()) {
+	    NNTerminate(conn);
+	    return;
+	}
 	MBLogPrintf(conn, &conn->co_TMBuf, "430 No such article\r\n");
 	zfreeStr(&conn->co_MemPool, &conn->co_ListMsgId);
 	NNCommand(conn);

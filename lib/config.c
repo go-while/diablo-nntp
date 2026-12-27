@@ -418,11 +418,17 @@ LoadDiabloConfig(int ac, char **av)
 		    if (!strcasecmp(opt, "legacy") || !strcasecmp(opt, "sqlite")) {
 			DOpts.ReaderOverSqlite = !strcasecmp(opt, "sqlite");
 			optErr = 0;
+		    } else {
+			fprintf(stderr, "readeroverstore must be legacy or sqlite: %s\n", opt);
+			logit(LOG_CRIT, "readeroverstore must be legacy or sqlite: %s", opt);
 		    }
 		} else if (strcasecmp(cmd, "readeroverdb") == 0) {
 		    if (*opt == '/') {
 			strdupfree(&DOpts.ReaderOverDb, opt, NULL);
 			optErr = 0;
+		    } else {
+			fprintf(stderr, "readeroverdb must be an absolute path: %s\n", opt);
+			logit(LOG_CRIT, "readeroverdb must be an absolute path: %s", opt);
 		    }
 		} else if (strcasecmp(cmd, "readerovcache") == 0) {
 		    if (confRange(opt, 1, 65536, &DOpts.ReaderOvCache)) {

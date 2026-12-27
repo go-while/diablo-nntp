@@ -8,6 +8,7 @@
  */
 
 #include "defs.h"
+#include "overstore.h"
 
 Prototype void NNSpoolCommand1(Connection *conn);
 Prototype void NNFinishInterruptedSpool(Connection *conn);
@@ -290,7 +291,8 @@ NNGetLocal1(Connection *conn)
 			     * No requeue: the record is gone here, another
 			     * spool server cannot help.
 			     */
-			    NNFinishSReq(conn, "423 No such article number in this group\r\n", 0);
+			    NNFinishSReq(conn, OverStoreFailed() ? OVERSTORE_ERROR :
+				"423 No such article number in this group\r\n", 0);
 			    return;
 			}
 		    }
@@ -1096,7 +1098,8 @@ NNSpoolResponseScrap(Connection *conn)
     ServReq *sreq = conn->co_SReq;
     Connection *client = sreq->sr_CConn;
 
-    MBLogPrintf(client, &client->co_TMBuf, "423 No such article number in this group\r\n");
+    MBLogPrintf(client, &client->co_TMBuf, "%s", OverStoreFailed() ? OVERSTORE_ERROR :
+	"423 No such article number in this group\r\n");
     /* as NNFinishSReq(): the client's next command waits for its own turn */
     client->co_FCounter = 1;
     client->co_SReq = NULL;
