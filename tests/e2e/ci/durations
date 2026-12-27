@@ -1190,6 +1190,7 @@ TestPostClientTimeoutWholeArticle 31.29
 TestPostControlCancelWord 1.13
 TestPostHeaderDotLine 4.10
 TestPostHeaderDotLineModerated 2.42
+TestPostHeaderNulOrFold 1.23
 TestPostLineEndsToPostServer 0.06
 TestPostPipelinedCommandWhileQueued 48.07
 TestPostQueuedClientGoneNotOffered 51.06
@@ -1214,6 +1215,8 @@ TestReaderAuthinfoAfterLogin 0.06
 TestReaderAuthinfoCodes 0.06
 TestReaderAuthinfoNotLogged 0.10
 TestReaderAuthRejectKeepsMaster 4.50
+TestReaderBackendLongReaderdef 0.10
+TestReaderBackendUnknownReaderdef 0.10
 TestReaderBindHostPort 0.05
 TestReaderBodyByMessageIdNumber 0.07
 TestReaderBusySpoolServerIsAsked 13.00
@@ -1266,6 +1269,8 @@ TestReaderFullGroupLowMark 0.15
 TestReaderFullGroupLowMarkRecord 0.05
 TestReaderGeneralLogOwner 0.00
 TestReaderPipedLogKept 1.20
+TestReaderUnreadableDenyList 0.20
+TestReaderUnreadableRejectDb 0.20
 TestStartWithoutUserChange 7.00
 TestLogProgramStderr 1.00
 TestReaderGroupsHeaderDotLine 2.25
@@ -1647,3 +1652,4 @@ TestDexpireoverCompressAfterRewrite 1.00
 TestNewsgroupsTab 0.62
 TestNewsgroupsTabChecks 0.07
 TestFeederRefusedMessageID 0.55
+TestHostsPrefix 2.56
