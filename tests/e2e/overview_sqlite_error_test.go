@@ -131,7 +131,7 @@ func TestSQLiteReaderError(t *testing.T) {
 					t.Errorf("%d lines, then %v, want a closed connection (after some of the lines: %v)", len(lines), err, tc.part)
 				}
 			}
-			if l := generalLog(s); strings.Count(l, "readeroverdb: ") != logged+1 || !strings.Contains(l, "readeroverdb: e2e.test: ") {
+			if l := generalLog(s); strings.Count(l, "readeroverdb: ") != logged+1 || !strings.HasPrefix(l[strings.LastIndex(l, "readeroverdb: "):], "readeroverdb: e2e.test: ") {
 				t.Errorf("want one more line about e2e.test after %d:\n%s", logged, l)
 			}
 			if tc.code == 403 {

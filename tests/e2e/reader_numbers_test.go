@@ -467,9 +467,9 @@ func wantExportedLow(t *testing.T, s *Site, want int64) {
 
 // TestReaderFullGroupLongRange asks a full group for 10000 numbers and for 10001 below its low mark,
 // none of which has an article: dreaderd looks for one before the reply only up to 10000 numbers, in
-// every build (D-684). The SQLite reader answers the same, except for the low mark of GROUP alone when it
-// has no article: it cannot tell why, and answers 423 or 420 each time, as the native reader does when that
-// number shares its slot with the newest one. So it does in a group that is not full, too.
+// every build (D-684). The SQLite reader answers the same, except for a list that ends at the low mark of
+// GROUP and has no article: it cannot tell why, and answers 423 or 420 each time, as the native reader does
+// when that number shares its slot with the newest one. So it does in a group that is not full, too.
 func TestReaderFullGroupLongRange(t *testing.T) {
 	st, spool := spoolStore(t)
 	s := NewReaderSite(t, ReaderOptions{Spool: spool, Files: map[string]string{"dexpire.ctl": "*:x30:a512\n"}})
@@ -482,6 +482,7 @@ func TestReaderFullGroupLongRange(t *testing.T) {
 		{"OVER 1-10001", 224, 224}, {"HDR Message-ID 1-10001", 225, 225}, {"XOVER 1-10001", 224, 224},
 		{"OVER 2-10001", 423, 423}, {"HDR Message-ID 2-10001", 423, 423}, {"OVER 10488", 423, 423},
 		{"OVER 10489", 224, 423}, {"HDR Message-ID 10489", 225, 423}, {"OVER", 224, 420}, {"OVER 10489-10490", 224, 224},
+		{"OVER 10488-10489", 224, 423}, {"HDR Message-ID 10488-10489", 225, 423},
 	})
 
 	st, spool = spoolStore(t)
