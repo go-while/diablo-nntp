@@ -1096,8 +1096,15 @@ TestNocemTriggerReaderNoSignatureInBlock 1.68
 TestNocemTriggerReaderRepeatedNewsgroup 2.55
 TestNulTakethisFraming 0.12
 TestOfflineOverviewSQLite 8.00
+TestSQLiteLiveOverview 11.17
+TestSQLiteLiveRetry 0.85
+TestSQLiteLiveReusedNumber 2.00
+TestSQLiteLiveSlaveNumbers 2.00
+TestSQLiteLiveWriterAway 1.00
+TestSQLitePerGroupExpireMatchesReader 2.00
 TestOfflineOverviewSQLiteStaleRecord 2.40
 TestSQLiteReaderAgeLimit 2.00
+TestSQLiteLiveError 3.00
 TestSQLiteReaderConfig 0.10
 TestSQLiteReaderDisabled 0.02
 TestSQLiteReaderError 6.00
