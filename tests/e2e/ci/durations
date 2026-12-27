@@ -1207,6 +1207,8 @@ TestReaderAuthinfoAfterLogin 0.06
 TestReaderAuthinfoCodes 0.06
 TestReaderAuthinfoNotLogged 0.10
 TestReaderAuthRejectKeepsMaster 4.50
+TestReaderBackendLongReaderdef 0.10
+TestReaderBackendUnknownReaderdef 0.10
 TestReaderBindHostPort 0.05
 TestReaderBodyByMessageIdNumber 0.07
 TestReaderBusySpoolServerIsAsked 13.00
@@ -1259,6 +1261,8 @@ TestReaderFullGroupLowMark 0.15
 TestReaderFullGroupLowMarkRecord 0.05
 TestReaderGeneralLogOwner 0.00
 TestReaderPipedLogKept 1.20
+TestReaderUnreadableDenyList 0.20
+TestReaderUnreadableRejectDb 0.20
 TestStartWithoutUserChange 7.00
 TestLogProgramStderr 1.00
 TestReaderGroupsHeaderDotLine 2.25
