@@ -432,9 +432,10 @@ NNStartListOverview(Connection *conn, const char *hdr, const char *ran, const ch
 	/*
 	 * In a full group a later number has the slot of each one up to
 	 * high - oh_MaxArts: look whether the list has an article there.
-	 * The SQLite store has no slots, but GROUP's low mark is from the
-	 * converted index: no number below it is there.  The mark itself can
-	 * be without an article; the slots tell why, here it is none each time.
+	 * The SQLite store has no slots: look up to GROUP's low mark.  An
+	 * old article whose slot was not used again can be below it, and the
+	 * mark itself can be without one.  The slots tell why; here an empty
+	 * list is 423 or 420 each time.
 	 */
 	if (!none && DOpts.ReaderOverSqlite) {
 	    none = (lend <= conn->co_ArtBeg) && emptyRange(conn->co_GroupName, lbeg, lend);
