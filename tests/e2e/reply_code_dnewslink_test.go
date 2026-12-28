@@ -192,16 +192,28 @@ func TestDnewslinkCheck431Twice(t *testing.T) {
 
 // TestDnewslinkCheck431DuringReplay: the peer answers the first CHECK of every article with 431.
 // After 80 defers (MAXDEFER 100 less 20) dnewslink starts sending the deferred ones while other
-// articles still wait for their reply; a 431 to one of those comes while the defers are sent,
-// when no second defer is taken. It counts as 238 then and the article goes with TAKETHIS:
-// all 120 articles reach the peer and none is dropped as "error-doubledefer". Fails on 1d9180c4
-// (an earlier head of this change), where such a 431 asked for a defer and the article was lost.
+// articles still wait for their reply; a 431 to one of those comes while the defers are sent.
+// It is deferred as well and offered again (D-693): the peer gets no TAKETHIS without a 238 to
+// the CHECK before it, which it would answer 439, and all 300 articles reach it. Before D-693 the
+// 431 counted as 238, and the article was lost with the 439.
+// "closed": the peer leaves four CHECKs without an answer and closes the connection at the first
+// CHECK of the replay. The four are offered again on the next connection, still during the replay,
+// and their first answer is 431.
 func TestDnewslinkCheck431DuringReplay(t *testing.T) {
-	const n = 120
+	for _, window := range []string{"16", "128"} {
+		t.Run(window, func(t *testing.T) { testDnewslinkCheck431DuringReplay(t, window, 0) })
+		t.Run(window+" closed", func(t *testing.T) { testDnewslinkCheck431DuringReplay(t, window, 4) })
+	}
+}
+
+func testDnewslinkCheck431DuringReplay(t *testing.T, window string, hold int) {
+	const n = 300
 	s := NewSite(t, SiteOptions{NoStart: true})
 	dnlSpool(t, s)
 	var mu sync.Mutex
 	seen := map[string]bool{}
+	wanted := map[string]bool{} // CHECK answered 238
+	refused, held, closed := 0, 0, hold == 0
 	taken := map[string]bool{}
 	srv := fakeserver.New(t, fakeserver.Options{Greeting: "200 fake", Handler: fakeserver.LineHandler(func(_ *fakeserver.Conn, line string) ([]string, bool) {
 		l := strings.ToLower(strings.TrimSpace(line))
@@ -212,12 +224,25 @@ func TestDnewslinkCheck431DuringReplay(t *testing.T) {
 		case strings.HasPrefix(l, "mode stream"):
 			return []string{"203 stream ok"}, false
 		case strings.HasPrefix(l, "check ") && len(f) > 1:
+			if !closed && seen[f[1]] {
+				closed = true
+				return nil, true
+			}
+			if held < hold && len(seen) >= 70 {
+				held++
+				return nil, false
+			}
 			if !seen[f[1]] {
 				seen[f[1]] = true
 				return []string{"431 " + f[1] + " later"}, false
 			}
+			wanted[f[1]] = true
 			return []string{"238 " + f[1]}, false
 		case strings.HasPrefix(l, "takethis ") && len(f) > 1:
+			if !wanted[f[1]] {
+				refused++
+				return []string{"439 " + f[1]}, false
+			}
 			taken[f[1]] = true
 			return []string{"239 " + f[1]}, false
 		case strings.HasPrefix(l, "quit"):
@@ -233,15 +258,21 @@ func TestDnewslinkCheck431DuringReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, err := s.TryRun("dnewslink", "-Aall", "-N", "1", "-S", "0", "-b", "out.S%05d", "-h", "127.0.0.1",
-		"-P", strconv.Itoa(srv.Port()), "-t", "5", "-w", "1", "-M", "20")
+		"-P", strconv.Itoa(srv.Port()), "-t", "5", "-w", "1", "-M", window)
 	t.Logf("dnewslink: err=%v\n%s", err, out)
 	log := rcuFeedlog(s)
 	if strings.Contains(log, "doubledefer") {
 		t.Errorf("an article was dropped as a second defer during the replay:\n%s", log)
 	}
 	mu.Lock()
-	got := len(taken)
+	got, bad, open := len(taken), refused, held
 	mu.Unlock()
+	if want := 1 + min(hold, 1); open != hold || srv.Accepted() != want {
+		t.Errorf("%d CHECKs without an answer, want %d; %d connections, want %d", open, hold, srv.Accepted(), want)
+	}
+	if bad != 0 {
+		t.Errorf("%d TAKETHIS after a 431 to the CHECK", bad)
+	}
 	if got != n {
 		t.Errorf("%d of the %d articles reached the peer with TAKETHIS, want all", got, n)
 	}
