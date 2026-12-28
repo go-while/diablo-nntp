@@ -105,9 +105,9 @@ func TestIfilterHashfeedGlobalGroups(t *testing.T) {
 	}
 }
 
-// TestIfilterHashfeedReload: a session that is open takes a changed share with its first command after
-// the minute in which dnewsfeeds is at least 10 s old, not before. An article that got 238 before
-// is refused with 439 if it comes after that. Takes up to a minute and a quarter.
+// TestIfilterHashfeedReload: a session that is open takes a changed share with its first command in a
+// new minute once dnewsfeeds is at least 10 s old. Right after the change it has the old one. An
+// article that got 238 before is refused with 439 if it comes after that. Takes up to a minute and a quarter.
 func TestIfilterHashfeedReload(t *testing.T) {
 	s := NewSite(t, SiteOptions{Newsfeeds: ifilterShare("", "    hashfeed 1/2\n")})
 	p := s.Peer(t)

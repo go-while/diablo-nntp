@@ -458,7 +458,8 @@
 #			hashfeed 1/4
 #		end
 #
-#	and the others have 2/4, 3/4 and 4/4.
+#	and the others have 2/4, 3/4 and 4/4.  If there is an IFILTER label
+#	already, add the line to that one: of two, only the last counts.
 #
 #	The group lines of GLOBAL count in IFILTER too.  With "addgroup *"
 #	in GLOBAL, this label refuses every article: put "delgroup *" in
@@ -466,6 +467,9 @@
 #
 #	A peer that sends TAKETHIS without CHECK sends the articles of the
 #	other shares for nothing.
+#
+#	Do not use such a feeder as the post server of dreaderd: it refuses
+#	the posts of the other shares, and they are not offered elsewhere.
 #
 #	A hashfeed in the outgoing labels or in dspool.ctl of such a feeder
 #	must use another part of the hash, for example 1/4:4.  With the same
