@@ -449,6 +449,24 @@
 #	newsfeed streams to a spool server.  I've yet to think of a fourth
 #	tier, but the code fully supports it.
 #
+#	In the IFILTER label, hashfeed lets several feeders share the
+#	incoming articles.  It names the share that is KEPT; the feeder
+#	refuses all others (435, 438 or 439).  With four feeders that get
+#	the same offers, the first one has
+#
+#		label	IFILTER
+#			hashfeed 1/4
+#		end
+#
+#	and the others have 2/4, 3/4 and 4/4.
+#
+#	The group lines of GLOBAL count in IFILTER too.  With "addgroup *"
+#	in GLOBAL, this label refuses every article: put "delgroup *" in
+#	it, before its other group lines.
+#
+#	A peer that sends TAKETHIS without CHECK sends the articles of the
+#	other shares for nothing.
+#
 #  inhost	Y	-
 #
 #	Specify the hostnames that are allowed to make incoming

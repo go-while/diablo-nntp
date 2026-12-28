@@ -138,6 +138,10 @@
 	transaction rate will increase dramatically and diablo will generally 
 	be able to cleanup the backlogs very quickly after that.
 
+	If one feeder cannot keep up with a full feed, several can share it:
+	each gets the same offers and keeps its part of them, by Message-ID.
+	See hashfeed, for the IFILTER label, in samples/dnewsfeeds.
+
 
 
 		SPAMALIAS OPTION IN DNEWSFEEDS
