@@ -467,6 +467,10 @@
 #	A peer that sends TAKETHIS without CHECK sends the articles of the
 #	other shares for nothing.
 #
+#	A hashfeed in the outgoing labels or in dspool.ctl of such a feeder
+#	must use another part of the hash, for example 1/4:4.  With the same
+#	part, 1/4 in both, all its articles go to one of the four.
+#
 #  inhost	Y	-
 #
 #	Specify the hostnames that are allowed to make incoming
