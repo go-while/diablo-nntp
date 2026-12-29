@@ -155,7 +155,11 @@ static int DnsSockType = SOCK_STREAM;
  * first.  New connections (and a proxied client's first lookup) are queued
  * only while the expected wait is within half of readerdnswait, up to
  * readerdnsqueue of them and below a fd cap; otherwise they get 400 at
- * once.  Nothing waits longer than readerdnswait.
+ * once.  With 2 workers or more, one with a known name counts only others
+ * like it, so up to twice readerdnsqueue can wait.  Nothing waits longer
+ * than readerdnswait.  A request that needs lookups also waits while they
+ * take all workers but one, see DnsLookupFree(); requests with a known name
+ * go past it then.
  */
 typedef struct DnsQ {
     struct DnsQ *dq_Next;
@@ -2554,6 +2558,41 @@ DnsYoungestScan(ForkDesc *desc)
 	DnsYoungest = desc->d_SendMs;
 }
 
+/*
+ * Lookups get all workers but one: they can be slow, and logins and clients
+ * with a known name need a worker too.
+ */
+static int
+DnsLookupMax(void)
+{
+    return((NumDnsForks > 1) ? NumDnsForks - 1 : 1);
+}
+
+static int DnsLookups;		/* workers busy with a lookup */
+
+static void
+DnsLookupScan(ForkDesc *desc)
+{
+    DnsLookups += (desc->d_Count > 0 && !desc->d_SendKnown);
+}
+
+static int
+DnsLookupFree(void)
+{
+    DnsLookups = 0;
+    ScanThreads(THREAD_DNS, DnsLookupScan);
+    return(DnsLookups < DnsLookupMax());
+}
+
+/* no lookup needed: the result of its connection, or the DNS cache */
+static int
+DnsKnown(const DnsRes *res, const void *sa)
+{
+    return((res != NULL && (res->dr_Lookup & DL_MASK) != DL_NONE &&
+		(res->dr_Lookup & DL_TEMP) == 0) || DnsCacheHas(sa));
+}
+
+/* the time per request, over the workers that take such requests now */
 static void
 DnsReqMs(double now, double *lookup, double *known)
 {
@@ -2563,9 +2602,13 @@ DnsReqMs(double now, double *lookup, double *known)
     ScanThreads(THREAD_DNS, DnsYoungestScan);
     if (DnsYoungest > 0 && now - DnsYoungest > *lookup)
 	*lookup = now - DnsYoungest;
+    *lookup /= DnsLookupMax();
+    (void)DnsLookupFree();
+    if (DnsLookups < NumDnsForks)
+	*known /= NumDnsForks - DnsLookups;
 }
 
-/* worker time of the requests in a queue */
+/* time for the requests in a queue, see DnsReqMs() */
 static double
 DnsQWork(const DnsQList *ql, double lookup, double known)
 {
@@ -2577,7 +2620,10 @@ DnsQWork(const DnsQList *ql, double lookup, double known)
  * for a worker?  Not when the queue is at readerdnsqueue, its descriptor
  * is above the cap, or the expected wait is beyond half of readerdnswait:
  * the work queued ahead of it and its own over the workers, or the age of
- * the oldest one waiting.  Returns 0 or the DQR_ reason.
+ * the oldest one waiting.  With 2 workers or more, one with a known name
+ * passes the lookups in the queue: they count neither for its limit nor for
+ * its wait.  Never more than twice readerdnsqueue wait.  Returns 0 or the
+ * DQR_ reason.
  */
 static int
 DnsQAdmit(int fd, int known)
@@ -2586,17 +2632,23 @@ DnsQAdmit(int fd, int known)
     double lookup;
     double kms;
     double est;
+    int pass = (known && NumDnsForks > 1);
 
     if (NumDnsForks <= 0)
 	return(DQR_NOWORKER);
     if (fd >= DnsQFdCap)
 	return(DQR_FDS);
-    if (DnsQNew.ql_Len >= DOpts.ReaderDnsQueue)
+    /* a name can leave the DNS cache while its connection keeps its place */
+    if (DnsQNew.ql_Len >= 2 * DOpts.ReaderDnsQueue ||
+	    (pass ? DnsQNew.ql_Known : DnsQNew.ql_Len) >= DOpts.ReaderDnsQueue)
 	return(DQR_FULL);
     DnsReqMs(now, &lookup, &kms);
-    est = (DnsQWork(&DnsQAuth, lookup, kms) + DnsQWork(&DnsQNew, lookup, kms) +
-	    (known ? kms : lookup)) / NumDnsForks;
-    if (DnsQNew.ql_Head != NULL && now - DnsQNew.ql_Head->dq_When > est)
+    if (pass)
+	lookup = 0;
+    est = DnsQWork(&DnsQAuth, lookup, kms) + DnsQWork(&DnsQNew, lookup, kms) +
+	    (known ? kms : lookup);
+    if (DnsQNew.ql_Head != NULL && (!pass || DnsQNew.ql_Head->dq_Known) &&
+	    now - DnsQNew.ql_Head->dq_When > est)
 	est = now - DnsQNew.ql_Head->dq_When;
     /* half the limit: the estimate lags when the workers slow down */
     if (est > DOpts.ReaderDnsWait * 500.0)
@@ -2668,6 +2720,7 @@ SendDns(int fd, struct sockaddr_in *rsin, DnsRes *dres)
 #endif
 {
     int known;
+    int lookups;
     int r;
 
     ++ConnectCount;
@@ -2693,6 +2746,9 @@ SendDns(int fd, struct sockaddr_in *rsin, DnsRes *dres)
 	return;
     }
 
+    known = DnsKnown(dres, rsin);
+    lookups = DnsLookupFree();
+
     /*
      * An AUTHINFO login of a greeted client waits only behind other
      * AUTHINFO logins, never behind new connections.  There is at most
@@ -2702,12 +2758,14 @@ SendDns(int fd, struct sockaddr_in *rsin, DnsRes *dres)
     if (dres != NULL && dres->dr_AuthUser[0] &&
 	    !((dres->dr_Flags & DF_ISPROXIED) &&
 	      (dres->dr_Lookup & DL_MASK) == DL_NONE)) {
-	if (DnsQAuth.ql_Head == NULL && TrySendDns(fd, rsin, dres))
+	if ((lookups ? DnsQAuth.ql_Head == NULL :
+			known && DnsQAuth.ql_Known == 0) &&
+		TrySendDns(fd, rsin, dres))
 	    return;
 	if (fd >= DnsQAuthFdCap) {
 	    DnsRefuseLog(DQR_FDS);
 	    DnsTooBusy(fd);
-	} else if (!DnsQAdd(&DnsQAuth, fd, rsin, dres, 1)) {
+	} else if (!DnsQAdd(&DnsQAuth, fd, rsin, dres, known)) {
 	    DnsRefuseLog(DQR_FULL);
 	    DnsTooBusy(fd);
 	}
@@ -2719,14 +2777,10 @@ SendDns(int fd, struct sockaddr_in *rsin, DnsRes *dres)
      * address (PROXY or "proxied", no AUTHINFO yet): admission and the
      * new-connection queue.
      */
-    if (DnsQAuth.ql_Head == NULL && DnsQNew.ql_Head == NULL &&
+    if ((lookups ? DnsQAuth.ql_Head == NULL && DnsQNew.ql_Head == NULL :
+		    known && DnsQAuth.ql_Known + DnsQNew.ql_Known == 0) &&
 	    TrySendDns(fd, rsin, dres))
 	return;
-    if (dres != NULL)
-	known = (dres->dr_Lookup & DL_MASK) != DL_NONE &&
-		(dres->dr_Lookup & DL_TEMP) == 0;
-    else
-	known = DnsCacheHas((struct sockaddr *)rsin);
     if ((r = DnsQAdmit(fd, known)) != 0)
 	DnsRefuseNew(fd, r);
     else if (!DnsQAdd(&DnsQNew, fd, rsin, dres, known))
@@ -2748,6 +2802,18 @@ DnsQRemove(DnsQList *ql, DnsQ **pdq)
     --ql->ql_Len;
     ql->ql_Known -= dq->dq_Known;
     free(dq);
+}
+
+/*
+ * The name of a client that waits can come into the DNS cache or leave it.
+ */
+static void
+DnsQRefresh(DnsQList *ql, DnsQ *dq)
+{
+    int known = DnsKnown(dq->dq_HasRes ? &dq->dq_Res : NULL, &dq->dq_RSin);
+
+    ql->ql_Known += known - dq->dq_Known;
+    dq->dq_Known = known;
 }
 
 static void
@@ -2773,23 +2839,32 @@ DnsQTrim(double now)
     double lookup;
     double kms;
     double work;
+    double kwork;	/* of those with a known name: they wait for no other */
     DnsQ **pdq;
     DnsQ *dq;
 
     if (NumDnsForks <= 0)
 	return;
     DnsReqMs(now, &lookup, &kms);
+    for (dq = DnsQAuth.ql_Head; dq != NULL; dq = dq->dq_Next)
+	DnsQRefresh(&DnsQAuth, dq);
     work = DnsQWork(&DnsQAuth, lookup, kms);
+    kwork = DnsQWork(&DnsQAuth, 0, kms);
     for (pdq = &DnsQNew.ql_Head; (dq = *pdq) != NULL; ) {
-	double ms = dq->dq_Known ? kms : lookup;
+	double ms;
 
-	if (now - dq->dq_When + (work + ms) / NumDnsForks >
+	DnsQRefresh(&DnsQNew, dq);
+	ms = dq->dq_Known ? kms : lookup;
+	if (now - dq->dq_When +
+		((dq->dq_Known && NumDnsForks > 1) ? kwork : work) + ms >
 		DOpts.ReaderDnsWait * 1000.0) {
 	    DnsRefuseLog(DQR_WAIT);
 	    DnsTooBusy(dq->dq_Fd);
 	    DnsQRemove(&DnsQNew, pdq);
 	} else {
 	    work += ms;
+	    if (dq->dq_Known)
+		kwork += ms;
 	    pdq = &dq->dq_Next;
 	}
     }
@@ -2797,24 +2872,39 @@ DnsQTrim(double now)
 
 /*
  * Hand queued requests to free workers.  Returns 0 when a worker ran out.
+ * Requests that must leave the last worker free (DnsLookupFree()) keep their
+ * place and do not hold up the others.
  */
 static int
 DnsQDispatch(DnsQList *ql)
 {
+    DnsQ **pdq = &ql->ql_Head;
     DnsQ *dq;
+    int lookups = 1;
 
-    while ((dq = ql->ql_Head) != NULL) {
+    while ((dq = *pdq) != NULL) {
+	int hold;
 	char c;
 
 	if (ql == &SlotQ && !SlotForNew())
 	    return(1);		/* there may be a worker, but no slot */
+	DnsQRefresh(ql, dq);
+	if (!dq->dq_Known && lookups)
+	    lookups = DnsLookupFree();
+	hold = (!dq->dq_Known && !lookups);
+	if (hold && pdq != &ql->ql_Head) {
+	    pdq = &dq->dq_Next;
+	    continue;
+	}
 	if (recv(dq->dq_Fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
 	    /* the client closed while waiting */
 	    close(dq->dq_Fd);
-	    DnsQRemove(ql, &ql->ql_Head);
+	    DnsQRemove(ql, pdq);
+	} else if (hold) {
+	    pdq = &dq->dq_Next;
 	} else if (TrySendDns(dq->dq_Fd, (void *)&dq->dq_RSin,
 				dq->dq_HasRes ? &dq->dq_Res : NULL)) {
-	    DnsQRemove(ql, &ql->ql_Head);
+	    DnsQRemove(ql, pdq);
 	} else {
 	    return(0);		/* no free worker; keep the order */
 	}
@@ -2924,13 +3014,13 @@ SlotQAdd(ForkDesc *desc, const DnsRes *dres)
     res.dr_LookupAddr = dres->dr_LookupAddr;
     memcpy(res.dr_VServer, dres->dr_VServer, sizeof(res.dr_VServer));
     last = SlotQ.ql_Tail;
-    if (!DnsQAdd(&SlotQ, desc->d_FdPend, (void *)&desc->d_SaveRSin, &res, 1))
+    if (!DnsQAdd(&SlotQ, desc->d_FdPend, (void *)&desc->d_SaveRSin, &res,
+			(res.dr_Lookup & DL_MASK) != DL_NONE))
 	return(0);
 
     /*
-     * Its place is that of its arrival, also when its lookup took longer than
-     * those of later clients: the lookups of new clients start in the order
-     * in which they were accepted.
+     * Its place is that of the time at which it was sent to a DNS worker, also
+     * when its lookup took longer than those of clients sent later.
      */
     dq = *last;
     dq->dq_When = desc->d_SendMs;

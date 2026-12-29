@@ -620,6 +620,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-693](#d-693-dnewslink-sends-an-article-after-a-431-to-its-check-while-deferred-ones-are-sent-again) | Low | dnewslink sends an article after a 431 to its CHECK while deferred ones are sent again | fixed (this PR) |
 | [D-694](#d-694-a-slow-overview-commit-ends-the-feed-connection) | Low | A slow overview commit ends the feed connection | fixed (this PR) |
 | [D-695](#d-695-overview-conversion-waits-for-the-disk-after-each-group) | Low | Overview conversion waits for the disk after each group | fixed (this PR) |
+| [D-700](#d-700-slow-name-lookups-keep-all-dns-workers-of-dreaderd-busy) | Medium | Slow name lookups keep all DNS workers of dreaderd busy | fixed (this PR) |
 | [D-715](#d-715-on-zfs-on-linux-groups-can-disappear-from-the-active-file) | High | On ZFS on Linux groups can disappear from the active file | fixed (this PR) |
 | [D-590](#d-590-a-part-of-an-overview-index-record-stays-when-the-disk-refuses-both-writes) | Low | A part of an overview index record stays when the disk refuses both writes | open |
 | [D-591](#d-591-doverctl-clean-can-remove-the-overview-of-a-late-article) | Medium | doverctl clean can remove the overview of a late article | fixed (this PR) |
@@ -3647,6 +3648,12 @@ Test: `TestSQLiteLiveSlowCommit`.
 Triggering input: many groups on a disk with slow synchronous writes. Who: the administrator converting a stopped reader. Effect: minutes of extra downtime. Crash: none. Effort: S.
 Fixed: keep the per-group transactions with NORMAL synchronization in the private WAL. Sync the checkpointed file and its directory before linking it into place and the parent directory afterwards.
 Test: `PublicationTest` in `tests/overview/offline_test.py`.
+
+### D-700 Slow name lookups keep all DNS workers of dreaderd busy
+A new client of dreaderd is looked up by one of the `readerdns` worker processes, and a login goes to one of them too. dreaderd gave each request to any free worker (`TrySendDns()`, `dreaderd/main.c:2121` at main d89f4fc52). Requests that need no lookup, such as a login of a greeted client or a client in the DNS cache, waited behind slow lookups and could get "400 Server too busy" after `readerdnswait` seconds.
+Triggering input: slow name lookups. Effect: known clients and logins wait, or are refused, while the lookups last. Crash: none. Effort: M.
+Fixed (this PR): with `readerdns` 2 or more, lookups are busy in at most all workers but one. Requests with a known name pass those that wait for a lookup, and the expected wait is worked out for each kind. They count only others like them against `readerdnsqueue`, so up to twice that many connections can wait. With `readerdns 1` no worker is reserved; a login that needs a lookup now counts as one in the expected wait. A login can still wait for a slow authentication backend.
+Tests: `TestReaderDNSOverloadFreeWorker`, `TestReaderDNSOverloadLoginWithLookup`, `TestReaderDNSOverloadOneWorker`, `TestReaderDNSOverloadQueuedKnown` (`tests/e2e/dnsoverload_test.go`).
 
 ### D-715 On ZFS on Linux groups can disappear from the active file
 On ZFS on Linux a page that one process brings into memory through `mmap()` while another one appends to it with `write()` can stay in the page cache with zeros over the new bytes (openzfs/zfs #14548). All programs read `dactive.kp` through a map, and `KPDBWriteMode()` (`lib/kpdb.c`) appends each new record to it. One record or several in the last page then turned into NUL bytes. The groups were gone for every program, and the next sort wrote the zeros to the disk.
