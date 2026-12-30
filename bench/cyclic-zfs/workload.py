@@ -1,5 +1,6 @@
 """Linux storage model. Always use run.sh on a dedicated test host."""
 
+import ctypes
 import json
 import math
 import os
@@ -77,6 +78,34 @@ def emit_counters(before, after):
     log("COUNTERS", before=before, after=after, completed_pool_txgs=completed)
 
 
+def intent_log(pool):
+    """The volume's own ZIL counters. Indirect records are the ones that log a whole block."""
+    name = (ROOT / "objset").read_text().strip()
+    rows = (line.split() for line in (Path("/proc/spl/kstat/zfs") / pool / name).read_text().splitlines())
+    return {row[0]: int(row[2]) for row in rows
+            if row and re.fullmatch(r"zil_(commit|itx|itx_(indirect|needcopy|copied))_(count|bytes)", row[0])}
+
+
+def tx_waits():
+    """Host-wide counts of writers that had to wait. A quota makes them wait long before it is full."""
+    rows = (line.split() for line in Path("/proc/spl/kstat/zfs/dmu_tx").read_text().splitlines())
+    return {row[0]: int(row[2]) for row in rows
+            if row and row[0] in ("dmu_tx_quota", "dmu_tx_delay", "dmu_tx_dirty_delay", "dmu_tx_dirty_over_max")}
+
+
+def groups(pool):
+    table = (Path("/proc/spl/kstat/zfs") / pool / "txgs").read_text().splitlines()
+    return {int(line.split()[0]): line.split()[2] for line in table[1:]}
+
+
+def settle(pool):
+    """Wait until the transaction group that is open now is complete."""
+    group, limit = max(groups(pool)), clock() + 60*10**9
+    while groups(pool).get(group) != "C":
+        check(clock() < limit, "transaction group did not complete")
+        time.sleep(.01)
+
+
 def volume():
     marker = ROOT / "volume"
     check(marker.stat().st_uid == 0 and not marker.is_symlink(), "invalid volume marker")
@@ -90,6 +119,43 @@ def open_volume():
     check(stat.S_ISBLK(os.fstat(fd).st_mode) and os.lseek(fd, 0, os.SEEK_END) == 2**31,
           "unexpected scratch volume")
     return fd
+
+
+def prime():
+    """Flush once, so that the volume has an intent log. Nothing reads or reuses this block."""
+    fd = open_volume()
+    check(os.pwrite(fd, b"p"*4096, 2**31-4096) == 4096, "short write")
+    os.fdatasync(fd)
+    os.close(fd)
+    log("PRIMED")
+
+
+def late(pool, size=64*MIB):
+    """Write once to unused space and flush while that data's transaction group syncs."""
+    device, fd = volume(), open_volume()
+    data = random.Random(741).randbytes(size)
+    push = ctypes.CDLL(None, use_errno=True).sync_file_range
+    push.argtypes = (ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint)
+    settle(pool)
+    before, log_before = snapshot(pool, device), intent_log(pool)
+    first = max(groups(pool))
+    check(os.pwrite(fd, data, 0) == size, "short write")
+    # Hand the dirty pages to the volume. This does not flush it.
+    check(push(fd, 0, size, 7) == 0, "sync_file_range")
+    last = max(groups(pool))
+    limit = clock() + 20*10**9
+    while (state := groups(pool).get(last)) not in ("S", "C") and clock() < limit:
+        time.sleep(.0005)
+    start = clock()
+    os.fdatasync(fd)
+    stop = clock()
+    settle(pool)
+    after, log_after = snapshot(pool, device), intent_log(pool)
+    check(os.pread(fd, size, 0) == data, "bad data")
+    os.close(fd)
+    log("LATE", size=size, groups=[first, last], state=state, flush_ms=round((stop-start)/1e6, 3),
+        zil={key: log_after[key]-log_before[key] for key in log_after})
+    emit_counters(before, after)
 
 
 class Articles:
@@ -245,6 +311,7 @@ def trial(pool, mode, rep, articles, *, buffered, segments=32, slots=8, bundles=
     log("BEGIN", mode=mode, rep=rep, segments=segments, slots=slots, buffered=buffered)
     device = volume() if mode == "zvol" else None
     before = snapshot(pool, device)
+    waits = tx_waits()
     with ThreadPoolExecutor(2) as threads:
         fans = [threads.submit(store.readers, q, articles, expected, total) for q in queues]
         try:
@@ -316,6 +383,7 @@ def trial(pool, mode, rep, articles, *, buffered, segments=32, slots=8, bundles=
         end = resource.getrusage(resource.RUSAGE_SELF)
 
     after = snapshot(pool, device)
+    waits = {key: value-waits[key] for key, value in tx_waits().items()}
     check(held == segments-slots and stale == held*bundles*8, "expiry accounting")
     check(stored == total + expected*217, "store accounting")
     audit = store.reopen(articles, refs, bundles*8)
@@ -328,7 +396,7 @@ def trial(pool, mode, rep, articles, *, buffered, segments=32, slots=8, bundles=
         drainMbps=round(8*total*1000/(drained-start), 4), cpu_ms_per_Gbit=cpu, fans=verified,
         held=held, rejected=stale, reopen=audit, write_ms=samples(writes), late_ms=samples(lag),
         rotation_ms=samples(rotations), start_ns=start, drain_ns=drained, stop_ns=stop,
-        sync_ns=syncs, sum_sync_ms=round(sum(b-a for a, b in syncs)/1e6, 4))
+        tx_waits=waits, sync_ns=syncs, sum_sync_ms=round(sum(b-a for a, b in syncs)/1e6, 4))
     emit_counters(before, after)
 
 
@@ -340,7 +408,14 @@ def main():
     if mode == "expiry":
         subprocess.run([sys.executable, "-I", "-B", "-u", ROOT / "expiry.py"], check=True)
         return
-    check(mode in ("sync", "buffered", "focus", "probe", "probe-full", "smoke"), "invalid series")
+    check(mode in ("sync", "buffered", "focus", "probe", "probe-full", "late", "files", "smoke"), "invalid series")
+    if os.environ.get("PRIME") == "1":
+        check(mode in ("probe", "probe-full", "late"), "PRIME is for the probes")
+        prime()
+    if mode == "late":
+        late(pool)
+        log("PASS", mode=mode, runs=1)
+        return
     articles = Articles()
     modes = ["append", "ring", "zvol"]
     runs = 0
@@ -349,6 +424,11 @@ def main():
         extent = 8 if mode == "probe" else 32
         trial(pool, "zvol", 1, articles, buffered=True, segments=extent, slots=extent)
         runs = 1
+    elif mode == "files":
+        # The two file layouts alone, to compare quotas (FS_QUOTA).
+        for name in modes[:2]:
+            trial(pool, name, 1, articles, buffered=True)
+            runs += 1
     elif mode == "smoke":
         for name in modes:
             for buffered in (False, True):

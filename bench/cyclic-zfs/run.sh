@@ -6,7 +6,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 
 die() { echo "$*" >&2; exit 1; }
 usage() {
-    die "Usage: $0 --create-scratch pool/parent {smoke|sync|buffered|focus|probe|probe-full|expiry} [latency|throughput] [16K|128K]"
+    die "Usage: $0 --create-scratch pool/parent {smoke|sync|buffered|files|focus|probe|probe-full|late|expiry} [latency|throughput] [16K|128K]"
 }
 [[ $# -ge 3 && $# -le 5 && $1 == --create-scratch ]] || usage
 parent=$2
@@ -15,12 +15,16 @@ bias=${4:-latency}
 block=${5:-128K}
 [[ "$parent" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*(/[a-zA-Z0-9][a-zA-Z0-9_.-]*)+$ ]] || usage
 case "$mode" in
-    smoke|sync|buffered|focus|probe|probe-full) ;;
+    smoke|sync|buffered|files|focus|probe|probe-full|late) ;;
     expiry) [[ $# == 3 && -x ${DEXPIRE:-} && -f $DEXPIRE ]] || die 'Set DEXPIRE to a trusted dexpire executable' ;;
     *) usage ;;
 esac
 [[ $bias == latency || $bias == throughput ]] || usage
 [[ $block == 16K || $block == 128K ]] || usage
+# ZFS counts 24 times the unsynced writes against a quota. The volume gets none here, so a
+# small one slows down the file layouts only. "none" leaves the parent's.
+fs_quota=${FS_QUOTA:-4G}
+[[ $fs_quota =~ ^([1-9][0-9]*G|none)$ ]] || die 'FS_QUOTA is a size such as 64G, or none'
 (( EUID == 0 )) || die 'The launcher requires root on an isolated Linux test host'
 src=$(cd -- "$(dirname -- "$0")" && pwd -P)
 pool=${parent%%/*}
@@ -87,13 +91,13 @@ trap 'exit 130' INT
 trap 'exit 143' HUP TERM
 echo "START $mode $bias $block $tag"
 zfs create -o compression=off -o dedup=off -o recordsize=128K -o atime=off \
-    -o primarycache=all -o logbias="$bias" -o sync=standard -o quota=4G -o mountpoint="$mp" "$fs"
+    -o primarycache=all -o logbias="$bias" -o sync=standard -o quota="$fs_quota" -o mountpoint="$mp" "$fs"
 fs_guid=$(prop guid "$fs")
 [[ $(findmnt -rn -o SOURCE -M "$mp") == "$fs" ]] || die 'Wrong child mount'
 chmod 711 "$mp"
 install -d -o "$uid" -g "$gid" -m 700 "$mp/data"
 install -m 644 "$src"/{workload,expiry,generation}.py "$mp/"
-options=("--setenv=OVERDRIVE=${OVERDRIVE:-0}")
+options=("--setenv=OVERDRIVE=${OVERDRIVE:-0}" "--setenv=PRIME=${PRIME:-0}")
 if [[ $mode == expiry ]]; then
     install -m 755 "$DEXPIRE" "$mp/dexpire"
     sha256sum "$mp/dexpire"
@@ -114,14 +118,25 @@ else
     zfs list -Hp -o name,compression,recordsize,volblocksize,primarycache,sync,logbias "$fs" "$vol"
     # This file is root-owned. The workload takes no caller-supplied device path.
     printf '%s\n' "$real" > "$mp/volume"
-    chmod 644 "$mp/volume"
+    printf 'objset-0x%x\n' "$(prop objsetid "$vol")" > "$mp/objset"
+    chmod 644 "$mp/volume" "$mp/objset"
     chmod 600 "$real"
     chown "$uid:$gid" "$real"
     options+=(-p "DeviceAllow=$real rw")
 fi
+# Cumulative writes of the whole pool by class and size, for the difference over the run.
+# Columns 4 and 5 are synchronous writes, 8 and 9 asynchronous ones (single, aggregated).
+pool_writes() {
+    zpool iostat -Hpr "$pool" | awk -v when="$1" 'NF >= 9 && $1 ~ /^[0-9]+$/ {
+        printf "POOL_WRITES %s %s %s %s %s %s\n", when, $1, $4, $5, $8, $9 }'
+}
 launched=yes
+rc=0
+pool_writes before
 systemd-run --quiet --wait --collect --pipe --unit="$unit" --working-directory="$mp/data" \
     -p User=news -p "Group=$gid" -p MemoryMax=2G -p MemorySwapMax=0 -p CPUQuota=200% \
     -p TasksMax=16 -p NoNewPrivileges=yes -p PrivateNetwork=yes -p ProtectSystem=strict \
     -p "ReadWritePaths=$mp/data" -p DevicePolicy=closed -p RuntimeMaxSec=480 -p TimeoutStopSec=10 \
-    "${options[@]}" /usr/bin/python3 -I -B -u "$mp/workload.py" "$mode" "$pool"
+    "${options[@]}" /usr/bin/python3 -I -B -u "$mp/workload.py" "$mode" "$pool" || rc=$?
+pool_writes after
+exit "$rc"

@@ -29,7 +29,7 @@ Use a trusted checkout. Inspect the scripts before running them as root.
   two CPUs of quota and a 480 s time limit. Segment checks require more than
   3 GiB host memory available and full I/O pressure below 65% over 10 s.
   A check cannot interrupt an in-progress sync. Keep the host idle otherwise.
-* Setup uses a new UUID, a 4 GiB filesystem quota, compression and dedup off,
+* Setup uses a new UUID, a 4 GiB filesystem quota (`FS_QUOTA`, see below), compression and dedup off,
   128 KiB file records, primary cache all, and `sync=standard`. There is no
   option to reuse an existing device. Cleanup checks GUIDs and refuses
   recursive destruction. Check the printed names after any interruption.
@@ -54,6 +54,22 @@ The smoke run exercises both sync policies on all three storage layouts
 and two separate generation controls. A probe writes eight 32 MiB segments
 to a fresh volume without wrapping, then syncs once. Probe-full does the
 same with 32 segments. **One final sync exceeded 50 seconds in testing.**
+
+Two more modes show where that time went (see RESULTS.md):
+
+```sh
+sudo env PRIME=1 bash run.sh --create-scratch "$PARENT" late throughput 128K
+sudo env FS_QUOTA=none bash run.sh --create-scratch "$PARENT" files
+```
+
+`late` writes 64 MiB once to unused space and flushes while ZFS syncs the
+transaction group with that data. `PRIME=1` flushes one 4 KiB block before, so
+that the volume has an intent log. It works with both probes too. Without it
+the first flush of a new volume takes another path and is quick. With
+`throughput` and 128K, `late` writes 2 GB to the pool.
+
+`files` runs the two file layouts alone. `FS_QUOTA` is the quota of the
+scratch filesystem, 4G by default, or `none` for the parent's quota only.
 
 The longer series below reproduce the original workload order. The first
 command includes a final higher-rate control. Omit `OVERDRIVE=1` to skip it.
@@ -108,6 +124,8 @@ Do not deploy the `-h0` control on live history.
   sectors) and completed pool transaction groups between snapshots. A null
   group list means the interval was unavailable or rolled out of the
   history. An empty list means no completion was observed. These numbers
-  differ from the original CSV's whole-device traffic. Neither measures
+  differ from the original CSV's whole-device traffic. POOL_WRITES lists the
+  pool's cumulative writes before and after a run: size, then synchronous
+  (single, aggregated) and asynchronous (single, aggregated). None measures
   physical NAND programming. Collect separate device statistics on an idle
   pool if investigating amplification.
