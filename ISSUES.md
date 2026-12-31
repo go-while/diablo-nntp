@@ -658,6 +658,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-737](#d-737-an-article-that-ends-in-the-middle-keeps-its-message-id-reserved) | Low | An article that ends in the middle keeps its Message-ID reserved | fixed (this PR) |
 | [D-738](#d-738-with-a-dontstore-metaspool-the-result-of-the-history-write-is-ignored) | Low | With a dontstore metaspool the result of the history write is ignored | fixed (this PR) |
 | [D-739](#d-739-a-session-that-loses-the-main-process-can-cut-off-its-last-article) | Low | A session that loses the main process can cut off its last article | fixed (this PR) |
+| [D-741](#d-741-a-command-sent-early-changes-the-ratelimit-of-the-reply-before-it) | Low | A command sent early changes the ratelimit of the reply before it | fixed (this PR) |
 | [D-590](#d-590-a-part-of-an-overview-index-record-stays-when-the-disk-refuses-both-writes) | Low | A part of an overview index record stays when the disk refuses both writes | open |
 | [D-591](#d-591-doverctl-clean-can-remove-the-overview-of-a-late-article) | Medium | doverctl clean can remove the overview of a late article | fixed (this PR) |
 | [D-592](#d-592-doverctl-clean-can-interrupt-the-restore-of-a-compressed-overview-block) | Low | doverctl clean can interrupt the restore of a compressed overview block | fixed (this PR) |
@@ -3938,6 +3939,13 @@ Triggering input: the main process ends while a session is storing an article, a
 Fixed (this PR): the size is noted before the close.
 Left open: the article stays in the spool and in the history, but it is still in no queue file, so the outgoing feeds do not get it. Other sessions can go on for a while without the main process (D-709).
 Test: `TestLostMasterKeepsArticle` (`tests/e2e/feeder_reserved_ids_test.go`).
+
+### D-741 A command sent early changes the ratelimit of the reply before it
+`MBFlush()` (`dreaderd/mbuf.c:77` at main d89f4fc52) takes the `ratelimit` by the type of the command that runs, not of the bytes that wait. `NNCommand2()` (`dreaderd/reader.c:1695`) ran the next command while up to 256K of the reply before it waited.
+Triggering input: ARTICLE and a second command sent together, with a `ratelimit` that is not the same for all commands. Who: any client with read access. Effect: the rest of the article goes out at the limit of the second command, so without a limit, or much too slowly. Crash: none. Effort: S.
+Fixed (this PR): with a `ratelimit` that is not the same for all commands, the next command is read when the queued article or list is written.
+Left open: replies of the class `other`, also the text of HELP and CAPABILITIES, do not hold the next command back, and their rest can go out at its limit. Found by jesse/chatgpt-1 in the review of #813.
+Test: `TestReaderRateLimitPipelined` and `TestReaderRateLimitReloadNoSpin` (`tests/e2e/reader_bytelimit_test.go`).
 
 ### D-590 A part of an overview index record stays when the disk refuses both writes
 When the write of an overview index record fails, `WriteOverview()` (`dreaderd/group.c`) puts the old record back (#663). If that write fails too, a part of the new record can stay. A reader process that had read the header ahead can then still answer HEAD for that article, and once the next article is at the same place in the data file, HEAD can give that one's header. Before #663 the part always stayed. Triggering input: a feed on a disk that refuses two writes into an existing file, one of them after 28 of 32 octets. Who: nobody in practice. Crash: none. Effect: an article that the feed refused is shown, or the wrong header for its number. By reading, not run; found by jesse/chatgpt-1 in the review of #663. Effort: S.
