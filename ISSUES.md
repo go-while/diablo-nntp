@@ -649,6 +649,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-746](#d-746-doverwriter-init-keeps-all-rows-of-the-overview-in-memory-to-sort-them) | Medium | doverwriter init keeps all rows of the overview in memory to sort them | fixed (this PR) |
 | [D-720](#d-720-dexpireover--o-loses-the-list-of-expired-articles-in-a-dry-or-stopped-run) | Low | dexpireover -o loses the list of expired articles in a dry or stopped run | partly fixed (this PR) |
 | [D-721](#d-721-dexpireover--r-removes-the-old-overview-files-before-the-new-ones-are-on-the-disk) | Medium | dexpireover -R removes the old overview files before the new ones are on the disk | fixed (this PR) |
+| [D-745](#d-745-a-cancel-that-comes-while-its-target-is-being-saved-ends-the-feed-connection) | Low | A cancel that comes while its target is being saved ends the feed connection | fixed (this PR) |
 | [D-590](#d-590-a-part-of-an-overview-index-record-stays-when-the-disk-refuses-both-writes) | Low | A part of an overview index record stays when the disk refuses both writes | open |
 | [D-591](#d-591-doverctl-clean-can-remove-the-overview-of-a-late-article) | Medium | doverctl clean can remove the overview of a late article | fixed (this PR) |
 | [D-592](#d-592-doverctl-clean-can-interrupt-the-restore-of-a-compressed-overview-block) | Low | doverctl clean can interrupt the restore of a compressed overview block | fixed (this PR) |
@@ -3871,6 +3872,12 @@ Triggering input: a crash of the system or a power loss soon after a run with `-
 Fixed (this PR): each new file is synced before it is closed. When that fails, the group keeps its data files and the places in them. What the same run expired or resized before that stays done.
 Left open: a crash between the removal of the old files and the renaming of the new ones leaves files missing, and the directory is not synced. Found by jesse/chatgpt-1 in the review of #805.
 Test: `TestDeepRevDexpireoverRewriteFault` (`tests/e2e/deeprev_dexpireover_rewrite_fail_test.go`).
+
+### D-745 A cancel that comes while its target is being saved ends the feed connection
+With `readeroverstore sqlite-live` `dreaderd` looks for the target of a cancel in what is saved. When the target came on another connection and was saved only after that look, `doverwriter` refused the cancel (`cancel()`, `util/doverwriter.c:1496` at main d426f0f1e), so that it is not lost, and `OvArticleDone()` (`dreaderd/group.c`) ended a TAKETHIS connection with 400.
+Triggering input: an article and its cancel, or an article with `Supersedes` for it, on two connections at the same time. Who: any two feeds, or one with several connections. Effect: the feeder ends this connection and sends the rest of its queue later; nothing is lost. Crash: none. Effort: S.
+Fixed (this PR): `dreaderd` keeps the cancel until the answer and runs it once more itself.
+Test: `TestSQLiteLiveSlowCommit` (`tests/e2e/overview_live_test.go`).
 
 ### D-590 A part of an overview index record stays when the disk refuses both writes
 When the write of an overview index record fails, `WriteOverview()` (`dreaderd/group.c`) puts the old record back (#663). If that write fails too, a part of the new record can stay. A reader process that had read the header ahead can then still answer HEAD for that article, and once the next article is at the same place in the data file, HEAD can give that one's header. Before #663 the part always stayed. Triggering input: a feed on a disk that refuses two writes into an existing file, one of them after 28 of 32 octets. Who: nobody in practice. Crash: none. Effect: an article that the feed refused is shown, or the wrong header for its number. By reading, not run; found by jesse/chatgpt-1 in the review of #663. Effort: S.
