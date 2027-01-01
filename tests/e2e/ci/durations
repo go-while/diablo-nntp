@@ -1128,11 +1128,13 @@ TestNestedMessageHeaderScope 0.06
 TestNetRemoteAccountingToAuthdef 0.00
 TestNetRemoteAnswerFullCode 0.00
 TestNewgroupLocalStatus 0.17
+TestNewgroupsAfter2038 0.30
 TestNewgroupsCacheListgroups 0.55
 TestNewgroupsDates 0.22
 TestNewgroupsGMTAnyCase 0.06
 TestNewgroupsLegacyDistributions 0.08
 TestNewgroupDescriptionWholeName 0.06
+TestNewnewsAfter2038 0.30
 TestNewnewsDates 0.14
 TestNewnewsLegacyDistributions 0.06
 TestNewsfeedsGoneNewConnection 0.30
