@@ -680,6 +680,8 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-717](#d-717-the-control-log-says-no-chg-for-a-moderator-and-description-that-changed) | Low | The control log says "no chg" for a moderator and description that changed | fixed (this PR) |
 | [D-718](#d-718-noxrefhostupdate-and-noreadpath-do-nothing-for-article-and-head-by-number) | Low | noxrefhostupdate and noreadpath do nothing for ARTICLE and HEAD by number | fixed (this PR) |
 | [D-719](#d-719-taking-a-server-out-of-dserverhosts-cuts-the-article-that-is-coming-from-it) | Low | Taking a server out of dserver.hosts cuts the article that is coming from it | fixed (this PR) |
+| [D-734](#d-734-a-reader-ban-that-runs-out-takes-other-bans-of-its-hash-chain-with-it) | Low | A reader ban that runs out takes other bans of its hash chain with it | fixed (this PR) |
+| [D-749](#d-749-reader_ban_lists-does-not-compile-together-with-inet6) | Low | READER_BAN_LISTS does not compile together with INET6 | open |
 | [D-590](#d-590-a-part-of-an-overview-index-record-stays-when-the-disk-refuses-both-writes) | Low | A part of an overview index record stays when the disk refuses both writes | open |
 | [D-591](#d-591-doverctl-clean-can-remove-the-overview-of-a-late-article) | Medium | doverctl clean can remove the overview of a late article | fixed (this PR) |
 | [D-592](#d-592-doverctl-clean-can-interrupt-the-restore-of-a-compressed-overview-block) | Low | doverctl clean can interrupt the restore of a compressed overview block | fixed (this PR) |
@@ -4098,6 +4100,17 @@ Triggering input: a server is taken out of dserver.hosts while clients read arti
 Fixed (this PR): such a connection takes no new request, those that wait behind the article go to other servers, and it is closed after the article, or one to two minutes later when the article does not end (60 seconds, then the next look at all connections). The same goes for an ARTICLE by number of which only the status line and the header are out (found by jrehmer in the review of #827); when that one does not end, another server that may take it is asked for the body. A request that none of the servers left in the file may take is refused at once, when they are all connected; without any server left it waits.
 A server that is put back meanwhile, also with another port, is used again only when the old connection is closed.
 Tests: `TestReaderSpoolServerRemovedMidArticle`, `TestReaderPostServerRemovedAfterArticle` (`tests/e2e/reader_server_queue_test.go`).
+
+### D-734 A reader ban that runs out takes other bans of its hash chain with it
+`IPListCheck()` (`lib/iplist.c:93` at main d89f4fc52) cleared a ban that had run out together with its link to the next one, so the bans behind it were lost. Bans that had run out also kept their places until the same address connected again; a chain full of them took no new ban.
+Triggering input: several banned addresses with the same hash. Who: any client that gets banned; only in a build with `READER_BAN_LISTS` and without `INET6` (both not the default in `lib/vendor.h`, see D-749) and with `readerban` set. Effect: some clients are let in again before their time, or are not banned. Crash: none. Effort: S.
+Fixed (this PR): the link stays, and a new ban takes the place of one that has run out.
+Test: `TestReaderBanExpiredEntryKeepsChain` (`tests/e2e/readerban_iplist_test.go`).
+
+### D-749 READER_BAN_LISTS does not compile together with INET6
+With `INET6`, which `lib/vendor.h` defines by default, the address of a new connection in `dreaderd/main.c` is a `struct sockaddr_storage`. The check of the ban list reads `rsin.sin_addr` (`dreaderd/main.c:1773`, `:1775`), which only `struct sockaddr_in` has.
+Triggering input: a build with `READER_BAN_LISTS`. Who: the admin. Effect: `dreaderd` is not built, so the ban lists can only be used without IPv6. Crash: none. Effort: S.
+Plan: take the address as text in a way that knows both families, and test a build with `READER_BAN_LISTS`.
 
 ### D-590 A part of an overview index record stays when the disk refuses both writes
 When the write of an overview index record fails, `WriteOverview()` (`dreaderd/group.c`) puts the old record back (#663). If that write fails too, a part of the new record can stay. A reader process that had read the header ahead can then still answer HEAD for that article, and once the next article is at the same place in the data file, HEAD can give that one's header. Before #663 the part always stayed. Triggering input: a feed on a disk that refuses two writes into an existing file, one of them after 28 of 32 octets. Who: nobody in practice. Crash: none. Effect: an article that the feed refused is shown, or the wrong header for its number. By reading, not run; found by jesse/chatgpt-1 in the review of #663. Effort: S.
