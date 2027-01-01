@@ -651,6 +651,11 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-769](#d-769-on-a-full-zfs-dataset-dexpire-leaves-the-history-entries-of-removed-articles) | Low | On a full ZFS dataset dexpire leaves the history entries of removed articles | open |
 | [D-773](#d-773-dexpireover--r-ends-with-sigbus-when-tmp-is-full) | Low | dexpireover -R ends with SIGBUS when /tmp is full | fixed (this PR) |
 | [D-774](#d-774-dexpireover--r-drops-the-records-of-a-data-file-over-2-gb) | Low | dexpireover -R drops the records of a data file over 2 GB | fixed (this PR) |
+| [D-775](#d-775-dicmd-debug-with-a-label-turns-debugging-off) | Low | dicmd debug with a label turns debugging off | fixed (this PR) |
+| [D-776](#d-776-without-a-spool-directory-each-connection-stops-the-feeder-for-two-seconds) | Low | Without a spool directory each connection stops the feeder for two seconds | fixed (this PR) |
+| [D-777](#d-777-dcanlock-cancel-reads-the-article-with-the-default-diabloconfig) | Low | dcanlock cancel reads the article with the default diablo.config | fixed (this PR) |
+| [D-778](#d-778-after-the-clock-went-back-a-new-article-can-be-too-old-for-a-maxage) | Low | After the clock went back a new article can be too old for a maxage | fixed (this PR) |
+| [D-780](#d-780-pgpverify-calls-a-signature-bad-when-the-disk-is-full) | Low | pgpverify calls a signature bad when the disk is full | fixed (this PR) |
 | [D-770](#d-770-a-post-with-an-empty-from-or-no-group-passes-the-checks) | Low | A post with an empty From or no group passes the checks | fixed (this PR) |
 | [D-771](#d-771-ignoreauthinfo-is-taken-from-an-access-line-that-did-not-apply) | Low | ignoreauthinfo is taken from an access line that did not apply | fixed (this PR) |
 | [D-772](#d-772-430-in-the-middle-of-a-list-when-the-article-goes-away) | Low | 430 in the middle of a list when the article goes away | fixed (this PR) |
@@ -3947,6 +3952,32 @@ The index has 32 bits for the place of a record in its data file (D-251), and `R
 Triggering input: `dexpireover -R` and a data file of 2 GiB or more, or a larger `e` that makes one. Who: the admin's cron job. Crash: SIGSEGV of this run, the groups after it are not done. Effect: articles are gone from the overview, also those below 2 GiB that could be read until then. Conditions: a data file holds the overview of 256 articles by default, and a record has at most 512 KB, so with ordinary articles this needs an `e` of 4096 or more, and very large headers. Control articles can take more where their body is in the record too (D-763). Found in go-while's security review; the new file over 2 GiB and the SIGSEGV by jrehmer in the review of #839, by runs.
 Fixed (this PR): the sizes have 64 bits. `-R` copies each record of a plain data file that the index can name, and with a smaller `e` it divides the file. When a new data file would reach 2 GiB, the group keeps its data files, with a message and exit status 1. Its index is expired and resized as usual. Records above 2 GiB were not readable before either (D-251).
 Tests: `TestDexpireoverRewriteLargeData`, `TestDexpireoverRewriteMakesLargeData` (`tests/e2e/dexpireover_rewrite_source_test.go`).
+
+### D-775 dicmd debug with a label turns debugging off
+`DoCommand()` (`util/diablo.c`) had taken the rest of the line already when the code for `debug` asked for the next word. So it never saw the label.
+Triggering input: `dicmd debug somepeer`, as dicmd(8) has it. Who: the admin. Effect: "200 Debugging turned off", and no debug output for the peer. Crash: none. Found in go-while's security review.
+Fixed (this PR): the label is used, without blanks around it. Test: `TestDicmdDebugLabel` (`tests/e2e/feeder_small_fixes_test.go`).
+
+### D-776 Without a spool directory each connection stops the feeder for two seconds
+When `DoAccept()` (`util/diablo.c`) finds no spool directory for new articles, for example because it cannot be made on a full disk, the peer gets "400 temporary server error". After that the main process slept for two seconds. It serves all peers and `dicmd`, and did neither meanwhile.
+Triggering input: a connection in this state. Who: every peer that tries again. Effect: with some peers, `dicmd` and the sessions that still run wait for a long time. Crash: none. Found in go-while's security review.
+Fixed (this PR): no pause. Each connection gets the reply and a line in the log, as before; with peers that try again at once there can be more of them in a second. Test: `TestFeederNoSpoolNoPause` (`tests/e2e/feeder_small_fixes_test.go`).
+
+### D-777 dcanlock cancel reads the article with the default diablo.config
+`dcanlock cancel` without `-n` starts `dreadart` to read the `Newsgroups` of the article. It did not tell it the file given with `-C` (`articleGroups()`, `util/dcanlock.c`).
+Triggering input: `dcanlock -C file cancel <message-id>` on a host with a second site. Who: the admin. Effect: the article is not found, or, if the other site has it, it is read there. Crash: none. Found in go-while's security review.
+Fixed (this PR): `dreadart` gets the name in `DIABLO_CONFIG_PATH`. dcanlock itself takes the name from its own `-C` now: before, an argument of another option that begins with `-C`, as in `-s '-Cancel this'`, was taken for it. Test: `TestDcanlockCancelConfig` (`tests/e2e/feeder_small_fixes_test.go`).
+
+### D-778 After the clock went back a new article can be too old for a maxage
+`ARTICLE`, `HEAD` and `BODY` of the feeder take a greatest age in seconds after the Message-ID (`a3600`). `DoSession()` (`util/diablo.c`) took the age as a number without a sign. When the clock had been set back after the article came in, the age was below 0 and became about 4 billion.
+Triggering input: such a command just after the clock went back. Who: nobody on purpose. Effect: "430 Article prohibited" for an article that is newer than the limit, until the clock has passed its time. Crash: none. Found in go-while's security review.
+Fixed (this PR): the age has a sign. Test: `TestFeederMaxAgeClockBack`.
+
+### D-780 pgpverify calls a signature bad when the disk is full
+`util/pgpverify.c` writes the signed text and the signature to two temporary files for the verifier. It did not look whether that worked, so the verifier got a file that was cut short, and the answer was 3, "bad signature".
+Triggering input: a control message while `$TMPDIR` is full. Who: nobody on purpose. Effect: the log names the wrong reason. The message is refused either way; only a checkgroups whose `verify-` line fell away like this could still be taken by another line of `dcontrol.ctl` for the same groups. Crash: none. Effort: S.
+Fixed (this PR): exit status 2, and a line with the file and the reason, also when the file cannot be made, on stderr and in syslog, as dreaderd does not keep stderr. A checkgroups then leaves the groups of the `verify-` line alone, as for a verifier that cannot run.
+Test: `TestPgpverifyTempWriteFails`.
 
 ### D-770 A post with an empty From or no group passes the checks
 `NNPostBuffer()` (`dreaderd/post.c`) looked whether the headers are there, not whether they hold anything. With `Newsgroups: ` or `Newsgroups: , ,` no name is left for the group checks (`postgroups`, `checkpostgroups`, moderation), and they all passed. An empty `From: ` passed too.
