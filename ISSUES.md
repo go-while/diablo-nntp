@@ -619,6 +619,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-692](#d-692-dnewslink-stopped-in-the-middle-of-an-article-can-send-more-behind-the-part) | Medium | dnewslink stopped in the middle of an article can send more behind the part | fixed (this PR) |
 | [D-693](#d-693-dnewslink-sends-an-article-after-a-431-to-its-check-while-deferred-ones-are-sent-again) | Low | dnewslink sends an article after a 431 to its CHECK while deferred ones are sent again | fixed (this PR) |
 | [D-694](#d-694-a-slow-overview-commit-ends-the-feed-connection) | Low | A slow overview commit ends the feed connection | fixed (this PR) |
+| [D-750](#d-750-diablo-does-not-build-on-dragonfly-bsd) | Low | Diablo does not build on DragonFly BSD | fixed (this PR) |
 | [D-695](#d-695-overview-conversion-waits-for-the-disk-after-each-group) | Low | Overview conversion waits for the disk after each group | fixed (this PR) |
 | [D-700](#d-700-slow-name-lookups-keep-all-dns-workers-of-dreaderd-busy) | Medium | Slow name lookups keep all DNS workers of dreaderd busy | fixed (this PR) |
 | [D-751](#d-751-a-login-makes-the-expected-wait-for-a-name-lookup-look-shorter) | Low | A login makes the expected wait for a name lookup look shorter | fixed (this PR) |
@@ -3724,6 +3725,12 @@ With `readeroverstore sqlite-live`, dreaderd gave the writer four seconds to ans
 Triggering input: a commit taking over four seconds. Who: a feed on a busy disk. Effect: a 400 to TAKETHIS ends dnewslink and leaves the feed waiting for the next run. Crash: none. Effort: S.
 Fixed: wait up to 15 seconds for an answer, still four at shutdown. Exclude the writer's own database work from the input timeout.
 Test: `TestSQLiteLiveSlowCommit`.
+
+### D-750 Diablo does not build on DragonFly BSD
+`lib/config.h` had no switches for DragonFly BSD, so `lib/defs.h:64` (at main 9331b44df) included `<sys/dir.h>`, which DragonFly BSD no longer has.
+Triggering input: `gmake` on DragonFly BSD 6.4. Who: the admin. Effect: the build stops with an error. Crash: none. Effort: S.
+Fixed (this PR): it gets the switches of NetBSD and OpenBSD.
+Test: none of its own, as no CI job runs DragonFly BSD; built and tested by hand. There `TestReaderPostServerStopsAnswering` fails in its cases `noread` and `slow`, as the loopback interface is very slow with the receive buffer of 8 KB that they set.
 
 ### D-695 Overview conversion waits for the disk after each group
 `convert()` in `util/doverstore.py` used FULL synchronization for each group, even an empty one, while the SQLite snapshot was still private.
