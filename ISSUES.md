@@ -666,6 +666,7 @@ advisory), #45 with its tests in #56, #53 to #55, #57 to #61, #63 to #65.
 | [D-792](#d-792-empty-patterns-in-a-list-wildmat-take-memory-that-is-not-used) | Low | Empty patterns in a LIST wildmat take memory that is not used | open |
 | [D-793](#d-793-list-moderators-and-other-lists-ignore-arguments-and-a-question-mark-matches-one-byte) | Low | LIST MODERATORS and other lists ignore arguments, and a question mark matches one byte | open |
 | [D-794](#d-794-with-native-overview-newnews-misses-articles-that-arrive-after-january-2038) | Low | With native overview, NEWNEWS misses articles that arrive after January 2038 | open |
+| [D-795](#d-795-dexpire--o-ends-with-0-when-its-list-cannot-be-written) | Low | dexpire -o ends with 0 when its list cannot be written | fixed (this PR) |
 | [D-698](#d-698-dsyncgroups-takes-back-article-numbers-that-were-given-out-while-it-ran) | Medium | dsyncgroups takes back article numbers that were given out while it ran | fixed (this PR) |
 | [D-699](#d-699-with-realtime-and-nobatch-an-article-can-stay-unsent-when-no-dnewslink-runs) | Medium | With realtime and nobatch an article can stay unsent when no dnewslink runs | fixed (this PR) |
 | [D-730](#d-730-a-diablohosts-that-cannot-be-read-empties-the-host-cache-of-its-hosts) | Low | A diablo.hosts that cannot be read empties the host cache of its hosts | fixed (this PR) |
@@ -4014,7 +4015,7 @@ Test: `TestSQLiteReaderError` has the 403. The moment of a cancel cannot be hit 
 ### D-782 dexpire ends with 0 when the history cannot be read or written
 `updateHistory()` (`util/dexpire.c:1687-1702` at main 7db8d45a3) reports a failed write of an expired mark, and a history that cannot be read to its end, and goes on. The exit status stayed 0.
 Triggering input: a disk or network file system with errors, or a full one where a write in place needs room (ZFS). Who: nobody on purpose. Effect: articles that are gone from the spool stay valid in the history, and a cron job does not see it. Crash: none. Effort: S.
-Fixed (this PR): exit status 1 in both cases, as Jesse decided, also when only `close()` reports the failed write. `adm/hourly.expire` passes it on. The other cases with status 1 are in dexpire(8); any other problem that dexpire reports and goes on from stays at 0.
+Fixed (this PR): exit status 1 in both cases, as Jesse decided, also when only `close()` reports the failed write. `adm/hourly.expire` passes it on. The other cases with status 1 are in dexpire(8); any other problem that dexpire reports and goes on from stays at 0 (the list of `-o`: 1 since D-795).
 Tests: `TestDexpireHistoryWriteFails`, `TestHistoryBadPage`, `TestAdmHourlyExpireHistoryError`.
 
 ### D-784 dsyncgroups takes the next option as the value of an option
@@ -4047,6 +4048,11 @@ Both shown on Debian: 215 for `LIST MODERATORS foo`, and `*caf?` lists nothing w
 The arrival time in an overview record is a signed 32-bit number (`oa_TimeRcvd`, `dreaderd/defs.h`; `WriteOverview()` in `dreaderd/group.c`, at main 6fc1ba428). After 2038-01-19 03:14:07 UTC it is stored as a negative number, and `NEWNEWS` compares it with the asked time (`GetOverRecord()` and the two other scans in `dreaderd/group.c`).
 Triggering input: an article that arrives after that second, then `NEWNEWS` with a date from 1970 on, with the native `over.*` files (the SQLite overview was not looked at). Who: every reader client that uses `NEWNEWS`; no admin action causes it. Effect: the article is not listed. By reading: a spool server with `retention=` in `dserver.hosts` is not asked for it either (`dreaderd/server.c:1019`), and `dexpireover` takes no time below 1 where it asks for a receipt time (`util/dexpireover.c:3643` and `:3742`). The ages for expiry are still right, as they are cut to 32 bits. Crash: none. Effort: M.
 Found by reading, not run. Plan: read the field as unsigned everywhere, good until 2106, with no change of the file format.
+
+### D-795 dexpire -o ends with 0 when its list cannot be written
+`updateHistory()` in `util/dexpire.c` (`:1455`, `:1700`, `:1716`; lines at main 6fc1ba42) writes the hash of each expired article to the list for `dexpireover -o`. When the list cannot be opened, dexpire says so and ends with 0. The results of `fwrite()` and `fclose()` are not looked at. A disk that gets full can leave half a hash at the end of the file, and `ReadDExpOverList()` in `util/dexpireover.c` then reads each hash added later from the wrong place.
+Triggering input: a full disk or wrong rights for `path_dexpover_list` while `dexpire -a -o` runs. Who: nobody on purpose; the admin who reads the exit status. Effect: the missing articles stay in the overview longer, at most until their `x` age when dexpire.ctl has one. The exit status does not say so, and a failed write is not reported at all. Crash: none. By reading. Effort: S.
+Fixed (this PR): `flushExpList()` writes the hashes in blocks with `WriteAll()`, with the list locked, as another `dexpire -S` may add to it at the same time. On an error dexpire names the file, cuts off half a hash, goes on without the list and ends with 1, also when the list cannot be opened. Tests: `TestDexpireListError`, `TestDexpireOverListUnwritable`.
 
 ### D-698 dsyncgroups takes back article numbers that were given out while it ran
 `dsyncgroups` reads the local groups first, then the lists of the remote host, and then writes. NE and NX were written with the numbers of the first step (`util/dsyncgroups.c:993` and `:1001` at main d89f4fc52), also with `-NX` and `-XX`, which only go up. Articles that came in meanwhile were hidden from readers for a while, or their numbers were given out twice. A group that was removed meanwhile was made again with a part of its fields.
