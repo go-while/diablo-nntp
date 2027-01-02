@@ -148,6 +148,21 @@ logs what is wrong, with the line, and its exit status is 1.
 The same holds when the socket for
 .BR drcmd (8)
 cannot be made.
+It also holds when the overview directory, path_group in diablo.config, does
+not exist or the user dreaderd runs as (news, when root starts it) cannot
+enter it.
+An empty overview directory is no error, because a new site has one.
+It can also be the mount point of a disk that is not mounted.
+So dreaderd logs a line "no overview for group" when a reader or a cancel
+looks at a group that has article numbers in dactive.kp and no overview, at
+most one in 10 minutes from each of its processes.
+The line also comes for a group whose numbers were set by
+.BR dsyncgroups (8)
+and that has no article here yet; then it is harmless.
+The overview directory is not used, and not checked, with
+.B readeroverstore sqlite
+or
+.BR sqlite-live .
 A running dreaderd that finds an error in a changed dreader.access logs
 it and keeps the rules it has.
 A changed file without an error applies to new connections and logins.
@@ -456,6 +471,8 @@ or
 .B sqlite-live
 in diablo.config, the exit status is also 1 when dreaderd would not start
 with the overview database or the active file.
+Without them it is also 1 when dreaderd would not start with the overview
+directory.
 
 .PP
 .B \-V

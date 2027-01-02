@@ -2010,6 +2010,7 @@ OpenOverInfo(const char *group, int create)
 	char *path;
 	size_t pathSize;
 	int iter = 0;
+	artno_t begNo = 0;
 	artno_t endNo = 0;
 	int dirTries = 0;
 
@@ -2043,6 +2044,7 @@ OpenOverInfo(const char *group, int create)
 		return(NULL);
 	    }
 	    iter = strtol(KPDBGetField(rec, recLen, "ITER", NULL, "0"), NULL, 10);
+	    begNo = strtoll(KPDBGetField(rec, recLen, "NB", NULL, "-1"), NULL, 10);
 	    endNo = strtoll(KPDBGetField(rec, recLen, "NE", NULL, "-1"), NULL, 10);
 	    KPDBUnlock(KDBActive, rec);
 	}
@@ -2089,7 +2091,20 @@ again:
 	if (ov->ov_OFd < 0 && create && errno == ENOENT && ++dirTries <= 3)
 	    goto again;
 	if (ov->ov_OFd < 0 && !create && errno == ENOENT) {
-	    /* no index yet: a group without articles, not an error */
+	    /*
+	     * No index yet: a group without articles, not an error.  When the
+	     * active file has article numbers for it, its overview may be on a
+	     * disk that is not mounted (D-293), or dsyncgroups set the numbers
+	     * and no article has come yet: one line in 10 minutes from each
+	     * process, as it can be the same for every group.
+	     */
+	    static double nextLog;	/* MonoMs() */
+
+	    if (endNo > 0 && begNo <= endNo && MonoMs() >= nextLog) {
+		nextLog = MonoMs() + 10 * 60 * 1000;
+		logit(LOG_WARNING, "no overview for group %s in %s, but dactive.kp has the article numbers %lld to %lld.  Is its disk mounted?  (normal when dsyncgroups set the numbers and no article has come yet; no more such lines for 10 minutes)",
+		    group, MyGroupHome, (long long)begNo, (long long)endNo);
+	    }
 	    OvNoFile = 1;
 	    FreeOverInfo(ov);
 	    ov = NULL;

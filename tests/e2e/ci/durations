@@ -1493,6 +1493,8 @@ TestReaderFutureOverviewVersionAfterLock 0.04
 TestDcancelFutureOverviewVersion 0.10
 TestDcancelFutureOverviewVersionAfterLock 0.09
 TestReaderGroupNoIndexCreate 0.14
+TestReaderOverviewDirectoryNoStart 0.14
+TestReaderOverviewMissingLog 0.05
 TestReaderGroupsByMessageId 0.38
 TestReaderGrowingPostsMemory 2.00
 TestReaderHalfCloseWholeReply 5.13

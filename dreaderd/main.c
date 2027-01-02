@@ -368,7 +368,7 @@ Usage(void)
     fprintf(stderr, "   -r rtstatusfile  Set the filename to store realtime status data\n");
     fprintf(stderr, "   -S[T:R]#         Set TCP rx/tx buffer sizes\n");
     fprintf(stderr, "   -s statusline    Use this area of process space to write status data\n");
-    fprintf(stderr, "   -t               Check dreader.access and any SQLite overview, start nothing\n");
+    fprintf(stderr, "   -t               Check dreader.access and the overview directory or database, start nothing\n");
     fprintf(stderr, "   -V               Print version\n");
     fprintf(stderr, "   -X               Set the default Xref: hostname shown to clients\n");
     fprintf(stderr, "   -x               Set the Xref: hostname that must match incoming\n");
@@ -985,6 +985,29 @@ main(int ac, char **av)
 	logit(LOG_CRIT, "readeroverstore sqlite requires ./configure --with-sqlite");
 	exit(1);
 #endif
+    }
+
+    /*
+     * The overview files need their directory (D-293).  Without it every
+     * group looks empty to a reader, and the feed makes a new directory, on
+     * the wrong disk when the right one is not mounted.  "/." also finds a
+     * path that is no directory or that this user cannot enter.  One that
+     * it cannot write to is taken: the group directories below may be there.
+     */
+    if (!DOpts.ReaderOverSqlite) {
+	struct stat st;
+	char *dir = malloc(strlen(MyGroupHome) + 3);
+
+	sprintf(dir, "%s/.", MyGroupHome);
+	if (stat(dir, &st) < 0) {
+	    int e = errno;
+
+	    logit(LOG_CRIT, "cannot use the overview directory %s (path_group): %s - not starting%s",
+		MyGroupHome, strerror(e),
+		e == ENOENT ? ".  Is its disk mounted?" : "");
+	    exit(1);
+	}
+	free(dir);
     }
 
     /*
