@@ -446,11 +446,17 @@ NNAcceptArticle(Connection *conn)
 		 * do not write the header out.  dnewslink -H sends
 		 * "Bytes: <size> <lines>": the body line count for the
 		 * overview's :lines; an older one sends the size alone.
+		 * A size that is no int is taken as none: 0, which
+		 * NNFeedOverview() refuses on a header-only feed.  errno:
+		 * with a 32-bit long, strtol() gives LONG_MAX for it.
 		 */
 		char *e;
 		long l;
 
-		conn->co_BytesHeader = strtol(buf + 6, &e, 10);
+		errno = 0;
+		l = strtol(buf + 6, &e, 10);
+		conn->co_BytesHeader =
+		    (errno == 0 && l >= 0 && l <= INT_MAX) ? (int)l : 0;
 		while (*e == ' ' || *e == '\t')
 		    ++e;
 		if (*e >= '0' && *e <= '9' &&

@@ -267,7 +267,7 @@ func TestSQLiteLiveOverview(t *testing.T) {
 	h.ExpectStatus(235, "header-only")
 	over("e2e.test", seed, hid)
 	c.ExpectCmd(224, "OVER 3")
-	if rows := c.ReadDotLines(); len(rows) != 1 || !strings.Contains(rows[0], "\t12346\t87\t") {
+	if rows := c.ReadDotLines(); len(rows) != 1 || !strings.Contains(rows[0], "\t12345\t87\t") {
 		t.Fatalf("header metadata %q", rows)
 	}
 	h.ExpectCmd(205, "QUIT")

@@ -748,7 +748,7 @@ func hdotAsk(t *testing.T, s *Site, cmd, id string) string {
 // the lines a receiver of the original reads, with wireformat off and on. With it on the spool
 // holds each line with a dot in front only when it needs one, and the lengths in its spool
 // header, the size and line count in the queue line, and the Bytes: of a header feed are those
-// of what is stored. The same with feederarttypes off, where the feeder copies body lines together.
+// of what is stored (Bytes: without the "." line at its end). The same with feederarttypes off, where the feeder copies body lines together.
 func TestFeederStoredDotLines(t *testing.T) {
 	for _, m := range []struct{ name, wf, artTypes string }{
 		{"wireformat-off", "off", "on"},
@@ -820,7 +820,7 @@ func TestFeederStoredDotLines(t *testing.T) {
 			if len(arts) != 1 {
 				t.Fatalf("header feed: the peer read %d articles, want 1", len(arts))
 			}
-			if got, want := headerValue(blockLines(arts[0].raw), "Bytes"), fmt.Sprintf("%d %d", len(stored), len(body)); got != want {
+			if got, want := headerValue(blockLines(arts[0].raw), "Bytes"), fmt.Sprintf("%d %d", len(stored)-len(".\r\n"), len(body)); got != want {
 				t.Errorf("header feed: Bytes: %s, want %s", got, want)
 			}
 		})

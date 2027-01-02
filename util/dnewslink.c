@@ -3200,6 +3200,7 @@ DumpArticle(int cfd, ArtMap *am)
 	int i;
 	int b;
 	int inHeaders = 1;
+	int headLines = 0;	/* header lines, the empty one too */
 	int bareLF = 0;		/* the line before ended in a bare LF */
 
 	if (DebugOpt > 1) {
@@ -3296,6 +3297,7 @@ DumpArticle(int cfd, ArtMap *am)
 
 	    if (inHeaders) {
 		HeaderSize += e - b;
+		++headLines;
 
 		/* "Control:" alone: the command is on the next line */
 		if (e - b >= 8 && strncasecmp(ptr + b, "Control:", 8) == 0)
@@ -3371,12 +3373,28 @@ DumpArticle(int cfd, ArtMap *am)
 		 * themselves.  The body line count from the queue line
 		 * follows the size, for the reader's overview :lines
 		 * (D-174); an older dreaderd reads the size alone.
+		 *
+		 * The size is that of the article as stored, each line end
+		 * counted as the CRLF it is sent with and without the "."
+		 * line (RFC 3977 8.1.1, D-430); a Lines: or Bytes: line
+		 * added here is not in it.  The body is not read for it, so
+		 * in wire format its stuffed dots are counted too, and a
+		 * bare LF as one.  Without a line count in the queue line it
+		 * is the size of the stored article data.
 		 */
 		if (HeaderOnlyFeed && doBytes) {
 		    char tmp[48];
-		    if (am->am_Lines >= 0)
-			snprintf(tmp, sizeof(tmp), "Bytes: %d %d\r\n", artSize, am->am_Lines);
-		    else
+		    if (am->am_Lines >= 0) {
+			long long bytes;
+
+			if (wireFormat)
+			    bytes = WireTerminator(ptr, 0, artSize);
+			else
+			    bytes = (long long)artSize + headLines + am->am_Lines;
+			if (bytes > INT_MAX)	/* dreaderd keeps an int */
+			    bytes = INT_MAX;
+			snprintf(tmp, sizeof(tmp), "Bytes: %lld %d\r\n", bytes, am->am_Lines);
+		    } else
 			snprintf(tmp, sizeof(tmp), "Bytes: %d\r\n", artSize);
 		    if (commandWrite(cfd, tmp, strlen(tmp), 1) < 0)
 			goto failed;
@@ -5311,8 +5329,9 @@ headersSuffice(const char *buf, int n, int wire, int lines)
  * headerFeedRead() - SpoolRead() for a header-only feed: the buffer has room
  * for the article of size bytes and, with multi, its \0 terminator, but the
  * body is read only when it is needed (headersSuffice()); otherwise what was
- * not read of it is zeros in the buffer, and *headOnly is set when that is
- * the end of the article.  The terminator is always read.
+ * not read of it is zeros in the buffer, and *headOnly is set.  The last 4
+ * octets of the article (for WireTerminator()) and the terminator are always
+ * read.
  */
 static char *
 headerFeedRead(int fd, off_t off, int size, int multi, int lines, int *headOnly)
@@ -5345,7 +5364,7 @@ headerFeedRead(int fd, off_t off, int size, int multi, int lines, int *headOnly)
 	if (ah.HeadLen < have &&
 		headersSuffice(buf + ah.HeadLen, have - ah.HeadLen,
 			(ah.StoreType & STORETYPE_WIRE) != 0, lines)) {
-	    if (multi && SpoolReadBuf(fd, off + size, buf + size, 1) < 0)
+	    if (SpoolReadBuf(fd, off + size - 4, buf + size - 4, 4 + multi) < 0)
 		goto failed;
 	    *headOnly = (have < (size_t)size);
 	    return(buf);

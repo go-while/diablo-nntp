@@ -1190,8 +1190,11 @@ TestNocemTriggerReaderNoSignatureInBlock 1.68
 TestNocemTriggerReaderRepeatedNewsgroup 2.55
 TestNulTakethisFraming 0.12
 TestOfflineOverviewSQLite 8.00
+TestReaderHeaderFeedBytesRange 0.05
 TestReaderLimitsVserverReload 0.11
 TestReaderLimitsVserversWithoutInterface 0.11
+TestReaderOverBytesDnewslink 0.41
+TestReaderOverBytesFullFeed 0.05
 TestReaderRemovedGroup 0.21
 TestReaderRemovedGroupRequireGroup 0.05
 TestReaderRemovedGroupWindow 0.05

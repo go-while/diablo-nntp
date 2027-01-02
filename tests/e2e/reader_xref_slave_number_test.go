@@ -214,10 +214,10 @@ func TestReaderXrefSlaveDuplicate(t *testing.T) {
 			t.Fatalf("OVER %s: %q, want one row", number, rows)
 		}
 		fields := strings.Split(rows[0], "\t")
-		// OVER adds one to the stored byte count and unfolds its first Xref.
+		// OVER gives the stored byte count and unfolds its first Xref.
 		if len(fields) != 9 || fields[0] != number || fields[4] != id ||
-			fields[6] != strconv.Itoa(wantBytes+1) {
-			t.Fatalf("OVER %s: %q, want %s with :bytes %d", number, rows, id, wantBytes+1)
+			fields[6] != strconv.Itoa(wantBytes) {
+			t.Fatalf("OVER %s: %q, want %s with :bytes %d", number, rows, id, wantBytes)
 		}
 		if len(wantXrefs) == 1 || !strings.HasPrefix(wantXrefs[1], "Xref:") {
 			xref := strings.Join(strings.Fields(strings.Join(wantXrefs, " ")), " ")

@@ -1056,9 +1056,9 @@ OutputOverview(Connection *conn, const char *res, int resLen, int artSize, int l
 	    }
 	    if (hhlen == 5 && hch == 'b' && strncasecmp(hdr, "Bytes", 5) == 0) {
 		if (conn->co_ArtMode == COM_XZVER) {
-		    MZPrintf(conn, "\t%d", artSize + 1);
+		    MZPrintf(conn, "\t%d", artSize);
 		} else {
-		    MBPrintf(&conn->co_TMBuf, "%c%d", bytes ? ' ' : '\t', artSize + 1);
+		    MBPrintf(&conn->co_TMBuf, "%c%d", bytes ? ' ' : '\t', artSize);
 		}
 	    } else {
 		if (conn->co_ArtMode == COM_XZVER) {

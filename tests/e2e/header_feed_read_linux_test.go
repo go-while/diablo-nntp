@@ -131,8 +131,15 @@ func TestHeaderFeedReadsHeaders(t *testing.T) {
 				}
 			}
 			want := strconv.Itoa(size)
-			if !tc.noL {
-				want += " " + strconv.Itoa(nlines)
+			if !tc.noL { // the octets of the article, each line with CRLF, without the "." line
+				n := 0
+				for i, l := range art {
+					if i == 0 {
+						l = strings.Replace(l, "Path: ", "Path: "+PathHost+"!", 1)
+					}
+					n += len(l) + 2
+				}
+				want = fmt.Sprintf("%d %d", n, nlines)
 			}
 			if v := headerValue(got, "Bytes"); v != want {
 				t.Errorf("Bytes: %q, want %q", v, want)

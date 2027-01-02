@@ -83,7 +83,7 @@ func wantControlArticle(t *testing.T, s *Site, group string, art []string) {
 	c.Deadline = time.Minute
 	waitCount(t, c, group, 1)
 	xref := " " + group + ":1"
-	bytes, lines := strconv.Itoa(size+1), strconv.Itoa(len(body))
+	bytes, lines := strconv.Itoa(size), strconv.Itoa(len(body))
 	for _, cmd := range []string{"OVER 1", "XOVER 1-"} {
 		f := strings.Split(oneLine(t, c, 224, cmd), "\t")
 		if len(f) < 9 || f[0] != "1" || f[4] != id || f[6] != bytes || f[7] != lines || !strings.HasPrefix(f[8], "Xref: ") || !strings.HasSuffix(f[8], xref) {

@@ -33,7 +33,7 @@ typedef struct OverStoreRange {
  * - The header is NUL-terminated at headerLen: OutputOverview scans each
  *   line to the NUL, not to headerLen. It is valid only inside emit,
  *   before any later remap or PutOverInfo.
- * - lines is -1 for none. OVER prints articleSize + 1 as :bytes when
+ * - lines is -1 for none. OVER prints articleSize as :bytes when
  *   the stored header has no Bytes line.
  * - The legacy store skips a number with no record, a record over
  *   OVER_HMAPSIZE / 2, one older than ov_LimitSecs, one received before
