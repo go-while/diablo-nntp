@@ -53,6 +53,7 @@ Prototype int HistoryExpire(const char *msgid, History *h, int unexp);
 Prototype void PrintHistory(History *h);
 Prototype int HistHeadMsgIdHash(const HistHead *hh);
 Prototype int HistHeadMagicOK(const HistHead *hh);
+Prototype const char *HistoryStartError(void);
 
 Prototype uint32 NewHSize;
 
@@ -263,6 +264,90 @@ openLockFailed(int fd, const char *fileName)
     exit(1);
 }
 
+/*
+ * historyHeadError() - why this build, with the msgidhash of diablo.config,
+ * cannot use a history with the header hh: the message to give, or NULL when
+ * it can.  hh->hmagic need not be live.
+ */
+static const char *
+historyHeadError(const HistHead *hh)
+{
+    static char why[512];
+
+    if (hh->version < 1) {
+	snprintf(why, sizeof(why), "DHistory version %d, expected %d, use the biweekly adm script to regenerate the history file",
+	    hh->version,
+	    HVERSION
+	);
+	return(why);
+    }
+    if (hh->version > HVERSION) {
+	snprintf(why, sizeof(why), "DHistory version %d, expected %d, YOU ARE RUNNING AN OLD DIABLO ON A NEW HISTORY FILE!",
+	    hh->version,
+	    HVERSION
+	);
+	return(why);
+    }
+    /*
+     * Each version is walked at its own fixed stride, so an
+     * entry size that does not match this build (a different ABI, or a
+     * damaged header) must not be read at the wrong stride.  The hash table
+     * is mapped at headSize, which the format lets grow: only a header
+     * smaller than this build's is refused.  Version 1 has no such fields.
+     */
+    if (hh->version > 1 &&
+	(hh->henSize != HistRecSize(hh->version) || hh->headSize < sizeof(*hh))) {
+	snprintf(why, sizeof(why), "DHistory entry size %d or header size %d does not match this build (%d, %d); use the biweekly adm script to regenerate the history file",
+	    (int)hh->henSize, (int)hh->headSize,
+	    (int)HistRecSize(hh->version), (int)sizeof(*hh));
+	return(why);
+    }
+    /*
+     * The entries hold the hashes of one msgidhash method.  With the other
+     * one every lookup would miss (and the old collisions would come back
+     * through the gaps), so the history is refused: rebuild it, or set
+     * msgidhash back.
+     */
+    if (HistHeadMsgIdHash(hh) != DOpts.MsgIdHashMethod) {
+	snprintf(why, sizeof(why), "DHistory is hashed with msgidhash %s, diablo.config has msgidhash %s: rebuild the history (and the reader overview) or set msgidhash %s",
+	    MsgIdHashName(HistHeadMsgIdHash(hh)),
+	    MsgIdHashName(DOpts.MsgIdHashMethod),
+	    MsgIdHashName(HistHeadMsgIdHash(hh)));
+	return(why);
+    }
+    if (HMAGIC_OK(hh->hmagic) && !HistHeadMagicOK(hh)) {
+	snprintf(why, sizeof(why), "DHistory magic 0x%x does not match its version %d: damaged header",
+	    (unsigned)hh->hmagic, hh->version);
+	return(why);
+    }
+    return(NULL);
+}
+
+/*
+ * HistoryStartError() - for the start of the feeder: read the header of the
+ * history and return why HistoryOpen() would refuse its version or msgidhash,
+ * or NULL.  The file is not locked, kept open or created.
+ *
+ * NULL also when there is no header to judge: no history yet, one that cannot
+ * be opened or read, or no live magic (a history that is being created, or
+ * that dhisexpire has marked dead while it replaces it).  HistoryOpen() deals
+ * with those when a session opens the history.
+ */
+const char *
+HistoryStartError(void)
+{
+    HistHead hh;
+    const char *why = NULL;
+    int fd;
+
+    if ((fd = open(PatDbExpand(DHistoryPat), O_RDONLY)) < 0)
+	return(NULL);
+    if (read(fd, &hh, sizeof(hh)) == sizeof(hh) && HMAGIC_OK(hh.hmagic))
+	why = historyHeadError(&hh);
+    close(fd);
+    return(why);
+}
+
 int
 HistoryOpen(const char *fileName, int hflags)
 {
@@ -270,6 +355,7 @@ HistoryOpen(const char *fileName, int hflags)
     struct stat st;
     int openflags;
     int openLock = 0;	/* our lock on bytes 0-3: XLOCK_SH or XLOCK_EX */
+    const char *why;
 
     ReOpenLockError = 0;
 
@@ -550,59 +636,15 @@ HistoryOpen(const char *fileName, int hflags)
 	openLock = XLOCK_SH;
     }
 
-    if (HHead.version < 1) {
-	logit(LOG_ERR, "DHistory version %d, expected %d, use the biweekly adm script to regenerate the history file",
-	    HHead.version,
-	    HVERSION
-	);
-	fprintf(stderr, "DHistory version %d, expected %d, use the biweekly adm script to regenerate the history file\n",
-	    HHead.version,
-	    HVERSION
-	);
-	exit(1);
-    }
-    if (HHead.version > HVERSION) {
-	logit(LOG_ERR, "DHistory version %d, expected %d, YOU ARE RUNNING AN OLD DIABLO ON A NEW HISTORY FILE!",
-	    HHead.version,
-	    HVERSION
-	);
-	exit(1);
-    }
     /*
-     * Each version is walked at its own fixed stride, so an
-     * entry size that does not match this build (a different ABI, or a
-     * damaged header) must not be read at the wrong stride.  The hash table
-     * is mapped at HHead.headSize, which the format lets grow: only a header
-     * smaller than this build's is refused.  Version 1 has no such fields.
-     */
-    if (HHead.version > 1 &&
-	(HHead.henSize != RecSize || HHead.headSize < sizeof(HHead))) {
-	logit(LOG_ERR, "DHistory entry size %d or header size %d does not match this build (%d, %d); use the biweekly adm script to regenerate the history file",
-	    (int)HHead.henSize, (int)HHead.headSize,
-	    (int)RecSize, (int)sizeof(HHead));
-	fprintf(stderr, "DHistory entry size %d or header size %d does not match this build (%d, %d); use the biweekly adm script to regenerate the history file\n",
-	    (int)HHead.henSize, (int)HHead.headSize,
-	    (int)RecSize, (int)sizeof(HHead));
-	exit(1);
-    }
-    /*
-     * The entries hold the hashes of one msgidhash method.  With the other
-     * one every lookup would miss (and the old collisions would come back
-     * through the gaps), so the history is refused: rebuild it, or set
-     * msgidhash back.  HGF_FILEHASH (dhisctl, didump: tools for one named
-     * file) takes the file's method instead.
+     * HGF_FILEHASH (dhisctl, didump: tools for one named file) takes the
+     * file's msgidhash method instead of the one in diablo.config.
      */
     if (HFlags & HGF_FILEHASH)
 	DOpts.MsgIdHashMethod = HistHeadMsgIdHash(&HHead);
-    if (HistHeadMsgIdHash(&HHead) != DOpts.MsgIdHashMethod) {
-	logit(LOG_ERR, "DHistory is hashed with msgidhash %s, diablo.config has msgidhash %s: rebuild the history (and the reader overview) or set msgidhash %s",
-	    MsgIdHashName(HistHeadMsgIdHash(&HHead)),
-	    MsgIdHashName(DOpts.MsgIdHashMethod),
-	    MsgIdHashName(HistHeadMsgIdHash(&HHead)));
-	fprintf(stderr, "DHistory is hashed with msgidhash %s, diablo.config has msgidhash %s: rebuild the history (and the reader overview) or set msgidhash %s\n",
-	    MsgIdHashName(HistHeadMsgIdHash(&HHead)),
-	    MsgIdHashName(DOpts.MsgIdHashMethod),
-	    MsgIdHashName(HistHeadMsgIdHash(&HHead)));
+    if ((why = historyHeadError(&HHead)) != NULL) {
+	logit(LOG_ERR, "%s", why);
+	fprintf(stderr, "%s\n", why);
 	exit(1);
     }
     /*
@@ -610,13 +652,6 @@ HistoryOpen(const char *fileName, int hflags)
      * paths compare the mapped header with HMagic to see a dead history.
      */
     HMagic = HLIVEMAGIC(&HHead);
-    if (HMAGIC_OK(HHead.hmagic) && !HistHeadMagicOK(&HHead)) {
-	logit(LOG_ERR, "DHistory magic 0x%x does not match its version %d: damaged header",
-	    (unsigned)HHead.hmagic, HHead.version);
-	fprintf(stderr, "DHistory magic 0x%x does not match its version %d: damaged header\n",
-	    (unsigned)HHead.hmagic, HHead.version);
-	exit(1);
-    }
     if (HHead.hmagic != HMagic) {
 	logit(LOG_NOTICE, "DHistory magic mismatch");
 	fprintf(stderr, "DHistory magic mismatch\n");

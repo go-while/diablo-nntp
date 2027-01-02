@@ -1149,6 +1149,7 @@ TestMsgIdHashMismatch 0.10
 TestMsgIdHashNeighbours 0.07
 TestMsgIdHashReaderOverview 0.06
 TestMsgIdHashSipHash 0.08
+TestMsgIdHashStartRefused 0.19
 TestNestedMessageArticleTypes 0.06
 TestNestedMessageHeaderScope 0.06
 TestNetRemoteAccountingToAuthdef 0.00

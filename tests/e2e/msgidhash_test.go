@@ -5,8 +5,10 @@ package e2e
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/bits"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -461,6 +463,137 @@ func histMagic(t *testing.T, hist string) uint32 {
 		t.Fatalf("magic of %s: %v", hist, err)
 	}
 	return binary.NativeEndian.Uint32(m[:])
+}
+
+// TestMsgIdHashStartRefused (D-409): only the sessions open the history, so one they refuse
+// (the other msgidhash, or a version of a newer Diablo) ends the start of diablo, which is
+// run without -d as on a site: the command ends with status 1, says why on its output and
+// in the log, takes no port and leaves the history as it was. With the matching msgidhash,
+// with a history that has the dead marker of dhisexpire and with no history it
+// starts, and the start itself makes no history.
+func TestMsgIdHashStartRefused(t *testing.T) {
+	for _, c := range []struct{ method, other string }{{"hash", "siphash"}, {"siphash", "hash"}} {
+		t.Run(c.method, func(t *testing.T) {
+			s := NewSite(t, SiteOptions{Config: map[string]string{"historyindex": "32", "msgidhash": c.method}})
+			id := msgID(t)
+			p := s.Peer(t)
+			if code := offer(t, p, id, newArticle(id, "e2e.test", "start", "body")); code != 235 {
+				t.Fatalf("IHAVE %s: %d, want 235", id, code)
+			}
+			p.ExpectCmd(205, "QUIT")
+			s.shutdown(t)
+
+			config := s.ReadFile(t, "diablo.config")
+			hist := filepath.Join(s.Dir, "dhistory")
+			pid := filepath.Join(s.Dir, "log", "diablo.pid")
+			l := listenFree(t)
+			s.Addr = l.Addr().String()
+			l.Close()
+			ownLoopback(s) // diablo opens the port itself, at each start
+
+			// start runs diablo so that it detaches; stop ends the daemon of a start that worked.
+			start := func() (string, error) {
+				return s.TryRun("diablo", "-p", PathHost, "-h", PathHost, "-P", s.Addr, "server")
+			}
+			stop := func() {
+				testkit.WaitFor(t, testkit.Deadline(), "dicmd exit", func() bool {
+					_, err := s.TryRun("dicmd", "exit")
+					return err == nil
+				})
+				testkit.WaitFor(t, testkit.Deadline(), "diablo to exit", func() bool { return !fileExists(pid) })
+			}
+			t.Cleanup(func() {
+				if fileExists(pid) {
+					s.TryRun("dicmd", "exit")
+				}
+			})
+			refused := func(method, want string) {
+				t.Helper()
+				s.WriteFile(t, "diablo.config", config+"msgidhash "+method+"\n")
+				before := s.ReadFile(t, "dhistory")
+				out, err := start()
+				if err == nil {
+					stop()
+				}
+				var ee *exec.ExitError
+				if !errors.As(err, &ee) || ee.ExitCode() != 1 || !strings.Contains(out, want+"\n") {
+					t.Fatalf("diablo with msgidhash %s: err=%v, want exit status 1 and %q:\n%s", method, err, want, out)
+				}
+				if log := generalLog(s); !strings.Contains(log, "not started: "+want) {
+					t.Errorf("no %q in the log:\n%s", "not started: "+want, log)
+				}
+				if nc, err := net.Dial("tcp", s.Addr); err == nil {
+					nc.Close()
+					t.Errorf("a refused diablo listens on %s", s.Addr)
+				}
+				if s.ReadFile(t, "dhistory") != before {
+					t.Errorf("the refused start changed dhistory")
+				}
+			}
+			starts := func(method, why string) {
+				t.Helper()
+				s.WriteFile(t, "diablo.config", config+"msgidhash "+method+"\n")
+				if out, err := start(); err != nil {
+					t.Fatalf("diablo %s: %v\n%s", why, err, out)
+				}
+			}
+			greeted := func() {
+				t.Helper()
+				testkit.WaitFor(t, testkit.Deadline(), "diablo to listen", func() bool {
+					nc, err := net.Dial("tcp", s.Addr)
+					if err != nil {
+						return false
+					}
+					nc.Close()
+					return true
+				})
+				p := s.Peer(t)
+				if code, _ := client.ParseCode(p.Greeting); code != 200 {
+					t.Errorf("greeting %q, want 200", p.Greeting)
+				}
+				p.ExpectCmd(205, "QUIT")
+			}
+
+			refused(c.other, "DHistory is hashed with msgidhash "+c.method+", diablo.config has msgidhash "+c.other+
+				": rebuild the history (and the reader overview) or set msgidhash "+c.method)
+
+			starts(c.method, "with the history's msgidhash")
+			greeted()
+			stop()
+
+			// HistHead: the magic in bytes 0-3, the version in bytes 8-9
+			head := []byte(s.ReadFile(t, "dhistory"))
+			changed := bytes.Clone(head)
+			binary.NativeEndian.PutUint16(changed[8:], 99)
+			s.WriteFile(t, "dhistory", string(changed))
+			refused(c.method, "DHistory version 99, expected 4, YOU ARE RUNNING AN OLD DIABLO ON A NEW HISTORY FILE!")
+
+			// the dead marker, as dhisexpire sets it while it replaces the history: the start
+			// does not judge such a header. No dhisexpire runs here, so a session would give
+			// up on this history; the test opens none.
+			changed = bytes.Clone(head)
+			binary.NativeEndian.PutUint32(changed, 0xdeadf5e6)
+			s.WriteFile(t, "dhistory", string(changed))
+			starts(c.other, "with a history marked dead")
+			stop()
+
+			if err := os.Remove(hist); err != nil {
+				t.Fatal(err)
+			}
+			starts(c.other, "with no history")
+			// the command returns at the fork: wait until the master serves, before a
+			// session (greeted) makes the history
+			testkit.WaitFor(t, testkit.Deadline(), "dicmd version", func() bool {
+				_, err := s.TryRun("dicmd", "version")
+				return err == nil
+			})
+			if fileExists(hist) {
+				t.Errorf("the start made a history")
+			}
+			greeted()
+			stop()
+		})
+	}
 }
 
 // TestMsgIdHashDhisexpire: dhisexpire on a version 3 (msgidhash siphash) history while diablo

@@ -339,6 +339,12 @@ maximum lifetime of 16 days, and 62 significant bits in the hash code,
 collisions will statistically occur only once every 4 billion articles or
 so.  This is the price for using Diablo, and I consider it a minor one.
 .PP
+Diablo does not start when the history was written with another
+.B msgidhash
+than diablo.config has, or when the header of the history shows a
+version or a size that this build does not read:
+it says why, on the terminal and in the log, and exits with status 1.
+.PP
 The file names also have an iteration tagged onto the end.  The iteration
 is used to group files within a 10 minute-span directory.  If an article
 collision on input occurs, whichever diablo process missed the history

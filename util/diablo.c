@@ -721,9 +721,9 @@ NotStarted(const char *why)
 }
 
 /*
- * The master cannot start: say why, and exit.  It has detached by then and
- * its stderr is /dev/null (unless -d), so the reason goes to the log too: as
- * news into the log that diablo.config names, or, when even that change of
+ * The master cannot start: say why, and exit.  It may have detached by then,
+ * and its stderr be /dev/null (unless -d), so the reason goes to the log too:
+ * as news into the log that diablo.config names, or, when even that change of
  * user fails, as root into syslog.
  */
 static void
@@ -766,6 +766,20 @@ DiabloServer(int lfd)
 {
     int ufd;
     int fdrotor = 0;
+
+    /*
+     * Only the sessions open the history.  One that they would all refuse
+     * (another msgidhash or version) ends the start here, while there is
+     * still a terminal to say why, and before diablo takes its port.
+     */
+    {
+	const char *why = HistoryStartError();
+
+	if (why != NULL) {
+	    OpenLog("diablo", (DebugOpt ? LOG_PERROR : 0)|LOG_PID|LOG_NDELAY);
+	    StartFailed("%s", why);
+	}
+    }
 
     /*
      * Detach
