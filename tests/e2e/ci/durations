@@ -2077,3 +2077,5 @@ TestDsyncgroupsLongLineReadError 0.10
 TestDsyncgroupsUnknownOption 0.15
 TestUnconfirmedNameNotLogged 0.13
 TestFeederNoSpoolDirectory 4.20
+TestOverviewToolsNoIndexCreate 0.09
+TestOverviewToolsRootThenFeed 0.08
