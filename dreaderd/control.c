@@ -560,40 +560,75 @@ CtlLogArticle(FILE *fo, const char *art, int artLen)
  * alone is no date (DateUnfold()), and empty when it is too long.  So both apply
  * the same rule, each at its own time, to an article with one Date header whose
  * lines fit in one input buffer of the feeder.
+ *
+ * For a date in the future, Injection-Date counts as in the feeder: when it is
+ * there once and can be read.  The limit in the past goes by Date alone, as in
+ * the feeder for a control message: the signature need not cover Injection-Date.
+ * When Injection-Date is the reason, its value is copied to date, for the log.
  */
 static const char *
 CtlDateBad(const char *art, int artLen, char *date, int dateSize)
 {
+    char inj[1024];		/* as injBuf in LoadArticle() */
+    time_t now = time(NULL);
     time_t d;
-    long long dt;
+    time_t dinj;
+    long long ahead;
+    char *v;
+    int vSize = 0;
+    int l = 0;
+    int dates = 0;
+    int injs = 0;
     int i;
     int e;
     int more;
 
     *date = 0;
+    *inj = 0;
     for (i = 0; i < artLen; i = e + 1) {
 	for (e = i; e < artLen && art[e] != '\n'; ++e)
 	    ;
 	if (e == i || (e == i + 1 && art[i] == '\r'))
 	    break;			/* empty line: end of headers */
-	if (e - i >= 5 && strncasecmp(art + i, "Date:", 5) == 0) {
-	    more = DateFirst(date, dateSize, art + i + 5, e - i - 5);
-	    /* the continuation lines of a folded Date, as diablo reads them */
+	v = NULL;
+	if (e - i >= 5 && strncasecmp(art + i, "Date:", 5) == 0 && ++dates == 1) {
+	    v = date;
+	    vSize = dateSize;
+	    l = 5;
+	} else if (e - i >= 15 && strncasecmp(art + i, "Injection-Date:", 15) == 0 && ++injs == 1) {
+	    v = inj;
+	    vSize = sizeof(inj);
+	    l = 15;
+	}
+	if (v != NULL) {
+	    more = DateFirst(v, vSize, art + i + l, e - i - l);
+	    if (more && v == inj)
+		more = 2;		/* all its lines count, as in the feeder */
+	    /* the continuation lines of a folded date, as diablo reads them */
 	    for (i = e + 1; more && i < artLen && (art[i] == ' ' || art[i] == '\t'); i = e + 1) {
 		for (e = i; e < artLen && art[e] != '\n'; ++e)
 		    ;
-		more = DateUnfold(date, dateSize, art + i, e - i, more);
+		more = DateUnfold(v, vSize, art + i, e - i, more);
 	    }
-	    break;
 	}
     }
     if (DOpts.FeederMaxAcceptAge <= 0)
 	return(NULL);
-    if ((d = parsedate(date)) == (time_t)-1)
-	return(DOpts.FeederStrictDate ? "Date: cannot be read (strictdate)" : NULL);
-    dt = (long long)time(NULL) - (long long)d;
-    if (dt > DOpts.FeederMaxAcceptAge || dt < -(long long)DOpts.FeederMaxAcceptAge)
+    d = parsedate(date);
+    if (d == (time_t)-1 && DOpts.FeederStrictDate)
+	return("Date: cannot be read (strictdate)");
+    if (d != (time_t)-1 && (long long)now - (long long)d > DOpts.FeederMaxAcceptAge)
 	return("Date: outside feedermaxacceptage");
+    dinj = (injs == 1) ? parsedate(inj) : (time_t)-1;
+    if (d == (time_t)-1 && dinj == (time_t)-1)
+	return(NULL);
+    ahead = (long long)((dinj != (time_t)-1) ? dinj : d) - (long long)now;
+    if (ahead > 24 * 60 * 60 || ahead > DOpts.FeederMaxAcceptAge) {
+	if (dinj == (time_t)-1)
+	    return("Date: too far in the future");
+	snprintf(date, dateSize, "%s", inj);
+	return("Injection-Date: too far in the future");
+    }
     return(NULL);
 }
 

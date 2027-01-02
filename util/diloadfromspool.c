@@ -1281,9 +1281,9 @@ articleThere(History *e, const char *id)
 
 	    /*
 	     * Its header lines, up to the empty line: without a spool
-	     * header ArtHdrLen takes in the body.  As in LoadArticle() in
-	     * diablo the ID begins at the first '<' of the line, and a
-	     * line can have a NUL.
+	     * header ArtHdrLen takes in the body.  The ID begins at the
+	     * first '<' of the line: LoadArticle() in diablo took an article
+	     * with text before it until D-678.  A line can have a NUL.
 	     */
 	    *end = 0;
 	    for (; p < end && *p != '\n' && (!(ah.StoreType & STORETYPE_WIRE) ||

@@ -123,6 +123,8 @@ void ArticleFileTrunc(int artFd, off_t bpos);
 void ArticleFileSetSize(int artFd);
 void ngAddControl(char *nglist, int ngSize, const char *ctl);
 int ctlAdd(char *control, int ctlSize, const char *s, int n);
+int msgIdAdd(const char *msgid, int pos, const char *s, int n);
+void msgIdLog(const char *msgid, const char *s, int n);
 int ngAdd(char *nglist, int ngSize, const char *s, int n, int sep, int lineEnd);
 int ngAddFolded(char *nglist, int ngSize, const char *s, int n, int lineEnd);
 int xrefAdd(char *xref, int *xrefLen, int xrefSize, const char *s, int n, int sep);
@@ -3730,12 +3732,15 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	int lastCrlf = 0;	/* the previous line ended with CRLF */
 	int thisCrlf = 1;
 	int skipHeader = 0;
-	int haveMsgId = 0;
+	int haveMsgId;		/* the Message-ID: header is the offered Message-ID */
+	int msgIdPos = 0;	/* how much of it was found, see msgIdAdd() */
 	int haveBytes = 0;
 	int artError = 0;
 	char unapprGroup[MAXGNAME] = "";
 	int artFd = -1;
 	int hdrDate = 0; /* number of Date: headers */
+	int hdrInjDate = 0;	/* number of Injection-Date: headers */
+	int dateAhead = 0;	/* LAERR_TOOOLD: the date is in the future (D-420) */
 	int hdrSubject = 0;
 	int hdrPath = 0;
 	int hdrXref = 0;
@@ -3743,12 +3748,15 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	int hdrMessageId = 0;
 	int hdrDouble = 0;	/* none of them is missing, but one is there twice */
 	int haveApproved = 0;
+	int haveControl = 0;
 	int ngFolded = 0;	/* the header line before was Newsgroups: or its continuation (D-208) */
 	int xrefFolded = 0;	/* xrefdata takes the rest of Xref: (a piece of its line or a continuation line) */
+	int msgIdFolded = 0;	/* the header line before was Message-ID: with the ID, or its continuation (D-678) */
 	int distFolded = 0;	/* the header line before was Distribution: or its continuation (D-392) */
 	DistScan distScan;	/* what DistributionAdd() keeps from line to line */
 	int pathFolded = 0;	/* the header line before was Path: or its continuation (D-405) */
 	int dateFolded = 0;	/* dateBuf takes more of the Date: header: see DateUnfold() */
+	int injFolded = 0;	/* the same for injBuf and Injection-Date: */
 	PathScan pathScan;	/* what pathAdd() keeps from line to line */
 	int hdrFailed = 0;	/* the spool header of the article could not be written */
 	int ctlFolded = 0;	/* control takes more of the Control: header (a piece of its line or a continuation line) */
@@ -3784,6 +3792,7 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	char npath[MAXLINE];
 	char xrefdata[MAXLINE];
 	char dateBuf[1024];	/* and date[] for CtlDateBad(), dreaderd/control.c */
+	char injBuf[1024];	/* Injection-Date: */
 	char subject[80];
 	/*
 	 * the posting host for the spam filter: a host name of up to 255
@@ -3820,6 +3829,7 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	nglist[0] = 0;
 	npath[0] = 0;
 	dateBuf[0] = 0;
+	injBuf[0] = 0;
 	nntpPostingHost[0] = 0;
 #ifdef USE_X_ORIGINAL_NPH
 	nntpXPostingHost[0] = 0;
@@ -4056,6 +4066,19 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		    /* the rest of a Control: line or its continuation */
 		    if (ctlFolded)
 			ctlFolded = ctlAdd(control, sizeof(control), p, bytes);
+		    /*
+		     * an Injection-Date: line longer than the input buffer
+		     * counts as unreadable: its first piece alone could be
+		     * read as another date
+		     */
+		    if (injFolded) {
+			injFolded = 0;
+			injBuf[0] = 0;
+		    }
+		    /* the rest of a Message-ID: line or its continuation */
+		    if (msgIdFolded && msgIdPos >= 0 && (msgIdPos =
+				msgIdAdd(msgid, msgIdPos, p, bytes)) < 0)
+			msgIdLog(msgid, p, bytes);
 		    bwrite(buffer, p, bytes);
 		    /* the rest of a Newsgroups: line, or of its continuation */
 		    if (ngPiece)
@@ -4086,8 +4109,9 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		 * the commas; D-392), when that is Path:, its path elements
 		 * are part of the path (RFC 5536 3.1.5 allows FWS between
 		 * them; D-405), when that is Xref:, its entries are part
-		 * of the value that syncs NX, and when that is Control:, the
-		 * command may start there.  The line itself is written
+		 * of the value that syncs NX, when that is Control:, the
+		 * command may start there, and when that is Message-ID:,
+		 * only white space may follow there.  The line itself is written
 		 * thru: it matches none of the headers below.
 		 */
 		if (bytes && (p[0] == ' ' || p[0] == '\t')) {
@@ -4113,6 +4137,12 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		    if (dateFolded)
 			dateFolded = DateUnfold(dateBuf, sizeof(dateBuf),
 							p, bytes, dateFolded);
+		    if (injFolded)
+			injFolded = DateUnfold(injBuf, sizeof(injBuf),
+							p, bytes, injFolded);
+		    if (msgIdFolded && msgIdPos >= 0 && (msgIdPos =
+				msgIdAdd(msgid, msgIdPos, p, bytes)) < 0)
+			msgIdLog(msgid, p, bytes);
 		} else {
 		    ngFolded = 0;
 		    xrefFolded = 0;
@@ -4120,6 +4150,8 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		    pathFolded = 0;
 		    ctlFolded = 0;
 		    dateFolded = 0;
+		    injFolded = 0;
+		    msgIdFolded = 0;
 		}
 
 		hch = tolower((unsigned char)*p);
@@ -4388,6 +4420,14 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 			dateFolded = DateFirst(dateBuf, sizeof(dateBuf),
 						p + 5, bytes - 5 - aflen);
 		    }
+		} else if (hch == 'i' && bytes >= 15 &&
+			   strncasecmp(p, "Injection-Date:", 15) == 0) {
+		    hdrInjDate++;
+		    if (DOpts.FeederMaxAcceptAge > 0) {
+			/* 2: the time or the zone can be on the next line */
+			injFolded = DateFirst(injBuf, sizeof(injBuf),
+					p + 15, bytes - 15 - aflen) ? 2 : 0;
+		    }
 		} else if (hch == 'n' &&
 			   bytes >= 18 && 
 			   strncasecmp(p, "NNTP-Posting-Host:", 18) == 0) {
@@ -4405,32 +4445,20 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 #endif
 		} else if (hch =='m' && bytes >= 11 &&
 				strncasecmp(p, "Message-ID:", 11) == 0) {
-		    char *ps;
-		    char *pe;
-
 		    hdrMessageId++;
-		    for (ps = p + 11; ps - p < bytes && *ps != '<'; ++ps)
-			;
-		    for (pe = ps; pe - p < bytes && *pe != '>'; ++pe)
-			;
-
-		    if (pe - p < bytes) {
-			int l = pe - ps + 1;
-			if (strlen(msgid) == l && strncmp(msgid, ps, l) == 0)
-			    haveMsgId = 1;
-		    }
-		    if (haveMsgId == 0) {
-			int l = bytes - (ps - p);
-
-			logit(LOG_NOTICE, "%-20s message-id mismatch, command: %s, article: %*.*s addr=%s",
-			    HName,
-			    msgid,
-			    l, l, ps,
-			    HAddr
-			);
-		    }
+		    msgIdPos = msgIdAdd(msgid, 0, p + 11, bytes - 11);
+		    /*
+		     * The whole ID must be here.  It is not looked for on a
+		     * continuation line (RFC 5536 3.1.3 has no fold before
+		     * it) or behind the input buffer: the programs that
+		     * read the spool may not find it there.
+		     */
+		    msgIdFolded = (msgIdPos == (int)strlen(msgid));
+		    if (msgIdPos < 0)
+			msgIdLog(msgid, p + 11, bytes - 11);
 		} else if (hch == 'c' && bytes > 8 &&
 			   strncasecmp(p, "Control:", 8) == 0) {
+		    haveControl = 1;
 		    /* a repeated header: the last one counts */
 		    control[0] = 0;
 		    ctlFolded = ctlAdd(control, sizeof(control),
@@ -4530,6 +4558,8 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	 * if there is no article body.
 	 */
 
+	haveMsgId = (msgIdPos == (int)strlen(msgid));
+
 	/*
 	 * Check that exactly one of each of the important
 	 *headers exists
@@ -4551,8 +4581,11 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	 * Check that the article Message-ID: matches the
 	 * msgid offered
 	 */
-	if (!artError && haveMsgId == 0)
+	if (!artError && haveMsgId == 0) {
+	    if (msgIdPos >= 0)		/* not the whole ID: not logged above */
+		msgIdLog(msgid, "", 0);
 	    artError |= LAERR_MSGID;
+	}
 
 	/*
 	 * A header-only feed must supply a Bytes: header (dnewslink sends
@@ -4568,21 +4601,37 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 	    artError |= LAERR_NOGROUPS;
 
 	/*
-	 * Reject an article outside the age window.  In strict date mode,
-	 * reject an unreadable date too; in lax mode, treat it as arrival time.
+	 * Reject an article outside the age window: older than
+	 * feedermaxacceptage, or more than 24 hours in the future (RFC 5537
+	 * 3.6), or more than feedermaxacceptage when that is less.  The date
+	 * that counts is Injection-Date:, or Date: when there is no
+	 * Injection-Date:, more than one, or one that cannot be read.  The
+	 * age of a control message goes by Date: alone, as in CtlDateBad()
+	 * (dreaderd/control.c): its signature need not cover Injection-Date:.
+	 * In strict date mode, reject an unreadable Date: too; in lax mode,
+	 * treat it as arrival time.
 	 */
 	if (!artError && hdrDate && DOpts.FeederMaxAcceptAge > 0) {
 	    time_t tart = dateBuf[0] ? parsedate(dateBuf) : (time_t)-1;
+	    time_t tinj = (hdrInjDate == 1 && injBuf[0]) ?
+					parsedate(injBuf) : (time_t)-1;
+	    time_t tnew = (tinj != (time_t)-1) ? tinj : tart;	/* may be in the future */
+	    time_t told = haveControl ? tart : tnew;		/* may be too old */
 
-	    if (tart == (time_t)-1) {
-		if (DOpts.FeederStrictDate)
-		    artError |= LAERR_BADDATE;
-		else
-		    tart = t;
+	    if (tart == (time_t)-1 && DOpts.FeederStrictDate)
+		artError |= LAERR_BADDATE;
+	    if (!artError && tnew != (time_t)-1) {
+		long long dt = (long long)tnew - (long long)t;
+
+		if (dt > 24 * 60 * 60 || dt > DOpts.FeederMaxAcceptAge) {
+		    dateAhead = 1;
+		    artError |= LAERR_TOOOLD;
+		}
 	    }
-	    if (!artError && tart != (time_t)-1) {
-		long long dt = (long long)t - (long long)tart;
-		if (dt > DOpts.FeederMaxAcceptAge || dt < -(long long)DOpts.FeederMaxAcceptAge)
+	    if (!artError && told != (time_t)-1) {
+		long long dt = (long long)t - (long long)told;
+
+		if (dt > DOpts.FeederMaxAcceptAge)
 		    artError |= LAERR_TOOOLD;
 	    }
 	}
@@ -4922,8 +4971,8 @@ LoadArticle(Buffer *bi, const char *msgid, int noWrite, int headerOnly, char *re
 		SETREJECT("BadDate");
 	    } else if (artError & LAERR_TOOOLD) {
 		DoArtStats(STATS_REJECTED, STATS_REJ_TOOOLD, size);
-		DEBUGLOG(msgid, "TooOld");
-		SETREJECT("TooOld");
+		DEBUGLOG(msgid, dateAhead ? "DateInFuture" : "TooOld");
+		SETREJECT(dateAhead ? "DateInFuture" : "TooOld");
 		addRejectToHistory = 1;
 	    } else if (artError & LAERR_PATHTAB) {
 		(void)PreCommit(msgid, PC_DELCOMM);
@@ -5335,6 +5384,54 @@ ctlAdd(char *control, int ctlSize, const char *s, int n)
 	control[l] = 0;
     }
     return(1);
+}
+
+/*
+ * msgIdAdd() - compare n bytes at s with the offered Message-ID: the value
+ * of the Message-ID: line, or what comes behind the ID, which is a further
+ * piece of a line that is longer than the input buffer, or a continuation
+ * line.  pos is the number of bytes of msgid that were found before: 0 or
+ * all.  RFC 5536 3.1.3 allows only white
+ * space around the ID: spaces, TABs, CR and LF before and after it are
+ * skipped, as dreaderd reads it (NNFeedOverview() in dreaderd/group.c; it
+ * takes an ID on a continuation line too).
+ * Returns the new pos, the length of msgid when all of it was found, or
+ * -1 when any other byte came.
+ */
+int
+msgIdAdd(const char *msgid, int pos, const char *s, int n)
+{
+    int l = strlen(msgid);
+    int i;
+
+    for (i = 0; i < n; ++i) {
+	if ((pos == 0 || pos == l) && (s[i] == ' ' || s[i] == '\t' ||
+					s[i] == '\r' || s[i] == '\n'))
+	    continue;
+	if (pos == l || s[i] != msgid[pos])
+	    return(-1);
+	++pos;
+    }
+    return(pos);
+}
+
+/*
+ * msgIdLog() - log the n bytes at s of the Message-ID: header that are not
+ * the offered Message-ID, without the white space before them.
+ */
+void
+msgIdLog(const char *msgid, const char *s, int n)
+{
+    while (n > 0 && (*s == ' ' || *s == '\t')) {
+	++s;
+	--n;
+    }
+    logit(LOG_NOTICE, "%-20s message-id mismatch, command: %s, article: %*.*s addr=%s",
+	HName,
+	msgid,
+	n, n, s,
+	HAddr
+    );
 }
 
 /*

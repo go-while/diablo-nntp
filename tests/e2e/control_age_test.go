@@ -6,6 +6,7 @@ package e2e
 
 import (
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -40,7 +41,7 @@ func ageEdge(limit time.Duration) string {
 func ageRefused(s *Site) []string {
 	var out []string
 	for _, l := range strings.Split(readLog(s, "general.log"), "\n") {
-		if strings.Contains(l, "refused: Date:") {
+		if strings.Contains(l, "refused: Date:") || strings.Contains(l, "refused: Injection-Date:") {
 			out = append(out, l)
 		}
 	}
@@ -217,8 +218,9 @@ func TestControlAgeCheckRestart(t *testing.T) {
 
 // TestControlMessageAge: a reader site with readercontrolagecheck on and a doit line for
 // newgroups of e2e.* gets newgroups dated now, 6 hours inside and 6 hours outside the limit, in
-// the past and the future, and one with a Date that cannot be read, by IHAVE. The limit is 14
-// days without a line in diablo.config, then 2 days with strictdate yes. More newgroups, dated now
+// the past and the future, and one with a Date that cannot be read, by IHAVE. The limit in the
+// past is 14 days without a line in diablo.config, then 2 days with strictdate yes; in the future
+// it is 24 hours in both (D-420). More newgroups, dated now
 // and outside the limit, have a Date with 70 spaces before it, with a comment of 70 characters
 // after it, folded before the time, and folded before the date. A diablo with the same limit and
 // strictdate is offered each one too. Expected: a group is made for each message inside the
@@ -231,6 +233,7 @@ func TestControlAgeCheckRestart(t *testing.T) {
 // does not check (every group is made), and when it reads the Date otherwise than diablo.
 func TestControlMessageAge(t *testing.T) {
 	const outside = "Date: outside feedermaxacceptage"
+	const future = "Date: too far in the future"
 	for _, c := range []struct {
 		name   string
 		config map[string]string
@@ -255,8 +258,8 @@ func TestControlMessageAge(t *testing.T) {
 				{"e2e.now", "", ageAgo(0), "", ""},
 				{"e2e.past-inside", "", ageAgo(c.limit - 6*time.Hour), "", ""},
 				{"e2e.past-outside", "", ageAgo(c.limit + 6*time.Hour), "", outside},
-				{"e2e.future-inside", "", ageAgo(6*time.Hour - c.limit), "", ""},
-				{"e2e.future-outside", "", ageAgo(-6*time.Hour - c.limit), "", outside},
+				{"e2e.future-inside", "", ageAgo(6*time.Hour - ageDay), "", ""},
+				{"e2e.future-outside", "", ageAgo(-6*time.Hour - ageDay), "", future},
 				{"e2e.unreadable", "", "banana", "", c.bad},
 				{"e2e.fold-first-now", "\r\n ", "", ageAgo(0), ""},
 				{"e2e.fold-first-old", "\r\n ", "", ageAgo(c.limit + 6*time.Hour), outside},
@@ -270,7 +273,7 @@ func TestControlMessageAge(t *testing.T) {
 			for name, at := range map[string]struct {
 				age time.Duration
 				why string
-			}{"now": {0, ""}, "old": {c.limit + 2*ageDay, outside}, "ahead": {-c.limit - 2*ageDay, outside}} {
+			}{"now": {0, ""}, "old": {c.limit + 2*ageDay, outside}, "ahead": {-c.limit - 2*ageDay, future}} {
 				day, clock := ageAgo(at.age)[:16], ageAgo(at.age)[17:]
 				msgs = append(msgs, []struct{ group, before, date, after, why string }{
 					{"e2e.spaces-" + name, strings.Repeat(" ", 70), ageAgo(at.age), "", at.why},
@@ -325,6 +328,80 @@ func TestControlMessageAge(t *testing.T) {
 				r.ExpectCmd(223, "STAT %d", n)
 			}
 		})
+	}
+}
+
+// TestControlMessageInjectionDate (D-420): a reader site with readercontrolagecheck on and the
+// default limit of 14 days, and a diablo with the same limit, get newgroups with a Date and one or
+// two Injection-Date headers. Expected: for the limit of 24 hours in the future both go by an
+// Injection-Date that is there once and can be read, also a folded one, otherwise by Date. For the
+// limit in the past both go by Date alone, as this is a control message. diablo takes those whose
+// group is made and refuses the others. The general log of dreaderd names the header and its value.
+// One difference stays: an Injection-Date line that is longer than the input buffer of diablo, by
+// blanks after the date, counts as unreadable there, and dreaderd reads it.
+func TestControlMessageInjectionDate(t *testing.T) {
+	const old, ahead, injAhead = "Date: outside feedermaxacceptage: ", "Date: too far in the future: ", "Injection-Date: too far in the future: "
+	st, spool := spoolStore(t)
+	s := NewReaderSite(t, ReaderOptions{Spool: spool, Groups: []string{"e2e.test", "control.newgroup"},
+		Config: map[string]string{"readercontrolagecheck": "on"}, Env: []string{"TZ=UTC0"},
+		Files: map[string]string{"dcontrol.ctl": "newgroup:*:e2e.*:doit\n"}})
+	feeder := NewSite(t, SiteOptions{Env: []string{"TZ=UTC0"}, Config: map[string]string{"remember": "14", "feedermaxheadersize": "1m"}}).Peer(t)
+	defer feeder.ExpectCmd(205, "QUIT")
+	now, in18h, in30h, past := ageAgo(0), ageAgo(-18*time.Hour), ageAgo(-30*time.Hour), ageAgo(15*ageDay)
+	// without its time or without its zone this one is less than 24 hours ahead
+	zone := time.Now().Add(30 * time.Hour).In(time.FixedZone("", -12*3600)).Format(time.RFC1123Z)
+	msgs := []struct {
+		group, date string
+		inj         []string
+		why         string // in the general log of dreaderd, "" when the group is made
+	}{
+		{"e2e.now", now, []string{now}, ""},
+		{"e2e.inj-in18h", now, []string{in18h}, ""},
+		{"e2e.inj-in30h", now, []string{in30h}, injAhead + in30h},
+		{"e2e.inj-in30h-folded", now, []string{"\r\n " + in30h}, injAhead + in30h},
+		{"e2e.inj-in30h-fold-time", now, []string{zone[:16] + "\r\n " + zone[17:]}, injAhead + zone},
+		{"e2e.inj-in30h-fold-zone", now, []string{zone[:25] + "\r\n\t" + zone[26:]}, injAhead + zone},
+		{"e2e.date-in30h", in30h, []string{now}, ""},
+		{"e2e.date-in30h-inj-bad", in30h, []string{"banana"}, ahead + in30h},
+		{"e2e.date-in30h-inj-twice", in30h, []string{now, now}, ahead + in30h},
+		{"e2e.date-bad-inj-in30h", "banana", []string{in30h}, injAhead + in30h},
+		{"e2e.date-old", past, []string{now}, old + past},
+		{"e2e.inj-old", now, []string{past}, ""},
+		{"e2e.inj-in30h-padded", now, []string{in30h + strings.Repeat(" ", os.Getpagesize())}, injAhead + in30h},
+	}
+	var arts [][]string
+	for _, m := range msgs {
+		art := ageDated(controlArticle(t, "newgroup "+m.group), m.date)
+		for _, i := range m.inj {
+			art = withHeaders(art, "Injection-Date: "+i)
+		}
+		arts = append(arts, art)
+		feeder.ExpectCmd(335, "IHAVE %s", headerValue(art, "Message-ID"))
+		feeder.MustSend(client.Stuff(art))
+		want := 235
+		if m.why != "" && m.group != "e2e.inj-in30h-padded" { // diablo goes by its Date
+			want = 437
+		}
+		feeder.ExpectStatus(want, "IHAVE of "+m.group+" at diablo")
+	}
+	r := s.Reader(t)
+	defer r.ExpectCmd(205, "QUIT")
+	feedAndSettle(t, s, st, r, arts...)
+	act, log, want := cgActive(t, s), ageRefused(s), 0
+	for _, m := range msgs {
+		if _, made := act[m.group]; made != (m.why == "") {
+			t.Errorf("%s: made %v, want %v", m.group, made, m.why == "")
+		}
+		if m.why == "" {
+			continue
+		}
+		want++
+		if line := "control newgroup " + m.group + " refused: " + m.why; !strings.Contains(strings.Join(log, "\n"), line) {
+			t.Errorf("no line %q in the general log: %q", line, log)
+		}
+	}
+	if len(log) != want {
+		t.Errorf("%d control messages refused in the general log, want %d: %q", len(log), want, log)
 	}
 }
 

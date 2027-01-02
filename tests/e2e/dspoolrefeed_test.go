@@ -32,18 +32,20 @@ func TestDspoolrefeed(t *testing.T) {
 			s := NewSite(t, SiteOptions{Newsfeeds: OutNewsfeeds, SpoolCtl: tc.ctl})
 			ids := append(s.Inject(t, "e2e.test", 2), s.Inject(t, "e2e.other", 1)...)
 			// a Message-ID header with a comment after the <...>: the history hashes the
-			// <...> part, and so must dspoolrefeed
+			// <...> part, and so must dspoolrefeed.  diablo took such an article until D-678:
+			// offer blanks, and write the comment over them in the plain spool file (below)
+			const comment = " (a comment)"
 			cid := msgID(t)
 			art := newArticle(cid, "e2e.test", "comment after the Message-ID", "body")
 			for i, l := range art {
 				if strings.HasPrefix(l, "Message-ID: ") {
-					art[i] = l + " (a comment)"
+					art[i] = l + strings.Repeat(" ", len(comment))
 				}
 			}
 			p := s.Peer(t)
 			p.ExpectCmd(335, "IHAVE %s", cid)
 			p.MustSend(client.Stuff(art))
-			p.ExpectStatus(235, "IHAVE with a comment")
+			p.ExpectStatus(235, "IHAVE with blanks after the Message-ID")
 			// a second article on the same connection goes into the same spool file, after
 			// the first (on a compressed spool: the next gzip stream); its own line count must
 			// not run on into the next article, nor the first one's into it
@@ -73,6 +75,21 @@ func TestDspoolrefeed(t *testing.T) {
 			}
 			if cFile == "" || cFile != mFile {
 				t.Logf("the two articles of one connection are in %q and %q, not one spool file", cFile, mFile)
+			}
+
+			if tc.ctl == "" {
+				name := filepath.Join(s.Dir, "spool", "news", cFile)
+				b, err := os.ReadFile(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				with := strings.Replace(string(b), cid+strings.Repeat(" ", len(comment)), cid+comment, 1)
+				if with == string(b) {
+					t.Fatalf("setup: no place for the comment in %s", cFile)
+				}
+				if err := os.WriteFile(name, []byte(with), 0o644); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			out := s.Run(t, "dspoolrefeed", "-o", "dqueue/refeed")

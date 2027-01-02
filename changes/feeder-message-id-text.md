@@ -1,0 +1,1 @@
+- `diablo` refuses an article that has other text beside the ID in its `Message-ID:` header, as `MsgIdMismatch` (D-678). `dreaderd` refuses such an article too, so until now it was in the spool, but in no group of the reader. Only white space may stand around the ID. An ID on a continuation line is refused as before (RFC 5536 3.1.3 has no fold there).

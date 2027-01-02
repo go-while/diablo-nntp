@@ -2120,3 +2120,6 @@ TestFeederFoldedDate 0.60
 TestReaderStartControlSocket 0.60
 TestReaderLargeArticleTime 0.85
 TestDexpireoverRaisedFileSizeOldGz 0.80
+TestFeederDateInFuture 0.15
+TestControlMessageInjectionDate 0.10
+TestFeederMessageIDText 1.03

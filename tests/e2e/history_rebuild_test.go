@@ -1271,19 +1271,30 @@ func TestHistoryRebuildArticleTakenBack(t *testing.T) {
 	}
 }
 
-// TestHistoryRebuildCommentBeforeID (D-570): the feeder takes the Message-ID of an article from the
-// first "<" of its line on, so also behind a comment. A run that finds a second copy of such an
-// article, one without a body from a header-only feed, leaves the entry of the first copy as it is,
-// and the feeder still serves that one with its body.
+// TestHistoryRebuildCommentBeforeID (D-570): until D-678 the feeder took an article with a comment
+// before the ID in its Message-ID: header, so a spool can have one. A run that finds a second copy of
+// such an article, one without a body from a header-only feed, leaves the entry of the first copy as
+// it is, and the feeder still serves that one with its body. The article is offered with blanks in
+// the place of the comment, which is then written over them in the spool file.
 func TestHistoryRebuildCommentBeforeID(t *testing.T) {
 	s := NewSite(t, SiteOptions{})
 	id, hist := msgID(t), filepath.Join(s.Dir, "dhistory")
+	const comment = "(a comment) "
 	p := s.Peer(t)
 	p.ExpectCmd(335, "IHAVE %s", id)
-	p.MustSend(client.Stuff(newArticle("(a comment) "+id, "e2e.test", "comment", "body of "+id)))
+	p.MustSend(client.Stuff(newArticle(strings.Repeat(" ", len(comment))+id, "e2e.test", "comment", "body of "+id)))
 	p.ExpectStatus(235, "IHAVE "+id)
 	p.ExpectCmd(205, "QUIT")
 	s.shutdown(t)
+	files, _ := filepath.Glob(filepath.Join(s.Dir, "spool", "news", "D.*", "B.*"))
+	if len(files) != 1 {
+		t.Fatalf("spool files %q, want one", files)
+	}
+	spool, err := os.ReadFile(files[0])
+	with := bytes.Replace(spool, []byte(strings.Repeat(" ", len(comment))+id), []byte(comment+id), 1)
+	if err != nil || bytes.Equal(with, spool) || os.WriteFile(files[0], with, 0o644) != nil {
+		t.Fatalf("setup: no comment written to %s (%v)", files[0], err)
+	}
 	entry := rebuildLookup(s, hist, id)
 	head, _, _ := strings.Cut(rebuildText(id, "Bytes: 812"), "body of ")
 	name := fmt.Sprintf("D.%08x/B.0001", rebuildSlot())

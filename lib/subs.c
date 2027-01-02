@@ -117,6 +117,8 @@ DateFirst(char *d, int dsize, const char *s, int n)
  * s, to the value in d.  more is what DateFirst() returned, then what this
  * function returned: 0 when d takes no more lines.  A first line that is a date
  * counts alone.  Else all lines count, as the time can be in the last one.
+ * A caller that passes 2 from the start, as for Injection-Date:, gets all lines
+ * in any case: a date whose time or zone is on the next line is a date too.
  * When they do not fit, d gets empty, as in DateFirst().
  */
 int
